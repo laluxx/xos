@@ -7,6 +7,19 @@ from xos.monad import compile_module, configured_compiler
 
 
 class ProfileTests(unittest.TestCase):
+    def test_real_monad_preserves_package_roots_through_inheritance(self):
+        compiler = configured_compiler()
+        if compiler is None:
+            self.skipTest("Monad compiler unavailable")
+        catalogue = compile_module("profiles.mon", compiler=compiler)
+        packages = {p["id"]: {item["nix"] for item in p["manifest"]["packages"]}
+                    for p in catalogue["profiles"]}
+        self.assertEqual(len(packages["core"]), 8)
+        self.assertEqual(len(packages["pixel"]), 29)
+        self.assertEqual(packages["forge"] - packages["pixel"], {"cmake", "gdb", "strace"})
+        self.assertEqual(packages["studio"] - packages["pixel"], {"blender", "audacity", "ffmpeg"})
+        self.assertEqual(len(packages["quiet"]), 18)
+
     def test_default_profile_and_unique_ids(self):
         profiles = load_profiles()
         ids = [profile["id"] for profile in profiles["profiles"]]
