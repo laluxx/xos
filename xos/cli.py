@@ -53,6 +53,7 @@ def parser():
     tests.add_argument("--pattern", default="test_*.py", help="unittest file pattern for a focused regression run")
     choices = tests.add_mutually_exclusive_group()
     choices.add_argument("--unit", action="store_true", help="portable regression suite only")
+    choices.add_argument("--web", action="store_true", help="native HTTP and headless browser profile regression")
     choices.add_argument("--wayland", action="store_true", help="mandatory headless desktop integration only")
     choices.add_argument("--iso-boot", action="store_true", help="boot the verified ISO in diskless QEMU with a bounded serial readiness test")
     choices.add_argument("--emacs", action="store_true", help="run the editor integration ERT suite")
@@ -76,6 +77,9 @@ def playground(local=False):
 
 
 def tests(args):
+    if args.web:
+        from .webtest import run
+        return run()
     if args.iso_boot:
         return run_logged([sys.executable, '-u', '-B', '-m', 'xos.iso_boot'], 'TEST LIVE ISO', state_dir()/'logs/iso-boot.log', cwd=ROOT)
     if args.emacs:

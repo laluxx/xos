@@ -170,7 +170,7 @@ function renderComparison() {
   $("comparison-body").replaceChildren();
   for (const profile of state.profiles) {
     const release = releaseFor(profile.id);
-    const row = node("tr", "release-row");
+    const row = node("tr");
     for (const value of [profile.name, String(profile.manifest.packages.length), formatBytes(release?.bytes), formatTime(release?.build_seconds), release?.verification?.desktop_boot ? "Passed" : "Not verified"]) row.append(node("td", "", value));
     $("comparison-body").append(row);
   }

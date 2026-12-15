@@ -10,6 +10,21 @@ from xos.website import byte_range, release_catalog, release_downloads
 
 
 class WebsiteTests(unittest.TestCase):
+    def test_native_html_uses_valid_void_elements(self):
+        from xos.monad import compile_module, configured_compiler
+        if configured_compiler() is None:
+            self.skipTest("Monad compiler unavailable")
+        source = 'import Web.HTML\nimport XOS.System\nmodule Main\nshow (json-string (render-html (element "br" (list) (list))))\n'
+        self.assertEqual(compile_module("profiles.mon", source=source), "<br>")
+
+    def test_native_website_compiles_with_pinned_core(self):
+        from xos.monad import configured_compiler
+        from xos.website import build_native_site
+        if configured_compiler() is None:
+            self.skipTest("Monad compiler unavailable")
+        executable = build_native_site(18819)
+        self.assertTrue(executable.is_file())
+
     def test_native_monad_page_and_server(self):
         self.assertIn("import Web.HTML", (ROOT / "XOS/WebPage.mon").read_text())
         self.assertIn("import Web.Server", (ROOT / "website/Server.mon").read_text())
@@ -38,6 +53,24 @@ class WebsiteTests(unittest.TestCase):
             self.assertTrue(release_downloads(state))
             image.write_bytes(b"corrupt")
             self.assertEqual(release_catalog(state), [])
+
+    def test_build_evidence_registers_the_actual_image(self):
+        from unittest.mock import patch
+        from xos.backend import record_release, selected_manifest
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            image = state / "images/xos-pixel-test.iso"
+            image.parent.mkdir()
+            image.write_bytes(b"emitted image")
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            with patch("xos.backend.state_dir", return_value=state):
+                record_release(image, selected_manifest(), digest, 2.5, "native")
+            record = json.loads((state / "releases/pixel.json").read_text())
+            self.assertEqual(record["bytes"], len(b"emitted image"))
+            self.assertEqual(record["sha256"], digest)
+            self.assertEqual(record["build_seconds"], 2.5)
+            self.assertEqual(record["verification"], {})
+            self.assertEqual(len(release_catalog(state)), 1)
 
     def test_downloads_cannot_expose_arbitrary_files(self):
         with tempfile.TemporaryDirectory() as directory:

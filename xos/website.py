@@ -90,6 +90,8 @@ def byte_range(header, size):
 
 
 def build_native_site(port):
+    from .monad import ensure_configured
+    ensure_configured()
     compiler = configured_compiler()
     if compiler is None:
         raise ValueError("make serve requires Monad; run make run ARGS=--build-monad")
@@ -104,7 +106,7 @@ def build_native_site(port):
     }
     source = (ROOT / "website/Server.mon").read_text()
     page = (ROOT / "XOS/WebPage.mon").read_text()
-    key = hashlib.sha256((source + page + json.dumps(assets, sort_keys=True) + str(port)
+    key = hashlib.sha256((source + page + (ROOT / "toolchain.lock.json").read_text() + json.dumps(assets, sort_keys=True) + str(port)
                           + hashlib.sha256(compiler.read_bytes()).hexdigest()).encode()).hexdigest()
     directory = state_dir() / "website" / key[:20]
     executable = directory / "xos-web"
