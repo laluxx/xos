@@ -41,6 +41,7 @@ def parser():
     actions.add_argument("--build-why", nargs=2, metavar=("OUTPUT", "DERIVATION"), help="explain a build-time dependency path")
     actions.add_argument("--build-timings", action="store_true", help="summarize observed build journal timings")
     actions.add_argument("--benchmark-plan", type=int, metavar="RUNS", help="measure repeated fresh read-only plan processes (1–20)")
+    actions.add_argument("--ci-status", action="store_true", help="show the latest portable CI gate identity and result")
     actions.add_argument("--build-profile", action="store_true", help="read the versioned build performance journal")
     actions.add_argument("--recipe-plan", choices=["minimal", "details"], help="compile and inspect an experimental Monad source recipe")
     actions.add_argument("--recipe-build", choices=["minimal", "details"], help="realize and check a pinned source recipe without installation")
@@ -65,7 +66,9 @@ def parser():
     doc = commands.add_parser("doctor", help="read-only environment diagnosis")
     doc.add_argument("--json", action="store_true")
     checks = commands.add_parser("check", help="validate source and evaluate locked Nix outputs")
-    checks.add_argument("--offline", action="store_true", help="source checks only; no Nix evaluation")
+    check_actions = checks.add_mutually_exclusive_group()
+    check_actions.add_argument("--ci", action="store_true", help="portable quality gate with CI identity and retained reports")
+    check_actions.add_argument("--offline", action="store_true", help="source checks only; no Nix evaluation")
     tests = commands.add_parser("test", help="headless regression and Wayland integration tests")
     tests.add_argument("--pattern", default="test_*.py", help="unittest file pattern for a focused regression run")
     choices = tests.add_mutually_exclusive_group()
@@ -142,6 +145,9 @@ def tests(args):
 
 
 def run(args):
+    if args.ci_status:
+        from .ci import status
+        return status(args.json)
     if args.generation_history:
         from .generations import report
         return report(args.json)
@@ -257,7 +263,7 @@ def parse_arguments(argv=None):
     argument_parser = parser()
     args = argument_parser.parse_args(argv)
     if args.command == "run":
-        if args.json and not (args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.record_install_plan or args.install_journal or args.generation_history):
+        if args.json and not (args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.record_install_plan or args.install_journal or args.generation_history):
             argument_parser.error("--json requires a read-only report action")
         if args.local and not args.playground:
             argument_parser.error("--local requires --playground")
@@ -271,6 +277,9 @@ def dispatch(args):
         if args.command == "doctor":
             return doctor(args.json)
         if args.command == "check":
+            if args.ci:
+                from .ci import run_gate
+                return run_gate()
             from .checks import check
             return check(args.offline)
         if args.command == "test":
@@ -310,7 +319,7 @@ def _main(argv=None):
         return dispatch(args)
     # The dashboard is idle until a choice is made. Each selected workflow
     # acquires its own guard instead of holding a shared lock while prompting.
-    if args.command == "run" and not mutates_workspace(arguments) and not (args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.build_preview or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.install_journal or args.generation_history):
+    if args.command == "run" and not mutates_workspace(arguments) and not (args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.build_preview or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.install_journal or args.generation_history):
         return dispatch(args)
     from .runtime import workspace_guard
     try:
