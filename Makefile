@@ -36,4 +36,5 @@ serve:
 	@$(PYTHON) -B -m xos serve --port $(PORT) $(ARGS)
 
 validate:
-	@bash context/validate-cycle-05.sh 13 "$(SCOPE)"
+	@test -f context/validate-cycle-05.sh && test -f context/validation-cycle || { echo "XOS / release validation requires the full workshop checkout" >&2; exit 2; }
+	@bash context/validate-cycle-05.sh "$$(cat context/validation-cycle)" "$(SCOPE)"

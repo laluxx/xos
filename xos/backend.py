@@ -70,11 +70,23 @@ def state_dir():
     return path
 
 
+def result_link(state, output, profile, builder):
+    """The native and Docker stores are different namespaces, even at /nix/store."""
+    import re
+    if output not in OUTPUTS | {"install-lab"} or builder not in {"native", "container"}:
+        raise ValueError("invalid build root identity")
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", profile):
+        raise ValueError("invalid build root profile")
+    return state / f"result-{output}-{profile}-{builder}"
+
+
 def build_command(output, state, builder=None):
     if output not in OUTPUTS:
         raise ValueError(f"unknown build output: {output}")
+    builder = selected_builder() if builder is None else builder
+    profile = selected_manifest()['profile']
     return nix_command(builder=builder) + ["build", "--no-update-lock-file", "--print-build-logs", "--log-format", "internal-json"] + nix_parallel_args() + [
-                            "--out-link", str(state / f"result-{output}"), f"path:{ROOT}#{output}-{selected_manifest()['profile']}"]
+                            "--out-link", str(result_link(state, output, profile, builder)), f"path:{ROOT}#{output}-{profile}"]
 
 
 def preview_command(output):
@@ -109,24 +121,24 @@ def system_plan():
             "stage": "live desktop and VM; disk installation not implemented"}
 
 
-def build(output):
+def build(output, builder=None):
     manifest = selected_manifest()
     started = time.monotonic()
     state = state_dir()
     state.mkdir(parents=True, exist_ok=True)
     from .process import run_logged
-    builder = selected_builder()
+    builder = selected_builder() if builder is None else builder
     code = run_logged(build_command(output, state, builder), f"BUILD {output.upper()}", state / "logs" / f"build-{output}.log")
     if code:
         return code
-    result = state / f"result-{output}"
+    result = result_link(state, output, manifest["profile"], builder)
     print(f"\nEmitted {output}: {result}", flush=True)
     closure = subprocess.run(nix_command(builder=builder) + ["path-info", "--recursive", "--json", str(result)],
                              capture_output=True, text=True)
     if closure.returncode:
         print(closure.stderr)
         return closure.returncode
-    (state / f"closure-{output}.json").write_text(closure.stdout)
+    (state / f"closure-{output}-{manifest['profile']}-{builder}.json").write_text(closure.stdout)
     if output == "iso":
         images = export_container_iso(result, state) if builder == "container" else sorted((result / "iso").glob("*.iso"))
         if not images:
@@ -183,13 +195,13 @@ def export_container_iso(result, state, *, destination=None):
 def boot_vm():
     if selected_builder() == "container":
         raise ValueError("interactive VM boot uses native Nix; container builds support --iso, --build and make test ARGS=--vm")
-    code = build("vm")
+    code = build("vm", builder="native")
     if code:
         return code
     state = state_dir()
     directory = state / "vm"
     directory.mkdir(exist_ok=True)
-    runner = state / "result-vm/bin/run-xos-vm"
+    runner = result_link(state, "vm", selected_manifest()["profile"], "native") / "bin/run-xos-vm"
     return subprocess.call([str(runner)], cwd=directory)
 
 

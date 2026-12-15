@@ -41,7 +41,7 @@ def parser():
     actions.add_argument("--build-why", nargs=2, metavar=("OUTPUT", "DERIVATION"), help="explain a build-time dependency path")
     actions.add_argument("--build-timings", action="store_true", help="summarize observed build journal timings")
     actions.add_argument("--benchmark-plan", type=int, metavar="RUNS", help="measure repeated fresh read-only plan processes (1–20)")
-    actions.add_argument("--ci-status", action="store_true", help="show the latest portable CI gate identity and result")
+    actions.add_argument("--ci-status", action="store_true", help="latest CI ID and gate result")
     actions.add_argument("--build-profile", action="store_true", help="read the versioned build performance journal")
     actions.add_argument("--recipe-plan", choices=["minimal", "details"], help="compile and inspect an experimental Monad source recipe")
     actions.add_argument("--recipe-build", choices=["minimal", "details"], help="realize and check a pinned source recipe without installation")
@@ -51,6 +51,11 @@ def parser():
     actions.add_argument("--hardware", action="store_true", help="observe host hardware and profile service status")
     actions.add_argument("--install-plan", metavar="DISK", help="non-executable installation preview for an explicit whole disk")
     actions.add_argument("--record-install-plan", metavar="DISK", help="record a non-executable plan in the private evidence journal")
+    actions.add_argument("--store-check", choices=["iso", "vm", "playground", "install-lab"], help="verify exact result registration in the selected Nix store")
+    actions.add_argument("--store-trust", choices=["iso", "vm", "playground", "install-lab"], help="verify recursive Nix trust policy, without hashing contents")
+    actions.add_argument("--retain-result", choices=["iso", "vm", "playground", "install-lab"], help="register a separate persistent root for an existing result")
+    actions.add_argument("--source-inputs", action="store_true", help="audit runtime and workshop source identities")
+    actions.add_argument("--store-roots", action="store_true", help="inspect profile and builder-specific result links without contacting the store")
     actions.add_argument("--generation-history", action="store_true", help="inspect durable disposable-VM generation evidence")
     actions.add_argument("--install-journal", action="store_true", help="read verified installation plan records")
     actions.add_argument("--disks", action="store_true", help="read-only inventory of disk devices and mounted filesystems")
@@ -67,12 +72,13 @@ def parser():
     doc.add_argument("--json", action="store_true")
     checks = commands.add_parser("check", help="validate source and evaluate locked Nix outputs")
     check_actions = checks.add_mutually_exclusive_group()
-    check_actions.add_argument("--workflows", action="store_true", help="lint GitHub workflows using the locked actionlint")
-    check_actions.add_argument("--ci", action="store_true", help="portable quality gate with CI identity and retained reports")
+    check_actions.add_argument("--ci", action="store_true", help="portable CI quality gate")
+    check_actions.add_argument("--workflows", action="store_true", help="locked Actionlint validation")
     check_actions.add_argument("--offline", action="store_true", help="source checks only; no Nix evaluation")
     tests = commands.add_parser("test", help="headless regression and Wayland integration tests")
     tests.add_argument("--pattern", default="test_*.py", help="unittest file pattern for a focused regression run")
     choices = tests.add_mutually_exclusive_group()
+    choices.add_argument("--source-cache", action="store_true", help="verify actual locked ISO derivation identity under source changes")
     choices.add_argument("--unit", action="store_true", help="portable regression suite only")
     choices.add_argument("--web", action="store_true", help="native HTTP and headless browser profile regression")
     choices.add_argument("--wayland", action="store_true", help="mandatory headless desktop integration only")
@@ -93,13 +99,19 @@ def playground(local=False):
     if local:
         from .wayland import local_playground
         return local_playground()
-    code = build("playground")
+    from .backend import selected_builder, result_link, selected_manifest
+    if selected_builder() != "native":
+        raise ValueError("interactive playground requires native Nix; use --playground --local for host tools")
+    code = build("playground", builder="native")
     if code:
         return code
-    return subprocess.call([str(state_dir() / "result-playground/bin/xos-playground")])
+    return subprocess.call([str(result_link(state_dir(), "playground", selected_manifest()["profile"], "native") / "bin/xos-playground")])
 
 
 def tests(args):
+    if args.source_cache:
+        from .source_inputs import verify_cache
+        return verify_cache()
     if args.install_vm:
         from .install_lab import run
         return run()
@@ -110,6 +122,8 @@ def tests(args):
         mode = "uefi" if args.iso_uefi else "bios"
         return run_logged([sys.executable, '-u', '-B', '-m', 'xos.iso_boot', mode], f'TEST LIVE ISO {mode.upper()}', state_dir()/f'logs/iso-{mode}.log', cwd=ROOT)
     if args.emacs:
+        if not (ROOT/'tests/test-journal.el').is_file():
+            raise ValueError('editor regression requires the complete XOS workshop checkout')
         return run_logged(['emacs', '--batch', '-Q', '-L', str(ROOT/'desktop'), '-l', str(ROOT/'tests/test-journal.el'), '-f', 'ert-run-tests-batch-and-exit'], 'TEST EDITOR', state_dir()/'logs/emacs-test.log', cwd=ROOT)
     if args.docker:
         from .backend import container_smoke
@@ -122,7 +136,7 @@ def tests(args):
         # Each module is an isolated shard; preserve unittest semantics and fail on an empty pattern.
         paths = sorted((ROOT / "tests").glob(args.pattern))
         if not paths:
-            raise ValueError(f"no test files match {args.pattern!r}")
+            raise ValueError(f"no test files match {args.pattern!r}; use a complete XOS workshop checkout for developer tests")
         # Test subprocesses must not inherit the public workspace lock/state.
         from .monad import configured_compiler
         compiler = configured_compiler()
@@ -149,6 +163,18 @@ def run(args):
     if args.ci_status:
         from .ci import status
         return status(args.json)
+    if args.source_inputs:
+        from .source_inputs import report
+        return report(args.json)
+    if args.store_check or args.store_trust:
+        from .store_roots import check
+        return check(args.store_check or args.store_trust, bool(args.store_trust), args.json)
+    if args.retain_result:
+        from .store_roots import retain
+        return retain(args.retain_result)
+    if args.store_roots:
+        from .store_roots import report
+        return report(args.json)
     if args.generation_history:
         from .generations import report
         return report(args.json)
@@ -264,7 +290,7 @@ def parse_arguments(argv=None):
     argument_parser = parser()
     args = argument_parser.parse_args(argv)
     if args.command == "run":
-        if args.json and not (args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.record_install_plan or args.install_journal or args.generation_history):
+        if args.json and not (args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.record_install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
             argument_parser.error("--json requires a read-only report action")
         if args.local and not args.playground:
             argument_parser.error("--local requires --playground")
@@ -278,13 +304,11 @@ def dispatch(args):
         if args.command == "doctor":
             return doctor(args.json)
         if args.command == "check":
-            if args.workflows:
-                return run_logged(nix_command() + ['run', '--no-update-lock-file',
-                    f'path:{ROOT}#workflow-lint', '--', *map(str, sorted((ROOT/'.github/workflows').glob('*.yml')))],
-                    'LINT WORKFLOWS', state_dir()/'logs/workflows.log', cwd=ROOT)
             if args.ci:
                 from .ci import run_gate
                 return run_gate()
+            if args.workflows:
+                return run_logged(nix_command()+["run","--no-update-lock-file",f"path:{ROOT}#workflow-lint","--",*map(str, sorted((ROOT/".github/workflows").glob("*.yml")))],"LINT WORKFLOWS",state_dir()/"logs/workflows.log",cwd=ROOT)
             from .checks import check
             return check(args.offline)
         if args.command == "test":
@@ -324,7 +348,7 @@ def _main(argv=None):
         return dispatch(args)
     # The dashboard is idle until a choice is made. Each selected workflow
     # acquires its own guard instead of holding a shared lock while prompting.
-    if args.command == "run" and not mutates_workspace(arguments) and not (args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.build_preview or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.install_journal or args.generation_history):
+    if args.command == "run" and not mutates_workspace(arguments) and not (args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.build_preview or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
         return dispatch(args)
     from .runtime import workspace_guard
     try:
@@ -344,4 +368,4 @@ def mutates_workspace(arguments):
     if arguments[0] != "run":
         return False
     flags = {arg.split("=", 1)[0] for arg in arguments[1:]}
-    return bool(flags & {"--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})
+    return bool(flags & {"--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})

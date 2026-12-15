@@ -56,3 +56,6 @@
 (ert-deftest xos-control-recipe-actions ()
   (should (member "ARGS=--recipe-plan minimal" (xos-control-command "recipe minimal" "pixel")))
   (should (member "ARGS=--recipe-plan details" (xos-control-command "recipe details" "core"))))
+
+(ert-deftest xos-control-source-inputs-action ()
+  (should (member "ARGS=--source-inputs" (xos-control-command "source inputs" "core"))))

@@ -13,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .backend import selected_manifest, selected_builder, state_dir, nix_command, export_container_iso
+from .backend import selected_manifest, selected_builder, state_dir, nix_command, export_container_iso, result_link
 from .config import ROOT
 from .parallel import nix_parallel_args
 from .process import run_logged
@@ -45,7 +45,9 @@ def command(directory, image, phase):
     binary = shutil.which('qemu-system-x86_64')
     if not binary:
         raise ValueError('QEMU unavailable')
-    args = [binary, '-accel', 'kvm' if os.access('/dev/kvm',os.R_OK|os.W_OK) else 'tcg',
+    # QEMU's implicit PC floppy appears as fd0 TYPE=disk in Linux, even
+    # without media. Declare devices explicitly; never relax the disk guard.
+    args = [binary, '-nodefaults', '-vga', 'virtio', '-accel', 'kvm' if os.access('/dev/kvm',os.R_OK|os.W_OK) else 'tcg',
             '-m','4096','-smp','2','-nic','none','-display','none','-monitor','none',
             '-serial','stdio','-no-reboot','-boot','d' if image else 'c',
             '-drive',f'if=none,id=lab,format=qcow2,file={disk}',
@@ -158,7 +160,7 @@ def run():
     timeout=int(os.environ.get('XOS_INSTALL_LAB_TIMEOUT','1200'))
     if timeout < 1: raise ValueError('XOS_INSTALL_LAB_TIMEOUT must be positive')
     if shutil.disk_usage(state).free < MIN_FREE: raise ValueError('Install lab needs at least 12 GiB workspace free space')
-    link=state/f'result-install-lab-{profile}'
+    link=result_link(state,'install-lab',profile,builder)
     args=nix_command(builder=builder)+['build','--no-update-lock-file','--print-build-logs','--log-format','internal-json']+nix_parallel_args()+['--out-link',str(link),f'path:{ROOT}#install-lab-{profile}']
     code=run_logged(args,'BUILD INSTALL LAB',state/'logs/install-lab-build.log',cwd=ROOT)
     if code: return code

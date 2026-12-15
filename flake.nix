@@ -27,9 +27,11 @@
         }) ];
       };
       lib = nixpkgs.lib;
-      # The flake input is already a store snapshot. Avoid a second filtered
-      # store path during read-only evaluation. Runtime state stays outside it.
-      source = self.outPath;
+      # Runtime references use a stable projection, not the entire checkout.
+      # Evaluate templates from the original flake; filtered store paths can
+      # be absent during dry-run evaluation.
+      source = import ./nix/source.nix { root = ./.; };
+      workshopSource = import ./nix/source.nix { root = ./.; workshop = true; };
       packages = import ./nix/packages.nix { inherit pkgs source manifest; };
       nestedPackages = import ./nix/packages.nix { pkgs = nestedPkgs; inherit source manifest; };
       families = lib.listToAttrs (map (profile: {
@@ -105,7 +107,7 @@
         unit = pkgs.runCommand "xos-regressions" {
           nativeBuildInputs = [ pkgs.python3 pkgs.gnumake pkgs.nix ];
         } ''
-          cp -r ${source} source
+          cp -r ${workshopSource} source
           chmod -R u+w source
           cd source
           make test ARGS=--unit
@@ -117,7 +119,7 @@
         } ''
           export HOME=$TMPDIR/home
           mkdir -p "$HOME"
-          cp -r ${source} source
+          cp -r ${workshopSource} source
           cd source
           make test ARGS=--wayland
           mkdir -p $out

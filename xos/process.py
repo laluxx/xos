@@ -47,6 +47,7 @@ class Reporter:
         self.frame = 0
         self.last_draw = 0
         self.nix = {}
+        self.copy_notices = {}
         self.last_output = {}
         self.last_heartbeat = {}
         self.heartbeat_seconds = max(.1, float(os.environ.get("XOS_HEARTBEAT_SECONDS", "15")))
@@ -74,6 +75,8 @@ class Reporter:
                 if (label in self.nix or now-last >= self.heartbeat_seconds) and now-self.last_heartbeat.get(label, start) >= self.heartbeat_seconds:
                     self.last_heartbeat[label] = now
                     summary = self.nix[label].summary() if label in self.nix else ''
+                    count = self.copy_notices.get(label, 0)
+                    if count: summary = ' · '.join(filter(None, (summary, f'{count} source-copy notices')))
                     activity = f'no output for {now-last:.1f}s' if now-last >= self.heartbeat_seconds else 'receiving events'
                     self.write(f'  WAIT / {label} / {now-start:.1f}s elapsed / {activity} / process pending {summary}')
             return
@@ -96,6 +99,8 @@ class Reporter:
             note = f' · silent {silent:.0f}s' if silent >= self.heartbeat_seconds else ''
             events = self.nix.get(label)
             summary = events.summary() if events else ''
+            count = self.copy_notices.get(label, 0)
+            if count: summary = ' · '.join(filter(None, (summary, f'{count} source-copy notices')))
             lines.append((f'  ├─ {spin} {label}{progress}  {now-start:.1f}s{note}  {summary or detail}', '33' if note else '36'))
             if events:
                 for item in events.rows()[:max(0, limit-len(lines)+1)]:
@@ -135,6 +140,16 @@ class Reporter:
                 if 0 <= done <= total and total:
                     self.progress[label] = (done, total)
             lower = line.lower()
+            # Routine source-copy notices swamp captured builds. Count notices,
+            # not bytes or completed paths; preserve every original byte on disk.
+            # Never suppress warnings, errors, or full verbosity.
+            if (self.verbosity == '1' and label in self.nix and
+                    re.fullmatch(r"copying '/nix/store/[^']+' to the store", line)):
+                count = self.copy_notices.get(label, 0) + 1
+                self.copy_notices[label] = count
+                if count % 64 == 0 and not self.caps.animation:
+                    output.append(f'  {prefix} {self.paint(str(count) + " source-copy notices · raw log retained", "2")}')
+                continue
             color = '31' if re.search(r'\b(error|failed|fatal)\b', lower) else '33' if 'warning' in lower else '32' if re.search(r'\b(ok|passed|finished)\b', lower) else '2'
             if color in ('31','33') or (not self.quiet and (not self.caps.animation or self.verbosity == '2')):
                 output.append(f'  {prefix} {self.paint(line, color)}')
@@ -214,6 +229,9 @@ def run_batch(jobs, workers=1):
                     log.close(); del active[pid]; del reporter.active[job.label]
                     reporter.progress.pop(job.label, None)
                     events = reporter.nix.pop(job.label, None)
+                    copies = reporter.copy_notices.pop(job.label, 0)
+                    if copies:
+                        reporter.write(f'  {reporter.paint("│ " + job.label, "36")} {copies} source-copy notices · raw log retained')
                     reporter.last_output.pop(job.label, None)
                     reporter.last_heartbeat.pop(job.label, None)
                     codes[index] = code if code >= 0 else 128-code

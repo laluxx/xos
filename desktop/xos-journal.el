@@ -122,6 +122,9 @@
   (append '("make" "--no-print-directory")
           (cond ((member action '("quick" "boot" "full"))
                  (list "validate" (concat "SCOPE=" action)))
+                ((equal action "source inputs") '("run" "ARGS=--source-inputs"))
+                ((equal action "store roots") '("run" "ARGS=--store-roots"))
+                ((equal action "store check") '("run" "ARGS=--store-check iso"))
                 ((equal action "generation history") '("run" "ARGS=--generation-history"))
                 ((equal action "services") '("run" "ARGS=--service-status"))
                 ((equal action "recipe minimal") '("run" "ARGS=--recipe-plan minimal"))
@@ -152,7 +155,7 @@
                        (locate-dominating-file default-directory "system.mon")
                        (read-directory-name "XOS checkout: ")))
          (action (completing-read "XOS action: "
-                                  '("quick" "boot" "full" "hardware" "generation history" "services" "service plan" "recipe minimal" "recipe details" "graph" "timings" "benchmark" "packages" "build journal" "install journal")
+                                  '("quick" "boot" "full" "hardware" "generation history" "source inputs" "store roots" "store check" "services" "service plan" "recipe minimal" "recipe details" "graph" "timings" "benchmark" "packages" "build journal" "install journal")
                                   nil t nil nil "quick")))
     (unless (file-exists-p (expand-file-name "Makefile" checkout))
       (user-error "XOS Makefile missing"))

@@ -20,6 +20,8 @@ class LabTests(unittest.TestCase):
             with patch.object(lab.shutil,'which',return_value='/usr/bin/qemu-system-x86_64'):
                 install=lab.command(root,iso,'install'); boot=lab.command(root,None,'boot')
             self.assertIn('none',install); self.assertIn('-nic',install)
+            self.assertIn('-nodefaults', install)
+            self.assertIn('virtio', install)
             self.assertIn('-cdrom',install); self.assertNotIn('-cdrom',boot)
             self.assertNotIn('-snapshot',install)
             self.assertIn('virtio-blk-pci,drive=lab,serial=xos-install-lab',install)

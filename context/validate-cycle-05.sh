@@ -3,10 +3,10 @@
 set -u -o pipefail
 [[ -f Makefile && -f system.mon && -d xos ]] || { echo 'Run from the XOS root.' >&2; exit 2; }
 cycle=${1:-05}
-[[ $cycle == 05 || $cycle == 06 || $cycle == 07 || $cycle == 08 || $cycle == 09 || $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 ]] || { echo "Unsupported validation cycle: $cycle" >&2; exit 2; }
+[[ $cycle == 05 || $cycle == 06 || $cycle == 07 || $cycle == 08 || $cycle == 09 || $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 || $cycle == 14 || $cycle == 15 ]] || { echo "Unsupported validation cycle: $cycle" >&2; exit 2; }
 scope=${2:-full}
 case "$scope" in full|quick|boot) ;; *) echo "Unsupported validation scope: $scope" >&2; exit 2;; esac
-[[ $cycle == 08 || $cycle == 09 || $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 || $scope == full ]] || { echo 'Partial scopes require cycle 08.' >&2; exit 2; }
+[[ $cycle == 08 || $cycle == 09 || $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 || $cycle == 14 || $cycle == 15 || $scope == full ]] || { echo 'Partial scopes require cycle 08.' >&2; exit 2; }
 logdir=$(mktemp -d "${TMPDIR:-/tmp}/xos-cycle${cycle}.XXXXXXXX") || exit 2
 export XOS_NO_ANIMATION=1
 color=0
@@ -65,36 +65,45 @@ full 'VM build output' m run ARGS=--build
 full 'Native HTTP + browser + exported Monad' m test ARGS=--web
 run 'Build journal (text)' m run ARGS=--build-profile
 full 'Build journal (JSON)' m run 'ARGS=--build-profile --json'
-if [[ $cycle == 06 || $cycle == 07 || $cycle == 08 || $cycle == 09 || $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 ]]; then
+if [[ $cycle == 06 || $cycle == 07 || $cycle == 08 || $cycle == 09 || $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 || $cycle == 14 || $cycle == 15 ]]; then
     run 'Host hardware and service observations (text)' m run ARGS=--hardware
     full 'Host hardware and service observations (JSON)' m run 'ARGS=--hardware --json'
     run 'Installation journal integrity' m run 'ARGS=--install-journal --json'
     full 'Installation safety regression (fixture devices)' m test 'ARGS=--unit --pattern=test_cycle06.py'
 fi
-if [[ $cycle == 07 || $cycle == 08 || $cycle == 09 || $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 ]]; then
+if [[ $cycle == 07 || $cycle == 08 || $cycle == 09 || $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 || $cycle == 14 || $cycle == 15 ]]; then
     full 'Install lab protocol regression' m test 'ARGS=--unit --pattern=test_cycle07.py'
     full 'Disposable BIOS install + upgrade + rollback' m test ARGS=--install-vm
 fi
-if [[ $cycle == 09 || $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 ]]; then
+if [[ $cycle == 09 || $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 || $cycle == 14 || $cycle == 15 ]]; then
     run 'Declared package catalogue' m run "ARGS=--package-search '*' --json"
     run 'Declared package membership' m run 'ARGS=--package-info git --json'
 fi
-if [[ $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 ]]; then
+if [[ $cycle == 10 || $cycle == 11 || $cycle == 12 || $cycle == 13 || $cycle == 14 || $cycle == 15 ]]; then
     run 'Observed build timings' m run 'ARGS=--build-timings --json'
     run 'Read-only plan benchmark' m run 'ARGS=--benchmark-plan 3 --json'
 fi
-if [[ $cycle == 11 || $cycle == 12 || $cycle == 13 ]]; then
+if [[ $cycle == 11 || $cycle == 12 || $cycle == 13 || $cycle == 14 || $cycle == 15 ]]; then
     run 'Declared service projection' m run 'ARGS=--service-plan --json'
     run 'Host service observations' m run 'ARGS=--service-status'
 fi
-if [[ $cycle == 12 || $cycle == 13 ]]; then
+if [[ $cycle == 12 || $cycle == 13 || $cycle == 14 || $cycle == 15 ]]; then
     full 'Monad recipe plan (minimal)' m run 'ARGS=--recipe-plan minimal --json'
     full 'Monad recipe plan (details)' m run 'ARGS=--recipe-plan details --json'
     full 'Pinned source recipe build (minimal)' m run 'ARGS=--recipe-build minimal'
     full 'Pinned source recipe build (details)' m run 'ARGS=--recipe-build details'
 fi
-if [[ $cycle == 13 ]]; then
+if [[ $cycle == 13 || $cycle == 14 || $cycle == 15 ]]; then
     run 'Generation history evidence' m run 'ARGS=--generation-history --json'
+fi
+if [[ $cycle == 14 || $cycle == 15 ]]; then
+    run 'Workspace store root inventory' m run 'ARGS=--store-roots --json'
+    boot 'Selected ISO store root registration' m run 'ARGS=--store-check iso --json'
+    full 'Selected ISO recursive store trust' m run 'ARGS=--store-trust iso --json'
+fi
+if [[ $cycle == 15 ]]; then
+    run 'Runtime and workshop source inputs' m run 'ARGS=--source-inputs --json'
+    full 'Real ISO derivation cache boundary' m test ARGS=--source-cache
 fi
 run 'Non-destructive cleanup preview' m clean ARGS=--dry-run
 printf '\nXOS / RELEASE GATES · %s passed · %s failed · %ss\n' "$((index-failed))" "$failed" "$((SECONDS-started))"

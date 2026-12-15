@@ -146,7 +146,7 @@ class Cycle03Tests(unittest.TestCase):
     def test_boot_images_do_not_use_nested_overlay(self):
         text=(ROOT/'flake.nix').read_text()
         self.assertIn('nestedPkgs',text)
-        self.assertIn('source = self.outPath;',text)
+        self.assertIn('source = import ./nix/source.nix',text)
         self.assertIn('packages = import ./nix/packages.nix { inherit pkgs source manifest; };',text)
         self.assertIn('playground = nestedPackages.playground;',text)
 

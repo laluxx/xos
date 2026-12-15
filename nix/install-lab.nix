@@ -3,6 +3,7 @@
 {
   image.baseName = lib.mkOverride 40 "xos-install-lab-${manifest.profile}";
   isoImage.storeContents = [ target ];
+  zramSwap.enable = lib.mkForce false;
   boot.kernelModules = [ "qemu_fw_cfg" ];
   boot.kernelParams = [ "console=ttyS0,115200n8" ];
   boot.loader.timeout = lib.mkForce 2;
@@ -15,7 +16,7 @@
     path = [ pkgs.coreutils pkgs.util-linux pkgs.gawk pkgs.e2fsprogs pkgs.systemd pkgs.nixos-install config.nix.package ];
     serviceConfig = { Type = "oneshot"; StandardOutput = "journal+console"; StandardError = "journal+console"; ExecStopPost = "${pkgs.runtimeShell} ${./lab-failure.sh}"; TimeoutStartSec = "20min"; };
     script = ''
-      ${pkgs.runtimeShell} ${./install-lab.sh} ${target}
+      ${pkgs.runtimeShell} ${./install-lab.sh} ${target} ${./lab-inventory.sh}
     '';
   };
 }

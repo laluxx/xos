@@ -16,14 +16,16 @@ target=/dev/disk/by-id/virtio-xos-install-lab
 progress target-identity
 [[ -L "$target" && $(readlink -f "$target") == /dev/vda && -b "$target" ]]
 progress whole-disk-inventory
-disks=$(lsblk -dnro NAME,TYPE | awk '$2=="disk" {print $1}')
-[[ $disks == vda ]]
-[[ $(lsblk -nr -o TYPE "$target") == disk ]]
+"$BASH" "$2"
+progress target-layout
+layout=$(lsblk --noheadings --raw --output TYPE "$target")
+printf 'XOS lab target layout: %s\n' "$layout"
+[[ $layout == disk ]]
 progress signature-check
 signatures=$(wipefs --noheadings "$target")
 [[ -z $signatures ]]
 progress mount-check
-mounts=$(lsblk -nr -o MOUNTPOINT "$target")
+mounts=$(lsblk -nr -o MOUNTPOINTS "$target")
 [[ -z $mounts ]]
 progress mountpoint-check
 ! mountpoint -q /mnt || { echo "XOS lab refused mounted /mnt" >&2; exit 1; }

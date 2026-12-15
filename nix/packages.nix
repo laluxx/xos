@@ -6,7 +6,7 @@ let
   render = file: builtins.replaceStrings
     (map (name: "@${name}@") (builtins.attrNames theme))
     (builtins.attrValues theme)
-    (builtins.readFile (source + "/desktop/${file}"));
+    (builtins.readFile (../desktop + "/${file}"));
   lua = lib.versionAtLeast pkgs.hyprland.version "0.55";
   configName = if lua then "hyprland.lua" else "hyprland.conf";
   assets = pkgs.runCommand "xos-desktop-${manifest.version}" { } ''
@@ -16,8 +16,8 @@ let
     cp ${pkgs.writeText "hyprland.lua" (render "hyprland.lua.in")} $out/hyprland.lua
     cp ${pkgs.writeText "hyprland.conf" (render "hyprland.conf.in")} $out/hyprland.conf
     cp ${pkgs.writeText "init.el" (render "init.el.in")} $out/emacs/init.el
-    cp ${source}/desktop/early-init.el $out/emacs/early-init.el
-    cp ${source}/desktop/xos-journal.el $out/emacs/xos-journal.el
+    cp ${pkgs.writeText "early-init.el" (builtins.readFile ../desktop/early-init.el)} $out/emacs/early-init.el
+    cp ${pkgs.writeText "xos-journal.el" (builtins.readFile ../desktop/xos-journal.el)} $out/emacs/xos-journal.el
   '';
   runtime = map (package: lib.getAttrFromPath (lib.splitString "." package.nix) pkgs) manifest.packages;
   cli = pkgs.writeShellApplication {
