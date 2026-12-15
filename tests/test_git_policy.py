@@ -1,4 +1,5 @@
 import subprocess
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,7 +22,7 @@ class CommitPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             message = Path(tmp)/'message'
             message.write_text('fix(ci): run without optional host search tools\n\nValidation: portable regression passed\n')
-            result = subprocess.run(['/bin/bash', str(ROOT/'.githooks/commit-msg'), str(message)],
+            result = subprocess.run([shutil.which('bash'), str(ROOT/'.githooks/commit-msg'), str(message)],
                                     env={'PATH': tmp}, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 

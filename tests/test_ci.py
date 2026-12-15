@@ -10,6 +10,12 @@ from xos.config import ROOT
 
 
 class QualityGateTests(unittest.TestCase):
+    def test_public_gate_options_survive_cycle_overlays(self):
+        result = subprocess.run(['make', '--no-print-directory', 'check', 'ARGS=--help'],
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--ci', result.stdout)
+        self.assertIn('--workflows', result.stdout)
     def test_failed_stage_is_reported_with_run_identity_and_later_stages(self):
         from xos.ci import run_gate
         with tempfile.TemporaryDirectory() as tmp:
