@@ -13,6 +13,11 @@ from xos.config import ROOT
 
 
 class SourceTests(unittest.TestCase):
+    def test_locked_manifest_is_present_in_both_source_projections(self):
+        from xos.source_inputs import allowed, policy
+        for kind in ('runtime', 'workshop'):
+            for name in ('xos.json', 'profiles.json', 'system.lock.json', 'flake.lock'):
+                self.assertTrue(allowed(Path(name), kind, policy()), f'{kind} omits {name}')
     def fixture(self, root):
         for path, data in {'xos/main.py':'print(1)', 'desktop/init.el.in':'hello',
                            'tests/test_example.py':'test', 'context/workflow.org':'dev',

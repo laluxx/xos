@@ -1,4 +1,4 @@
-{ lib, pkgs, modulesPath, manifest, xosSource, ... }:
+{ lib, pkgs, modulesPath, manifest, ... }:
 let
   readyUnits = [ "systemd-journald" "dbus" "polkit" ]
     ++ lib.optional manifest.desktop "greetd"
@@ -7,7 +7,7 @@ let
     nativeBuildInputs = [ pkgs.librsvg pkgs.imagemagick ];
   } ''
     mkdir -p $out
-    rsvg-convert -w 960 -h 320 ${xosSource}/assets/xos.svg -o banner.png
+    rsvg-convert -w 960 -h 320 ${pkgs.writeText "xos.svg" (builtins.readFile ../assets/xos.svg)} -o banner.png
     magick -size 1024x768 xc:'#0b1018' banner.png -gravity north -geometry +0+24 -composite PNG24:$out/efi.png
     magick $out/efi.png -resize 640x480! PNG24:$out/bios.png
   '';
