@@ -53,8 +53,12 @@ def source_lanes():
         policy()
         return []
 
+    def personal():
+        from .personal import verify
+        return verify() if (ROOT/'personal.json').exists() else []
+
     return [('Python syntax', python), ('Manifest + theme templates', templates), ('Dependency inventory + JSON', ledger),
-            ('Monad installation policy', installer), ('Nix syntax', nix)]
+            ('Monad installation policy', installer), ('Personal source provenance', personal), ('Nix syntax', nix)]
 
 
 def offline_checks(report=False):

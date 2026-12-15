@@ -15,9 +15,9 @@ class CatalogueTests(unittest.TestCase):
         data=json.loads(p.stdout)
         self.assertEqual(data['kind'],'declared-package-catalogue')
         self.assertFalse(data['resolved'])
-        self.assertEqual([x['nix'] for x in data['packages']],['emacs-pgtk','fd','ripgrep'])
-        self.assertIn('quiet',data['packages'][0]['profiles'])
-        self.assertNotIn('core',data['packages'][0]['profiles'])
+        self.assertEqual([x['nix'] for x in data['packages']],['bash-language-server','emacs-pgtk','fd','lua-language-server','pyright','ripgrep'])
+        self.assertIn('quiet',next(row for row in data['packages'] if row['nix']=='emacs-pgtk')['profiles'])
+        self.assertNotIn('core',next(row for row in data['packages'] if row['nix']=='emacs-pgtk')['profiles'])
     def test_exact_package_and_absence(self):
         p=self.make('--package-info cmake --json','core')
         self.assertEqual(p.returncode,0,p.stderr)

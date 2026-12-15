@@ -8,16 +8,25 @@ from .process import safe_text
 
 def project(manifest):
     flags = manifest['services']
-    if set(flags) - {'network', 'audio'}:
+    if set(flags) - {'network', 'audio', 'personal', 'printing', 'bluetooth'}:
         raise ValueError('Unknown Monad service flag')
     system = ['systemd-journald.service', 'dbus.service', 'polkit.service']
     if 'network' in flags:
         system.append('NetworkManager.service')
     if manifest['desktop']:
-        system += ['greetd.service', 'upower.service', 'fwupd.service']
+        system += ['display-manager.service' if 'personal' in flags else 'greetd.service',
+                   'upower.service', 'fwupd.service']
+    if 'personal' in flags:
+        system += ['accounts-daemon.service', 'power-profiles-daemon.service']
+    if 'printing' in flags:
+        system += ['cups.socket', 'avahi-daemon.service']
+    if 'bluetooth' in flags:
+        system.append('bluetooth.service')
     return {'schema': 1, 'profile': manifest['profile'], 'scope': 'declared target policy',
             'system': system, 'user': ['pipewire.service', 'wireplumber.service', 'pipewire-pulse.service']
-            if 'audio' in flags else [], 'host_changes': []}
+            if 'audio' in flags else [], 'host_changes': []} | {
+                'user': (['pipewire.service', 'wireplumber.service', 'pipewire-pulse.service']
+                         if 'audio' in flags else []) + (['emacs.service', 'xos-island.service', 'xos-wallpaper.service'] if 'personal' in flags else [])}
 
 
 def observe(plan):

@@ -20,7 +20,7 @@ class TimingTests(unittest.TestCase):
         data=summarize([{}, {'label':'x','wall_seconds':float('nan'),'exit_code':0}, {'label':'x','wall_seconds':-1,'exit_code':0}, {'label':'x','wall_seconds':True,'exit_code':0}])
         self.assertEqual(data['invalid_records'],4); self.assertEqual(data['jobs'],[])
     def test_benchmark_actual_make(self):
-        p=subprocess.run(['make','--no-print-directory','run','ARGS=--benchmark-plan 3 --json','COLOR=always'],cwd=ROOT,text=True,capture_output=True,timeout=25)
+        p=subprocess.run(['make','--no-print-directory','run','ARGS=--benchmark-plan 3 --json','COLOR=always','PROFILE=pixel'],cwd=ROOT,text=True,capture_output=True,timeout=25)
         self.assertEqual(p.returncode,0,p.stderr)
         data=json.loads(p.stdout); self.assertEqual(data['kind'],'plan-benchmark'); self.assertEqual(len(data['samples_seconds']),3)
         self.assertTrue(all(x>0 for x in data['samples_seconds'])); self.assertFalse(data['cold_cache_controlled'])

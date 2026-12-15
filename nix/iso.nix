@@ -1,7 +1,7 @@
 { lib, pkgs, modulesPath, manifest, ... }:
 let
   readyUnits = [ "systemd-journald" "dbus" "polkit" ]
-    ++ lib.optional manifest.desktop "greetd"
+    ++ lib.optional manifest.desktop (if builtins.elem "personal" manifest.services then "display-manager" else "greetd")
     ++ lib.optional (builtins.elem "network" manifest.services) "NetworkManager";
   splash = pkgs.runCommand "xos-boot-artwork" {
     nativeBuildInputs = [ pkgs.librsvg pkgs.imagemagick ];
@@ -16,7 +16,7 @@ in {
   image.baseName = lib.mkForce "xos-${manifest.profile}-${manifest.version}-${manifest.system}";
   # The upstream installation profile supplies another privileged live account.
   # Keep the explicit XOS live user as the local entry point instead.
-  services.getty.autologinUser = lib.mkForce "xos";
+  services.getty.autologinUser = lib.mkForce (if builtins.elem "personal" manifest.services then "l" else "xos");
   services.getty.helpLine = lib.mkForce "XOS live session. Use nmtui to configure Wi-Fi. No disk installation is automatic.";
   users.users.nixos.initialHashedPassword = lib.mkForce "!";
   users.users.nixos.extraGroups = lib.mkForce [ ];

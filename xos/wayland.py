@@ -42,6 +42,7 @@ def isolated_environment(directory):
                 "AQ_BACKEND": "wayland", "QT_QUICK_BACKEND": "software",
                 "QT_QPA_PLATFORM": "wayland", "XDG_SESSION_TYPE": "wayland",
                 "XDG_CURRENT_DESKTOP": "Hyprland", "HYPRLAND_NO_SD_NOTIFY": "1", "HYPRLAND_NO_SD_VARS": "1",
+                "HYPRLAND_NO_SD_TARGET": "1",
                 "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"})
     env['XOS_INSTALL_PROGRESS'] = str(directory / 'install/progress.json')
     return env
@@ -82,8 +83,13 @@ def wait_for(predicate, description, timeout=20):
     raise ValueError(f"timed out waiting for {description}")
 
 
+def compositor_sockets(runtime):
+    return sorted(path for path in runtime.glob('wayland-*')
+                  if re.fullmatch(r'wayland-[0-9]+', path.name) and path.is_socket())
+
+
 class Desktop:
-    def __init__(self, directory):
+    def __init__(self, directory, personal=False):
         self.directory = directory
         self.directory.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.env = isolated_environment(directory)
@@ -92,7 +98,16 @@ class Desktop:
         self.runtime = tempfile.TemporaryDirectory(prefix="xos-")
         self.env["XDG_RUNTIME_DIR"] = self.runtime.name
         self.env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={self.runtime.name}/bus"
-        self.config = prepare_config(directory)
+        self.personal = personal
+        if personal:
+            from .personal import prepare
+            home=Path(self.env['HOME'])
+            self.env.update(XOS_PLAYGROUND='1', XDG_CONFIG_HOME=str(home/'.config'),
+                            XDG_STATE_HOME=str(home/'.local/state'), XDG_DATA_HOME=str(home/'.local/share'))
+            prepare(ROOT/'personal', home, playground=True)
+            self.config=home/'.config'
+        else:
+            self.config = prepare_config(directory)
         self.processes = []
         self.files = ExitStack()
         self.signature = None
@@ -181,13 +196,19 @@ class Desktop:
         self.signature = wait_for(find_instance, "nested Hyprland IPC")
         self.env["HYPRLAND_INSTANCE_SIGNATURE"] = self.signature
         monitors = wait_for(lambda: self.ipc("monitors"), "nested monitor")
-        sockets = [path for path in runtime.glob("wayland-*") if path.is_socket()]
+        sockets = compositor_sockets(runtime)
         if len(sockets) != 1:
             raise ValueError(f"expected one private compositor socket, found {sockets}")
         self.env["WAYLAND_DISPLAY"] = sockets[0].name
         config_errors = self.ipc("configerrors", as_json=False)
         if config_errors:
             raise ValueError(f"Hyprland configuration errors: {config_errors}")
+        if self.personal:
+            self.start('awww', ['awww-daemon'])
+            self.start('wallpaper', ['sh', str(self.config/'hypr/scripts/restore-wallpaper.sh')])
+            self.start('quickshell', ['quickshell', '--path', str(self.config/'quickshell/shell.qml')])
+            wait_for(lambda: "impasto-bar" in json.dumps(self.ipc("layers")), "current desktop island", timeout=40)
+            return monitors
         self.start("quickshell", ["quickshell", "--path", str(self.config / "quickshell/shell.qml")])
         self.start("kitty", ["kitty", "--class", "xos-terminal", "--title", "XOS / terminal",
                               "--config", str(self.config / "kitty/kitty.conf"),
@@ -214,6 +235,37 @@ class Desktop:
 def artifact_dir(kind):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return state_dir() / "artifacts" / f"{kind}-{stamp}-{os.getpid()}"
+
+
+def personal_test():
+    missing=missing_tools()
+    if missing:
+        raise ValueError('Personal desktop integration tools missing: '+', '.join(missing))
+    directory=artifact_dir('personal')
+    result={'status':'failed','checks':[]}
+    try:
+        with Desktop(directory, personal=True) as desktop:
+            monitors=desktop.boot()
+            result['checks'] += ['private HOME and buses', 'current Hyprland configuration', 'full current island']
+            def wallpaper():
+                process=subprocess.run(['awww','query'],env=desktop.env,capture_output=True,text=True,timeout=5)
+                return process.returncode == 0 and 'gradient.jpg' in process.stdout
+            wait_for(wallpaper,'current wallpaper restoration',timeout=30)
+            result['checks'].append('gradient wallpaper restored')
+            time.sleep(2)
+            path=directory/'desktop.png'
+            subprocess.run(['grim','-o',monitors[0]['name'],str(path)],env=desktop.env,check=True,capture_output=True,timeout=10)
+            result['screenshot']=str(path)
+            result['status']='passed'
+    except (OSError,ValueError,subprocess.SubprocessError) as error:
+        result['error']=str(error)
+    directory.mkdir(parents=True,exist_ok=True)
+    (directory/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+    print('XOS / PERSONAL DESKTOP / '+result['status']+' / '+str(directory),flush=True)
+    if result['status'] != 'passed':
+        print(result['error'],flush=True)
+        return 1
+    return 0
 
 
 def headless_test():

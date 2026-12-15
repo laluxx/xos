@@ -21,6 +21,20 @@ let
     cp ${pkgs.writeText "xos-journal.el" (builtins.readFile ../desktop/xos-journal.el)} $out/emacs/xos-journal.el
   '';
   runtime = map (package: lib.getAttrFromPath (lib.splitString "." package.nix) pkgs) manifest.packages;
+  personal = builtins.elem "personal" manifest.services;
+  personalSession = pkgs.runCommand "xos-personal-session" {
+    passthru.providedSessions = [ "xos" ];
+  } ''
+    mkdir -p $out/share/wayland-sessions
+    cat > $out/share/wayland-sessions/xos.desktop <<EOF
+    [Desktop Entry]
+    Name=XOS
+    Comment=Your captured Hyprland and island desktop
+    Exec=${session}/bin/xos-session
+    Type=Application
+    DesktopNames=Hyprland
+    EOF
+  '';
   cli = pkgs.writeShellApplication {
     name = "xos";
     runtimeInputs = [ pkgs.python3 pkgs.gnumake pkgs.nix pkgs.util-linux ];
@@ -54,7 +68,13 @@ let
       export XDG_SESSION_TYPE=wayland
       export PYTHONPATH=${source}
       export PYTHONDONTWRITEBYTECODE=1
-      exec start-hyprland --no-nixgl -- --config ${sessionConfig}
+      ${if personal then ''
+        python3 -B -m xos.personal
+        export XDG_DATA_DIRS="$HOME/.local/share:/run/current-system/sw/share:''${XDG_DATA_DIRS:-}"
+        exec start-hyprland --no-nixgl -- --config "$HOME/.config/hypr/hyprland.lua"
+      '' else ''
+        exec start-hyprland --no-nixgl -- --config ${sessionConfig}
+      ''}
     '';
   };
   playground = pkgs.writeShellApplication {
@@ -66,4 +86,4 @@ let
       exec python3 -B -m xos run --playground --local
     '';
   };
-in { inherit assets cli configName runtime session playground; }
+in { inherit assets cli configName runtime session playground personalSession; }

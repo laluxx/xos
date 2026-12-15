@@ -3,7 +3,9 @@ let
   desktop = manifest.desktop;
   audio = builtins.elem "audio" manifest.services;
   network = builtins.elem "network" manifest.services;
+  personal = builtins.elem "personal" manifest.services;
 in {
+  imports = [ ./personal.nix ];
   nixpkgs.pkgs = lib.mkForce xosPkgs;
   networking.hostName = "xos";
   system.stateVersion = "26.11";
@@ -36,7 +38,7 @@ in {
   networking.networkmanager.enable = network;
   services.openssh.enable = lib.mkForce false;
   services.greetd = {
-    enable = desktop;
+    enable = desktop && !personal;
     settings = {
       initial_session = { command = "${xosPackages.session}/bin/xos-session"; user = "xos"; };
       default_session = {
@@ -45,7 +47,7 @@ in {
       };
     };
   };
-  users.users.xos = {
+  users.users.xos = lib.mkIf (!personal) {
     isNormalUser = true;
     uid = 1000;
     description = "XOS live playground";
@@ -61,7 +63,7 @@ in {
     "xos/imports".source = xosSource + "/imports";
     "xos/dependencies.json".source = xosSource + "/dependencies.json";
   };
-  systemd.tmpfiles.rules = lib.optionals desktop ([
+  systemd.tmpfiles.rules = lib.optionals (desktop && !personal) ([
     "d /home/xos/.config 0755 xos users -"
     "d /home/xos/.config/kitty 0755 xos users -"
     "L+ /home/xos/.config/kitty/kitty.conf - xos users - ${xosPackages.assets}/kitty.conf"

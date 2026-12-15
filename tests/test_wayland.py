@@ -9,6 +9,26 @@ from xos.wayland import Desktop, isolated_environment, missing_tools, png_size, 
 
 
 class WaylandTests(unittest.TestCase):
+    def test_wallpaper_ipc_is_not_a_compositor_socket(self):
+        from xos.wayland import compositor_sockets
+        import socket
+        with tempfile.TemporaryDirectory() as tmp:
+            sockets=[]
+            try:
+                for name in ('wayland-1','wayland-1-awww-daemon.sock'):
+                    server=socket.socket(socket.AF_UNIX)
+                    server.bind(str(Path(tmp)/name)); sockets.append(server)
+                self.assertEqual(compositor_sockets(Path(tmp)), [Path(tmp)/'wayland-1'])
+            finally:
+                for server in sockets: server.close()
+    def test_personal_uses_private_home_and_captured_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with Desktop(Path(directory), personal=True) as desktop:
+                self.assertEqual(desktop.config, Path(desktop.env['HOME'])/'.config')
+                self.assertEqual(desktop.env['XDG_CONFIG_HOME'], str(desktop.config))
+                self.assertEqual(desktop.env['XOS_PLAYGROUND'], '1')
+                self.assertIn('bezel', (Path(desktop.env['XDG_STATE_HOME'])/'quickshell/settings.json').read_text())
+                self.assertIn('impasto-bar', (desktop.config/'quickshell/bar/Bar.qml').read_text())
     def test_isolated_paths_and_bus(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

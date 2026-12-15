@@ -41,6 +41,7 @@ def parser():
     actions.add_argument("--build-why", nargs=2, metavar=("OUTPUT", "DERIVATION"), help="explain a build-time dependency path")
     actions.add_argument("--build-timings", action="store_true", help="summarize observed build journal timings")
     actions.add_argument("--benchmark-plan", type=int, metavar="RUNS", help="measure repeated fresh read-only plan processes (1–20)")
+    actions.add_argument("--capture-current", action="store_true", help="capture current desktop sources and visual preferences without replacing imports")
     actions.add_argument("--install-targets", action="store_true", help="read-only laptop disk suggestions")
     actions.add_argument("--configure-installer", action="store_true", help="compile Monad installation policy")
     actions.add_argument("--ci-status", action="store_true", help="latest CI ID and gate result")
@@ -84,6 +85,7 @@ def parser():
     choices.add_argument("--runtime-package", action="store_true", help="execute the pinned packaged CLI against read-only source")
     choices.add_argument("--source-cache", action="store_true", help="verify actual locked ISO derivation identity under source changes")
     choices.add_argument("--unit", action="store_true", help="portable regression suite only")
+    choices.add_argument("--personal-wayland", action="store_true", help="headless current desktop parity integration")
     choices.add_argument("--web", action="store_true", help="native HTTP and headless browser profile regression")
     choices.add_argument("--wayland", action="store_true", help="mandatory headless desktop integration only")
     choices.add_argument("--iso-boot", action="store_true", help="boot the verified ISO in diskless QEMU with a bounded serial readiness test")
@@ -115,6 +117,9 @@ def playground(local=False):
 
 
 def tests(args):
+    if args.personal_wayland:
+        from .wayland import personal_test
+        return personal_test()
     if args.runtime_package:
         from .source_inputs import verify_runtime
         return verify_runtime()
@@ -175,6 +180,10 @@ def tests(args):
 
 
 def run(args):
+    if args.capture_current:
+        from .personal import capture
+        capture()
+        return 0
     if args.ci_status:
         from .ci import status
         return status(args.json)
@@ -389,4 +398,4 @@ def mutates_workspace(arguments):
     if arguments[0] != "run":
         return False
     flags = {arg.split("=", 1)[0] for arg in arguments[1:]}
-    return bool(flags & {"--install-demo", "--configure-installer", "--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})
+    return bool(flags & {"--capture-current", "--install-demo", "--configure-installer", "--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})

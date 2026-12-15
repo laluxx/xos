@@ -65,7 +65,7 @@ class WebsiteTests(unittest.TestCase):
             digest = hashlib.sha256(image.read_bytes()).hexdigest()
             with patch("xos.backend.state_dir", return_value=state):
                 record_release(image, selected_manifest(), digest, 2.5, "native")
-            record = json.loads((state / "releases/pixel.json").read_text())
+            record = json.loads((state / ("releases/"+selected_manifest()["profile"]+".json")).read_text())
             self.assertEqual(record["bytes"], len(b"emitted image"))
             self.assertEqual(record["sha256"], digest)
             self.assertEqual(record["build_seconds"], 2.5)

@@ -7,6 +7,16 @@ from xos.config import ROOT
 
 
 class ServiceTests(unittest.TestCase):
+    def test_personal_projects_current_login_and_laptop_hooks(self):
+        from xos.services import project
+        plan=project({'profile':'personal','desktop':True,
+                      'services':['personal','network','audio','printing','bluetooth']})
+        self.assertIn('display-manager.service', plan['system'])
+        self.assertNotIn('greetd.service', plan['system'])
+        self.assertIn('emacs.service', plan['user'])
+        self.assertIn('cups.socket', plan['system'])
+        self.assertIn('avahi-daemon.service', plan['system'])
+        self.assertIn('bluetooth.service', plan['system'])
     def test_projection_is_profile_specific_and_unknown_flags_fail(self):
         from xos.services import project
         quiet = project({'profile': 'quiet', 'desktop': True, 'services': ['network']})
