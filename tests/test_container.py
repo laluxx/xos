@@ -8,6 +8,27 @@ from xos.config import ROOT
 
 
 class ContainerTests(unittest.TestCase):
+    def test_export_reports_only_images_from_this_build(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from xos.backend import export_container_iso
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            (state / "images").mkdir()
+            (state / "images/xos-pixel-old.iso").write_bytes(b"old image")
+            result = state / "result-iso"
+            result.symlink_to("/nix/store/current-core-image")
+            def docker(command, **kwargs):
+                if command[1] == "cp":
+                    (Path(command[-1]) / "xos-core.iso").write_bytes(b"current image")
+                return subprocess.CompletedProcess(command, 0, stdout="container-id\n")
+            with patch("xos.backend.subprocess.run", side_effect=docker):
+                images = export_container_iso(result, state)
+            self.assertEqual([path.name for path in images], ["xos-core.iso"])
+            self.assertEqual(images[0].read_bytes(), b"current image")
+            self.assertTrue((state / "images/xos-pixel-old.iso").exists())
+
     def test_container_is_explicit_and_pinned(self):
         with patch.dict(os.environ, {"XOS_BUILDER": "container"}):
             command = nix_command()

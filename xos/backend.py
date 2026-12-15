@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import time
+import tempfile
 from pathlib import Path
 
 from .config import ROOT, load_manifest
@@ -127,10 +128,9 @@ def build(output):
         return closure.returncode
     (state / f"closure-{output}.json").write_text(closure.stdout)
     if output == "iso":
-        image_dir = export_container_iso(result, state) if builder == "container" else result / "iso"
-        images = sorted(image_dir.glob("*.iso"))
+        images = export_container_iso(result, state) if builder == "container" else sorted((result / "iso").glob("*.iso"))
         if not images:
-            raise ValueError(f"ISO build produced no images: {image_dir}")
+            raise ValueError(f"ISO build produced no images: {result}")
         for path in images:
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -167,11 +167,17 @@ def export_container_iso(result, state):
     container = created.stdout.strip()
     destination = state / "images"
     destination.mkdir(exist_ok=True)
+    images = []
     try:
-        subprocess.run(["docker", "cp", f"{container}:{os.readlink(result)}/iso/.", str(destination)], check=True)
+        with tempfile.TemporaryDirectory(prefix="export-", dir=destination) as temporary:
+            subprocess.run(["docker", "cp", f"{container}:{os.readlink(result)}/iso/.", temporary], check=True)
+            for path in sorted(Path(temporary).glob("*.iso")):
+                target = destination / path.name
+                os.replace(path, target)
+                images.append(target)
     finally:
         subprocess.run(["docker", "rm", container], check=True, capture_output=True)
-    return destination
+    return images
 
 
 def boot_vm():
