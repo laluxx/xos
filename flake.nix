@@ -83,6 +83,7 @@
           (lib.nameValuePair "${id}-iso" families.${id}.iso)
         ]) (builtins.attrNames families));
       packages.${system} = {
+        workflow-lint = pkgs.actionlint;
         default = packages.cli;
         playground = nestedPackages.playground;
         vm = defaultFamily.vm.config.system.build.vm;

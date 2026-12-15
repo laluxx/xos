@@ -67,6 +67,7 @@ def parser():
     doc.add_argument("--json", action="store_true")
     checks = commands.add_parser("check", help="validate source and evaluate locked Nix outputs")
     check_actions = checks.add_mutually_exclusive_group()
+    check_actions.add_argument("--workflows", action="store_true", help="lint GitHub workflows using the locked actionlint")
     check_actions.add_argument("--ci", action="store_true", help="portable quality gate with CI identity and retained reports")
     check_actions.add_argument("--offline", action="store_true", help="source checks only; no Nix evaluation")
     tests = commands.add_parser("test", help="headless regression and Wayland integration tests")
@@ -277,6 +278,10 @@ def dispatch(args):
         if args.command == "doctor":
             return doctor(args.json)
         if args.command == "check":
+            if args.workflows:
+                return run_logged(nix_command() + ['run', '--no-update-lock-file',
+                    f'path:{ROOT}#workflow-lint', '--', *map(str, sorted((ROOT/'.github/workflows').glob('*.yml')))],
+                    'LINT WORKFLOWS', state_dir()/'logs/workflows.log', cwd=ROOT)
             if args.ci:
                 from .ci import run_gate
                 return run_gate()
