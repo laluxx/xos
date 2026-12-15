@@ -66,6 +66,8 @@ def parser():
     actions.add_argument("--verify-iso", action="store_true", help="verify the checksum of built live media")
     actions.add_argument("--diagnose-monad", action="store_true", help="compile system and profile declarations independently; preserve failures")
     actions.add_argument("--configure", action="store_true", help="compile the canonical Monad system declaration")
+    actions.add_argument("--reference", action="store_true", help="capture a private, read-only Impasto reference inventory")
+    actions.add_argument("--reference-frame", action="store_true", help="inspect and close one temporary reference frame from the existing Emacs daemon")
     actions.add_argument("--toolchain", metavar="MONAD", help="select a working local Monad compiler")
     actions.add_argument("--snapshot-monad", metavar="CHECKOUT", help="pin a source-only Monad toolchain snapshot")
     actions.add_argument("--build-monad", action="store_true", help="build and privately install the pinned Monad toolchain")
@@ -180,6 +182,9 @@ def tests(args):
 
 
 def run(args):
+    if args.reference or args.reference_frame:
+        from .reference import report
+        return report(args.json,args.reference_frame)
     if args.capture_current:
         from .personal import capture
         capture()
@@ -320,7 +325,7 @@ def parse_arguments(argv=None):
     argument_parser = parser()
     args = argument_parser.parse_args(argv)
     if args.command == "run":
-        if args.json and not (args.install_targets or args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.record_install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
+        if args.json and not (args.reference or args.reference_frame or args.install_targets or args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.record_install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
             argument_parser.error("--json requires a read-only report action")
         if args.local and not args.playground:
             argument_parser.error("--local requires --playground")
@@ -378,7 +383,7 @@ def _main(argv=None):
         return dispatch(args)
     # The dashboard is idle until a choice is made. Each selected workflow
     # acquires its own guard instead of holding a shared lock while prompting.
-    if args.command == "run" and not mutates_workspace(arguments) and not (args.install_targets or args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.build_preview or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
+    if args.command == "run" and not mutates_workspace(arguments) and not (args.reference or args.reference_frame or args.install_targets or args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.build_preview or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
         return dispatch(args)
     from .runtime import workspace_guard
     try:
