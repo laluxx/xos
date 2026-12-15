@@ -1,0 +1,332 @@
+;;; RecordFormation.mon --- Intrinsic formation of dependent record declarations
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core records dependent-telescope proof-relevance origin-preservation
+
+;;; Commentary:
+
+ A record declaration is an ordinary dependent telescope of fields.  Its
+ generated constructor and projection syntax is derived from that telescope,
+ not separately entered into a compiler registry. A later field is checked
+ in the context extended by all preceding fields, with a closed universe
+ bounded by the record's declared universe. This file certifies formation
+ and exact telescope paths. KernelCaseTyping supplies introduction,
+ projections and separately guarded nonempty eta; no subject-reduction
+ theorem follows from this formation certificate.
+
+ The implemented fragment admits closed records and unrestricted fields;
+ erased runtime fields, coinductive records, positivity through records and
+ general parameterized records remain explicit future checking obligations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.LevelSemantics
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.InductiveSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.SignatureMembership
+import Syntax.Agda.Core.Checkers.Derivations
+
+module Syntax.Agda.Core.Rules.RecordFormation where
+
+
+;;; I. Intrinsic field telescope formation
+
+| A field's type is checked before the binder is extended.  Consequently,
+| the proof of a later field is indexed by the full predecessor context.
+data FormedRecordFields :: Signature k → Context n → RecordFields n → Set
+  FormedRecordEnd  : FormedRecordFields Σ Γ FieldEnd
+  FormedRecordBind :
+                     HasType Σ Γ (parameter-type p) (U ℓ) →
+                     FormedRecordFields Σ (Extend Γ (parameter-type p)) rest →
+                     FormedRecordFields Σ Γ (FieldBind id p rest)
+
+| A declared field has ONE nominal identity independent of its position.
+| An index may be used for display, but not substituted for its ID.
+record-field-identifiers : RecordFields n → List Nat
+record-field-identifiers FieldEnd = []
+record-field-identifiers (FieldBind id p rest) =
+  id ∷ record-field-identifiers rest
+
+record-keys : RecordFamily n → List Nat
+record-keys (RecordBind _ rest) = record-keys rest
+record-keys (RecordBody id mid name constructor level fields) =
+  id ∷ mid ∷ constructor ∷ record-field-identifiers fields
+
+
+;;; I.B. Every field universe is bounded by the declared record universe
+
+| In this noncumulative kernel a field may have any smaller closed sort.
+| We bound its universe numerically; we do not cast A : U a into A : U b.
+type RecordNatBelow a b = NaturalBelow a b
+pattern RecordBelowZero = NaturalBelowZero
+pattern RecordBelowStep proof = NaturalBelowStep proof
+
+
+record-nat-below : (a b : Nat) → Maybe (RecordNatBelow a b)
+record-nat-below = natural-below
+
+
+data RecordLevelBound :: Level → Level → Set
+  RecordLevelsBounded : LevelValue ℓ a → LevelValue level b →
+    RecordNatBelow a b → RecordLevelBound ℓ level
+
+
+record-level-bound : (ℓ level : Level) → Maybe (RecordLevelBound ℓ level)
+record-level-bound ℓ level =
+  level-value ℓ
+    | Nothing → Nothing
+    | Just (KnownLevel a left) →
+        level-value level
+          | Nothing → Nothing
+          | Just (KnownLevel b right) →
+              record-nat-below a b
+                | Nothing → Nothing
+                | Just bound → Just (RecordLevelsBounded left right bound)
+
+
+data BoundedRecordFields :: Signature k → Context n → RecordFields n → Level → Set
+  BoundedRecordEnd : BoundedRecordFields Σ Γ FieldEnd level
+  BoundedRecordBind :
+    parameter-quantity p ≡ Many →
+    HasType Σ Γ (parameter-type p) (U ℓ) →
+    RecordLevelBound ℓ level →
+    BoundedRecordFields Σ (Extend Γ (parameter-type p)) rest level →
+    BoundedRecordFields Σ Γ (FieldBind id p rest) level
+
+
+;;; II. Constructive formation of a closed record
+
+| A closed universe, exact field telescope, unique nominal identities and
+| freshness against all ordinary globals are checked separately.
+data FormedRecord :: Signature k → RecordFamily 0 → Set
+  FormedClosedRecord :
+                       CheckedSignature Σ →
+                       ClosedLevel level →
+                       BoundedRecordFields Σ Empty fields level →
+                       UniqueKeys (record-keys (RecordBody id mid name constructor level fields)) →
+                       FreshOrdinary Σ (record-keys (RecordBody id mid name constructor level fields)) →
+                       FormedRecord Σ (RecordBody id mid name constructor level fields)
+
+data RecordFormationError :: Set
+  RecordFieldAboveUniverse  : Nat → RecordFormationError
+  RecordFormationFuel       : RecordFormationError
+  RecordHasParameters       : Nat → RecordFormationError
+  RecordOpenUniverse        : Nat → RecordFormationError
+  RecordUnsupportedQuantity : Nat → RecordFormationError
+  RecordIllFormedField      : Nat → DerivationError → RecordFormationError
+  RecordDuplicateOrigin     : Nat → RecordFormationError
+  RecordGlobalCollision     : Nat → RecordFormationError
+
+check-bounded-record-fields : (fuel : Nat) → (checked : CheckedSignature Σ) →
+  (Γ : Context n) → (fields : RecordFields n) → (level : Level) →
+  Either RecordFormationError (BoundedRecordFields Σ Γ fields level)
+check-bounded-record-fields Z _ _ _ _ = Left RecordFormationFuel
+check-bounded-record-fields (S fuel) _ _ FieldEnd _ = Right BoundedRecordEnd
+check-bounded-record-fields (S fuel) checked Γ (FieldBind id p rest) level =
+  parameter-quantity p
+    | Many →
+        sort-proof fuel checked Γ (parameter-type p)
+          | Left err → Left (RecordIllFormedField id err)
+          | Right (SortDone ℓ formed) →
+              record-level-bound ℓ level
+                | Nothing → Left (RecordFieldAboveUniverse id)
+                | Just bound →
+                    check-bounded-record-fields fuel checked
+                      (Extend Γ (parameter-type p)) rest level
+                      | Left err → Left err
+                      | Right tail → Right (BoundedRecordBind refl formed bound tail)
+    | _ → Left (RecordUnsupportedQuantity id)
+
+
+check-record-fields : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                      (Γ : Context n) → (fields : RecordFields n) →
+                      Either RecordFormationError (FormedRecordFields Σ Γ fields)
+check-record-fields fuel checked Γ FieldEnd = Right FormedRecordEnd
+check-record-fields fuel checked Γ (FieldBind id p rest) =
+  parameter-quantity p
+    | Many →
+        sort-proof fuel checked Γ (parameter-type p)
+          | Left err → Left (RecordIllFormedField id err)
+          | Right (SortDone ℓ well-formed) → do
+              tail ← check-record-fields fuel checked
+                (Extend Γ (parameter-type p)) rest
+              Right (FormedRecordBind well-formed tail)
+    | _ → Left (RecordUnsupportedQuantity id)
+
+form-closed-record : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                     (record : RecordFamily 0) →
+                     Either RecordFormationError (FormedRecord Σ record)
+form-closed-record fuel checked (RecordBind p rest) =
+  Left (RecordHasParameters (record-id rest))
+form-closed-record fuel checked (RecordBody id mid name ctor level fields) =
+  closed-evidence level
+    | Nothing → Left (RecordOpenUniverse id)
+    | Just universe →
+        check-bounded-record-fields fuel checked Empty fields level
+          | Left err → Left err
+          | Right formed →
+              unique-keys (id ∷ mid ∷ ctor ∷ record-field-identifiers fields)
+                | Nothing → Left (RecordDuplicateOrigin id)
+                | Just distinct →
+                    fresh-ordinary checked
+                      (id ∷ mid ∷ ctor ∷ record-field-identifiers fields)
+                      | Nothing → Left (RecordGlobalCollision id)
+                      | Just fresh →
+                          Right (FormedClosedRecord checked universe formed
+                            distinct fresh)
+
+
+;;; III. Dependent field lookup does not invent projection types
+
+| The type of a later projection depends on the values of earlier fields.
+| The legacy inventory-only member below does not fabricate HasType.
+| Native projection typing uses the substituted RecordProjectionType path
+| in section IV and the original RecordMember from KernelSignature.
+data RecordFieldMember :: RecordFields n → Nat → Set
+  FirstRecordField : RecordFieldMember (FieldBind id p rest) id
+  LaterRecordField : RecordFieldMember rest id →
+                     RecordFieldMember (FieldBind other p rest) id
+
+data LocatedRecordField :: RecordFields n → Set
+  LocatedField : (id : Nat) → RecordFieldMember fields id →
+                 LocatedRecordField fields
+
+find-record-field : (wanted : Nat) → (fields : RecordFields n) →
+                    Maybe (LocatedRecordField fields)
+find-record-field _ FieldEnd = Nothing
+find-record-field wanted (FieldBind id p rest) =
+  equal-nat wanted id
+    | Just refl → Just (LocatedField id FirstRecordField)
+    | Nothing →
+        find-record-field wanted rest
+          | Nothing → Nothing
+          | Just (LocatedField field witness) →
+              Just (LocatedField field (LaterRecordField witness))
+
+| The generated record constructor's arity and projection inventory are
+| computed, never installed from independently supplied source metadata.
+record-constructor-arity : RecordFamily n → Nat
+record-constructor-arity (RecordBind _ rest) = record-constructor-arity rest
+record-constructor-arity (RecordBody _ _ _ _ _ fields) =
+  record-field-count fields
+
+record-projection-ids : RecordFamily n → List Nat
+record-projection-ids (RecordBind _ rest) = record-projection-ids rest
+record-projection-ids (RecordBody _ _ _ _ _ fields) =
+  record-field-identifiers fields
+
+
+;;; IV. Exact telescope operations for native records
+
+| These aliases deliberately distinguish declaration telescopes from the
+| SCExpr record-value field list in ContextMorphisms.
+open-record-fields : (n : Nat) → RecordFields 0 → RecordFields n
+open-record-fields n fields =
+  Syntax.Agda.Core.Syntax.Inductives.rename-fields (empty-renaming n) fields
+
+
+instantiate-record-fields : (n : Nat) → Term n → RecordFields (S n) → RecordFields n
+instantiate-record-fields n value rest =
+  Syntax.Agda.Core.Syntax.Inductives.substitute-fields (single n value) rest
+
+
+| Prior field variables are replaced by projections of this SAME receiver.
+| The path is indexed by the original field ID and computed result type.
+data RecordProjectionType :: RecordFields n → Term n → Nat → Term n → Set
+  RecordProjectionHere :
+    RecordProjectionType (FieldBind id p rest) receiver id (parameter-type p)
+  RecordProjectionLater : Apart wanted id →
+    RecordProjectionType (instantiate-record-fields n (Proj id receiver) rest)
+      receiver wanted A →
+    RecordProjectionType (FieldBind id p rest) receiver wanted A
+
+
+data LocatedRecordProjection :: RecordFields n → Term n → Nat → Set
+  RecordProjectionFound : (A : Term n) →
+    RecordProjectionType fields receiver wanted A →
+    LocatedRecordProjection fields receiver wanted
+
+
+find-record-projection : (fuel : Nat) → (fields : RecordFields n) →
+  (receiver : Term n) → (wanted : Nat) →
+  Maybe (LocatedRecordProjection fields receiver wanted)
+find-record-projection Z _ _ _ = Nothing
+find-record-projection (S fuel) FieldEnd _ _ = Nothing
+find-record-projection (S fuel) (FieldBind id p rest) receiver wanted =
+  equal-nat wanted id
+    | Just refl → Just (RecordProjectionFound (parameter-type p) RecordProjectionHere)
+    | Nothing →
+        apart-nat wanted id
+          | Nothing → Nothing
+          | Just distinct →
+              find-record-projection fuel
+                (instantiate-record-fields n (Proj id receiver) rest) receiver wanted
+                | Nothing → Nothing
+                | Just (RecordProjectionFound A proof) →
+                    Just (RecordProjectionFound A (RecordProjectionLater distinct proof))
+
+
+data RecordValueLookup :: List (Nat, Term n) → Nat → Term n → Set
+  RecordValueHere : RecordValueLookup [(id, value)|rest] id value
+  RecordValueLater : Apart wanted id → RecordValueLookup rest wanted value →
+    RecordValueLookup [(id, other)|rest] wanted value
+
+
+data LocatedRecordValue :: List (Nat, Term n) → Nat → Set
+  RecordValueFound : (value : Term n) → RecordValueLookup values wanted value →
+    LocatedRecordValue values wanted
+
+
+find-record-value : (wanted : Nat) → (values : List (Nat, Term n)) →
+  Maybe (LocatedRecordValue values wanted)
+find-record-value _ [] = Nothing
+find-record-value wanted [(id, value)|rest] =
+  equal-nat wanted id
+    | Just refl → Just (RecordValueFound value RecordValueHere)
+    | Nothing →
+        apart-nat wanted id
+          | Nothing → Nothing
+          | Just distinct →
+              find-record-value wanted rest
+                | Nothing → Nothing
+                | Just (RecordValueFound selected proof) →
+                    Just (RecordValueFound selected (RecordValueLater distinct proof))
+
+
+;;; V. Canonical eta expansion is the exact original field inventory
+
+data NonEmptyRecordFields :: RecordFields n → Set
+  RecordFieldsNonEmpty : NonEmptyRecordFields (FieldBind id p rest)
+
+
+data RecordEtaExpansion :: RecordFields n → Term n → List (Nat, Term n) → Set
+  RecordEtaEnd : RecordEtaExpansion FieldEnd receiver []
+  RecordEtaTake :
+    RecordEtaExpansion (instantiate-record-fields n (Proj id receiver) rest) receiver values →
+    RecordEtaExpansion (FieldBind id p rest) receiver [(id, Proj id receiver)|values]
+
+
+data SomeRecordEta :: RecordFields n → Term n → Set
+  RecordEtaFound : (values : List (Nat, Term n)) →
+    RecordEtaExpansion fields receiver values → SomeRecordEta fields receiver
+
+
+expand-record-eta : (fuel : Nat) → (fields : RecordFields n) → (receiver : Term n) →
+  Maybe (SomeRecordEta fields receiver)
+expand-record-eta Z _ _ = Nothing
+expand-record-eta (S fuel) FieldEnd receiver = Just (RecordEtaFound [] RecordEtaEnd)
+expand-record-eta (S fuel) (FieldBind id p rest) receiver =
+  expand-record-eta fuel (instantiate-record-fields n (Proj id receiver) rest) receiver
+    | Nothing → Nothing
+    | Just (RecordEtaFound values proof) →
+        Just (RecordEtaFound [(id, Proj id receiver)|values] (RecordEtaTake proof))

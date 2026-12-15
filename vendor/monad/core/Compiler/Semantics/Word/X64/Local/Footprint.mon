@@ -1,0 +1,281 @@
+;;; Footprint.mon --- Exact nominal ownership and effect-frame validation
+
+:author Laluxx
+:version 0.1.0
+:keywords machine semantics read-write footprint x86-64 separation
+
+;;; Commentary:
+
+| This module is the local bridge between the EXISTING ISA resource effect
+| inventory and the concrete state map. It adds no second machine model.
+| Reads and writes are owned nominally, and memory does not become physically
+| disjoint until the enclosing ABI frame-layout validator proves it.
+|
+| The profile for SETcc records a write to the full GPR OWNER, not to a
+| fictitious independent byte register. MOV does not clobber EFLAGS;
+| arithmetic does. Checks are based on reconstructed semantic execution,
+| exact finite-map domains and explicit flag transitions, not liveness.
+|
+| The only accepted profile is derived from the instruction itself.
+| Thus a fabricated list of write locations cannot license an unrelated
+| memory/register mutation in a claimed execution trace.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Footprint
+
+module Compiler.Semantics.Word.X64.Local.Footprint where
+
+
+;;; I. Canonical read/write inventory
+
+data AccessProfile :: Set
+  Access : List GPR → List GPR → List Memory → List Memory →
+           FlagEffect → AccessProfile
+
+profile-read-registers : AccessProfile → List GPR
+profile-read-registers (Access reads _ _ _ _) = reads
+
+profile-write-registers : AccessProfile → List GPR
+profile-write-registers (Access _ writes _ _ _) = writes
+
+profile-read-memory : AccessProfile → List Memory
+profile-read-memory (Access _ _ reads _ _) = reads
+
+profile-write-memory : AccessProfile → List Memory
+profile-write-memory (Access _ _ _ writes _) = writes
+
+profile-flag-effect : AccessProfile → FlagEffect
+profile-flag-effect (Access _ _ _ _ flags) = flags
+
+profile-of : Instruction → Maybe AccessProfile
+profile-of instruction
+  | not (body-instruction? instruction) = Nothing
+  | otherwise =
+      instruction-effect instruction
+        | BodyEffect rr rw mr mw flags = Just (Access rr rw mr mw flags)
+
+
+;;; II. Exact set membership and finite-domain uniqueness
+
+register-in? : GPR → List GPR → Bool
+register-in? = contains-register?
+
+memory-in? : Memory → List Memory → Bool
+memory-in? = contains-memory?
+
+unique-gprs? : List GPR → Bool
+unique-gprs? [] = True
+unique-gprs? (r ∷ rest) =
+  not (register-in? r rest) and unique-gprs? rest
+
+unique-memory? : List Memory → Bool
+unique-memory? [] = True
+unique-memory? (m ∷ rest) =
+  not (memory-in? m rest) and unique-memory? rest
+
+register-list-same? : List GPR → List GPR → Bool
+register-list-same? a b =
+  register-subset? a b and register-subset? b a
+
+memory-list-same? : List Memory → List Memory → Bool
+memory-list-same? a b =
+  memory-subset? a b and memory-subset? b a
+
+flag-kind-same? : FlagEffect → FlagEffect → Bool
+flag-kind-same? LeavesFlags LeavesFlags = True
+flag-kind-same? KillsFlags KillsFlags = True
+flag-kind-same? MakesComparison MakesComparison = True
+flag-kind-same? MakesTest MakesTest = True
+flag-kind-same? ReadsComparison ReadsComparison = True
+flag-kind-same? ReadsTest ReadsTest = True
+flag-kind-same? _ _ = False
+
+profile-equal? : AccessProfile → AccessProfile → Bool
+profile-equal? a b =
+  register-list-same? (profile-read-registers a) (profile-read-registers b) and
+  register-list-same? (profile-write-registers a) (profile-write-registers b) and
+  memory-list-same? (profile-read-memory a) (profile-read-memory b) and
+  memory-list-same? (profile-write-memory a) (profile-write-memory b) and
+  flag-kind-same? (profile-flag-effect a) (profile-flag-effect b)
+
+
+;;; III. Frame equations use EVERY original key, never just a sample
+
+register-frame-from : List GPR → List (GPR, Word64) →
+                      List (GPR, Word64) → Bool
+register-frame-from _ [] _ = True
+register-frame-from writes ((key , old) ∷ rest) new =
+  lookup-concrete-register key new
+    | Nothing = False
+    | Just value =
+        (register-in? key writes or word-equal? old value) and
+        register-frame-from writes rest new
+
+memory-frame-from : List Memory → List (Memory, Word64) →
+                    List (Memory, Word64) → Bool
+memory-frame-from _ [] _ = True
+memory-frame-from writes ((key , old) ∷ rest) new =
+  lookup-concrete-memory key new
+    | Nothing = False
+    | Just value =
+        (memory-in? key writes or word-equal? old value) and
+        memory-frame-from writes rest new
+
+profile-preserves : AccessProfile → ConcreteState → ConcreteState → Bool
+profile-preserves profile before after =
+  same-register-domain? before after and
+  same-memory-domain? before after and
+  register-frame-from (profile-write-registers profile)
+    (concrete-registers before) (concrete-registers after) and
+  memory-frame-from (profile-write-memory profile)
+    (concrete-memory before) (concrete-memory after) and
+  flag-effect-correct? (profile-flag-effect profile) before after
+
+profile-reads-owned? : AccessProfile → ConcreteState → Bool
+profile-reads-owned? profile state =
+  register-subset? (profile-read-registers profile)
+    (register-inventory state) and
+  memory-subset? (profile-read-memory profile) (memory-inventory state)
+
+profile-writes-owned? : AccessProfile → ConcreteState → Bool
+profile-writes-owned? profile state =
+  register-subset? (profile-write-registers profile)
+    (register-inventory state) and
+  memory-subset? (profile-write-memory profile) (memory-inventory state)
+
+
+;;; IV. Fail-closed certificate of a reconstructed one-instruction frame
+
+data FootprintError :: Set
+  FootprintNotBody : Instruction → FootprintError
+  FootprintBadEntry : FootprintError
+  FootprintBadResult : FootprintError
+  FootprintUndefinedRead : FootprintError
+  FootprintUnownedWrite : FootprintError
+  FootprintExecutionFailed : ConcreteError → FootprintError
+  FootprintResultMismatch : FootprintError
+  FootprintDomainChanged : FootprintError
+  FootprintUnrelatedRegisterChanged : FootprintError
+  FootprintUnrelatedMemoryChanged : FootprintError
+  FootprintInvalidFlagTransition : FootprintError
+
+data CheckedFootprint :: Set
+  ExactFootprint : Instruction → ConcreteState → ConcreteState →
+                   AccessProfile → CheckedFootprint
+
+footprint-instruction : CheckedFootprint → Instruction
+footprint-instruction (ExactFootprint instruction _ _ _) = instruction
+
+footprint-before : CheckedFootprint → ConcreteState
+footprint-before (ExactFootprint _ state _ _) = state
+
+footprint-after : CheckedFootprint → ConcreteState
+footprint-after (ExactFootprint _ _ state _) = state
+
+footprint-accesses : CheckedFootprint → AccessProfile
+footprint-accesses (ExactFootprint _ _ _ profile) = profile
+
+check-footprint : Instruction → ConcreteState → ConcreteState →
+                  Either FootprintError AccessProfile
+check-footprint instruction before claimed
+  | not (body-instruction? instruction) =
+      Left (FootprintNotBody instruction)
+  | not (valid-concrete-state? before) = Left FootprintBadEntry
+  | not (valid-concrete-state? claimed) = Left FootprintBadResult
+  | otherwise =
+      profile-of instruction
+        | Nothing = Left (FootprintNotBody instruction)
+        | Just profile
+          | not (profile-reads-owned? profile before) =
+              Left FootprintUndefinedRead
+          | not (profile-writes-owned? profile before) =
+              Left FootprintUnownedWrite
+          | otherwise =
+              concrete-step instruction before
+                | Left err = Left (FootprintExecutionFailed err)
+                | Right computed
+                  | not (concrete-state-equal? computed claimed) =
+                      Left FootprintResultMismatch
+                  | not (same-register-domain? before claimed and
+                         same-memory-domain? before claimed) =
+                      Left FootprintDomainChanged
+                  | not (register-frame-from
+                      (profile-write-registers profile)
+                      (concrete-registers before) (concrete-registers claimed)) =
+                      Left FootprintUnrelatedRegisterChanged
+                  | not (memory-frame-from
+                      (profile-write-memory profile)
+                      (concrete-memory before) (concrete-memory claimed)) =
+                      Left FootprintUnrelatedMemoryChanged
+                  | not (flag-effect-correct? (profile-flag-effect profile)
+                          before claimed) =
+                      Left FootprintInvalidFlagTransition
+                  | otherwise = Right profile
+
+make-footprint : Instruction → ConcreteState →
+                 Either FootprintError CheckedFootprint
+make-footprint instruction before =
+  concrete-step instruction before
+    | Left err = Left (FootprintExecutionFailed err)
+    | Right after =
+        check-footprint instruction before after
+          | Left err = Left err
+          | Right profile = Right (ExactFootprint instruction before after profile)
+
+readback-footprint : CheckedFootprint →
+                     Either FootprintError CheckedFootprint
+readback-footprint (ExactFootprint instruction before claimed profile) =
+  make-footprint instruction before
+    | Left err = Left err
+    | Right replay
+      | not (concrete-state-equal? claimed (footprint-after replay)) =
+          Left FootprintResultMismatch
+      | not (profile-equal? profile (footprint-accesses replay)) =
+          Left FootprintInvalidFlagTransition
+      | otherwise = Right replay
+
+
+;;; V. Compositional inventory facilities
+
+profile-write-union : AccessProfile → AccessProfile →
+                      List GPR
+profile-write-union first second =
+  profile-write-registers first ++ profile-write-registers second
+
+profile-memory-union : AccessProfile → AccessProfile → List Memory
+profile-memory-union first second =
+  profile-write-memory first ++ profile-write-memory second
+
+profile-disjoint-write-registers? : AccessProfile → AccessProfile → Bool
+profile-disjoint-write-registers? a b =
+  register-disjoint? (profile-write-registers a) (profile-write-registers b)
+
+profile-disjoint-write-memory? : AccessProfile → AccessProfile → Bool
+profile-disjoint-write-memory? a b =
+  memory-disjoint? (profile-write-memory a) (profile-write-memory b)
+
+profile-preserves-observer? : AccessProfile → GPR →
+                              ConcreteState → ConcreteState → Bool
+profile-preserves-observer? profile observer before after
+  | register-in? observer (profile-write-registers profile) = False
+  | otherwise =
+      read-concrete-register observer before
+        | Left _ = False
+        | Right old =
+            read-concrete-register observer after
+              | Left _ = False
+              | Right now = word-equal? old now
+
+| Arithmetic and universal theorem identities are handled by other modules:
+| this file checks a PARTICULAR trace, never a quantified all-state theorem.

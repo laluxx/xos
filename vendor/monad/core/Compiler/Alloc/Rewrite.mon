@@ -1,0 +1,355 @@
+;;; Rewrite.mon --- Spill-aware instruction lowering into nominal machine code
+
+:author   Laluxx
+:version  0.2.0
+:keywords compiler spill-rewrite explicit-load-store scratch-registers instruction-selection
+
+;;; Commentary:
+
+ The transformation consumes a tentative total home map and the verified
+ virtual CFG.  A register-resident operand becomes a direct physical read.
+ A spilled operand is loaded into a dedicated scratch register BEFORE its
+ first use in an instruction.  Repeated uses of the same virtual in that
+ instruction share one load; no value is moved into another virtual's home.
+
+ For an ordinary primitive all arguments are sampled before the primitive
+ writes its destination.  The destination may reuse a physical register
+ whose previous value is dead; if spilled, it needs a scratch different
+ from every simultaneously required spilled source.  Spilling a simple
+ copy is cheaper: a physical source can be written directly to the stack,
+ and a freshly loaded source scratch can be stored without another temp.
+
+ Terminators also read virtual operands.  In particular, a spilled branch
+ discriminant is loaded before branching, while constructor tag arms and
+ default destinations remain unchanged.  No target branch is inferred from
+ instruction layout.  No use of finite scratch storage succeeds by fiat:
+ resource exhaustion is an explicit error that names its original block.
+
+ This pass is a PRODUCER.  It does not certify its own output.  The verifier
+ reconstructs the symbolic effect of every emitted fragment independently.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Nat
+import Data.Either
+import Data.Tuple
+import Compiler.IR.Names
+import Compiler.SSA.Graph
+import Compiler.Lower.IR
+import Compiler.IR.Virtual
+import Compiler.Lower.Verify
+import Compiler.Lower.Liveness
+import Compiler.IR.Machine
+import Compiler.Alloc.Color
+
+module Compiler.Alloc.Rewrite where
+
+
+;;; I. Explicit rewrite failures; never invent a machine location
+
+data RewriteError :: Set
+  MissingOperandHome : BlockId → ValueId → RewriteError
+  MissingDefinitionHome : BlockId → ValueId → RewriteError
+  InsufficientScratch : BlockId → RewriteError
+  UnexpectedRewriteBlock : BlockId → RewriteError
+  InvalidRewriteProfile : BankError → RewriteError
+
+
+data ReadCacheEntry :: Set
+  CachedRegister : ValueId → PhysId → ReadCacheEntry
+
+data ReadState :: Set
+  ReadStateOf : List MachineInstruction → List ReadCacheEntry →
+                List PhysId → ReadState
+
+read-code : ReadState → List MachineInstruction
+read-code (ReadStateOf code _ _) = code
+
+read-cache : ReadState → List ReadCacheEntry
+read-cache (ReadStateOf _ cached _) = cached
+
+read-unused-scratch : ReadState → List PhysId
+read-unused-scratch (ReadStateOf _ _ free) = free
+
+initial-read-state : RegisterBank → ReadState
+initial-read-state bank =
+  ReadStateOf [] [] (bank-scratch-ids bank)
+
+lookup-read-cache : ValueId → List ReadCacheEntry → Maybe PhysId
+lookup-read-cache _ [] = Nothing
+lookup-read-cache wanted (CachedRegister virtual physical ∷ rest) =
+  (if (same-id? wanted virtual)
+      (Just physical)
+      (lookup-read-cache wanted rest))
+
+
+data ScratchDraw :: Set
+  ScratchTaken : PhysId → ReadState → ScratchDraw
+
+take-scratch : BlockId → ReadState → Either RewriteError ScratchDraw
+take-scratch block (ReadStateOf _ _ []) =
+  Left (InsufficientScratch block)
+take-scratch _ (ReadStateOf code cache (physical ∷ remaining)) =
+  Right (ScratchTaken physical (ReadStateOf code cache remaining))
+
+append-read-code : MachineInstruction → ReadState → ReadState
+append-read-code instruction (ReadStateOf code cache free) =
+  ReadStateOf (code ++ [instruction]) cache free
+
+record-read-cache : ValueId → PhysId → ReadState → ReadState
+record-read-cache virtual physical (ReadStateOf code cached unused) =
+  ReadStateOf code (CachedRegister virtual physical ∷ cached) unused
+
+
+;;; II. Resolve one source operand, preserving constants and parameters
+
+resolve-operand : BlockId → List Home → VOperand → ReadState →
+                  Either RewriteError (MachineOperand, ReadState)
+resolve-operand _ _ (VImmediate value) state =
+  Right (ReadImmediate value , state)
+resolve-operand _ _ (VParameter id) state =
+  Right (ReadParameter id , state)
+resolve-operand block homes (VRegister virtual) state =
+  find-home virtual homes
+    | Nothing = Left (MissingOperandHome block virtual)
+    | Just (RegisterHome _ physical) =
+        Right (ReadPhysical physical , state)
+    | Just (StackHome _ slot) =
+        lookup-read-cache virtual (read-cache state)
+          | Just physical =
+              Right (ReadPhysical physical , state)
+          | Nothing =
+              take-scratch block state
+                | Left err = Left err
+                | Right (ScratchTaken physical after) =
+                    append-read-code (LoadSlot physical slot) after
+                      | loaded =
+                          Right (ReadPhysical physical ,
+                            record-read-cache virtual physical loaded)
+
+resolve-operands : BlockId → List Home → List VOperand → ReadState →
+                   Either RewriteError (List MachineOperand, ReadState)
+resolve-operands _ _ [] state = Right ([] , state)
+resolve-operands block homes (operand ∷ rest) before =
+  resolve-operand block homes operand before
+    | Left err = Left err
+    | Right (head , middle) =
+        resolve-operands block homes rest middle
+          | Left err = Left err
+          | Right (tail , after) = Right (head ∷ tail , after)
+
+
+;;; III. Spill-free destination versus spilled destination
+
+| The source of a move can be an immediate, a parameter, a colored value,
+| or a scratch register holding a spilled source.  If the destination is
+| spilled and the resolved source is physical, an explicit StoreSlot alone
+| suffices.  Otherwise we take one fresh scratch and transfer the source.
+
+emit-move-to-register : PhysId → MachineOperand →
+                        List MachineInstruction
+emit-move-to-register physical (ReadPhysical source) =
+  (match (same-id? physical source) with
+    | True -> []
+    | False -> [Transfer physical (ReadPhysical source)])
+emit-move-to-register physical source = [Transfer physical source]
+
+emit-copy-to-slot : BlockId → SlotId → MachineOperand → ReadState →
+                    Either RewriteError (List MachineInstruction)
+emit-copy-to-slot _ slot (ReadPhysical physical) state =
+  Right (read-code state ++ [StoreSlot slot physical])
+emit-copy-to-slot block slot source state =
+  take-scratch block state
+    | Left err = Left err
+    | Right (ScratchTaken scratch after) =
+        Right (read-code after ++
+          [Transfer scratch source , StoreSlot slot scratch])
+
+emit-move-with-bank : BlockId → RegisterBank → List Home → ValueId →
+                      VOperand → Either RewriteError (List MachineInstruction)
+emit-move-with-bank block bank homes dest source =
+  resolve-operand block homes source (initial-read-state bank)
+    | Left err = Left err
+    | Right (machineSource , prepared) =
+        find-home dest homes
+          | Nothing = Left (MissingDefinitionHome block dest)
+          | Just (RegisterHome _ physical) =
+              Right (read-code prepared ++
+                emit-move-to-register physical machineSource)
+          | Just (StackHome _ slot) =
+              emit-copy-to-slot block slot machineSource prepared
+
+
+;;; IV. Generic primitive lowering without an invented target opcode
+
+| A primitive constructor names the EXACT operation already present in
+| the verified virtual IR.  Instruction selection happens later.  In this
+| intermediate stage, no optimization may silently change Add into Sub,
+| reassociate partial Quot, or discard the nominal tag of a constructor.
+
+emit-primitive : BlockId → RegisterBank → List Home → ValueId →
+                 Operation → List VOperand →
+                 Either RewriteError (List MachineInstruction)
+emit-primitive block bank homes dest operation operands =
+  resolve-operands block homes operands (initial-read-state bank)
+    | Left err = Left err
+    | Right (inputs , prepared) =
+        find-home dest homes
+          | Nothing = Left (MissingDefinitionHome block dest)
+          | Just (RegisterHome _ physical) =
+              Right (read-code prepared ++ [Primitive physical operation inputs])
+          | Just (StackHome _ slot) =
+              take-scratch block prepared
+                | Left err = Left err
+                | Right (ScratchTaken physical after) =
+                    Right (read-code after ++
+                      [Primitive physical operation inputs, StoreSlot slot physical])
+
+emit-instruction : BlockId → RegisterBank → List Home → VInstruction →
+                   Either RewriteError (List MachineInstruction)
+emit-instruction block bank homes (VMove dest source) =
+  emit-move-with-bank block bank homes dest source
+emit-instruction block bank homes (VApply dest operation operands) =
+  emit-primitive block bank homes dest operation operands
+
+emit-code : BlockId → RegisterBank → List Home →
+            List VInstruction →
+            Either RewriteError (List (List MachineInstruction))
+emit-code _ _ _ [] = Right []
+emit-code block bank homes (head ∷ rest) =
+  emit-instruction block bank homes head
+    | Left err = Left err
+    | Right fragment =
+        emit-code block bank homes rest
+          | Left err = Left err
+          | Right fragments = Right (fragment ∷ fragments)
+
+
+;;; V. Preserve the precise control-flow terminator
+
+emit-machine-switch : List (ConId, BlockId) → List (ConId, BlockId)
+emit-machine-switch [] = []
+emit-machine-switch ((tag , dest) ∷ rest) =
+  (tag , dest) ∷ emit-machine-switch rest
+
+emit-terminator : BlockId → RegisterBank → List Home → VTerminator →
+                  Either RewriteError (List MachineInstruction, MachineTerminator)
+emit-terminator _ _ _ (VJump destination) =
+  Right ([] , MachineJump destination)
+emit-terminator _ _ _ (VTrap tag) =
+  Right ([] , MachineTrap tag)
+emit-terminator block bank homes (VBranch value yes no) =
+  resolve-operand block homes value (initial-read-state bank)
+    | Left err = Left err
+    | Right (operand , state) =
+        Right (read-code state , MachineBranch operand yes no)
+emit-terminator block bank homes (VSwitch value alternatives fallback) =
+  resolve-operand block homes value (initial-read-state bank)
+    | Left err = Left err
+    | Right (operand , state) =
+        Right (read-code state , MachineSwitch operand
+          (emit-machine-switch alternatives) fallback)
+emit-terminator block bank homes (VReturn value) =
+  resolve-operand block homes value (initial-read-state bank)
+    | Left err = Left err
+    | Right (operand , state) =
+        Right (read-code state , MachineReturn operand)
+
+
+;;; VI. Exactly one fragment for each virtual instruction
+
+emit-block : RegisterBank → List Home → VBlock →
+             Either RewriteError MachineBlock
+emit-block bank homes (VirtualBlock block code terminal) =
+  emit-code block bank homes code
+    | Left err = Left err
+    | Right fragments =
+        emit-terminator block bank homes terminal
+          | Left err = Left err
+          | Right (preparation , machineTerm) =
+              Right (AllocatedBlock block fragments preparation machineTerm)
+
+emit-blocks : RegisterBank → List Home → List VBlock →
+              Either RewriteError (List MachineBlock)
+emit-blocks _ _ [] = Right []
+emit-blocks bank homes (head ∷ rest) =
+  emit-block bank homes head
+    | Left err = Left err
+    | Right emitted =
+        emit-blocks bank homes rest
+          | Left err = Left err
+          | Right others = Right (emitted ∷ others)
+
+
+data MachineProposal :: Set
+  ProposedMachine : AllocationProposal → MachineCFG → MachineProposal
+
+machine-proposal-plan : MachineProposal → AllocationProposal
+machine-proposal-plan (ProposedMachine plan _) = plan
+
+machine-proposal-cfg : MachineProposal → MachineCFG
+machine-proposal-cfg (ProposedMachine _ cfg) = cfg
+
+propose-machine : AllocationProposal → Either RewriteError MachineProposal
+propose-machine plan =
+  check-bank (allocation-bank plan)
+    | Left err = Left (InvalidRewriteProfile err)
+    | Right bank =
+        allocation-graph plan
+          | graph =
+              liveness-program (graph-liveness graph)
+                | verified =
+                    accepted-virtual verified
+                      | VirtualCFG entry params blocks =
+                          emit-blocks bank (allocation-homes plan) blocks
+                            | Left err = Left err
+                            | Right output =
+                                Right (ProposedMachine plan
+                                  (AllocatedCFG entry params
+                                    (allocation-frame plan) output))
+
+
+;;; VII. Expose the emitted program for machine code selection
+
+emitted-machine-instruction-count : List MachineBlock → Nat
+emitted-machine-instruction-count [] = Z
+emitted-machine-instruction-count (block ∷ rest) =
+  nat-add (length (machine-instructions block))
+    (emitted-machine-instruction-count rest)
+
+spilled-read-count : List MachineInstruction → Nat
+spilled-read-count [] = Z
+spilled-read-count (LoadSlot _ _ ∷ rest) = S (spilled-read-count rest)
+spilled-read-count (_ ∷ rest) = spilled-read-count rest
+
+spilled-write-count : List MachineInstruction → Nat
+spilled-write-count [] = Z
+spilled-write-count (StoreSlot _ _ ∷ rest) = S (spilled-write-count rest)
+spilled-write-count (_ ∷ rest) = spilled-write-count rest
+
+machine-program-loads : List MachineBlock → Nat
+machine-program-loads [] = Z
+machine-program-loads (head ∷ rest) =
+  nat-add (spilled-read-count (machine-instructions head))
+    (machine-program-loads rest)
+
+machine-program-stores : List MachineBlock → Nat
+machine-program-stores [] = Z
+machine-program-stores (head ∷ rest) =
+  nat-add (spilled-write-count (machine-instructions head))
+    (machine-program-stores rest)
+
+
+data EmissionStatistics :: Set
+  EmissionCounts : Nat → Nat → Nat → EmissionStatistics
+
+emission-statistics : MachineProposal → EmissionStatistics
+emission-statistics (ProposedMachine _ (AllocatedCFG _ _ _ blocks)) =
+  EmissionCounts (emitted-machine-instruction-count blocks)
+    (machine-program-loads blocks) (machine-program-stores blocks)

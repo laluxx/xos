@@ -1,0 +1,162 @@
+;;; Audit.mon --- Extensional certificates for natural loops and reducibility
+
+:author   Laluxx
+:version  0.27.0
+:keywords compiler loop validation reachability reducibility certificates
+
+;;; Commentary:
+
+ The loop producer closes predecessors from each latch. This validator
+ uses the opposite path direction: delete the header, start at each
+ candidate member, and ask whether a latch can be reached. A self-loop
+ contributes its header without requiring a nonempty deleted-graph path.
+ All latch and successor observations come directly from RuntimeHIR
+ terminals, independently of the producer's incoming index.
+
+ For residual acyclicity, we check a certificate rather than execute
+ Kahn's algorithm. Replay of a claimed prefix is only a check of the
+ zero-indegree property, not a search for the next root. Every remaining
+ vertex must have an incoming residual edge from another remaining
+ vertex (possibly itself). Following predecessors in a finite nonempty
+ set must repeat a vertex, establishing a residual cycle. Conversely,
+ a valid complete prefix is a topological ordering.
+
+ The loop audit is conditional on an exact dominance relation. The public
+ forest verifier establishes that precondition through the path-deletion
+ dominance audit. This separation keeps the correctness dependencies
+ explicit, including for clients which construct public witnesses.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Control.Dominance
+import Compiler.Analysis.Control.DominanceAudit
+import Compiler.Analysis.Loop.Natural
+
+module Compiler.Analysis.Loop.Audit where
+
+
+;;; I. Reconstruct the latch set directly from source terminals
+
+original-latches : Dominance → BlockId → List RuntimeBlock → List BlockId
+original-latches _ _ [] = []
+original-latches dom header (HBlock name _ _ terminal ∷ rest) =
+  _∈?_ header (syntax-successors terminal) and dominates-block? dom header name
+    | True = insertⁿ name (original-latches dom header rest)
+    | False = original-latches dom header rest
+
+
+| The empty path witnesses latch membership. Header membership is
+| separately guaranteed, including the singleton self-loop case.
+path-member? : RuntimeFunction → BlockId → List BlockId → BlockId → Bool
+path-member? source header latches vertex =
+  nat-equal? vertex header or
+  not (set=? [] (reachable-without source vertex [header] ∩ latches))
+
+
+member-column? : RuntimeFunction → BlockId → List BlockId → List BlockId →
+                 List BlockId → Bool
+member-column? _ _ _ _ [] = True
+member-column? source header latches members (vertex ∷ rest) =
+  path-member? source header latches vertex
+    | True = _∈?_ vertex members and member-column? source header latches members rest
+    | False = not (_∈?_ vertex members) and member-column? source header latches members rest
+
+
+header-dominates-body? : Dominance → BlockId → List BlockId → Bool
+header-dominates-body? _ _ [] = True
+header-dominates-body? dom header (vertex ∷ rest) =
+  dominates-block? dom header vertex and header-dominates-body? dom header rest
+
+
+loop-row-agrees? : RuntimeFunction → Dominance → List BlockId → BlockId →
+                  List BlockId → NaturalLoop → Bool
+loop-row-agrees? source dom universe header expected (LoopRegion name latches members) =
+  nat-equal? header name and sorted? latches and set=? expected latches and
+  sorted? members and _⊆?_ members universe and
+  header-dominates-body? dom header members and
+  member-column? source header latches members universe
+
+
+loop-rows-agree? : RuntimeFunction → Dominance → List BlockId → List BlockId →
+                   List NaturalLoop → Bool
+loop-rows-agree? _ _ _ [] [] = True
+loop-rows-agree? _ _ _ [] (_ ∷ _) = False
+loop-rows-agree? source dom universe (header ∷ rest) rows =
+  original-latches dom header (runtime-blocks source)
+    | [] = loop-rows-agree? source dom universe rest rows
+    | latches = require-loop-row? source dom universe header latches rest rows
+
+
+require-loop-row? : RuntimeFunction → Dominance → List BlockId → BlockId →
+                    List BlockId → List BlockId → List NaturalLoop → Bool
+require-loop-row? _ _ _ _ _ _ [] = False
+require-loop-row? source dom universe header latches rest (row ∷ rows) =
+  loop-row-agrees? source dom universe header latches row and
+  loop-rows-agree? source dom universe rest rows
+
+
+;;; II. A forest is laminar, with distinct strict containment
+
+compatible-loops? : NaturalLoop → NaturalLoop → Bool
+compatible-loops? a b =
+  set=? [] (loop-members a ∩ loop-members b) or
+  (_⊆?_ (loop-members a) (loop-members b) and
+    not (set=? (loop-members a) (loop-members b))) or
+  (_⊆?_ (loop-members b) (loop-members a) and
+    not (set=? (loop-members a) (loop-members b)))
+
+
+compatible-tail? : NaturalLoop → List NaturalLoop → Bool
+compatible-tail? _ [] = True
+compatible-tail? row (other ∷ rest) = compatible-loops? row other and compatible-tail? row rest
+
+
+laminar-forest? : List NaturalLoop → Bool
+laminar-forest? [] = True
+laminar-forest? (row ∷ rest) = compatible-tail? row rest and laminar-forest? rest
+
+
+;;; III. Verify the residual graph certificate using syntax, not the index
+
+residual-incoming? : Dominance → List BlockId → BlockId → List RuntimeBlock → Bool
+residual-incoming? _ _ _ [] = False
+residual-incoming? dom remaining target (HBlock owner _ _ terminal ∷ rest) =
+  (_∈?_ owner remaining and _∈?_ target (syntax-successors terminal) and
+    not (dominates-block? dom target owner)) or
+  residual-incoming? dom remaining target rest
+
+
+residual-core? : RuntimeFunction → Dominance → List BlockId → List BlockId → Bool
+residual-core? _ _ _ [] = True
+residual-core? source dom remaining (vertex ∷ rest) =
+  residual-incoming? dom remaining vertex (runtime-blocks source) and
+  residual-core? source dom remaining rest
+
+
+prefix-agrees? : RuntimeFunction → Dominance → List BlockId → List BlockId →
+                 List BlockId → Bool
+prefix-agrees? source dom remaining [] residual =
+  sorted? residual and set=? remaining residual and residual-core? source dom residual residual
+prefix-agrees? source dom remaining (root ∷ rest) residual =
+  _∈?_ root remaining and
+  not (residual-incoming? dom remaining root (runtime-blocks source)) and
+  prefix-agrees? source dom (remaining ∖ [root]) rest residual
+
+
+forest-relation? : RuntimeFunction → Dominance → LoopForest → Bool
+forest-relation? source dom (LoopForestOf loops (ResidualGraph prefix residual)) =
+  canonicalⁿ (syntax-labels (runtime-blocks source))
+    | universe = loop-rows-agree? source dom universe universe loops and
+        laminar-forest? loops and prefix-agrees? source dom universe prefix residual
+
+
+forest-agrees? : RuntimeFunction → Dominance → LoopForest → Bool
+forest-agrees? source dom forest =
+  dominance-agrees? source dom and forest-relation? source dom forest

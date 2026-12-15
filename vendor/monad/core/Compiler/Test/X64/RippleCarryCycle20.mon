@@ -1,0 +1,367 @@
+;;; RippleCarryCycle20.mon --- Proof canaries for compiler Cycle 20
+
+:author Laluxx
+:version 0.20.0
+:keywords compiler theorem ripple 64-bit equality memory frame adversarial
+
+;;; Commentary:
+
+| Proof canaries below are indexed identities or inductively built
+| witnesses, never universal results inferred from a Bool.  Concrete
+| canaries exercise Word64 decoding, the original adder, original memory
+| updates and negative certificate mutations.
+|
+| These Monad tests have not run through monadc in this environment.
+| Their definitions are included so the integration agent can ask the
+| native kernel to accept or reject each claimed equality.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Builtin.Empty
+import Data.Either
+import Compiler.Support.ReflectedNat
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.ABI
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.AdderInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.RadixSemiring
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.RippleComplete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.EncodingBridge
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.MemoryReflection
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.MemoryFrame
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.ProofGate
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.PrefixCertificate
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.MemoryInduction
+
+module Compiler.Test.X64.RippleCarryCycle20 where
+
+
+;;; I. Constructive Nat and memory-key equality canaries
+
+nat-0-equal : (nat-key-equal? 0 0) ≡ True
+nat-0-equal = refl
+
+nat-8-equal : (nat-key-equal? 8 8) ≡ True
+nat-8-equal = nat-key-reflexive 8
+
+nat-8-not-9 : (nat-key-equal? 8 9) ≡ False
+nat-8-not-9 = refl
+
+nat-9-not-8 : (nat-key-equal? 9 8) ≡ False
+nat-9-not-8 = refl
+
+nat-reflected-positive : 13 ≡ 13
+nat-reflected-positive = nat-key-sound 13 13 (nat-key-reflexive 13)
+
+nat-reflected-not-equal : 13 ≡ 14 → ⊥
+nat-reflected-not-equal =
+  nat-key-false-irreflexive 13 14 refl
+
+memory-owner-same : LocalWord 12 ≡ LocalWord 12
+memory-owner-same =
+  memory-equality-sound (LocalWord 12) (LocalWord 12) refl
+
+memory-owner-other : memory=? (LocalWord 12) (LocalWord 13) ≡ False
+memory-owner-other = refl
+
+memory-param-other :
+  memory=? (ParameterWord 12) (IncomingArgument 12) ≡ False
+memory-param-other = refl
+
+memory-class-disjoint :
+  LocalWord 12 ≡ ParameterWord 12 → ⊥
+memory-class-disjoint =
+  memory-equality-refutes (LocalWord 12) (ParameterWord 12) refl
+
+memory-symmetric-example :
+  memory=? (IncomingArgument 7) (IncomingArgument 8) ≡
+  memory=? (IncomingArgument 8) (IncomingArgument 7)
+memory-symmetric-example =
+  memory-equality-symmetric (IncomingArgument 7) (IncomingArgument 8)
+
+
+;;; II. Three actual 1-bit full-adder proofs are insufficient by themselves
+
+local-000-proof : local-full-adder-equation 0 0 0
+local-000-proof = adder-000
+
+local-111-proof : local-full-adder-equation 1 1 1
+local-111-proof = adder-111
+
+local-101-proof : local-full-adder-equation 1 0 1
+local-101-proof = adder-101
+
+
+;;; III. The length-three proof uses the ORIGINAL carry recurrence
+
+bits-a-3 : Wires
+bits-a-3 = [1,1,1]
+
+bits-b-3 : Wires
+bits-b-3 = [1,0,1]
+
+carry-3-spine : AdderSpine 0 bits-a-3 bits-b-3
+carry-3-spine =
+  AdderNext binary-one binary-one binary-zero
+    (AdderNext binary-one binary-zero binary-one
+      (AdderNext binary-one binary-one binary-one AdderEmpty))
+
+carry-3-universal-equation : ripple-equation 0 bits-a-3 bits-b-3
+carry-3-universal-equation =
+  ripple-induction 0 bits-a-3 bits-b-3 carry-3-spine
+
+carry-3-result-length :
+  length (added-bits (add-wires-with-carry 0 bits-a-3 bits-b-3)) ≡ 3
+carry-3-result-length =
+  adder-vector-output-length 0 bits-a-3 bits-b-3 carry-3-spine
+
+
+;;; IV. Length-polymorphic proof generators, specialized to 64 wires
+
+ones-binary : (n : Nat) → BinaryVector (all-ones-wires n)
+ones-binary Z = BinaryEmpty
+ones-binary (S n) = BinaryCons binary-one (ones-binary n)
+
+zeros-binary : (n : Nat) → BinaryVector (zero-wires n)
+zeros-binary = binary-vector-zero
+
+ones-zero-spine : (n : Nat) →
+  AdderSpine 0 (all-ones-wires n) (zero-wires n)
+ones-zero-spine Z = AdderEmpty
+ones-zero-spine (S n) =
+  AdderNext binary-one binary-zero binary-zero (ones-zero-spine n)
+
+zeros-zero-spine : (n : Nat) →
+  AdderSpine 0 (zero-wires n) (zero-wires n)
+zeros-zero-spine Z = AdderEmpty
+zeros-zero-spine (S n) =
+  AdderNext binary-zero binary-zero binary-zero (zeros-zero-spine n)
+
+ones-ones-with-carry : (n : Nat) → (carry : Wire) →
+  BinaryWire carry →
+  AdderSpine carry (all-ones-wires n) (all-ones-wires n)
+ones-ones-with-carry Z carry proof = AdderEmpty
+ones-ones-with-carry (S n) carry proof =
+  AdderNext binary-one binary-one proof
+    (ones-ones-with-carry n 1 binary-one)
+
+all-ones-proof-64 :
+  ripple-equation 0 (all-ones-wires 64) (all-ones-wires 64)
+all-ones-proof-64 =
+  ripple-induction 0 (all-ones-wires 64) (all-ones-wires 64)
+    (ones-ones-with-carry 64 0 binary-zero)
+
+all-ones-zero-proof-64 :
+  ripple-equation 0 (all-ones-wires 64) (zero-wires 64)
+all-ones-zero-proof-64 =
+  ripple-induction 0 (all-ones-wires 64) (zero-wires 64)
+    (ones-zero-spine 64)
+
+all-zero-proof-64 :
+  ripple-equation 0 (zero-wires 64) (zero-wires 64)
+all-zero-proof-64 =
+  ripple-induction 0 (zero-wires 64) (zero-wires 64)
+    (zeros-zero-spine 64)
+
+all-ones-output-width :
+  length (added-bits
+    (add-wires-with-carry 0 (all-ones-wires 64)
+                            (all-ones-wires 64))) ≡ 64
+all-ones-output-width =
+  ripple-64-width 0 (all-ones-wires 64) (all-ones-wires 64)
+    refl (ones-ones-with-carry 64 0 binary-zero)
+
+
+;;; V. Exact arithmetic over the ORIGINAL carry-chain denotation
+
+example-head-bit-law :
+  ((1 + 1) + 0) ≡ 0 + 2 * 1
+example-head-bit-law =
+  sym (full-adder-universal-one-bit 1 1 0
+         binary-one binary-one binary-zero)
+
+example-radix-fusion :
+  ((1 + 2 * 3) + (1 + 2 * 5)) + 0 ≡
+    (0 + 2 * 9) + (2 * 4) * 0
+example-radix-fusion =
+  radix-fusion-carry 1 1 0 0 1 3 5 9 4 0
+    example-head-bit-law refl
+
+
+;;; VI. Real first-hit memory maps and duplicate owners
+
+sample-memory-20 : List (Memory, Word64)
+sample-memory-20 =
+  [ (LocalWord 0, canonical-word 14)
+  , (ParameterWord 2, canonical-word 18)
+  , (LocalWord 0, canonical-word 42)
+  , (IncomingArgument 8, canonical-word 33)
+  ]
+
+sample-memory-read-proof :
+  lookup-concrete-memory (LocalWord 0)
+    (replace-concrete-memory (LocalWord 0) word-one sample-memory-20) ≡
+    Just word-one
+sample-memory-read-proof =
+  memory-equality-refl-read
+
+memory-equality-refl-read :
+  lookup-concrete-memory (LocalWord 0)
+    (replace-concrete-memory (LocalWord 0) word-one sample-memory-20) ≡
+    Just word-one
+memory-equality-refl-read =
+  memory-read-after-write (LocalWord 0) word-one sample-memory-20
+    (MemoryHere refl)
+
+memory-second-key-preserved :
+  lookup-concrete-memory (ParameterWord 2)
+    (replace-concrete-memory (LocalWord 0) word-one sample-memory-20) ≡
+  lookup-concrete-memory (ParameterWord 2) sample-memory-20
+memory-second-key-preserved =
+  memory-read-other-constructive
+    (LocalWord 0) (ParameterWord 2) word-one sample-memory-20 refl
+
+memory-unmentioned-observer :
+  lookup-concrete-memory (IncomingArgument 8)
+    (replace-concrete-memory (LocalWord 0) word-one sample-memory-20) ≡
+  lookup-concrete-memory (IncomingArgument 8) sample-memory-20
+memory-unmentioned-observer =
+  memory-read-other-constructive
+    (LocalWord 0) (IncomingArgument 8) word-one sample-memory-20 refl
+
+
+;;; VII. A nontrivial finite sequence preserves an unrelated observer
+
+sample-writes : List MemoryWrite
+sample-writes =
+  [ (LocalWord 0, canonical-word 12)
+  , (ParameterWord 2, canonical-word 13)
+  , (LocalWord 0, canonical-word 14)
+  ]
+
+sample-frame-proof : DoesNotWrite (IncomingArgument 8) sample-writes
+sample-frame-proof =
+  SkipsKey refl (SkipsKey refl (SkipsKey refl NoWrites))
+
+sample-unchanged-memory :
+  lookup-concrete-memory (IncomingArgument 8)
+    (apply-memory-writes sample-writes sample-memory-20) ≡
+  lookup-concrete-memory (IncomingArgument 8) sample-memory-20
+sample-unchanged-memory =
+  memory-write-frame (IncomingArgument 8)
+    sample-writes sample-memory-20 sample-frame-proof
+
+sample-certified-frame :
+  CertifiedMemoryFrame (IncomingArgument 8)
+    sample-writes sample-memory-20
+sample-certified-frame =
+  construct-memory-frame (IncomingArgument 8)
+    sample-writes sample-memory-20 sample-frame-proof
+
+
+;;; VIII. Executable canonical Word64 probes and hostile certificate data
+
+carry-out-max-plus-one : Bool
+carry-out-max-plus-one =
+  check-word-addition word-all-ones word-one
+    | Left _ = False
+    | Right certificate = replay-readback certificate and
+        word-equal? (replay-result certificate) word-zero and
+        replay-carry certificate == 1
+
+carry-in-zero-plus-zero : Bool
+carry-in-zero-plus-zero =
+  check-word-addition word-zero word-zero
+    | Left _ = False
+    | Right certificate = replay-readback certificate and
+        word-equal? (replay-result certificate) word-zero and
+        replay-carry certificate == 0
+
+carry-in-one-plus-one : Bool
+carry-in-one-plus-one =
+  check-word-addition word-one word-one
+    | Left _ = False
+    | Right certificate = replay-readback certificate and
+        word-equal? (replay-result certificate) (canonical-word 2)
+
+bad-forged-replay : WordAdditionReplay
+bad-forged-replay =
+  ReplayedWordAddition
+    word-one word-one
+    (wires-of word-one) (wires-of word-one)
+    (add-wires (wires-of word-one) (wires-of word-one))
+    0 word-zero
+
+forged-result-is-rejected : Bool
+forged-result-is-rejected = not (replay-readback bad-forged-replay)
+
+nonbinary-wire-rejected : Bool
+nonbinary-wire-rejected =
+  read-binary-vector [0,2,1]
+    | Nothing = True
+    | Just _ = False
+
+misaligned-vectors-rejected : Bool
+misaligned-vectors-rejected =
+  construct-spine 0 binary-zero [0,1] [1]
+    (BinaryCons binary-zero (BinaryCons binary-one BinaryEmpty))
+    (BinaryCons binary-one BinaryEmpty)
+      | Nothing = True
+      | Just _ = False
+
+wrong-class-memory-rejected : Bool
+wrong-class-memory-rejected =
+  memory-equality-inspection (LocalWord 2) (ParameterWord 2)
+
+altered-frame-observer-rejected : Bool
+altered-frame-observer-rejected =
+  check-frame-observer (LocalWord 0) sample-writes sample-memory-20
+    | Left _ = True
+    | Right _ = False
+
+
+ ;;; IX. Prefix-certificate replay and hostile observations
+
+sample-prefix-report : Either PrefixFailure PrefixReport
+sample-prefix-report = check-all-prefixes 0 bits-a-3 bits-b-3
+
+sample-prefix-accepted : Bool
+sample-prefix-accepted =
+  sample-prefix-report
+    | Left _ = False
+    | Right report =
+        prefix-report-readback report and prefix-report-matches-circuit report
+
+bad-prefix-carry-claim : PrefixObservation
+bad-prefix-carry-claim = PrefixChecked 1 1 1 0 0
+
+prefix-fabrication-rejected : Bool
+prefix-fabrication-rejected =
+  sample-prefix-report
+    | Left _ = False
+    | Right (CertifiedPrefixes carry xs ys trace _) =
+        not (prefix-report-readback
+          (CertifiedPrefixes carry xs ys trace [bad-prefix-carry-claim]))
+
+
+;;; X. Architectural canary inventory
+
+| 1. The three-slot example proves preservation of first-occurrence writes
+|    under duplicate keys, not set-map replacement semantics.
+| 2. The 64-wire cases are instantiated from one length-polymorphic
+|    induction, not 64 generated comparison assertions.
+| 3. Host `==` never produces a dependent equality.  Reflection uses the
+|    one Nat constructor recursion in Compiler.Support.ReflectedNat.
+| 4. The failing canaries test forged results, malformed wire values,
+|    length mismatch, and a declared frame observer that is actually
+|    modified by an incoming write.
+| 5. Core term erasure, machine instruction selection and ELF emission
+|    remain independent proof obligations; no sampled result discharges
+|    these global compiler-correctness claims.

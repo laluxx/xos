@@ -1,0 +1,300 @@
+;;; Arithmetic.mon --- Independent expected-write algebra for machine steps
+
+:author Laluxx
+:version 0.1.0
+:keywords x86-64 canonical-word ALU primitive correctness translation validation
+
+;;; Commentary:
+
+| Computes the expected architectural write directly from the PRE-state,
+| the canonical 64-bit arithmetic, and the original instruction. It never
+| reads operands from a post-state: this distinction is crucial for aliasing
+| such as ADD r,r or an in-place SUB/NEG. SETcc preserves the upper 56 bits.
+|
+| This is one-instruction translation validation, not a proof of external
+| processor semantics. Check-algebra does not trust its claimed successor:
+| it verifies that the computed value was written at the actual owner and
+| that the original frame/flags discipline holds. No unsupported machine
+| opcode is assigned a mathematical interpretation by a default clause.
+|
+| Agda's Haskell reduction engine separates the representation and the
+| semantics of evaluation; this local validator likewise does not infer
+| correctness merely from the existence of a machine instruction.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Select
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Footprint
+import Compiler.Semantics.Word.X64.Local.Footprint
+
+module Compiler.Semantics.Word.X64.Local.Arithmetic where
+
+
+;;; I. The anticipated write uses the EXISTING machine word model
+
+data DataExpectation :: Set
+  ExpectRegister : GPR → Word64 → DataExpectation
+  ExpectMemory : Memory → Word64 → DataExpectation
+  ExpectNoDataWrite : DataExpectation
+
+expected-write-equal? : DataExpectation → DataExpectation → Bool
+expected-write-equal? (ExpectRegister a x) (ExpectRegister b y) =
+  register=? a b and word-equal? x y
+expected-write-equal? (ExpectMemory a x) (ExpectMemory b y) =
+  memory=? a b and word-equal? x y
+expected-write-equal? ExpectNoDataWrite ExpectNoDataWrite = True
+expected-write-equal? _ _ = False
+
+expected-register : DataExpectation → Maybe GPR
+expected-register (ExpectRegister r _) = Just r
+expected-register _ = Nothing
+
+expected-memory : DataExpectation → Maybe Memory
+expected-memory (ExpectMemory m _) = Just m
+expected-memory _ = Nothing
+
+expected-value : DataExpectation → Maybe Word64
+expected-value (ExpectRegister _ w) = Just w
+expected-value (ExpectMemory _ w) = Just w
+expected-value ExpectNoDataWrite = Nothing
+
+
+data AlgebraError :: Set
+  AlgebraNotBody : Instruction → AlgebraError
+  AlgebraReadFailed : ConcreteError → AlgebraError
+  AlgebraFlagReadFailed : FlagError → AlgebraError
+  AlgebraInvalidEntry : AlgebraError
+  AlgebraInvalidResult : AlgebraError
+  AlgebraExpectedRegisterMissing : GPR → AlgebraError
+  AlgebraExpectedMemoryMissing : Memory → AlgebraError
+  AlgebraExpectedRegisterMismatch : GPR → AlgebraError
+  AlgebraExpectedMemoryMismatch : Memory → AlgebraError
+  AlgebraUnexpectedRegisterWrite : AlgebraError
+  AlgebraUnexpectedMemoryWrite : AlgebraError
+  AlgebraFlagEffectMismatch : AlgebraError
+  AlgebraUnsupportedImmediate : Int → AlgebraError
+  AlgebraUnsupportedMultiplyImmediate : AlgebraError
+  AlgebraUnsupportedOpcode : AlgebraError
+  AlgebraFrameViolation : AlgebraError
+
+
+;;; II. Read/modify/write, with exact pre-state operand provenance
+
+expected-binary : (Word64 → Word64 → Word64) → GPR → WordSource →
+                  ConcreteState → Either AlgebraError DataExpectation
+expected-binary operation destination operand before =
+  read-concrete-register destination before
+    | Left err = Left (AlgebraReadFailed err)
+    | Right old =
+        read-concrete-source operand before
+          | Left err = Left (AlgebraReadFailed err)
+          | Right argument =
+              Right (ExpectRegister destination (operation old argument))
+
+expected-unary : (Word64 → Word64) → GPR → ConcreteState →
+                 Either AlgebraError DataExpectation
+expected-unary operation destination before =
+  read-concrete-register destination before
+    | Left err = Left (AlgebraReadFailed err)
+    | Right old = Right (ExpectRegister destination (operation old))
+
+expected-move : GPR → WordSource → ConcreteState →
+                Either AlgebraError DataExpectation
+expected-move destination operand before =
+  read-concrete-source operand before
+    | Left err = Left (AlgebraReadFailed err)
+    | Right value = Right (ExpectRegister destination value)
+
+expected-store : Memory → GPR → ConcreteState →
+                 Either AlgebraError DataExpectation
+expected-store destination operand before =
+  read-concrete-register operand before
+    | Left err = Left (AlgebraReadFailed err)
+    | Right value = Right (ExpectMemory destination value)
+
+expected-condition : Condition → GPR → ConcreteState →
+                     Either AlgebraError DataExpectation
+expected-condition condition destination before =
+  decode-condition condition (concrete-flags before)
+    | Left err = Left (AlgebraFlagReadFailed err)
+    | Right truth =
+        read-concrete-register destination before
+          | Left err = Left (AlgebraReadFailed err)
+          | Right old =
+              Right (ExpectRegister destination
+                (set-low-byte-value old truth))
+
+expected-write : Instruction → ConcreteState →
+                 Either AlgebraError DataExpectation
+expected-write (Move64 r source) before = expected-move r source before
+expected-write (Move64ToMemory m r) before = expected-store m r before
+expected-write (MoveImmediate64 r n) _
+  | fits-signed64? n = Right (ExpectRegister r (word-of-int n))
+  | otherwise = Left (AlgebraUnsupportedImmediate n)
+expected-write (Add64 r operand) before =
+  expected-binary add-word r operand before
+expected-write (Sub64 r operand) before =
+  expected-binary subtract-word r operand before
+expected-write (Multiply64 _ (FromSigned32 _)) _ =
+  Left AlgebraUnsupportedMultiplyImmediate
+expected-write (Multiply64 r operand) before =
+  expected-binary multiply-word r operand before
+expected-write (And64 r operand) before =
+  expected-binary and-word r operand before
+expected-write (Or64 r operand) before =
+  expected-binary or-word r operand before
+expected-write (Xor64 r operand) before =
+  expected-binary xor-word r operand before
+expected-write (Neg64 r) before = expected-unary negate-word r before
+expected-write (Compare64 r operand) before =
+  read-concrete-register r before
+    | Left err = Left (AlgebraReadFailed err)
+    | Right _ =
+        read-concrete-source operand before
+          | Left err = Left (AlgebraReadFailed err)
+          | Right _ = Right ExpectNoDataWrite
+expected-write (Test64 a b) before
+  | not (register=? a b) = Left AlgebraUnsupportedOpcode
+  | otherwise =
+      read-concrete-register a before
+        | Left err = Left (AlgebraReadFailed err)
+        | Right _ =
+            read-concrete-register b before
+              | Left err = Left (AlgebraReadFailed err)
+              | Right _ = Right ExpectNoDataWrite
+expected-write (SetLowByte condition r) before =
+  expected-condition condition r before
+expected-write _ _ = Left AlgebraUnsupportedOpcode
+
+
+;;; III. Verify the expected value at its owner in the claimed post-state
+
+check-expected-value : DataExpectation → ConcreteState →
+                       Either AlgebraError ()
+check-expected-value (ExpectRegister key value) after =
+  read-concrete-register key after
+    | Left _ = Left (AlgebraExpectedRegisterMissing key)
+    | Right observed
+      | word-equal? observed value = Right ()
+      | otherwise = Left (AlgebraExpectedRegisterMismatch key)
+check-expected-value (ExpectMemory key value) after =
+  read-concrete-memory key after
+    | Left _ = Left (AlgebraExpectedMemoryMissing key)
+    | Right observed
+      | word-equal? observed value = Right ()
+      | otherwise = Left (AlgebraExpectedMemoryMismatch key)
+check-expected-value ExpectNoDataWrite _ = Right ()
+
+
+;;; IV. Flag value computation, distinct from mere effect-kind checks
+
+| CMP flags are computed from operands, not merely tagged ComparisonFlags.
+| TEST flags likewise require the pre-state's selected register value.
+flags-semantically-correct? : Instruction → ConcreteState → ConcreteState → Bool
+flags-semantically-correct? (Compare64 register source) before after =
+  read-concrete-register register before
+    | Left _ = False
+    | Right left =
+        read-concrete-source source before
+          | Left _ = False
+          | Right right =
+              flag-knowledge-equal? (concrete-flags after)
+                (comparison-flags left right)
+flags-semantically-correct? (Test64 a b) before after
+  | not (register=? a b) = False
+  | otherwise =
+      read-concrete-register a before
+        | Left _ = False
+        | Right word =
+            flag-knowledge-equal? (concrete-flags after)
+              (test-register-flags word)
+flags-semantically-correct? _ _ _ = True
+
+
+;;; V. Independent finite-frame and flag checks
+
+expectation-frame? : DataExpectation → ConcreteState → ConcreteState → Bool
+expectation-frame? (ExpectRegister r _) before after =
+  register-frame-from [r] (concrete-registers before)
+                          (concrete-registers after) and
+  memory-frame-from [] (concrete-memory before) (concrete-memory after)
+expectation-frame? (ExpectMemory m _) before after =
+  register-frame-from [] (concrete-registers before)
+                         (concrete-registers after) and
+  memory-frame-from [m] (concrete-memory before) (concrete-memory after)
+expectation-frame? ExpectNoDataWrite before after =
+  register-frame-from [] (concrete-registers before)
+                         (concrete-registers after) and
+  memory-frame-from [] (concrete-memory before) (concrete-memory after)
+
+check-algebra : Instruction → ConcreteState → ConcreteState →
+                Either AlgebraError DataExpectation
+check-algebra instruction before after
+  | not (valid-concrete-state? before) = Left AlgebraInvalidEntry
+  | not (valid-concrete-state? after) = Left AlgebraInvalidResult
+  | not (flags-semantically-correct? instruction before after) =
+      Left AlgebraFlagEffectMismatch
+  | otherwise =
+      expected-write instruction before
+        | Left fault = Left fault
+        | Right expectation =
+            check-expected-value expectation after
+              | Left fault = Left fault
+              | Right _
+                | not (same-register-domain? before after and
+                       same-memory-domain? before after) =
+                    Left AlgebraFrameViolation
+                | not (expectation-frame? expectation before after) =
+                    Left AlgebraFrameViolation
+                | not (check-exact-frame instruction before after) =
+                    Left AlgebraFlagEffectMismatch
+                | otherwise = Right expectation
+
+
+;;; VI. Structured checked evidence is always independently reproducible
+
+data AlgebraEvidence :: Set
+  CheckedAlgebra : Instruction → ConcreteState → ConcreteState →
+                   DataExpectation → AlgebraEvidence
+
+check-algebra-step : Instruction → ConcreteState →
+                     Either AlgebraError AlgebraEvidence
+check-algebra-step instruction before =
+  concrete-step instruction before
+    | Left err = Left (AlgebraReadFailed err)
+    | Right after =
+        check-algebra instruction before after
+          | Left err = Left err
+          | Right expected =
+              Right (CheckedAlgebra instruction before after expected)
+
+readback-algebra : AlgebraEvidence → Either AlgebraError AlgebraEvidence
+readback-algebra (CheckedAlgebra instruction before claimed expected) =
+  check-algebra-step instruction before
+    | Left err = Left err
+    | Right (CheckedAlgebra _ _ replay actual)
+      | not (concrete-state-equal? claimed replay) =
+          Left AlgebraFrameViolation
+      | not (expected-write-equal? expected actual) =
+          Left AlgebraFrameViolation
+      | otherwise = Right (CheckedAlgebra instruction before replay actual)
+
+algebra-accepts? : Instruction → ConcreteState → ConcreteState → Bool
+algebra-accepts? instruction before after =
+  check-algebra instruction before after
+    | Left _ = False
+    | Right _ = True
+
+| This is a finite-checking theorem boundary. A local AlgebraEvidence
+| cannot be turned into a universally quantified word-semantics proof.

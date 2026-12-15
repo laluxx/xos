@@ -1,0 +1,214 @@
+;;; RuntimeHIR.mon --- Typed, effect-aware runtime intermediate representation
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler IR runtime typed blocks foreign-calls
+
+;;; Commentary:
+
+ RuntimeHIR is the canonical typed word-level function representation.
+ Block transfers carry destination arguments, foreign calls are explicit
+ instructions, and every machine value has one declared RuntimeType.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.Operation
+
+module Compiler.IR.RuntimeHIR where
+
+
+;;; I. Machine-word representations and function signatures
+
+data RuntimeType :: Set
+  Signed64 : RuntimeType
+  Unsigned64 : RuntimeType
+  Boolean64 : RuntimeType
+  Pointer64 : RuntimeType
+
+data RuntimeParameter :: Set
+  RuntimeParam : ParamId → RuntimeType → RuntimeParameter
+
+data RuntimeBinder :: Set
+  RuntimeBind : LocalId → RuntimeType → RuntimeBinder
+
+data RuntimeAtom :: Set
+  LocalAtom : LocalId → RuntimeAtom
+  ParamAtom : ParamId → RuntimeAtom
+  LiteralAtom : Int → RuntimeAtom
+
+data RuntimeForeign :: Set
+  ForeignWord : String → List RuntimeType → RuntimeType → RuntimeForeign
+
+
+;;; II. Blocks, instructions, and explicit control-flow arguments
+
+data RuntimeTarget :: Set
+  HTarget : BlockId → List RuntimeAtom → RuntimeTarget
+
+data RuntimeInstruction :: Set
+  HPrimitive : RuntimeBinder → Operation → List RuntimeAtom →
+               RuntimeInstruction
+  HCall : RuntimeBinder → String → List RuntimeAtom → RuntimeInstruction
+
+data RuntimeTerminator :: Set
+  HJump : RuntimeTarget → RuntimeTerminator
+  HBranch : RuntimeAtom → RuntimeTarget → RuntimeTarget →
+            RuntimeTerminator
+  HReturn : RuntimeAtom → RuntimeTerminator
+  HTrap : Nat → RuntimeTerminator
+
+data RuntimeBlock :: Set
+  HBlock : BlockId → List RuntimeBinder → List RuntimeInstruction →
+           RuntimeTerminator → RuntimeBlock
+
+data RuntimeFunction :: Set
+  HFunction : String → BlockId → List RuntimeParameter →
+              List RuntimeForeign → RuntimeType → List RuntimeBlock →
+              RuntimeFunction
+
+
+;;; III. Stable projections used by independent compiler phases
+
+runtime-type=? : RuntimeType → RuntimeType → Bool
+runtime-type=? Signed64 Signed64 = True
+runtime-type=? Unsigned64 Unsigned64 = True
+runtime-type=? Boolean64 Boolean64 = True
+runtime-type=? Pointer64 Pointer64 = True
+runtime-type=? _ _ = False
+
+parameter-identity : RuntimeParameter → ParamId
+parameter-identity (RuntimeParam identity _) = identity
+
+parameter-representation : RuntimeParameter → RuntimeType
+parameter-representation (RuntimeParam _ representation) = representation
+
+binder-identity : RuntimeBinder → LocalId
+binder-identity (RuntimeBind identity _) = identity
+
+binder-representation : RuntimeBinder → RuntimeType
+binder-representation (RuntimeBind _ representation) = representation
+
+binder-representations : List RuntimeBinder → List RuntimeType
+binder-representations [] = []
+binder-representations (binder ∷ rest) =
+  binder-representation binder ∷ binder-representations rest
+
+foreign-name : RuntimeForeign → String
+foreign-name (ForeignWord name _ _) = name
+
+foreign-arguments : RuntimeForeign → List RuntimeType
+foreign-arguments (ForeignWord _ arguments _) = arguments
+
+foreign-result : RuntimeForeign → RuntimeType
+foreign-result (ForeignWord _ _ result) = result
+
+runtime-target-name : RuntimeTarget → BlockId
+runtime-target-name (HTarget name _) = name
+
+runtime-target-arguments : RuntimeTarget → List RuntimeAtom
+runtime-target-arguments (HTarget _ arguments) = arguments
+
+runtime-block-name : RuntimeBlock → BlockId
+runtime-block-name (HBlock name _ _ _) = name
+
+runtime-block-parameters : RuntimeBlock → List RuntimeBinder
+runtime-block-parameters (HBlock _ parameters _ _) = parameters
+
+runtime-block-instructions : RuntimeBlock → List RuntimeInstruction
+runtime-block-instructions (HBlock _ _ instructions _) = instructions
+
+runtime-block-terminator : RuntimeBlock → RuntimeTerminator
+runtime-block-terminator (HBlock _ _ _ terminator) = terminator
+
+runtime-owner : RuntimeFunction → String
+runtime-owner (HFunction owner _ _ _ _ _) = owner
+
+runtime-entry : RuntimeFunction → BlockId
+runtime-entry (HFunction _ entry _ _ _ _) = entry
+
+runtime-parameters : RuntimeFunction → List RuntimeParameter
+runtime-parameters (HFunction _ _ parameters _ _ _) = parameters
+
+runtime-foreigns : RuntimeFunction → List RuntimeForeign
+runtime-foreigns (HFunction _ _ _ foreigns _ _) = foreigns
+
+runtime-result : RuntimeFunction → RuntimeType
+runtime-result (HFunction _ _ _ _ result _) = result
+
+runtime-blocks : RuntimeFunction → List RuntimeBlock
+runtime-blocks (HFunction _ _ _ _ _ blocks) = blocks
+
+
+;;; IV. Structural lookups and inventories
+
+find-runtime-block : BlockId → List RuntimeBlock → Maybe RuntimeBlock
+find-runtime-block _ [] = Nothing
+find-runtime-block wanted (block ∷ rest) =
+  (if (nat-equal? wanted (runtime-block-name block))
+    (Just block)
+    (find-runtime-block wanted rest))
+
+find-runtime-foreign : String → List RuntimeForeign → Maybe RuntimeForeign
+find-runtime-foreign _ [] = Nothing
+find-runtime-foreign wanted (foreign ∷ rest) =
+  if primStringEquality wanted (foreign-name foreign)
+  then Just foreign
+  else find-runtime-foreign wanted rest
+
+find-runtime-parameter : ParamId → List RuntimeParameter →
+                         Maybe RuntimeParameter
+find-runtime-parameter _ [] = Nothing
+find-runtime-parameter wanted (parameter ∷ rest) =
+  (if (nat-equal? wanted (parameter-identity parameter))
+    (Just parameter)
+    (find-runtime-parameter wanted rest))
+
+runtime-instruction-binder : RuntimeInstruction → RuntimeBinder
+runtime-instruction-binder (HPrimitive binder _ _) = binder
+runtime-instruction-binder (HCall binder _ _) = binder
+
+runtime-instruction-operands : RuntimeInstruction → List RuntimeAtom
+runtime-instruction-operands (HPrimitive _ _ operands) = operands
+runtime-instruction-operands (HCall _ _ operands) = operands
+
+runtime-instruction-count : List RuntimeInstruction → Nat
+runtime-instruction-count [] = 0
+runtime-instruction-count (_ ∷ rest) = S (runtime-instruction-count rest)
+
+runtime-program-instruction-count : List RuntimeBlock → Nat
+runtime-program-instruction-count [] = 0
+runtime-program-instruction-count (block ∷ rest) =
+  nat-add
+    (runtime-instruction-count (runtime-block-instructions block))
+    (runtime-program-instruction-count rest)
+
+runtime-block-binders : RuntimeBlock → List RuntimeBinder
+runtime-block-binders block =
+  _++_ (runtime-block-parameters block)
+    (runtime-instruction-binders (runtime-block-instructions block))
+
+runtime-instruction-binders : List RuntimeInstruction → List RuntimeBinder
+runtime-instruction-binders [] = []
+runtime-instruction-binders (instruction ∷ rest) =
+  runtime-instruction-binder instruction ∷ runtime-instruction-binders rest
+
+runtime-all-binders : List RuntimeBlock → List RuntimeBinder
+runtime-all-binders [] = []
+runtime-all-binders (block ∷ rest) =
+  _++_ (runtime-block-binders block) (runtime-all-binders rest)
+
+find-runtime-binder : LocalId → List RuntimeBinder → Maybe RuntimeBinder
+find-runtime-binder _ [] = Nothing
+find-runtime-binder wanted (binder ∷ rest) =
+  (if (nat-equal? wanted (binder-identity binder))
+    (Just binder)
+    (find-runtime-binder wanted rest))

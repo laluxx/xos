@@ -1,0 +1,324 @@
+;;; CartesianSearch.mon --- Proof search for canonical finite-product programs
+
+:author   Laluxx
+:version  0.1.0
+:keywords cartesian product synthesis proof-search uniqueness parametricity projection free-category
+
+;;; Commentary:
+
+ Abstract
+
+ This module provides a second, independent first-class search problem:
+ given input and output types constructed from rigid atomic variables,
+ terminal, Solo and binary products, synthesize the unique coordinate
+ routing program when every required output atom is available at exactly
+ one input coordinate. It implements the constructive free-Cartesian
+ fragment used by the bodyless methods of Data.Tuple.
+
+ Atoms are RIGID: =Atom "a"= is not a runtime string carried through a
+ function. It stands for a universally quantified abstract type variable.
+ A repeated atom at two distinct input locations is ambiguous; no choice
+ is silently made. Different atoms never unify merely because their runtime
+ representations match. Duplication is permitted; this is not a linear or
+ affine resource calculus. Effects and higher-order values are outside the
+ scope of this fragment.
+
+ The program AST stores only canonical projections and introductions. Its
+ checker independently computes the output type of a program from its
+ input. The search procedure must not grant trust to its own output; the
+ type reconstruction is the conformance criterion. This is also why the
+ result type represents failure and exhaustion separately from evidence.
+
+ Mathematically, the searchable fragment has terminal 1 and products ×:
+
+            Γ ⊢ p : A           Γ ⊢ q : B
+        ──────────────────────────────────────  ×-intro
+                     Γ ⊢ (p, q) : A × B
+
+                       Γ ⊢ p : A × B
+        ──────────────────────────────────────  ×-elim₁
+                       Γ ⊢ fst p : A
+
+                       Γ ⊢ p : A × B
+        ──────────────────────────────────────  ×-elim₂
+                       Γ ⊢ snd p : B
+
+ Unlike a general proof-search engine, this solver has a canonical normal
+ form: each output atom is a projection from the unique matching input
+ coordinate. The resulting program is unique modulo structural product
+ β/η laws in the stated pure parametric fragment, not among arbitrary
+ computable functions at concrete types.
+
+;;; Code:
+
+import Data.Bool
+import Data.Eq
+import Data.Either
+import Data.Tuple
+import Sequence
+import Data.Semigroup
+
+module Logic.CartesianSearch where
+
+  :types
+    CartesianType Path Route Leaf RouteGoal RouteRequest RouteFailure RouteResult
+  :construction
+    atom-type unit-type solo-type product-type type-equal?
+  :routing
+    route-type route-valid? synthesize-route run-search
+  :introspection
+    input-leaves select-unique
+  :examples
+    interchange-type interchange-request
+  :unexported
+    path-type collect-leaves construct-route
+
+
+;;; Types and structural programs
+
+data CartesianType
+  = Atom String
+  | UnitType
+  | SoloType CartesianType
+  | ProductType CartesianType CartesianType
+
+
+data Path
+  = Root
+  | GoFirst Path
+  | GoSecond Path
+  | GoSolo Path
+
+
+data Route
+  = Take Path
+  | MakeUnit
+  | MakeSolo Route
+  | MakeProduct Route Route
+
+
+data Leaf
+  = LeafAt String Path
+
+
+data RouteGoal
+  = RouteGoalValue CartesianType CartesianType
+
+
+data RouteRequest
+  = RouteRequestValue Int RouteGoal
+
+
+data RouteFailure
+  = MissingAtom String
+  | AmbiguousAtom String
+  | InvalidRoute
+  | BudgetExhausted
+
+
+data RouteResult
+  = RouteFound Route
+  | RouteRejected RouteFailure
+
+
+method atom-type :: String -> CartesianType
+  name -> Atom name
+
+
+method unit-type :: CartesianType
+  UnitType
+
+
+method solo-type :: CartesianType -> CartesianType
+  ty -> SoloType ty
+
+
+method product-type :: CartesianType -> CartesianType -> CartesianType
+  left right -> ProductType left right
+
+
+method type-equal? :: CartesianType -> CartesianType -> Bool
+  UnitType UnitType -> True
+  (Atom a) (Atom b) -> eq? a b
+  (SoloType a) (SoloType b) -> type-equal? a b
+  (ProductType a b) (ProductType c d) ->
+    type-equal? a c and type-equal? b d
+  _ _ -> False
+
+
+;;; Independent route type reconstruction
+
+method path-type :: CartesianType -> Path -> CartesianType?
+  source Root -> source
+  source (GoFirst parent) ->
+    path-type source parent
+      | ProductType left _ -> left
+      _ -> nil
+  source (GoSecond parent) ->
+    path-type source parent
+      | ProductType _ right -> right
+      _ -> nil
+  source (GoSolo parent) ->
+    path-type source parent
+      | SoloType inner -> inner
+      _ -> nil
+
+
+method route-type :: CartesianType -> Route -> CartesianType?
+  input (Take path) -> path-type input path
+  _ MakeUnit -> UnitType
+  input (MakeSolo route) ->
+    route-type input route
+      | nil -> nil
+      | ty -> SoloType ty
+  input (MakeProduct left right) ->
+    route-type input left
+      | nil -> nil
+      | l ->
+        route-type input right
+          | nil -> nil
+          | r -> ProductType l r
+
+
+method route-valid? :: RouteGoal -> Route -> Bool
+  (RouteGoalValue source target) route ->
+    route-type source route
+      | nil -> False
+      | actual -> type-equal? actual target
+
+
+;;; Collecting a finite input context
+
+| Path grows by wrapping its parent. Thus GoFirst(GoSecond Root) means:
+| take the second component, then take its first component.
+method collect-leaves :: CartesianType -> Path -> [Leaf]
+  (Atom name) path -> [LeafAt name path]
+  UnitType _ -> []
+  (SoloType inner) path -> collect-leaves inner (GoSolo path)
+  (ProductType left right) path ->
+    append
+      (collect-leaves left (GoFirst path))
+      (collect-leaves right (GoSecond path))
+
+
+method input-leaves :: CartesianType -> [Leaf]
+  ty -> collect-leaves ty Root
+
+
+| Return a unique path or a precise explanation of absence/ambiguity.
+| This operation does not select an arbitrary leftmost occurrence.
+method select-unique :: [Leaf] -> String -> Either RouteFailure Path
+  [] name -> Left (MissingAtom name)
+  [LeafAt candidate path|remaining] name
+    | candidate = name ->
+      (select-unique remaining name)
+        | Left (MissingAtom _) -> Right path
+        _ -> Left (AmbiguousAtom name)
+    | otherwise -> (select-unique remaining name)
+
+
+;;; First-class bounded program synthesis
+
+method construct-route :: Int -> [Leaf] -> CartesianType -> RouteResult
+  fuel _ _ | fuel <= 0 -> RouteRejected BudgetExhausted
+
+  _ sources (Atom name) ->
+    (select-unique sources name)
+      | Left failure -> RouteRejected failure
+      | Right path -> RouteFound (Take path)
+
+  _ _ UnitType -> RouteFound MakeUnit
+
+  fuel sources (SoloType element) ->
+    construct-route (fuel - 1) sources element
+      | RouteFound value -> RouteFound (MakeSolo value)
+      | RouteRejected reason -> RouteRejected reason
+
+  fuel sources (ProductType left right) ->
+    construct-route (fuel - 1) sources left
+      | RouteRejected reason -> RouteRejected reason
+      | RouteFound lhs ->
+        construct-route (fuel - 1) sources right
+          | RouteRejected reason -> RouteRejected reason
+          | RouteFound rhs -> RouteFound (MakeProduct lhs rhs)
+
+
+| All proposed solutions are independently reconstructed before exposure.
+method synthesize-route :: Int -> RouteGoal -> RouteResult
+  fuel (RouteGoalValue source target) ->
+    construct-route fuel (input-leaves source) target
+      | RouteRejected reason -> RouteRejected reason
+      | RouteFound proposed ->
+        if route-valid? (RouteGoalValue source target) proposed
+          then RouteFound proposed
+          else RouteRejected InvalidRoute
+
+
+method run-search :: RouteRequest -> RouteResult
+  (RouteRequestValue fuel goal) -> synthesize-route fuel goal
+
+
+;;; Canonical example: middle-four interchange
+
+method interchange-type :: RouteGoal
+  RouteGoalValue
+    (ProductType (ProductType (Atom "a") (Atom "b"))
+                 (ProductType (Atom "c") (Atom "d")))
+    (ProductType (ProductType (Atom "a") (Atom "c"))
+                 (ProductType (Atom "b") (Atom "d")))
+
+
+method interchange-request :: RouteRequest
+  RouteRequestValue 12 interchange-type
+
+
+define route-result-valid-for? :: RouteGoal -> RouteResult -> Bool
+  goal [RouteFound program] -> route-valid? goal program
+  _ [RouteRejected _] -> False
+
+
+define route-result-ambiguous? :: RouteResult -> Bool
+  [RouteRejected (AmbiguousAtom _)] -> True
+  _ -> False
+
+
+define route-result-missing? :: RouteResult -> Bool
+  [RouteRejected (MissingAtom _)] -> True
+  _ -> False
+
+
+define route-result-budget-exhausted? :: RouteResult -> Bool
+  [RouteRejected BudgetExhausted] -> True
+  _ -> False
+
+
+
+method interchange-route-valid? :: Bool
+  route-result-valid-for? interchange-type (run-search interchange-request)
+
+
+method ambiguous-route-rejected? :: Bool
+  route-result-ambiguous?
+    (synthesize-route 8
+      (RouteGoalValue (ProductType (Atom "a") (Atom "a")) (Atom "a")))
+
+
+method missing-route-rejected? :: Bool
+  route-result-missing?
+    (synthesize-route 8 (RouteGoalValue (Atom "a") (Atom "b")))
+
+
+method route-budget-exhausted? :: Bool
+  route-result-budget-exhausted? (synthesize-route 0 interchange-type)
+
+tests
+  :structural-synthesis:
+  assert-eq interchange-route-valid? True
+    "CartesianSearch derives a checked interchange route"
+  assert-eq ambiguous-route-rejected? True
+    "CartesianSearch refuses ambiguous duplicate coordinates"
+  assert-eq missing-route-rejected? True
+    "CartesianSearch refuses missing abstract coordinates"
+  assert-eq route-budget-exhausted? True
+    "CartesianSearch makes fuel exhaustion explicit"
+  :structural-synthesis:

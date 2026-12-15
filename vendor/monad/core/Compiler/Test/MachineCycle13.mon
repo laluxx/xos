@@ -1,0 +1,133 @@
+;;; MachineCycle13.mon --- Executable source canaries for machine-state checks
+
+:author Laluxx
+:version 0.13.0
+:keywords CakeML target simulation x64 concrete instruction decoder
+
+;;; Commentary:
+
+| These finite canaries exercise the emitted-byte decoder and a concrete
+| x64 machine evaluator. This is not a substitute for a native monadc build
+| or universal kernel-checked simulation. The especially important case is
+| NEG: its store must occur AFTER the arithmetic instruction, unlike the
+| initial Cycle 12 selector. Other cases exercise alignment and saved RIP.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.X64Execution
+import Compiler.Semantics.Word.Canonical
+import Compiler.Proof.LabToX64.Decode
+import Compiler.Proof.LabToX64.MachineStep
+import Compiler.Proof.LabToX64.StateRelation
+
+module Compiler.Test.MachineCycle13 where
+
+
+;;; I. Concrete stack entry and exit are checked against physical memory
+
+machine-entry-canary : X64State
+machine-entry-canary = x64-seed-state 0
+
+
+machine-initial-rsp? : Bool
+machine-initial-rsp? =
+  x64-read-register X64RSP machine-entry-canary
+    | Nothing = False
+    | Just rsp = nat-equal? (word-unsigned rsp) 1048584
+
+
+machine-save-rbp? : Bool
+machine-save-rbp? =
+  x64-push word-zero machine-entry-canary
+    | Left _ = False
+    | Right after =
+        x64-read-register X64RSP after
+          | Nothing = False
+          | Just rsp =
+              x64-read-memory 1048576 after
+                | Nothing = False
+                | Just saved =
+                    nat-equal? (word-unsigned rsp) 1048576 and
+                    word-equal? saved word-zero
+
+
+machine-call-aligned? : Bool
+machine-call-aligned? =
+  x64-rsp-aligned? 1048576 and
+  not (x64-rsp-aligned? 1048584)
+
+
+machine-return-roundtrip? : Bool
+machine-return-roundtrip? =
+  let loaded = x64-write-register X64RAX (canonical-word 57)
+    machine-entry-canary in
+  x64-return loaded
+    | Left _ = False
+    | Right finished =
+        physical-observation finished
+          | FinishedWord result = word-equal? result (canonical-word 57)
+          | _ = False
+
+
+;;; II. Direct byte decoding including negative displacement and rel32
+
+machine-scalar-decode : List X64Instruction
+machine-scalar-decode =
+  [ DecodedAt 0 10 (X64Immediate X64RAX (canonical-word 17))
+  , DecodedAt 10 3 X64Negate
+  , DecodedAt 13 1 X64Ret ]
+
+
+machine-negation-canary? : Bool
+machine-negation-canary? =
+  let seeded = x64-write-register X64RAX (canonical-word 17)
+    machine-entry-canary in
+  x64-alu-unary seeded
+    | Left _ = False
+    | Right after =
+        x64-read-register X64RAX after
+          | Nothing = False
+          | Just word =
+              word-equal? word (negate-word (canonical-word 17))
+
+
+machine-invalid-zero-flag-rejected? : Bool
+machine-invalid-zero-flag-rejected? =
+  x64-apply-op (DecodedAt 0 6 (X64JumpZero (pos 3)))
+    machine-entry-canary
+    | Left InvalidZeroFlag = True
+    | _ = False
+
+
+machine-invalid-home-rejected? : Bool
+machine-invalid-home-rejected? =
+  x64-home-address machine-entry-canary (pos 8)
+    | Left _ = True
+    | Right _ = False
+
+
+machine-call-misaligned-rejected? : Bool
+machine-call-misaligned-rejected? =
+  x64-enter-call 17 (pos 5) machine-entry-canary
+    | Left (UnalignedCall _) = True
+    | _ = False
+
+
+machine-decoder-rejects-opcode? : Bool
+machine-decoder-rejects-opcode? =
+  x64-decode-at 0 [15 , 11]
+    | Nothing = True
+    | Just _ = False
+
+
+machine-decoder-rejects-truncated-call? : Bool
+machine-decoder-rejects-truncated-call? =
+  x64-decode-at 0 [232 , 1 , 0]
+    | Nothing = True
+    | Just _ = False

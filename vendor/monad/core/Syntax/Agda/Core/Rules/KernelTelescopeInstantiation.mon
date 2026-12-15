@@ -1,0 +1,194 @@
+;;; KernelTelescopeInstantiation.mon --- Typed simultaneous environments for telescopes
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-substitution scope-correct instantiation self-host
+
+;;; Commentary:
+
+ An aligned telescope is useful only when the compiler can instantiate
+ it with arguments in the ambient context. This module creates two
+ independent, dependently typed environments. Each new source argument
+ inhabits A[σL]; each target argument inhabits D[σR]. σL and σR are
+ precisely Monad's existing CMSubstitution maps, not a replacement AST.
+
+ The client cannot simply give a vector of untyped terms and claim a valid
+ module application. A certificate contains all the per-binder typing
+ derivations, and a checked terminal comparison explicitly reclassifies
+ each instantiated endpoint at a common type. No substitution theorem is
+ asserted merely because the syntactic reindexing function terminates.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelDefinitionalEquality
+import Syntax.Agda.Core.Rules.KernelTelescopeAlignment
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+
+module Syntax.Agda.Core.Rules.KernelTelescopeInstantiation where
+
+
+;;; I. Original ambient expressions for both candidate environments
+
+| Unlike KernelRawTelescope, these values all live in the ORIGINAL
+| context Γ. Their ordering is nevertheless dependent: the new value's
+| expected type is calculated using the complete preceding substitution.
+data KernelRawEnvironment :: Nat → Nat → Set
+  RawEnvironmentDone : KernelRawEnvironment n n
+  RawEnvironmentStep : KernelRawEnvironment n m →
+                       (x y : Term n) → KernelRawEnvironment n (S m)
+
+environment-depth : KernelRawEnvironment n m → Nat
+environment-depth RawEnvironmentDone = Z
+environment-depth (RawEnvironmentStep prefix _ _) =
+  S (environment-depth prefix)
+
+| We reuse Monad's canonical simultaneous-substitution implementation;
+| CMConsSubstitution is already indexed by input and output arity.
+left-environment-sub : KernelRawEnvironment n m → Sub m n
+left-environment-sub RawEnvironmentDone = identity n
+left-environment-sub (RawEnvironmentStep prefix x _) =
+  CMConsSubstitution x (left-environment-sub prefix)
+
+right-environment-sub : KernelRawEnvironment n m → Sub m n
+right-environment-sub RawEnvironmentDone = identity n
+right-environment-sub (RawEnvironmentStep prefix _ y) =
+  CMConsSubstitution y (right-environment-sub prefix)
+
+instantiate-left : KernelRawEnvironment n m → Term m → Term n
+instantiate-left values expression =
+  reindex (left-environment-sub values) expression
+
+instantiate-right : KernelRawEnvironment n m → Term m → Term n
+instantiate-right values expression =
+  reindex (right-environment-sub values) expression
+
+
+;;; II. Each dependent argument is justified by an original typing proof
+
+| The expected type at binder j is NOT the original uninstantiated A[j].
+| It is A[j][σL] or D[j][σR], where the substitution includes every
+| previously verified argument. This is crucial for module parameters,
+| dependent GADT constructors and application of inductive families.
+data KernelTelescopeEnvironment ::
+  KernelSignature Σ keys → Context n →
+  (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) → Set
+  EnvironmentDone :
+    KernelValidContext kernel Γ →
+    KernelTelescopeEnvironment kernel Γ
+      RawTelescopeDone RawEnvironmentDone
+
+  EnvironmentStep :
+    KernelTelescopeEnvironment kernel Γ raw values →
+    KernelAlignedTelescope kernel Γ (RawTelescopeStep raw A D) →
+    KernelHasType kernel Γ x
+      (reindex (left-environment-sub values) A) →
+    KernelHasType kernel Γ y
+      (reindex (right-environment-sub values) D) →
+    KernelTelescopeEnvironment kernel Γ
+      (RawTelescopeStep raw A D) (RawEnvironmentStep values x y)
+
+accepted-environment-depth :
+  KernelTelescopeEnvironment kernel Γ raw values → Nat
+accepted-environment-depth (EnvironmentDone _) = Z
+accepted-environment-depth (EnvironmentStep prefix _ _ _) =
+  S (accepted-environment-depth prefix)
+
+| These projections are part of the proof, not successful printouts.
+data EnvironmentLastTyping :: KernelSignature Σ keys →
+                              Context n → Term n → Term n → Set
+  LastValuesTyped : (A D : Term n) →
+    KernelHasType kernel Γ x A →
+    KernelHasType kernel Γ y D →
+    EnvironmentLastTyping kernel Γ x y
+
+environment-last-typing :
+  KernelTelescopeEnvironment kernel Γ
+    (RawTelescopeStep raw A D) (RawEnvironmentStep values x y) →
+  EnvironmentLastTyping kernel Γ x y
+environment-last-typing (EnvironmentStep _ _ left right) =
+  LastValuesTyped
+    (reindex (left-environment-sub values) A)
+    (reindex (right-environment-sub values) D)
+    left right
+
+
+;;; III. Common-context comparison after explicit term instantiation
+
+| σL and σR have the same codomain Γ but represent DIFFERENT applications.
+| Therefore equality of B[σL] and C[σR] must be independently checked.
+| No cross-context transport lemma is required to type this judgment:
+| both expressions are already in Γ when the comparison is constructed.
+data KernelInstantiatedFamily ::
+  KernelSignature Σ keys → Context n →
+  (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  (B C : Term m) → Set
+  InstantiatedFamily :
+    KernelTelescopeEnvironment kernel Γ raw values →
+    (level : Level) →
+    CheckedKernelDefinition kernel Γ
+      (instantiate-left values B) (instantiate-right values C) (U level) →
+    KernelInstantiatedFamily kernel Γ raw values B C
+
+instantiated-family-converts :
+  KernelInstantiatedFamily kernel Γ raw values B C →
+  KernelConverts kernel Γ
+    (instantiate-left values B) (instantiate-right values C)
+instantiated-family-converts (InstantiatedFamily _ _ compared) =
+  checked-definition-conversion compared
+
+
+;;; IV. Term comparison uses a separately checked type comparison
+
+| The type T of a term may instantiate to two different surface terms.
+| A conversion certificate at U ℓ must be obtained before comparing the
+| two terms in ONE chosen, explicitly checked source type T[σL].
+|
+|   Γ ⊢ T[σL] ≡ T[σR] : U ℓ
+|   Γ ⊢ t[σL] ≡ u[σR] : T[σL]
+|
+| The second premise independently checks its right operand at T[σL];
+| it does not cast it from T[σR] on the basis of a mere Boolean.
+data KernelInstantiatedTerm ::
+  KernelSignature Σ keys → Context n →
+  (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  (T t u : Term m) → Set
+  InstantiatedTerm :
+    KernelTelescopeEnvironment kernel Γ raw values →
+    (level : Level) →
+    CheckedKernelDefinition kernel Γ
+      (instantiate-left values T) (instantiate-right values T) (U level) →
+    CheckedKernelDefinition kernel Γ
+      (instantiate-left values t) (instantiate-right values u)
+      (instantiate-left values T) →
+    KernelInstantiatedTerm kernel Γ raw values T t u
+
+instantiated-term-types-convert :
+  KernelInstantiatedTerm kernel Γ raw values T t u →
+  KernelConverts kernel Γ
+    (instantiate-left values T) (instantiate-right values T)
+instantiated-term-types-convert (InstantiatedTerm _ _ compared _) =
+  checked-definition-conversion compared
+
+instantiated-terms-convert :
+  KernelInstantiatedTerm kernel Γ raw values T t u →
+  KernelConverts kernel Γ
+    (instantiate-left values t) (instantiate-right values u)
+instantiated-terms-convert (InstantiatedTerm _ _ _ compared) =
+  checked-definition-conversion compared
+
+
+;;; V. The independent substitution theorem is not silently assumed
+
+| This certifies specific instantiations by rerunning the kernel. It does
+| NOT claim every well-typed term remains well-typed under arbitrary σ.
+| To obtain that theorem, prove an indexed substitution-preservation
+| lemma for KernelHasType, including native ADTs, case trees and J.

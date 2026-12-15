@@ -1,0 +1,128 @@
+;;; ClosureObservation.mon --- Lexical closure observations without inlining
+
+:author Laluxx
+:version 0.35.0
+:keywords compiler symbolic semantics strict evaluation lexical capture
+
+;;; Commentary:
+
+ Capture evaluation is a snapshot of the caller's current word environment.
+ This interpreter reads the original ClosureProgram and never constructs
+ a first-order layout or alpha-renames an instruction. Its finite symbolic
+ observations share the word algebra with the other phase evaluators.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.Closure
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Closure.Scope
+import Compiler.Proof.FirstOrder.Symbolic
+
+module Compiler.Proof.FirstOrder.ClosureObservation where
+
+
+| Store values rather than atoms: an invocation must not re-read the caller's
+| lexical environment to obtain captures. Closure identities and word locals
+| remain disjoint even when their numerical representations coincide.
+record LexicalCapture : Set where
+  constructor CapturedValues
+  field
+    lexical-owner : ClosureId
+    lexical-code  : CodeId
+    lexical-words : List SymbolicWord
+
+
+lookup-lexical : ClosureId → List LexicalCapture → Maybe LexicalCapture
+lookup-lexical _ [] = Nothing
+lookup-lexical owner (capture ∷ rest) =
+  nat-equal? owner (lexical-owner capture)
+    | True  = Just capture
+    | False = lookup-lexical owner rest
+
+
+record ClosureMachine : Set where
+  constructor ClosureAt
+  field
+    closure-words    : SymbolicMachine
+    closure-captures : List LexicalCapture
+
+
+| Only the word state is modified by a primitive or foreign operation.
+closure-word-step : RuntimeInstruction → ClosureMachine → Either SymbolicError ClosureMachine
+closure-word-step instruction (ClosureAt words captures) =
+  execute-symbolic-instruction instruction words
+    | Left err = Left err
+    | Right next = Right (ClosureAt next captures)
+
+
+| The callee receives capture formals followed by invocation formals.
+| A fresh local frame is used even when local names coincide with the caller.
+| On return, the caller's own locals survive; only its new result and the
+| global effect history come back from the callee.
+invoke-lexical : ClosureCode → RuntimeBinder → List SymbolicWord → List SymbolicWord →
+                 ClosureMachine → Either SymbolicError ClosureMachine
+invoke-lexical code binder captured actuals (ClosureAt caller environments) =
+  execute-symbolic-callee
+    (_++_ (code-captures code) (code-arguments code))
+    (code-instructions code) (code-return code) (_++_ captured actuals) caller
+    | Left err = Left err
+    | Right (CalleeResult value completed) = Right (ClosureAt
+        (return-symbolic-callee binder value caller completed) environments)
+
+
+closure-invoke-step : ClosureProgram → RuntimeBinder → ClosureId → List RuntimeAtom →
+                      ClosureMachine → Either SymbolicError ClosureMachine
+closure-invoke-step source binder owner args machine =
+  lookup-lexical owner (closure-captures machine)
+    | Nothing = Left (SymbolicMissingEnvironment owner)
+    | Just capture =
+        find-code (lexical-code capture) (closure-definitions source)
+          | Nothing = Left (SymbolicMissingCode (lexical-code capture))
+          | Just code =
+              machine-atoms (closure-words machine) args
+                | Left err = Left err
+                | Right actuals = invoke-lexical code binder
+                    (lexical-words capture) actuals machine
+
+
+closure-observe-step : ClosureProgram → ClosureMachine → ClosureStep →
+                       Either SymbolicError ClosureMachine
+closure-observe-step _ (ClosureAt words captures) (SClosure owner code atoms) =
+  machine-atoms words atoms
+    | Left err = Left err
+    | Right values = Right (ClosureAt words (CapturedValues owner code values ∷ captures))
+closure-observe-step _ machine (SPrimitive binder op args) =
+  closure-word-step (HPrimitive binder op args) machine
+closure-observe-step _ machine (SForeign binder symbol args) =
+  closure-word-step (HCall binder symbol args) machine
+closure-observe-step source machine (SInvoke binder owner args) =
+  closure-invoke-step source binder owner args machine
+
+
+closure-observe-steps : ClosureProgram → ClosureMachine → List ClosureStep →
+                        Either SymbolicError ClosureMachine
+closure-observe-steps _ machine [] = Right machine
+closure-observe-steps source machine (step ∷ rest) =
+  closure-observe-step source machine step
+    | Left err = Left err
+    | Right next = closure-observe-steps source next rest
+
+
+| Evaluate only admitted programs. Invalid unused declarations must not be
+| ignored simply because the main computation never invokes them.
+closure-symbolic-observation : ClosureProgram → Either SymbolicError SymbolicObservation
+closure-symbolic-observation source =
+  closure-program-valid? source
+    | False = Left SymbolicMalformedBody
+    | True  =
+        closure-observe-steps source
+          (ClosureAt (initial-symbolic-machine (closure-parameters source)) [])
+          (closure-steps source)
+          | Left err = Left err
+          | Right machine = observe-machine (closure-return source) (closure-words machine)

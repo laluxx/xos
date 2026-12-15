@@ -1,0 +1,216 @@
+;;; KernelBootstrapCaseReplay.mon --- Independent replay of certified mixed heads
+
+:author Laluxx
+:version 0.1.0
+:keywords bootstrap case-iota dependent motive exact-provenance proof-replay
+
+;;; Commentary:
+
+ Operational β/ζ/π/J reduction is reconstructed from the canonical
+ BootstrapHeadMachine. An inductive ι-step instead passes through the
+ existing NativeIotaCertificate, whose origin is the original admitted
+ family and whose selected branch is checked at its dependent motive.
+
+ This replay deliberately refuses an unsolved constructor case. In
+ particular, absence of a BootstrapHeadStep for a Case is not evidence
+ of normality. Neutral non-case heads may be terminal for the bounded
+ weak-head strategy, but an unsupported case remains a separate error.
+
+ A certificate from the native ι checker is indexed by its original
+ source/target/type; equality checks refine those indices before any
+ MixedIota proof can escape. The same discipline applies to β/ζ/π/J.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.BootstrapHeadMachine
+import Syntax.Agda.Core.Rules.BootstrapCertifiedCases
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelNativeIotaReplay
+import Syntax.Agda.Core.Checkers.KernelBootstrapPreservation
+import Syntax.Agda.Core.Checkers.KernelCaseScrutineeChecking
+import Syntax.Agda.Core.Checkers.KernelMixedRetyping
+
+module Syntax.Agda.Core.Checkers.KernelBootstrapCaseReplay where
+
+
+;;; I. Exhaustive error distinctions at the trust boundary
+
+data KernelMixedError :: Set
+  MixedNoCheckFuel : KernelMixedError
+  MixedNoHeadStep : KernelMixedError
+  MixedUnsupportedCase : KernelMixedError
+  MixedOrdinaryFailure : BootstrapPreservationError → KernelMixedError
+  MixedIotaFailure : NativeIotaReplayError → KernelMixedError
+  MixedTypeFailure : NativeCheckError → KernelMixedError
+  MixedFunctionFailure : KernelMixedError → KernelMixedError
+  MixedScrutineeFailure : KernelMixedError → KernelMixedError
+  MixedMotiveTransportRejected : CaseScrutineeError → KernelMixedError
+  MixedRetypingRejected : MixedRetypeError → KernelMixedError
+  MixedUnexpectedSource : KernelMixedError
+  MixedUnexpectedTarget : KernelMixedError
+  MixedUnexpectedType : KernelMixedError
+  MixedOperationalDisagreement : KernelMixedError
+
+| Existential output always contains the source and target indices; an
+| ordinary diagnostic value is never used to construct the judgment.
+data SomeKernelMixedStep :: KernelSignature Σ keys → Context n → Set
+  MixedStepFound : (source target A : Term n) →
+    KernelMixedStep kernel Γ source target A →
+    SomeKernelMixedStep kernel Γ
+
+mixed-found-target : SomeKernelMixedStep kernel Γ → Term n
+mixed-found-target (MixedStepFound _ t _ _) = t
+
+mixed-found-type : SomeKernelMixedStep kernel Γ → Term n
+mixed-found-type (MixedStepFound _ _ A _) = A
+
+
+;;; II. Recheck a canonical ordinary step and the original typed endpoint
+
+reconstruct-ordinary-mixed : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source A : Term n) →
+  Either KernelMixedError (SomeKernelMixedStep kernel Γ)
+reconstruct-ordinary-mixed fuel kernel Γ source A =
+  head-candidate source
+    | Nothing → Left MixedNoHeadStep
+    | Just (BootstrapHeadFound operational _) →
+        replay-bootstrap-one fuel kernel Γ source
+          | Left err → Left (MixedOrdinaryFailure err)
+          | Right (BootstrapPreservationFound original target inferred proof) →
+              same-scoped original source
+                | Nothing → Left MixedUnexpectedSource
+                | Just refl →
+                    same-scoped operational target
+                      | Nothing → Left MixedOperationalDisagreement
+                      | Just refl →
+                          retarget-mixed-step fuel kernel Γ inferred A
+                            (MixedOrdinary proof)
+                            | Left err → Left (MixedRetypingRejected err)
+                            | Right retargeted →
+                                Right (MixedStepFound source target A retargeted)
+
+
+;;; III. Native case selection cannot be performed by untyped tags
+
+reconstruct-case-mixed : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (scrutinee : Term n) → (motive : Term (S n)) →
+  (arms : List (Nat, Term n)) → (A : Term n) →
+  Either KernelMixedError (SomeKernelMixedStep kernel Γ)
+reconstruct-case-mixed fuel kernel Γ s P arms A =
+  reconstruct-native-iota fuel kernel Γ s P arms
+    | Left err → Left (MixedIotaFailure err)
+    | Right (NativeIotaFound source target inferred proof) →
+        same-scoped source (Case s P arms)
+          | Nothing → Left MixedUnexpectedSource
+          | Just refl →
+              retarget-mixed-step fuel kernel Γ inferred A
+                (MixedIota proof)
+                | Left err → Left (MixedRetypingRejected err)
+                | Right retargeted →
+                    Right (MixedStepFound (Case s P arms) target A retargeted)
+
+
+;;; IV. The deterministic priority is head primitives, then certified ι
+
+| The function head of an application may itself be a certified case.
+| Recursion never evaluates the argument, and both complete applications
+| receive independently checked typings at their one result type.
+replay-mixed-one : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source A : Term n) →
+  Either KernelMixedError (SomeKernelMixedStep kernel Γ)
+replay-mixed-one Z _ _ _ _ = Left MixedNoCheckFuel
+| A constructor is ι-reducible immediately; otherwise we must first
+| reduce its scrutinee. No source-level match on an untrusted tag permits
+| shortcutting the original kernel case and dependent motive checks.
+replay-mixed-one (S fuel) kernel Γ (Case (Con id args) P arms) A =
+  reconstruct-case-mixed fuel kernel Γ (Con id args) P arms A
+replay-mixed-one (S fuel) kernel Γ (Case s P arms) A =
+  public-synth-native fuel kernel Γ s
+    | Left err → Left (MixedTypeFailure err)
+    | Right (NativeInferred (Global family) _) →
+        replay-mixed-one fuel kernel Γ s (Global family)
+          | Left MixedNoHeadStep → Left MixedUnsupportedCase
+          | Left err → Left (MixedScrutineeFailure err)
+          | Right (MixedStepFound original reduct T head) →
+              same-scoped original s
+                | Nothing → Left MixedUnexpectedSource
+                | Just refl →
+                    same-scoped T (Global family)
+                      | Nothing → Left MixedUnexpectedType
+                      | Just refl →
+                          check-case-scrutinee-step fuel kernel Γ
+                            family s reduct P arms head
+                            | Left err → Left (MixedMotiveTransportRejected err)
+                            | Right (ScrutineeStepCertified checked) →
+                                retarget-mixed-step fuel kernel Γ
+                                  (instantiate n P s) A checked
+                                  | Left err → Left (MixedRetypingRejected err)
+                                  | Right retargeted →
+                                      Right (MixedStepFound (Case s P arms)
+                                        (Case reduct P arms) A retargeted)
+    | Right _ → Left MixedUnsupportedCase
+replay-mixed-one (S fuel) kernel Γ (App function argument) A =
+  let source = App function argument
+  in head-candidate source
+    | Just _ → reconstruct-ordinary-mixed fuel kernel Γ source A
+    | Nothing →
+        public-synth-native fuel kernel Γ function
+          | Left err → Left (MixedTypeFailure err)
+          | Right (NativeInferred T _) →
+              replay-mixed-one fuel kernel Γ function T
+                | Left MixedNoHeadStep → Left MixedNoHeadStep
+                | Left err → Left (MixedFunctionFailure err)
+                | Right (MixedStepFound old next headType proof) →
+                    same-scoped old function
+                      | Nothing → Left MixedUnexpectedSource
+                      | Just refl →
+                          same-scoped headType T
+                            | Nothing → Left MixedUnexpectedType
+                            | Just refl →
+                                check-native-term fuel kernel Γ source A
+                                  | Left err → Left (MixedTypeFailure err)
+                                  | Right (NativeDone src) →
+                                      check-native-term fuel kernel Γ
+                                          (App next argument) A
+                                        | Left err → Left (MixedTypeFailure err)
+                                        | Right (NativeDone dst) →
+                                            Right (MixedStepFound source
+                                              (App next argument) A
+                                              (MixedFunction argument proof src dst))
+replay-mixed-one (S fuel) kernel Γ source A =
+  reconstruct-ordinary-mixed fuel kernel Γ source A
+
+
+;;; V. Compiler requests are independently replayed at exact endpoints
+
+data ExactKernelMixed :: KernelSignature Σ keys → Context n →
+                         Term n → Term n → Term n → Set
+  ExactMixedStep : KernelMixedStep kernel Γ source target A →
+    ExactKernelMixed kernel Γ source target A
+
+replay-exact-mixed-one : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) →
+  Either KernelMixedError (ExactKernelMixed kernel Γ source target A)
+replay-exact-mixed-one fuel kernel Γ source target A =
+  replay-mixed-one fuel kernel Γ source A
+    | Left err → Left err
+    | Right (MixedStepFound original reduct inferred proof) →
+        same-scoped original source
+          | Nothing → Left MixedUnexpectedSource
+          | Just refl →
+              same-scoped reduct target
+                | Nothing → Left MixedUnexpectedTarget
+                | Just refl →
+                    same-scoped inferred A
+                      | Nothing → Left MixedUnexpectedType
+                      | Just refl → Right (ExactMixedStep proof)

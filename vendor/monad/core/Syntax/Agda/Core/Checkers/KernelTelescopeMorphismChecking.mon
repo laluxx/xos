@@ -1,0 +1,123 @@
+;;; KernelTelescopeMorphismChecking.mon --- Replay telescope environments as kernel maps
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core telescope-maps dependent-substitution replay
+
+;;; Commentary:
+
+ This is the vertical integration between the earlier telescope checker
+ and the new typed-morphism infrastructure. The two source contexts are
+ computed from the ORIGINAL aligned telescope, not synthesized from
+ names. Both source-to-ambient maps are independently replayed and must
+ certify all dependent images before any terminal preservation goal.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelTelescopeAlignment
+import Syntax.Agda.Core.Rules.KernelTelescopeInstantiation
+import Syntax.Agda.Core.Rules.KernelTelescopeMorphismBridge
+import Syntax.Agda.Core.Rules.KernelTypedSubstitutions
+import Syntax.Agda.Core.Rules.KernelSubstitutionPreservation
+import Syntax.Agda.Core.Checkers.KernelTelescopeInstantiationChecking
+import Syntax.Agda.Core.Checkers.KernelTypedSubstitutionChecking
+import Syntax.Agda.Core.Checkers.KernelSubstitutionPreservationChecking
+
+module Syntax.Agda.Core.Checkers.KernelTelescopeMorphismChecking where
+
+
+;;; I. Preserve both sides' independent provenance in every error
+
+data TelescopeMorphismError :: Set
+  TelescopeEnvironmentRejected : EnvironmentError → TelescopeMorphismError
+  TelescopeLeftMapRejected : TypedMapError → TelescopeMorphismError
+  TelescopeRightMapRejected : TypedMapError → TelescopeMorphismError
+  TelescopeLeftPreservationRejected : PreservationError → TelescopeMorphismError
+  TelescopeRightPreservationRejected : PreservationError → TelescopeMorphismError
+  TelescopeComparisonRejected : InstantiationError → TelescopeMorphismError
+
+
+;;; II. Convert an ALREADY checked telescope environment into two maps
+
+check-telescope-maps-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  KernelTelescopeEnvironment kernel Γ raw values →
+  Either TelescopeMorphismError (KernelTelescopeMaps kernel Γ raw values)
+check-telescope-maps-with fuel kernel Γ raw values environment =
+  check-typed-map fuel kernel (raw-left-context Γ raw) Γ
+    (left-environment-sub values)
+    | Left err → Left (TelescopeLeftMapRejected err)
+    | Right left →
+        check-typed-map fuel kernel (raw-right-context Γ raw) Γ
+          (right-environment-sub values)
+          | Left err → Left (TelescopeRightMapRejected err)
+          | Right right → Right (TelescopeMaps environment left right)
+
+check-telescope-maps :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  Either TelescopeMorphismError (KernelTelescopeMaps kernel Γ raw values)
+check-telescope-maps comparisonFuel headBudget checkFuel
+    kernel Γ raw values =
+  check-telescope-environment comparisonFuel headBudget checkFuel
+    kernel Γ raw values
+    | Left err → Left (TelescopeEnvironmentRejected err)
+    | Right environment →
+        check-telescope-maps-with checkFuel kernel Γ raw values environment
+
+
+;;; III. Compare independent instantiated typings from one original term
+
+check-telescope-preserved-pair-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  KernelTelescopeMaps kernel Γ raw values →
+  (t T : Term m) →
+  Either TelescopeMorphismError
+    (KernelTelescopePreservedPair kernel Γ raw values t T)
+check-telescope-preserved-pair-with fuel kernel Γ raw values maps t T =
+  check-preserved-typing-with fuel kernel
+    (raw-left-context Γ raw) Γ (left-environment-sub values)
+    (left-telescope-map maps) t T
+    | Left err → Left (TelescopeLeftPreservationRejected err)
+    | Right left →
+        check-preserved-typing-with fuel kernel
+          (raw-right-context Γ raw) Γ (right-environment-sub values)
+          (right-telescope-map maps) t T
+          | Left err → Left (TelescopeRightPreservationRejected err)
+          | Right right → Right (PreservedTelescopePair maps left right)
+
+
+;;; IV. Cross-environment conversion never follows from map well-typing
+
+check-telescope-compared-pair-with :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  KernelTelescopeMaps kernel Γ raw values →
+  (T t u : Term m) →
+  Either TelescopeMorphismError
+    (KernelTelescopeComparedPair kernel Γ raw values T t u)
+check-telescope-compared-pair-with comparisonFuel headBudget checkFuel
+    kernel Γ raw values maps T t u =
+  check-instantiated-term-with comparisonFuel headBudget checkFuel
+    kernel Γ raw values (original-telescope-environment maps) T t u
+    | Left err → Left (TelescopeComparisonRejected err)
+    | Right converted → Right (ComparedTelescopePair maps converted)
+
+
+;;; V. Resource exhaustion propagates exactly like any other failure
+
+| A two-map result is committed only after both independent checks.
+| A successful left check followed by failed right-domain formation
+| returns Left, not a partially populated KernelTelescopeMaps.

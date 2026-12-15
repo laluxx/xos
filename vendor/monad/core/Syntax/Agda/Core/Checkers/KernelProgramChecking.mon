@@ -1,0 +1,385 @@
+;;; KernelProgramChecking.mon --- Monad-owned executable proof construction
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core proof-producing-checker exact-goals dependent-elimination
+
+;;; Commentary:
+
+ This is the vertical connection between the canonical kernel signature
+ and compiler-requested typing goals. Each right-hand side actually calls
+ the existing constructive Monad checker; a goal's expected endpoints
+ must be IDENTICAL to the endpoints of that recovered derivation.
+
+ A conversion/evaluator result is never given authority just because a
+ constructor head matched. The ι case calls the independently reconstructing
+ checker which verifies motives, field telescopes, coverage, preservation
+ and the requested source/target/type. All failure paths are finite and
+ preserve the index of the first rejected goal.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelProgramGoals
+import Syntax.Agda.Core.Checkers.CanonicalValues
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelConversionReplay
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Rules.ClosedCaseElimination
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Checkers.TypedConversionReplay
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelNativeIotaReplay
+import Syntax.Agda.Core.Checkers.KernelLinkedCaseReplay
+import Syntax.Agda.Core.Checkers.KernelLinkedIotaReplay
+import Syntax.Agda.Core.Checkers.KernelHeadReplay
+import Syntax.Agda.Core.Checkers.KernelInductiveActionChecking
+import Syntax.Agda.Core.Checkers.KernelInductiveTraceAction
+import Syntax.Agda.Core.Checkers.KernelCaseInterchangeReplay
+import Syntax.Agda.Core.Checkers.KernelSubstitutionChecking
+import Syntax.Agda.Core.Checkers.KernelDerivationActionChecking
+import Syntax.Agda.Core.Checkers.KernelTypedFusionReplay
+import Syntax.Agda.Core.Checkers.KernelSigmaJReplay
+import Syntax.Agda.Core.Checkers.KernelSigmaJSubstitution
+import Syntax.Agda.Core.Rules.KernelUnifiedReduction
+import Syntax.Agda.Core.Checkers.KernelUnifiedReplay
+import Syntax.Agda.Core.Checkers.KernelWeakHeadNormalization
+import Syntax.Agda.Core.Checkers.KernelBootstrapCaseNormalization
+
+import Syntax.Agda.Core.Rules.KernelDefinitionalEquality
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+import Syntax.Agda.Core.Checkers.KernelDependentEliminationChecking
+import Syntax.Agda.Core.Checkers.KernelRecordConversionChecking
+import Syntax.Agda.Core.Checkers.KernelScopedUniverseChecking
+import Syntax.Agda.Core.Checkers.KernelRecursorPublication
+import Syntax.Agda.Core.Checkers.KernelDefinitionAdmission
+import Syntax.Agda.Core.Checkers.KernelRecursorChecking
+import Syntax.Agda.Core.Syntax.IndexRefinements
+import Syntax.Agda.Core.Syntax.DependentEquationTelescopes
+import Syntax.Agda.Core.Rules.KernelIndexSolutions
+import Syntax.Agda.Core.Checkers.KernelIndexedUnification
+import Syntax.Agda.Core.Checkers.KernelSingletonContraction
+import Syntax.Agda.Core.Checkers.KernelSingletonReplay
+module Syntax.Agda.Core.Checkers.KernelProgramChecking where
+
+
+;;; I. Fail-closed diagnostics for concrete proof obligations
+
+data KernelGoalError :: Set
+  GoalIndexSolutionRejected : IndexSolutionError → KernelGoalError
+  GoalSingletonContractionRejected : SingletonError → KernelGoalError
+  GoalSingletonReplayRejected : SingletonReplayError → KernelGoalError
+  GoalRecursorRejected : RecursorError → KernelGoalError
+  GoalGuardedDeltaRejected : GuardedDeltaError → KernelGoalError
+  GoalDefinitionDeltaRejected : DefinitionDeltaError → KernelGoalError
+  GoalTermRejected : NativeCheckError → KernelGoalError
+  GoalPrimitiveRejected : PrimitiveError → KernelGoalError
+  GoalDependentJTransportRejected : SigmaJTransportError → KernelGoalError
+  GoalSortRejected        : KernelSortError → KernelGoalError
+  GoalWrongUniverse       : KernelGoalError
+  GoalConstructorRejected : CanonicalValueError → KernelGoalError
+  GoalConstructorTerm     : KernelGoalError
+  GoalConstructorType     : KernelGoalError
+  GoalCaseRejected        : ClosedEliminationError → KernelGoalError
+  GoalCaseTerm            : KernelGoalError
+  GoalCaseType            : KernelGoalError
+  GoalIotaRejected        : KernelReplayError → KernelGoalError
+  GoalNativeIotaRejected  : NativeIotaReplayError → KernelGoalError
+  GoalLinkedCaseRejected : LinkedCaseReplayError → KernelGoalError
+  GoalLinkedIotaRejected : LinkedIotaError → KernelGoalError
+  GoalTypedTraceRejected  : TypedTraceError → KernelGoalError
+  GoalHeadTraceRejected : HeadReplayError → KernelGoalError
+  GoalUnifiedTraceRejected : UnifiedReplayError → KernelGoalError
+  GoalWeakHeadRejected : WeakHeadError → KernelGoalError
+  GoalMixedHeadRejected : KernelMixedNormalError → KernelGoalError
+  GoalSubstitutionRejected : KernelSubstitutionError → KernelGoalError
+  GoalDerivedTransportRejected : KernelActionError → KernelGoalError
+  GoalInductiveTransportRejected : InductiveActionError → KernelGoalError
+  GoalInductiveTraceRejected : InductiveTraceError → KernelGoalError
+  GoalCaseInterchangeRejected : CaseInterchangeError → KernelGoalError
+  GoalTypedFusionRejected : TypedFusionError → KernelGoalError
+  GoalScopedUniverseRejected : ScopedUniverseError → KernelGoalError
+  GoalRecordRejected : RecordConversionError → KernelGoalError
+  GoalEliminationRejected : DependentEliminationError → KernelGoalError
+  GoalDefinitionRejected : DefinitionError → KernelGoalError
+  GoalFuelExhausted       : KernelGoalError
+
+
+;;; II. Derivations are constructed from raw data, never deserialized
+
+check-kernel-goal : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (goal : KernelGoal n) →
+  Either KernelGoalError (CheckedKernelGoal kernel Γ goal)
+check-kernel-goal Z _ _ _ = Left GoalFuelExhausted
+check-kernel-goal (S fuel) kernel Γ (GoalIndexSolution budget plan requests) =
+  check-index-solution fuel budget kernel Γ plan requests
+    | Left err → Left (GoalIndexSolutionRejected err)
+    | Right proof → Right (GoalHasIndexSolution proof)
+check-kernel-goal (S fuel) kernel Γ (GoalSingletonContraction A t C base) =
+  check-singleton-contraction fuel kernel Γ A t C base
+    | Left err → Left (GoalSingletonContractionRejected err)
+    | Right proof → Right (GoalHasSingletonContraction proof)
+check-kernel-goal (S fuel) kernel Γ
+    (GoalSingletonReplay A t C base source collapse expand law J transport) =
+  replay-singleton-contraction fuel kernel Γ A t C base
+    source collapse expand law J transport
+    | Left err → Left (GoalSingletonReplayRejected err)
+    | Right proof → Right (GoalHasSingletonReplay proof)
+check-kernel-goal (S fuel) kernel Empty
+  (GoalRecursorApproximation unfoldBudget headBudget depth family motive methods seed input target A) =
+  check-recursor-approximation fuel unfoldBudget headBudget depth kernel family
+    motive methods seed input target A
+    | Left err → Left (GoalRecursorRejected err)
+    | Right proof → Right (GoalHasRecursorApproximation proof)
+check-kernel-goal (S fuel) kernel Γ (GoalGuardedDefinitionDelta id input target) =
+  check-guarded-definition-delta fuel kernel Γ id input target
+    | Left err → Left (GoalGuardedDeltaRejected err)
+    | Right proof → Right (GoalHasGuardedDefinitionDelta proof)
+check-kernel-goal (S fuel) kernel Γ (GoalDefinitionDelta id target) =
+  check-definition-delta fuel kernel Γ id target
+    | Left err → Left (GoalDefinitionDeltaRejected err)
+    | Right proof → Right (GoalHasDefinitionDelta proof)
+check-kernel-goal (S fuel) kernel Γ
+    (GoalDependentJTransport m Δ σ A x P base y path result expected) =
+  replay-exact-J-transport fuel kernel Γ Δ σ A x P base y path
+    result expected
+    | Left err → Left (GoalDependentJTransportRejected err)
+    | Right proof → Right (GoalHasDependentJTransport proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalScopedUniverseTyping solveBudget closeBudget rigids metas policy input
+      sourceΓ source sourceType expected expectedType) =
+  replay-exact-scoped-universe solveBudget closeBudget fuel kernel rigids metas policy
+    input sourceΓ Γ source sourceType expected expectedType
+    | Left err → Left (GoalScopedUniverseRejected err)
+    | Right proof → Right (GoalHasScopedUniverseTyping proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalRecordEta limit receiver expected expectedType) =
+  replay-exact-record-eta limit fuel kernel Γ receiver expected expectedType
+    | Left err → Left (GoalRecordRejected err)
+    | Right proof → Right (GoalHasRecordEta proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalRecordProjectionBeta id field values expected expectedType) =
+  replay-exact-record-beta fuel kernel Γ id field values expected expectedType
+    | Left err → Left (GoalRecordRejected err)
+    | Right proof → Right (GoalHasRecordProjectionBeta proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalDependentSpine comparisonBudget headBudget prefix Tin views result resultType) =
+  replay-exact-dependent-spine comparisonBudget headBudget fuel
+    kernel Γ prefix Tin views result resultType
+    | Left err → Left (GoalEliminationRejected err)
+    | Right proof → Right (GoalHasDependentSpine proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalSigmaProjectionTransport comparisonBudget headBudget pair A B D C ℓ k) =
+  check-sigma-projection-transport comparisonBudget headBudget fuel
+    kernel Γ pair A B D C ℓ k
+    | Left err → Left (GoalEliminationRejected err)
+    | Right proof → Right (GoalHasSigmaProjectionTransport proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalDefinitionalEquality comparisonBudget headBudget left right A) =
+  check-kernel-definitional comparisonBudget headBudget fuel
+    kernel Γ left right A
+    | Left err → Left (GoalDefinitionRejected err)
+    | Right proof → Right (GoalHasDefinitionalEquality proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalPrimitiveReduction source target A) =
+  replay-exact-primitive fuel kernel Γ source target A
+    | Left err → Left (GoalPrimitiveRejected err)
+    | Right proof → Right (GoalHasPrimitiveReduction proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalUnifiedTrace instructions source target A) =
+  replay-exact-unified fuel kernel Γ instructions source target A
+    | Left err → Left (GoalUnifiedTraceRejected err)
+    | Right proof → Right (GoalHasUnifiedTrace proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalMixedHeadNormalization limit source target A) =
+  check-exact-mixed-normalization limit fuel kernel Γ source target A
+    | Left err → Left (GoalMixedHeadRejected err)
+    | Right proof → Right (GoalHasMixedHeadNormalization proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalWeakHeadNormalization limit source target A) =
+  replay-exact-weak-head fuel limit kernel Γ source target A
+    | Left err → Left (GoalWeakHeadRejected err)
+    | Right proof → Right (GoalHasWeakHeadNormalization proof)
+
+check-kernel-goal (S fuel) kernel Γ (GoalTerm term A) =
+  check-native-term fuel kernel Γ term A
+    | Left err → Left (GoalTermRejected err)
+    | Right (NativeDone proof) → Right (GoalHasTerm proof)
+check-kernel-goal (S fuel) kernel Γ (GoalSort A ℓ) =
+  check-kernel-sort fuel kernel Γ A
+    | Left err → Left (GoalSortRejected err)
+    | Right proof →
+        same-level-proof (kernel-sort-level proof) ℓ
+          | Nothing → Left GoalWrongUniverse
+          | Just refl → Right (GoalHasSort proof refl)
+check-kernel-goal (S fuel) kernel Γ
+    (GoalConstructor family constructor arguments result A) =
+  check-canonical-value fuel kernel Γ family constructor arguments
+    | Left err → Left (GoalConstructorRejected err)
+    | Right (FoundCanonicalValue term T proof) →
+        same-scoped term (Con constructor arguments)
+          | Nothing → Left GoalConstructorTerm
+          | Just refl →
+              same-scoped T (Global family)
+                | Nothing → Left GoalConstructorType
+                | Just refl →
+                    same-scoped result (Con constructor arguments)
+                      | Nothing → Left GoalConstructorTerm
+                      | Just refl →
+                          same-scoped A (Global family)
+                            | Nothing → Left GoalConstructorType
+                            | Just refl → Right (GoalHasConstructor proof refl refl)
+check-kernel-goal (S fuel) kernel Γ
+    (GoalCase family scrutinee motive branches result A) =
+  check-closed-eliminator fuel kernel Γ family scrutinee motive branches
+    | Left err → Left (GoalCaseRejected err)
+    | Right checked →
+        same-identifier (closed-case-family checked) family
+          | Nothing → Left GoalCaseTerm
+          | Just refl →
+              same-scoped (closed-case-term checked) (Case scrutinee motive branches)
+                | Nothing → Left GoalCaseTerm
+                | Just refl →
+                    same-scoped (closed-case-term checked) result
+                      | Nothing → Left GoalCaseTerm
+                      | Just refl →
+                          same-scoped (closed-case-type checked) A
+                            | Nothing → Left GoalCaseType
+                            | Just refl →
+                                Right (GoalHasCase checked refl refl refl refl)
+check-kernel-goal (S fuel) kernel Γ
+    (GoalIota family scrutinee motive branches source target A) =
+  replay-raw-iota fuel kernel Γ family scrutinee motive branches
+    source target A
+    | Left err → Left (GoalIotaRejected err)
+    | Right proof →
+        same-identifier (closed-case-family (replayed-case proof)) family
+          | Nothing → Left GoalCaseTerm
+          | Just refl →
+              same-scoped (closed-case-term (replayed-case proof))
+                (Case scrutinee motive branches)
+                | Nothing → Left GoalCaseTerm
+                | Just refl →
+                    same-scoped (closed-case-term (replayed-case proof)) source
+                      | Nothing → Left GoalCaseTerm
+                      | Just refl → Right (GoalHasIota proof refl refl refl)
+
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalNativeIota family scrutinee motive arms source target A) =
+  replay-exact-native-iota fuel kernel Γ family scrutinee motive arms
+    source target A
+    | Left err → Left (GoalNativeIotaRejected err)
+    | Right proof → Right (GoalHasNativeIota proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalLinkedCase family scrutinee motive arms result A) =
+  replay-linked-case fuel kernel Γ family scrutinee motive arms result A
+    | Left err → Left (GoalLinkedCaseRejected err)
+    | Right proof → Right (GoalHasLinkedCase proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalLinkedIota family scrutinee motive arms source target A) =
+  replay-exact-linked-iota fuel kernel Γ family scrutinee motive arms
+    source target A
+    | Left err → Left (GoalLinkedIotaRejected err)
+    | Right proof → Right (GoalHasLinkedIota proof)
+
+| Replay begins from the raw term and uses the authoritative kernel.
+| A failing tail returns no CheckedKernelGoal and cannot publish its prefix.
+| The original source Γ is the program's certified context. The goal
+| supplies only a RAW destination Δ and a structural σ; the kernel
+| independently forms Δ, checks every image, and rechecks both typings.
+check-kernel-goal (S fuel) kernel Γ
+    (GoalSubstitution m Δ σ term A target B) =
+  replay-exact-substitution fuel kernel Γ Δ σ term A target B
+    | Left err → Left (GoalSubstitutionRejected err)
+    | Right proof → Right (GoalHasSubstitution proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalDerivationTransport m Δ σ term A target B) =
+  replay-exact-derived-transport fuel kernel Γ Δ σ term A target B
+    | Left err → Left (GoalDerivedTransportRejected err)
+    | Right evidence → Right (GoalHasDerivedTransport evidence)
+
+| These cases reject the whole atomic program if any transported
+| branch, motive or reduction endpoint fails. They accept no supplied
+| KernelHasType or equality proof from the raw input.
+check-kernel-goal (S fuel) kernel Γ
+    (GoalInductiveTransport m Δ σ t A target B) =
+  replay-exact-inductive-action fuel kernel Γ Δ σ t A target B
+    | Left err → Left (GoalInductiveTransportRejected err)
+    | Right proof → Right (GoalHasInductiveTransport proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalInductiveTrace m Δ σ instructions source target A expected B) =
+  replay-exact-inductive-trace fuel kernel Γ Δ σ instructions
+    source target A expected B
+    | Left err → Left (GoalInductiveTraceRejected err)
+    | Right proof → Right (GoalHasInductiveTrace proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalCaseInterchange m Δ σ s P branches A expected B) =
+  replay-exact-case-interchange fuel kernel Γ Δ σ s P branches A expected B
+    | Left err → Left (GoalCaseInterchangeRejected err)
+    | Right proof → Right (GoalHasCaseInterchange proof)
+
+| The raw request contains neither substitution morphism proofs nor an
+| equality certificate. Recheck every intermediate typing, the composite
+| typing, and the entire structural fusion before granting a goal.
+check-kernel-goal (S fuel) kernel Γ
+    (GoalTypedFusion m k Δ Θ σ τ t A result B) =
+  replay-exact-typed-fusion fuel kernel Γ Δ Θ σ τ t A result B
+    | Left err → Left (GoalTypedFusionRejected err)
+    | Right proof → Right (GoalHasTypedFusion proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalHeadTrace instructions source target A) =
+  replay-exact-head-trace fuel kernel Γ instructions source target A
+    | Left err → Left (GoalHeadTraceRejected err)
+    | Right proof → Right (GoalHasHeadTrace proof)
+
+check-kernel-goal (S fuel) kernel Γ
+    (GoalTypedTrace initial instructions source target A) =
+  replay-exact-typed-trace fuel kernel Γ initial instructions source target A
+    | Left err → Left (GoalTypedTraceRejected err)
+    | Right evidence → Right (GoalHasTypedTrace evidence)
+
+
+;;; III. Exhaustive, ordered checking against one unchanging signature
+
+data KernelBatchError :: Set
+  GoalAt : Nat → KernelGoalError → KernelBatchError
+
+| Each step uses the SAME kernel and Γ; a failed tail does not publish a
+| successful prefix, and the caller never obtains a partial proof list.
+check-kernel-goals : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (goals : List (KernelGoal n)) →
+  Either KernelBatchError (CheckedGoalBatch kernel Γ goals)
+check-kernel-goals _ _ _ [] = Right GoalsNil
+check-kernel-goals fuel kernel Γ (goal ∷ rest) =
+  check-kernel-goal fuel kernel Γ goal
+    | Left err → Left (GoalAt Z err)
+    | Right proof →
+        check-kernel-goals fuel kernel Γ rest
+          | Left (GoalAt position err) → Left (GoalAt (S position) err)
+          | Right tail → Right (GoalsCons proof tail)
+
+| No cast from a serialized proof constructor to CheckedKernelGoal exists.
+| The compiler's trusted input is a raw term and its expected judgment.

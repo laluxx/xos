@@ -1,0 +1,115 @@
+;;; KernelTypedHandoff.mon --- Preserve derivations across the compiler boundary
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core typed-hir proof-carrying self-host kernel
+
+;;; Commentary:
+
+ The unified compiler interface must carry actual kernel judgments into
+ typed HIR, not a success flag inferred from parsing or an interpreter's
+ status text. This projection consumes only a VerifiedKernelProgram; when
+ invoked on raw source, it recertifies the ordinary prefix, admits the
+ inductive declarations, checks the entire context, and checks ALL goals.
+ The result is an existential package indexed by the actual kernel spine,
+ so later compiler passes cannot silently mix signatures or contexts.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelProgramGoals
+import Syntax.Agda.Core.Rules.KernelProgramEvidence
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelAdmission
+import Syntax.Agda.Core.Checkers.KernelProgramAdmission
+import Syntax.Agda.Core.Checkers.KernelProgramReplay
+
+module Syntax.Agda.Core.Checkers.KernelTypedHandoff where
+
+
+;;; I. Proof-relevant heterogeneous compiler worklist
+
+| This representation is indexed by the ACTUAL admitted kernel. It is not a
+| separately trusted HIR type grammar and does not allow a caller to assert
+| that an unchecked term is a typed expression.
+data KernelTypedWork :: KernelSignature Σ keys → Context n → Set
+  WorkNil : KernelTypedWork kernel Γ
+  WorkCons : KernelJudgment kernel Γ →
+             KernelTypedWork kernel Γ → KernelTypedWork kernel Γ
+
+work-count : KernelTypedWork kernel Γ → Nat
+work-count WorkNil = Z
+work-count (WorkCons _ rest) = S (work-count rest)
+
+| No constructor erases a HasType or KernelConverts premise.
+work-from-judgments : List (KernelJudgment kernel Γ) →
+                      KernelTypedWork kernel Γ
+work-from-judgments [] = WorkNil
+work-from-judgments (judgment ∷ rest) =
+  WorkCons judgment (work-from-judgments rest)
+
+
+;;; II. Direct projection from the original checked batch
+
+work-from-goals : (goals : List (KernelGoal n)) →
+  CheckedGoalBatch kernel Γ goals → KernelTypedWork kernel Γ
+work-from-goals goals checked =
+  work-from-judgments (judgments-of goals checked)
+
+
+;;; III. Existential over the final immutable signature, not a nominal tag
+
+data CheckedKernelWork :: Signature k → Context n → Set
+  AdmittedWork :
+    (keys : List Nat) → (kernel : KernelSignature Σ keys) →
+    (requests : List KernelRequest) →
+    (goals : List (KernelGoal n)) →
+    KernelValidContext kernel Γ →
+    CheckedGoalBatch kernel Γ goals →
+    KernelTypedWork kernel Γ →
+    CheckedKernelWork Σ Γ
+
+prepare-kernel-work : VerifiedKernelProgram Σ Γ → CheckedKernelWork Σ Γ
+prepare-kernel-work (CommittedProgram requests goals keys kernel valid checked) =
+  AdmittedWork keys kernel requests goals valid checked
+    (work-from-goals goals checked)
+
+
+;;; IV. Native bootstrap handoff starts with untrusted SOURCE
+
+| This is the only recommended compiler-facing entrypoint for the present
+| closed inductive fragment. No deserializer returns CheckedKernelWork;
+| source is replayed by the Monad-owned checker before any typed HIR work
+| is published. Failure carries no partially accepted kernel or worklist.
+replay-to-kernel-work : (fuel : Nat) →
+  (Σ : Signature k) → (Γ : Context n) → KernelProgram n →
+  Either ProgramReplayError (CheckedKernelWork Σ Γ)
+replay-to-kernel-work fuel Σ Γ program =
+  replay-raw-kernel-program fuel Σ Γ program
+    | Left err → Left err
+    | Right certificate → Right (prepare-kernel-work certificate)
+
+
+;;; V. Reports are diagnostic observations only
+
+data KernelWorkReport :: Set
+  WorkAccepted : Nat → KernelWorkReport
+  WorkRejected : ProgramReplayError → KernelWorkReport
+
+inspect-kernel-work : (fuel : Nat) →
+  (Σ : Signature k) → (Γ : Context n) → KernelProgram n →
+  KernelWorkReport
+inspect-kernel-work fuel Σ Γ program =
+  replay-to-kernel-work fuel Σ Γ program
+    | Left err → WorkRejected err
+    | Right (AdmittedWork _ _ _ _ _ _ work) →
+        WorkAccepted (work-count work)
+
+| Serialization of proof objects, kernel rechecking in a compiled binary,
+| and native code generation are outside this source-only slice. This API
+| cannot be counted as production monadc acceptance without a native run.

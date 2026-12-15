@@ -1,0 +1,193 @@
+;;; Assembly.mon --- Experimental executable backend for the textual word subset
+
+;;; Commentary:
+| Reuses the existing lexer, resolver and canonical RuntimeHIR lowerer.
+| This route emits Linux x86-64 assembly for closed, straight-line Signed64
+| functions with at most six parameters. Arithmetic uses machine-word wrap.
+| It is not the kernel-admitted compiler and carries no kernel proof claim.
+| Only the source-text entry is exported: internal HIR emitters consume the
+| canonical lowerer's output, not arbitrary user-supplied HIR constructors.
+
+;;; Code:
+
+import Builtin.List
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.Int
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Text.Lex
+import Compiler.Bootstrap.Text.Parse
+import Compiler.Bootstrap.Text.Resolve
+import Compiler.Bootstrap.Text.Lower
+import Builtin.String
+
+module Compiler.Bootstrap.Text.Assembly [compile-word-assembly]
+
+
+join-assembly : List String → String
+join-assembly [] = ""
+join-assembly (part ∷ rest) = primStringAppend part (join-assembly rest)
+
+
+slot-address : Nat → String
+slot-address index =
+  join-assembly ["-", (primShowNat (nat-mul 8 (S index))), "(%rbp)"]
+
+
+argument-register : Nat → String
+argument-register 0 = "%rdi"
+argument-register 1 = "%rsi"
+argument-register 2 = "%rdx"
+argument-register 3 = "%rcx"
+argument-register 4 = "%r8"
+argument-register _ = "%r9"
+
+
+atom-assembly : Nat → RuntimeAtom → String → String
+atom-assembly params (LiteralAtom value) target =
+  join-assembly ["  movabsq $", (primShowInteger value), ", ", target, "\n"]
+atom-assembly params (ParamAtom identity) target =
+  join-assembly ["  movq ", (slot-address identity), ", ", target, "\n"]
+atom-assembly params (LocalAtom identity) target =
+  join-assembly ["  movq ", (slot-address (nat-add params identity)), ", ", target, "\n"]
+
+
+binary-opcode : Operation → Either String String
+binary-opcode Add = Right "addq"
+binary-opcode Sub = Right "subq"
+binary-opcode Mul = Right "imulq"
+binary-opcode BitAnd = Right "andq"
+binary-opcode BitOr = Right "orq"
+binary-opcode BitXor = Right "xorq"
+binary-opcode _ = Left "assembly: unsupported binary operation"
+
+
+primitive-assembly : Nat → Operation → List RuntimeAtom → Either String String
+primitive-assembly params Copy (value ∷ []) =
+  Right (atom-assembly params value "%rax")
+primitive-assembly params Negate (value ∷ []) =
+  Right (primStringAppend (atom-assembly params value "%rax") "  negq %rax\n")
+primitive-assembly params operation (first ∷ (second ∷ [])) =
+  binary-opcode operation
+    | Left message = Left message
+    | Right opcode = Right (join-assembly
+        [(atom-assembly params first "%rax"), (atom-assembly params second "%r10"), "  ", opcode, " %r10, %rax\n"])
+primitive-assembly _ _ _ = Left "assembly: unsupported primitive arity"
+
+
+call-arguments-assembly : Nat → Nat → List RuntimeAtom → String
+call-arguments-assembly _ _ [] = ""
+call-arguments-assembly params position (value ∷ rest) =
+  primStringAppend (atom-assembly params value (argument-register position))
+    (call-arguments-assembly params (S position) rest)
+
+
+store-result : Nat → Nat → String
+store-result params identity =
+  join-assembly ["  movq %rax, ", (slot-address (nat-add params identity)), "\n"]
+
+
+instruction-assembly : Nat → RuntimeInstruction → Either String String
+instruction-assembly params (HPrimitive (RuntimeBind identity Signed64) operation arguments) =
+  primitive-assembly params operation arguments
+    | Left message = Left message
+    | Right code = Right (primStringAppend code (store-result params identity))
+instruction-assembly params (HCall (RuntimeBind identity Signed64) name arguments) =
+  (if (nat-leq? (length arguments) 6)
+    (Right (join-assembly [(call-arguments-assembly params 0 arguments), "  call monad_", name, "\n", (store-result params identity)]))
+    (Left "assembly: calls support at most six arguments"))
+instruction-assembly _ _ = Left "assembly: only Signed64 results are supported"
+
+
+instructions-assembly : Nat → List RuntimeInstruction → Either String String
+instructions-assembly _ [] = Right ""
+instructions-assembly params (instruction ∷ rest) =
+  instruction-assembly params instruction
+    | Left message = Left message
+    | Right first =
+        instructions-assembly params rest
+          | Left message = Left message
+          | Right remaining = Right (primStringAppend first remaining)
+
+
+save-parameters : List RuntimeParameter → Nat → String
+save-parameters [] _ = ""
+save-parameters (_ ∷ rest) index =
+  join-assembly ["  movq ", (argument-register index), ", ", (slot-address index), "\n", (save-parameters rest (S index))]
+
+
+frame-bytes : Nat → Nat
+frame-bytes slots =
+  (if (nat-even? slots) (nat-mul 8 slots) (nat-mul 8 (S slots)))
+
+
+function-assembly : RuntimeFunction → Either String String
+function-assembly (HFunction name _ parameters _ Signed64
+  (HBlock _ [] instructions (HReturn result) ∷ [])) =
+  (if (and (nat-leq? (length parameters) 6)
+           (nat-leq? (length instructions) 4096))
+    (function-body-assembly name parameters instructions result)
+    (Left "assembly: function exceeds the argument or instruction limit"))
+function-assembly _ = Left "assembly: expected one straight-line Signed64 block"
+
+
+function-body-assembly : String → List RuntimeParameter → List RuntimeInstruction →
+                         RuntimeAtom → Either String String
+function-body-assembly name parameters instructions result =
+  instructions-assembly (length parameters) instructions
+    | Left message = Left message
+    | Right code = Right (join-assembly
+        ["monad_", name, ":\n  pushq %rbp\n  movq %rsp, %rbp\n  subq $", (primShowNat (frame-bytes (nat-add (length parameters) (length instructions)))), ", %rsp\n", (save-parameters parameters 0), code, (atom-assembly (length parameters) result "%rax"), "  leave\n  ret\n"])
+
+
+functions-assembly : List RuntimeFunction → Either String String
+functions-assembly [] = Right ""
+functions-assembly (function ∷ rest) =
+  function-assembly function
+    | Left message = Left message
+    | Right first =
+        functions-assembly rest
+          | Left message = Left message
+          | Right remaining = Right (primStringAppend first remaining)
+
+
+has-word-main? : List RuntimeFunction → Bool
+has-word-main? [] = False
+has-word-main? (HFunction name _ [] _ Signed64 _ ∷ rest) =
+  or (primStringEquality name "main") (has-word-main? rest)
+has-word-main? (_ ∷ rest) = has-word-main? rest
+
+
+emit-word-module : LoweredTextModule → Either String String
+emit-word-module lowered =
+  (if (has-word-main? (lowered-functions lowered))
+    (emit-word-functions (lowered-functions lowered))
+    (Left "assembly: an arity-zero Signed64 main is required"))
+
+
+emit-word-functions : List RuntimeFunction → Either String String
+emit-word-functions functions =
+  functions-assembly functions
+    | Left message = Left message
+    | Right code = Right (join-assembly
+        [".text\n", code, ".globl _start\n_start:\n  call monad_main\n  movq %rax, %rdi\n", "  movq $60, %rax\n  syscall\n.section .note.GNU-stack,\"\",@progbits\n"])
+
+
+compile-word-assembly : String → Either String String
+compile-word-assembly source =
+  lex-monad-text source
+    | Left _ = Left "lexer: source is outside the textual word subset"
+    | Right tokens =
+        parse-monad-module 256 tokens
+          | Left _ = Left "parser: expected a module of Signed64 definitions"
+          | Right syntax =
+              resolve-text-module syntax
+                | Left _ = Left "resolver: invalid name, type, binder, or function call"
+                | Right resolved =
+                    lower-text-module resolved
+                      | Left _ = Left "lowering: invalid Signed64 expression"
+                      | Right lowered = emit-word-module lowered

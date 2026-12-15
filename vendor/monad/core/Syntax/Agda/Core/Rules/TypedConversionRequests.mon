@@ -1,0 +1,176 @@
+;;; TypedConversionRequests.mon --- Intrinsic typed-conversion transcript calculus
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core proof-relevant conversion bootstrap total
+
+;;; Commentary:
+
+ The recipe language is NOT another expression language. Every expression
+ remains SCExpr. A recipe only tells the independent Monad checker where
+ to obtain a typing proof for an ordinary term, closed constructor, or
+ certified case. Transcripts retain per-step typing and a conversion proof
+ indexed by their EXACT starting term, type, steps, and final term.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.ClosedCaseElimination
+import Syntax.Agda.Core.Checkers.CanonicalValues
+import Syntax.Agda.Core.Checkers.KernelConversionReplay
+
+module Syntax.Agda.Core.Rules.TypedConversionRequests where
+
+
+;;; I. Untrusted provenance recipes over the UNIQUE canonical term grammar
+
+data KernelTermRecipe :: Nat → Set
+  OrdinaryTerm : (t A : Term n) → KernelTermRecipe n
+  | The native checker handles nested constructors, lambda, Pi and application.
+  | An annotation is a requested goal, NOT typing authority.
+  NativeTerm : (t A : Term n) → KernelTermRecipe n
+  ConstructorTerm : (family constructor : Nat) → List (Term n) → KernelTermRecipe n
+  ClosedCaseTerm : Nat → Term n → Term (S n) → List (Nat, Term n) →
+                   KernelTermRecipe n
+
+| Each recipe becomes a typing derivation by checking the original signature.
+| A source recipe may NEVER furnish its own HasType proof to the checker.
+data CertifiedTermRecipe :: KernelSignature Σ keys → Context n →
+                            KernelTermRecipe n → Term n → Term n → Set
+  OriginalTerm : HasType Σ Γ t A →
+                 CertifiedTermRecipe kernel Γ (OrdinaryTerm t A) t A
+
+  OriginalNative : KernelHasType kernel Γ t A →
+    CertifiedTermRecipe kernel Γ (NativeTerm t A) t A
+
+  OriginalConstructor :
+    CanonicalValue kernel Γ (Con constructor args) (Global family) →
+    CertifiedTermRecipe kernel Γ (ConstructorTerm family constructor args)
+      (Con constructor args) (Global family)
+
+  OriginalCase :
+    (checked : ClosedEliminator kernel Γ) →
+    closed-case-family checked ≡ family →
+    closed-case-term checked ≡ Case scrutinee motive arms →
+    CertifiedTermRecipe kernel Γ
+      (ClosedCaseTerm family scrutinee motive arms)
+      (Case scrutinee motive arms) (closed-case-type checked)
+
+recipe-typing : CertifiedTermRecipe kernel Γ recipe term A →
+                KernelHasType kernel Γ term A
+recipe-typing (OriginalTerm proof) = KOld proof
+recipe-typing (OriginalNative proof) = proof
+recipe-typing (OriginalConstructor proof) = KConstructor proof
+recipe-typing (OriginalCase checked refl refl) = KClosedCase checked
+
+
+data SomeCertifiedTermRecipe :: KernelSignature Σ keys → Context n →
+                                KernelTermRecipe n → Set
+  CertifiedRecipe : (term A : Term n) →
+                    CertifiedTermRecipe kernel Γ recipe term A →
+                    SomeCertifiedTermRecipe kernel Γ recipe
+
+
+;;; II. A typed rewrite instruction is a typed target request, not evidence
+
+data TypedConversionInstruction :: Nat → Set
+  OrdinaryConversion : KernelTermRecipe n → TypedConversionInstruction n
+  ClosedIotaReduction : Nat → KernelTermRecipe n → TypedConversionInstruction n
+
+instruction-recipe : TypedConversionInstruction n → KernelTermRecipe n
+instruction-recipe (OrdinaryConversion recipe) = recipe
+instruction-recipe (ClosedIotaReduction _ recipe) = recipe
+
+
+;;; III. Individual steps retain both end typings and their equality
+
+data CertifiedTypedStep :: KernelSignature Σ keys → Context n →
+                           Term n → Term n → TypedConversionInstruction n →
+                           Term n → Set
+  CertifiedOrdinary :
+    CertifiedTermRecipe kernel Γ recipe target A →
+    KernelHasType kernel Γ source A →
+    KernelConverts kernel Γ source target →
+    CertifiedTypedStep kernel Γ source A
+      (OrdinaryConversion recipe) target
+
+  CertifiedIota :
+    CertifiedTermRecipe kernel Γ recipe target A →
+    (replayed : ReplayedKernelIota kernel Γ source target A) →
+    closed-case-family (replayed-case replayed) ≡ family →
+    CertifiedTypedStep kernel Γ source A
+      (ClosedIotaReduction family recipe) target
+
+step-target-typing : CertifiedTypedStep kernel Γ source A instruction target →
+                     KernelHasType kernel Γ target A
+step-target-typing (CertifiedOrdinary recipe _ _) = recipe-typing recipe
+step-target-typing (CertifiedIota recipe _ _) = recipe-typing recipe
+
+step-equality : CertifiedTypedStep kernel Γ source A instruction target →
+                KernelConverts kernel Γ source target
+step-equality (CertifiedOrdinary _ _ equality) = equality
+step-equality (CertifiedIota _ replayed _) = replay-conversion-proof replayed
+
+
+;;; IV. A compositional, intrinsically indexed conversion derivation
+
+data CertifiedTypedSteps :: KernelSignature Σ keys → Context n →
+                            Term n → Term n → List (TypedConversionInstruction n) →
+                            Term n → Set
+  StepsDone : KernelHasType kernel Γ source A →
+              CertifiedTypedSteps kernel Γ source A [] source
+
+  StepsNext :
+    CertifiedTypedStep kernel Γ source A first middle →
+    CertifiedTypedSteps kernel Γ middle A rest final →
+    CertifiedTypedSteps kernel Γ source A (first ∷ rest) final
+
+steps-end-typing : CertifiedTypedSteps kernel Γ start A instructions final →
+                   KernelHasType kernel Γ final A
+steps-end-typing (StepsDone proof) = proof
+steps-end-typing (StepsNext _ rest) = steps-end-typing rest
+
+steps-equality : CertifiedTypedSteps kernel Γ start A instructions final →
+                 KernelConverts kernel Γ start final
+steps-equality (StepsDone _) = KCOrdinary ConvRefl
+steps-equality (StepsNext first rest) =
+  KCTransitive (step-equality first) (steps-equality rest)
+
+
+data SomeTypedSteps :: KernelSignature Σ keys → Context n →
+                       Term n → Term n → List (TypedConversionInstruction n) → Set
+  CompletedSteps : (final : Term n) →
+                   CertifiedTypedSteps kernel Γ start A instructions final →
+                   SomeTypedSteps kernel Γ start A instructions
+
+
+;;; V. A checked transcript is indexed by its entire original raw recipe
+
+data CheckedTypedTranscript :: KernelSignature Σ keys → Context n →
+                               KernelTermRecipe n → List (TypedConversionInstruction n) →
+                               Term n → Term n → Term n → Set
+  TranscriptAccepted :
+    CertifiedTermRecipe kernel Γ initial source A →
+    CertifiedTypedSteps kernel Γ source A instructions target →
+    CheckedTypedTranscript kernel Γ initial instructions source target A
+
+transcript-source-typing :
+  CheckedTypedTranscript kernel Γ initial instructions source target A →
+  KernelHasType kernel Γ source A
+transcript-source-typing (TranscriptAccepted initial _) = recipe-typing initial
+
+transcript-target-typing :
+  CheckedTypedTranscript kernel Γ initial instructions source target A →
+  KernelHasType kernel Γ target A
+transcript-target-typing (TranscriptAccepted _ steps) = steps-end-typing steps
+
+transcript-equality :
+  CheckedTypedTranscript kernel Γ initial instructions source target A →
+  KernelConverts kernel Γ source target
+transcript-equality (TranscriptAccepted _ steps) = steps-equality steps

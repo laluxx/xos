@@ -1,0 +1,170 @@
+;;; KernelSpineBetaReplay.mon --- Typed β through left-associated applications
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-application congruence kernel-reduction
+
+;;; Commentary:
+
+ Case branches are naturally curried. An ι-reduct can have the shape
+
+             (((λx. λy. λz. body) a) b) c
+
+ A head-only β function does not expose its root redex until the left
+ application spine is reduced. This module performs ONE leftmost β step,
+ reconstructing a typing derivation for the ENTIRE outer application.
+
+      K ; Γ ⊢ f  : Π(x : D). C
+      K ; Γ ⊢ f' : Π(x : D). C
+      K ; Γ ⊢ a : D
+      K ; Γ ⊢ f ≡ f'
+      ---------------------------------------------- AppCong
+      K ; Γ ⊢ f a ≡ f' a : C[a/x]
+
+ The implementation is conservative about types: rather than inferring
+ a hidden Π equality, it independently checks both full applications at
+ the SAME result type. The only redex origin is either an immediately
+ checked native β certificate or the recursively certified function
+ part of an application. Its argument is never rewritten or omitted.
+
+ No rule here performs untyped substitution or creates an arbitrary
+ equality between differently typed terms. The recursion is fuel bounded.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelNativeBetaReplay
+
+module Syntax.Agda.Core.Checkers.KernelSpineBetaReplay where
+
+
+;;; I. Intrinsically related source and target application spines
+
+data NativeSpineBetaCertificate :: KernelSignature Σ keys → Context n →
+                                   Term n → Term n → Term n → Set
+  SpineBetaRoot :
+    NativeBetaCertificate kernel Γ source target A →
+    NativeSpineBetaCertificate kernel Γ source target A
+
+  SpineBetaApplication :
+    (argument : Term n) →
+    NativeSpineBetaCertificate kernel Γ f g B →
+    KernelHasType kernel Γ (App f argument) A →
+    KernelHasType kernel Γ (App g argument) A →
+    NativeSpineBetaCertificate kernel Γ
+      (App f argument) (App g argument) A
+
+spine-beta-source-typing :
+  NativeSpineBetaCertificate kernel Γ source target A →
+  KernelHasType kernel Γ source A
+spine-beta-source-typing (SpineBetaRoot proof) = beta-source-typing proof
+spine-beta-source-typing (SpineBetaApplication _ _ typed _) = typed
+
+spine-beta-target-typing :
+  NativeSpineBetaCertificate kernel Γ source target A →
+  KernelHasType kernel Γ target A
+spine-beta-target-typing (SpineBetaRoot proof) = beta-target-typing proof
+spine-beta-target-typing (SpineBetaApplication _ _ _ typed) = typed
+
+spine-beta-conversion :
+  NativeSpineBetaCertificate kernel Γ source target A →
+  KernelConverts kernel Γ source target
+spine-beta-conversion (SpineBetaRoot proof) = beta-conversion proof
+spine-beta-conversion (SpineBetaApplication argument reduction _ _) =
+  KCApplication (spine-beta-conversion reduction) (KCOrdinary ConvRefl)
+
+
+data SomeSpineBeta :: KernelSignature Σ keys → Context n → Set
+  SpineBetaFound : (source target A : Term n) →
+    NativeSpineBetaCertificate kernel Γ source target A →
+    SomeSpineBeta kernel Γ
+
+
+;;; II. Fail closed at the FIRST bad application node
+
+data SpineBetaError :: Set
+  SpineBetaFuel : SpineBetaError
+  SpineBetaNeutral : SpineBetaError
+  SpineBetaRootRejected : NativeBetaError → SpineBetaError
+  SpineBetaFunctionRejected : SpineBetaError → SpineBetaError
+  SpineBetaSourceRejected : NativeCheckError → SpineBetaError
+  SpineBetaTargetRejected : NativeCheckError → SpineBetaError
+  SpineBetaWrongSource : SpineBetaError
+  SpineBetaWrongTarget : SpineBetaError
+  SpineBetaWrongType : SpineBetaError
+
+
+;;; III. One canonical leftmost β step; no evaluation of argument subterms
+
+reconstruct-spine-beta : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) → (t : Term n) →
+  Either SpineBetaError (SomeSpineBeta kernel Γ)
+reconstruct-spine-beta Z _ _ _ = Left SpineBetaFuel
+reconstruct-spine-beta (S fuel) kernel Γ (App (Lam D body) argument) =
+  reconstruct-native-beta fuel kernel Γ (App (Lam D body) argument)
+    | Left err → Left (SpineBetaRootRejected err)
+    | Right (NativeBetaFound source target A proof) →
+        Right (SpineBetaFound source target A (SpineBetaRoot proof))
+reconstruct-spine-beta (S fuel) kernel Γ (App f argument) =
+  reconstruct-spine-beta fuel kernel Γ f
+    | Left err → Left (SpineBetaFunctionRejected err)
+    | Right (SpineBetaFound inner next domain proof) →
+        let source = App f argument
+            target = App next argument
+        in same-scoped inner f
+          | Nothing → Left SpineBetaWrongSource
+          | Just refl →
+              public-synth-native fuel kernel Γ source
+                | Left err → Left (SpineBetaSourceRejected err)
+                | Right (NativeInferred A source-proof) →
+                    check-native-term fuel kernel Γ target A
+                      | Left err → Left (SpineBetaTargetRejected err)
+                      | Right (NativeDone target-proof) →
+                          Right (SpineBetaFound source target A
+                            (SpineBetaApplication argument proof
+                              source-proof target-proof))
+reconstruct-spine-beta (S fuel) _ _ _ = Left SpineBetaNeutral
+
+
+;;; IV. Exact source, reduct, and result-type replay
+
+replay-exact-spine-beta : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) →
+  Either SpineBetaError
+    (NativeSpineBetaCertificate kernel Γ source target A)
+replay-exact-spine-beta fuel kernel Γ source target A =
+  reconstruct-spine-beta fuel kernel Γ source
+    | Left err → Left err
+    | Right (SpineBetaFound original reduct inferred proof) →
+        same-scoped original source
+          | Nothing → Left SpineBetaWrongSource
+          | Just refl →
+              same-scoped reduct target
+                | Nothing → Left SpineBetaWrongTarget
+                | Just refl →
+                    same-scoped inferred A
+                      | Nothing → Left SpineBetaWrongType
+                      | Just refl → Right proof
+
+
+;;; V. An observed reduct is not an equality witness
+
+data SpineBetaReport :: Set
+  SpineBetaAccepted : SpineBetaReport
+  SpineBetaRejected : SpineBetaError → SpineBetaReport
+
+inspect-spine-beta : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) → SpineBetaReport
+inspect-spine-beta fuel kernel Γ source target A =
+  replay-exact-spine-beta fuel kernel Γ source target A
+    | Left err → SpineBetaRejected err
+    | Right _ → SpineBetaAccepted

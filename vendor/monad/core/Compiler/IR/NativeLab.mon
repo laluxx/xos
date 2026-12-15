@@ -1,0 +1,258 @@
+;;; NativeLab.mon --- Address-indexed x86-64 fragments from restricted LabLang
+
+:author Laluxx
+:version 0.12.0
+:keywords CakeML LabLang x86-64 rel32 ELF64 ABI simulation
+
+;;; Commentary:
+
+| NativeLab describes the result of selecting x86-64 instructions without
+| confusing an unresolved branch with machine bytes. A Link32 owns the
+| four-byte displacement field, not its opcode; the destination remains
+| a qualified LabAddress until the independent linker resolves it.
+| A finished image has no unresolved internal relocations. It may be
+| wrapped in the existing checked ELF64 writer as a single global symbol.
+| The representation is intentionally for pure scalar x86-64 programs;
+| heap values, foreign calls, dynamic dispatch and exceptions are absent.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Compiler.IR.LabRecursive
+import Compiler.X64.Object.Bytes
+
+module Compiler.IR.NativeLab where
+
+
+;;; I. Explicit unresolved relative transfers
+
+data LinkKind :: Set
+  Jump32 : LinkKind
+  ConditionalZero32 : LinkKind
+  DirectCall32 : LinkKind
+  TailJump32 : LinkKind
+
+
+data Link32 :: Set
+  LinkAt : Nat → LabAddress → LinkKind → Link32
+
+
+link-offset : Link32 → Nat
+link-offset (LinkAt offset _ _) = offset
+
+
+link-destination : Link32 → LabAddress
+link-destination (LinkAt _ destination _) = destination
+
+
+link-kind : Link32 → LinkKind
+link-kind (LinkAt _ _ kind) = kind
+
+
+data NativeFragment :: Set
+  NativeBytes : ByteVector → List Link32 → NativeFragment
+
+
+fragment-bytes : NativeFragment → ByteVector
+fragment-bytes (NativeBytes bytes _) = bytes
+
+
+fragment-links : NativeFragment → List Link32
+fragment-links (NativeBytes _ links) = links
+
+
+fragment-length : NativeFragment → Nat
+fragment-length fragment = length (fragment-bytes fragment)
+
+
+shift-link : Nat → Link32 → Link32
+shift-link start (LinkAt offset destination kind) =
+  LinkAt (start + offset) destination kind
+
+
+shift-links : Nat → List Link32 → List Link32
+shift-links _ [] = []
+shift-links start (head ∷ rest) =
+  shift-link start head ∷ shift-links start rest
+
+
+empty-fragment : NativeFragment
+empty-fragment = NativeBytes [] []
+
+
+literal-fragment : ByteVector → NativeFragment
+literal-fragment bytes = NativeBytes bytes []
+
+
+append-fragment : NativeFragment → NativeFragment → NativeFragment
+append-fragment (NativeBytes first links) (NativeBytes second further) =
+  NativeBytes (_++_ first second)
+    (_++_ links (shift-links (length first) further))
+
+
+append-fragments : List NativeFragment → NativeFragment
+append-fragments [] = empty-fragment
+append-fragments (head ∷ rest) =
+  append-fragment head (append-fragments rest)
+
+
+relative-fragment : ByteVector → Nat → LabAddress → LinkKind →
+                    NativeFragment
+relative-fragment bytes displacement destination kind =
+  NativeBytes bytes [LinkAt displacement destination kind]
+
+
+;;; II. Per-block code and section-qualified addresses
+
+data NativeBlock :: Set
+  CompiledBlock : LabAddress → Nat → NativeFragment → NativeBlock
+
+
+native-block-address : NativeBlock → LabAddress
+native-block-address (CompiledBlock address _ _) = address
+
+
+native-block-frame-bytes : NativeBlock → Nat
+native-block-frame-bytes (CompiledBlock _ frame _) = frame
+
+
+native-block-fragment : NativeBlock → NativeFragment
+native-block-fragment (CompiledBlock _ _ body) = body
+
+
+data NativeSection :: Set
+  CompiledSection : LabSection → LabAddress → Nat →
+                    List NativeBlock → NativeSection
+
+
+native-section-kind : NativeSection → LabSection
+native-section-kind (CompiledSection kind _ _ _) = kind
+
+
+native-section-entry : NativeSection → LabAddress
+native-section-entry (CompiledSection _ entry _ _) = entry
+
+
+native-section-frame : NativeSection → Nat
+native-section-frame (CompiledSection _ _ frame _) = frame
+
+
+native-section-blocks : NativeSection → List NativeBlock
+native-section-blocks (CompiledSection _ _ _ blocks) = blocks
+
+
+native-section-size : NativeSection → Nat
+native-section-size (CompiledSection _ _ _ blocks) = native-blocks-size blocks
+
+
+native-blocks-size : List NativeBlock → Nat
+native-blocks-size [] = 0
+native-blocks-size (block ∷ rest) =
+  fragment-length (native-block-fragment block) + native-blocks-size rest
+
+
+data NativeProgram :: Set
+  NativeModule : String → List NativeSection → NativeProgram
+
+
+native-program-symbol : NativeProgram → String
+native-program-symbol (NativeModule symbol _) = symbol
+
+
+native-program-sections : NativeProgram → List NativeSection
+native-program-sections (NativeModule _ sections) = sections
+
+
+;;; III. Exact layout and finalized image descriptions
+
+data NativePosition :: Set
+  PlacedBlock : LabAddress → Nat → Nat → NativePosition
+
+
+native-position-address : NativePosition → LabAddress
+native-position-address (PlacedBlock address _ _) = address
+
+
+native-position-offset : NativePosition → Nat
+native-position-offset (PlacedBlock _ offset _) = offset
+
+
+native-position-length : NativePosition → Nat
+native-position-length (PlacedBlock _ _ size) = size
+
+
+data NativePatch :: Set
+  ResolvedLink : Nat → LabAddress → Nat → LinkKind → NativePatch
+
+
+native-patch-offset : NativePatch → Nat
+native-patch-offset (ResolvedLink site _ _ _) = site
+
+
+native-patch-target : NativePatch → LabAddress
+native-patch-target (ResolvedLink _ destination _ _) = destination
+
+
+native-patch-address : NativePatch → Nat
+native-patch-address (ResolvedLink _ _ destination _) = destination
+
+
+data NativeImage :: Set
+  InstalledImage : String → ByteVector →
+                   List NativePosition → List NativePatch → NativeImage
+
+
+native-image-symbol : NativeImage → String
+native-image-symbol (InstalledImage symbol _ _ _) = symbol
+
+
+native-image-bytes : NativeImage → ByteVector
+native-image-bytes (InstalledImage _ bytes _ _) = bytes
+
+
+native-image-positions : NativeImage → List NativePosition
+native-image-positions (InstalledImage _ _ positions _) = positions
+
+
+native-image-patches : NativeImage → List NativePatch
+native-image-patches (InstalledImage _ _ _ patches) = patches
+
+
+native-lookup-position : LabAddress → List NativePosition → Maybe Nat
+native-lookup-position _ [] = Nothing
+native-lookup-position address (PlacedBlock at start _ ∷ rest)
+  | lab-address-equal? address at = Just start
+  | otherwise = native-lookup-position address rest
+
+
+native-image-entry : LabAddress → NativeImage → Maybe Nat
+native-image-entry entry image =
+  native-lookup-position entry (native-image-positions image)
+
+
+native-image-size : NativeImage → Nat
+native-image-size image = length (native-image-bytes image)
+
+
+;;; IV. Representation facts; none assert a CPU simulation theorem
+
+native-link-site-in-range? : NativeFragment → Link32 → Bool
+native-link-site-in-range? fragment link =
+  link-offset link + 4 <= fragment-length fragment
+
+
+native-links-in-range? : NativeFragment → List Link32 → Bool
+native-links-in-range? _ [] = True
+native-links-in-range? fragment (link ∷ rest) =
+  native-link-site-in-range? fragment link and
+  native-links-in-range? fragment rest
+
+
+native-fragment-well-formed? : NativeFragment → Bool
+native-fragment-well-formed? fragment =
+  valid-octets? (fragment-bytes fragment) and
+  native-links-in-range? fragment (fragment-links fragment)

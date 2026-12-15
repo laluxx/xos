@@ -1,0 +1,339 @@
+;;; ConstructiveFiniteMaps.mon --- Cycle 19 positive and hostile proof canaries
+
+:author Laluxx
+:version 0.19.0
+:keywords compiler total proofs finite map induction ripple carry negative controls
+
+;;; Commentary:
+
+| The examples with equality-typed signatures below are intended to be
+| kernel type-checked, not sampled. The Boolean observations are executable
+| canaries exercising the same existing Concrete and Circuit algorithms.
+| Tests are NOT counted as native successes without actually running Monad.
+|
+| Crucial cases include: the selected register is not at the list head,
+| duplicate register keys, a missing key, reversed observers, empty lists,
+| a memory class boundary, carry-in one, an unmodified register frame,
+| and an attempted forged post-state with a correct-looking destination.
+|
+| No canary here invents a second register type, machine interpreter,
+| instruction set, or source operation algebra.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Builtin.Decidable
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.FiniteMap
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.KeyReflection
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.RegisterInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.RegisterFrameInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.MemoryInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.AdderInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.ConstructiveGate
+
+module Compiler.Test.X64.ConstructiveFiniteMaps where
+
+;;; I. Direct, typed equality witnesses: no Boolean-to-proof conversion
+
+reflected-rax : RAX ≡ RAX
+reflected-rax = register-equality-is-real (register-reflexive RAX)
+
+reflected-r10 : R10 ≡ R10
+reflected-r10 = register-equality-is-real (register-reflexive R10)
+
+nat-successor-reflexive : S (S Z) ≡ S (S Z)
+nat-successor-reflexive = refl
+
+register-distinct-r10-r11 : register=? R10 R11 ≡ False
+register-distinct-r10-r11 = refl
+
+register-distinct-r11-r10 : register=? R11 R10 ≡ False
+register-distinct-r11-r10 =
+  register-distinct-symmetric R10 R11 register-distinct-r10-r11
+
+;;; II. Proof of first-hit replacement on a non-head entry
+
+sample-registers : List (GPR, Word64)
+sample-registers =
+  [ (RAX , canonical-word 4)
+  , (RBX , canonical-word 5)
+  , (R10 , canonical-word 6)
+  , (R11 , canonical-word 7)
+  ]
+
+sample-register-occurrence : RegisterOccurrence R10 sample-registers
+sample-register-occurrence =
+  RegisterLater refl (RegisterLater refl (RegisterHere refl))
+
+sample-register-first-hit :
+  lookup-concrete-register R10
+    (replace-concrete-register R10 word-one sample-registers) ≡ Just word-one
+sample-register-first-hit =
+  register-read-after-write R10 word-one sample-registers
+    sample-register-occurrence
+
+sample-register-domain :
+  register-keys (replace-concrete-register R10 word-one sample-registers) ≡
+  register-keys sample-registers
+sample-register-domain =
+  register-domain-induction R10 word-one sample-registers
+
+sample-register-other :
+  lookup-concrete-register R11
+    (replace-concrete-register R10 word-one sample-registers) ≡
+  lookup-concrete-register R11 sample-registers
+sample-register-other =
+  register-read-other R10 R11 word-one sample-registers refl
+
+sample-constructive-law :
+  ConstructiveRegisterLaw R10 word-one sample-registers
+sample-constructive-law =
+  construct-register-law R10 word-one sample-registers
+    sample-register-occurrence
+
+;;; III. Duplicate keys: intentionally *first* match, not set semantics
+
+duplicated-registers : List (GPR, Word64)
+duplicated-registers =
+  [ (R10 , canonical-word 9)
+  , (RAX , canonical-word 3)
+  , (R10 , canonical-word 42)
+  ]
+
+duplicate-first-hit : RegisterOccurrence R10 duplicated-registers
+duplicate-first-hit = RegisterHere refl
+
+duplicate-updated-read :
+  lookup-concrete-register R10
+    (replace-concrete-register R10 word-one duplicated-registers) ≡ Just word-one
+duplicate-updated-read =
+  register-read-after-write R10 word-one duplicated-registers duplicate-first-hit
+
+unwritten-duplicate-still-present : Bool
+unwritten-duplicate-still-present =
+  replace-concrete-register R10 word-one duplicated-registers
+    | ((R10 , first) ∷ _ ∷ (R10 , second) ∷ []) =
+        word-equal? first word-one and word-equal? second (canonical-word 42)
+    | _ = False
+
+;;; IV. Missing-key semantics rejects rather than inserts
+
+missing-registers : List (GPR, Word64)
+missing-registers = [(RAX , word-zero), (RBX , word-one)]
+
+missing-register-proof : RegisterAbsent R15 missing-registers
+missing-register-proof =
+  NotThisRegister refl (NotThisRegister refl NoRegisters)
+
+missing-register-is-absent :
+  lookup-concrete-register R15 missing-registers ≡ Nothing
+missing-register-is-absent =
+  register-absent-lookup R15 missing-registers missing-register-proof
+
+missing-replace-is-identity :
+  replace-concrete-register R15 word-one missing-registers ≡ missing-registers
+missing-replace-is-identity =
+  register-absent-replace R15 word-one missing-registers missing-register-proof
+
+;;; V. Memory evidence follows the existing nominal constructors
+
+sample-memory : List (Memory, Word64)
+sample-memory =
+  [ (LocalWord 0 , canonical-word 11)
+  , (ParameterWord 0 , canonical-word 22)
+  , (IncomingArgument 1 , canonical-word 33)
+  ]
+
+sample-memory-occurrence : MemoryOccurrence (ParameterWord 0) sample-memory
+sample-memory-occurrence = MemoryLater refl (MemoryHere refl)
+
+sample-memory-first-hit :
+  lookup-concrete-memory (ParameterWord 0)
+    (replace-concrete-memory (ParameterWord 0) word-one sample-memory) ≡
+  Just word-one
+sample-memory-first-hit =
+  memory-read-after-write (ParameterWord 0) word-one sample-memory
+    sample-memory-occurrence
+
+sample-memory-domain :
+  memory-keys (replace-concrete-memory (ParameterWord 0) word-one sample-memory) ≡
+  memory-keys sample-memory
+sample-memory-domain =
+  memory-domain-induction (ParameterWord 0) word-one sample-memory
+
+sample-memory-constructive :
+  ConstructiveMemoryLaw (ParameterWord 0) word-one sample-memory
+sample-memory-constructive =
+  construct-memory-law (ParameterWord 0) word-one sample-memory
+    sample-memory-occurrence
+
+;;; VI. Real concrete state, without speculative register allocation
+
+sample-flags : FlagKnowledge
+sample-flags = UntrackedFlags
+
+sample-state : ConcreteState
+sample-state =
+  MachineWords sample-registers sample-memory sample-flags
+
+register-state-admitted : Bool
+register-state-admitted =
+  construct-register-state R10 (canonical-word 17) sample-state
+    | Left _ = False
+    | Right ticket =
+        readback-state-ticket ticket
+          | Left _ = False
+          | Right accepted =
+              state-ticket-register-value accepted
+                | Just value = word-equal? value (canonical-word 17)
+                | Nothing = False
+
+memory-state-admitted : Bool
+memory-state-admitted =
+  construct-memory-state (LocalWord 0) (canonical-word 19) sample-state
+    | Left _ = False
+    | Right ticket =
+        readback-state-ticket ticket
+          | Left _ = False
+          | Right accepted =
+              state-ticket-memory-value accepted
+                | Just value = word-equal? value (canonical-word 19)
+                | Nothing = False
+
+forged-register-poststate-rejected : Bool
+forged-register-poststate-rejected =
+  readback-register-law
+    (RegisterUpdate R10 word-one sample-state sample-state)
+      | Left _ = True
+      | Right _ = False
+
+forged-memory-poststate-rejected : Bool
+forged-memory-poststate-rejected =
+  readback-memory-law
+    (MemoryUpdate (LocalWord 0) word-one sample-state sample-state)
+      | Left _ = True
+      | Right _ = False
+
+nonexistent-register-rejected : Bool
+nonexistent-register-rejected =
+  construct-register-state R15 word-one sample-state
+    | Left _ = True
+    | Right _ = False
+
+nonexistent-memory-rejected : Bool
+nonexistent-memory-rejected =
+  construct-memory-state (LocalWord 99) word-one sample-state
+    | Left _ = True
+    | Right _ = False
+
+;;; VII. Full adder proof examples are closed identity inhabitants
+
+adder-case-zero : local-full-adder-equation 0 0 0
+adder-case-zero = adder-000
+
+adder-case-carry : local-full-adder-equation 1 1 1
+adder-case-carry = adder-111
+
+adder-binary-general :
+  (a b c : Wire) → BinaryWire a → BinaryWire b → BinaryWire c →
+  local-full-adder-equation a b c
+adder-binary-general = full-adder-universal-one-bit
+
+;;; VIII. Actual circuit replay, with tampered transcript rejection
+
+adder-64-positive : Bool
+adder-64-positive =
+  construct-adder-ticket 0 (wires-of (canonical-word 17))
+                          (wires-of word-all-ones)
+    | Left _ = False
+    | Right checked =
+        readback-adder-ticket checked
+          | Left _ = False
+          | Right _ = True
+
+adder-64-carry-one : Bool
+adder-64-carry-one =
+  check-adder-invariant 1 (wires-of word-all-ones)
+                          (wires-of word-one)
+    | Left _ = False
+    | Right checked = inspection-carry checked == 1
+
+adder-rejects-nonbinary : Bool
+adder-rejects-nonbinary =
+  check-adder-invariant 0 [0, 2, 1] [1, 0, 0]
+    | Left NonBinaryInput = True
+    | Left _ = False
+    | Right _ = False
+
+adder-rejects-mismatched-widths : Bool
+adder-rejects-mismatched-widths =
+  check-adder-invariant 0 [0, 1] [0]
+    | Left (WidthMismatch _ _) = True
+    | Left _ = False
+    | Right _ = False
+
+adder-rejects-forged-output : Bool
+adder-rejects-forged-output =
+  readback-adder-ticket
+    (CircuitChecked [1, 1] [1, 0] 0
+       (InspectedAdder [1, 1] [1, 0] 0 [0, 0] 0))
+      | Left _ = True
+      | Right _ = False
+
+adder-prefix-readback-valid : Bool
+adder-prefix-readback-valid =
+  trace-adder 0 [1, 0, 1, 1] [0, 1, 1, 1]
+    | Left _ = False
+    | Right trace = trace-adder-readback 0 [1, 0, 1, 1]
+                                                 [0, 1, 1, 1] trace
+
+adder-prefix-mutation-rejected : Bool
+adder-prefix-mutation-rejected =
+  trace-adder-readback 0 [1, 0] [1, 1]
+    (BitPrefix 1 1 0 1 0
+      (BitPrefix 0 1 0 1 0 (DonePrefix 0))) == False
+
+;;; IX. Explicit test inventory, *not* a native result claim
+
+cycle19-canaries : List Bool
+cycle19-canaries =
+  [ register-state-admitted
+  , memory-state-admitted
+  , forged-register-poststate-rejected
+  , forged-memory-poststate-rejected
+  , nonexistent-register-rejected
+  , nonexistent-memory-rejected
+  , adder-64-positive
+  , adder-64-carry-one
+  , adder-rejects-nonbinary
+  , adder-rejects-mismatched-widths
+  , adder-rejects-forged-output
+  , adder-prefix-readback-valid
+  , adder-prefix-mutation-rejected
+  , unwritten-duplicate-still-present
+  ]
+
+all-cycle19-canaries? : Bool
+all-cycle19-canaries? = all-true? cycle19-canaries
+
+all-true? : List Bool → Bool
+all-true? [] = True
+all-true? (b ∷ bs) = b and all-true? bs
+
+;;; X. Expected hard failure boundary
+
+| Every closed equality proof above must be checked by native Monad before
+| the compiler may claim a proven read-over-write law. The canaries are
+| executable and will help diagnose integration failures, but they are
+| neither a proof oracle nor a trusted certificate type.

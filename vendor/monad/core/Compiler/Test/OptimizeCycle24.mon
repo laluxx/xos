@@ -1,0 +1,300 @@
+;;; OptimizeCycle24.mon --- Adversarial canaries for checked global redundancy
+
+:author   Laluxx
+:version  0.24.0
+:keywords compiler regression GVN availability edge arguments congruence
+
+;;; Commentary:
+
+ These examples deliberately use the lexical scope of RuntimeHIR, rather
+ than a more permissive SSA dialect. The most important distinction is
+ between equal expressions and an available local that can replace one.
+ Every positive case has a corresponding failure mode: sibling leakage,
+ incorrect argument position, stale loop equation, forged copy or effect
+ removal. The tests use the actual compiler API and the existing word
+ interpreter; they require the native Monad toolchain to execute.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Value.Domain
+import Compiler.Analysis.Value.Availability
+import Compiler.Pass.Optimize.ValueNumber
+import Compiler.Pass.Optimize.ValueAudit
+import Compiler.Pass.Erasure.Construct
+import Compiler.Pass.Erasure.Verify
+import Compiler.Driver.RuntimeHIR
+import Compiler.Driver.OptimizedRuntime
+import Compiler.Pass.Optimize.Audit
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Execute
+
+module Compiler.Test.OptimizeCycle24 where
+
+
+;;; I. Local congruence includes copies but excludes foreign computations
+
+local-source : RuntimeFunction
+local-source = HFunction "value_local" 0 [RuntimeParam 0 Signed64]
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 0 []
+      [ HPrimitive (RuntimeBind 1 Signed64) Copy [ParamAtom 0]
+      , HPrimitive (RuntimeBind 2 Signed64) Add [LocalAtom 1, LiteralAtom 7]
+      , HCall (RuntimeBind 3 Signed64) "observe_word" [LocalAtom 2]
+      , HPrimitive (RuntimeBind 4 Signed64) Add [LiteralAtom 7, ParamAtom 0]
+      , HCall (RuntimeBind 5 Signed64) "observe_word" [LocalAtom 4]
+      , HPrimitive (RuntimeBind 6 Signed64) Sub [LocalAtom 3, LocalAtom 5] ]
+      (HReturn (LocalAtom 6)) ]
+
+
+local-final : RuntimeFunction
+local-final = HFunction "value_local" 0 [RuntimeParam 0 Signed64]
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 0 []
+      [ HPrimitive (RuntimeBind 2 Signed64) Add [ParamAtom 0, LiteralAtom 7]
+      , HCall (RuntimeBind 3 Signed64) "observe_word" [LocalAtom 2]
+      , HCall (RuntimeBind 5 Signed64) "observe_word" [LocalAtom 2]
+      , HPrimitive (RuntimeBind 6 Signed64) Sub [LocalAtom 3, LocalAtom 5] ]
+      (HReturn (LocalAtom 6)) ]
+
+
+value-pipeline-agrees? : RuntimeFunction → RuntimeFunction → Bool
+value-pipeline-agrees? source expected =
+  optimize-runtime-pipeline 256 source
+    | Left _ = False
+    | Right stages = runtime-source-identical? expected (dce-function (stage-demand stages))
+
+
+local-law : Bool
+local-law = value-pipeline-agrees? local-source local-final
+
+
+;;; II. Both predecessor paths establish the same destination equation
+
+joined-source : RuntimeFunction
+joined-source = HFunction "value_join" 0
+  [RuntimeParam 0 Boolean64, RuntimeParam 1 Signed64] [] Signed64
+  [ HBlock 3 [RuntimeBind 30 Signed64, RuntimeBind 31 Signed64]
+      [HPrimitive (RuntimeBind 32 Signed64) Add [LocalAtom 30, LiteralAtom 7]]
+      (HReturn (LocalAtom 32))
+  , HBlock 2 []
+      [ HPrimitive (RuntimeBind 20 Signed64) Copy [ParamAtom 1]
+      , HPrimitive (RuntimeBind 21 Signed64) Add [LiteralAtom 7, LocalAtom 20] ]
+      (HJump (HTarget 3 [LocalAtom 20, LocalAtom 21]))
+  , HBlock 1 []
+      [ HPrimitive (RuntimeBind 10 Signed64) Copy [ParamAtom 1]
+      , HPrimitive (RuntimeBind 11 Signed64) Add [LocalAtom 10, LiteralAtom 7] ]
+      (HJump (HTarget 3 [LocalAtom 10, LocalAtom 11]))
+  , HBlock 0 [] [] (HBranch (ParamAtom 0) (HTarget 1 []) (HTarget 2 [])) ]
+
+
+join-law : Bool
+join-law =
+  optimize-values 256 joined-source
+    | Left _ = False
+    | Right checked =
+        find-runtime-block 3 (runtime-blocks (value-function checked))
+          | Nothing = False
+          | Just block = same-runtime-instructions? (runtime-block-instructions block)
+              [HPrimitive (RuntimeBind 32 Signed64) Copy [LocalAtom 31]] and
+              same-runtime-term? (runtime-block-terminator block) (HReturn (LocalAtom 31))
+
+
+;;; III. A global value may traverse empty blocks without violating scope
+
+chain-source : RuntimeFunction
+chain-source = HFunction "value_chain" 0 [RuntimeParam 0 Signed64] [] Signed64
+  [ HBlock 9 [RuntimeBind 90 Signed64]
+      [HPrimitive (RuntimeBind 91 Signed64) Mul [ParamAtom 0, LiteralAtom 3]]
+      (HReturn (LocalAtom 91))
+  , HBlock 5 [RuntimeBind 50 Signed64] [] (HJump (HTarget 9 [LocalAtom 50]))
+  , HBlock 0 []
+      [HPrimitive (RuntimeBind 1 Signed64) Mul [LiteralAtom 3, ParamAtom 0]]
+      (HJump (HTarget 5 [LocalAtom 1])) ]
+
+
+chain-final : RuntimeFunction
+chain-final = HFunction "value_chain" 0 [RuntimeParam 0 Signed64] [] Signed64
+  [ HBlock 9 [RuntimeBind 90 Signed64] [] (HReturn (LocalAtom 90))
+  , HBlock 5 [RuntimeBind 50 Signed64] [] (HJump (HTarget 9 [LocalAtom 50]))
+  , HBlock 0 []
+      [HPrimitive (RuntimeBind 1 Signed64) Mul [LiteralAtom 3, ParamAtom 0]]
+      (HJump (HTarget 5 [LocalAtom 1])) ]
+
+
+chain-law : Bool
+chain-law = value-pipeline-agrees? chain-source chain-final
+
+
+;;; IV. Missing availability on one edge defeats a seemingly equal key
+
+conflicting-source : RuntimeFunction
+conflicting-source = HFunction "value_conflict" 0
+  [RuntimeParam 0 Boolean64, RuntimeParam 1 Signed64] [] Signed64
+  [ HBlock 0 [] [] (HBranch (ParamAtom 0) (HTarget 1 []) (HTarget 2 []))
+  , HBlock 1 [] [HPrimitive (RuntimeBind 10 Signed64) Add [ParamAtom 1, LiteralAtom 7]]
+      (HJump (HTarget 3 [LocalAtom 10]))
+  , HBlock 2 [] [HPrimitive (RuntimeBind 20 Signed64) Sub [ParamAtom 1, LiteralAtom 7]]
+      (HJump (HTarget 3 [LocalAtom 20]))
+  , HBlock 3 [RuntimeBind 30 Signed64]
+      [HPrimitive (RuntimeBind 31 Signed64) Add [ParamAtom 1, LiteralAtom 7]]
+      (HReturn (LocalAtom 31)) ]
+
+
+forged-join : List EntryEquations
+forged-join = [AtEntry 0 [], AtEntry 1 [], AtEntry 2 [],
+  AtEntry 3 [Denotes 30 (WordKey Signed64 Add [ParamAtom 1, LiteralAtom 7])]]
+
+
+conflict-law : Bool
+conflict-law =
+  optimize-values 256 conflicting-source
+    | Left _ = False
+    | Right checked = runtime-source-identical? conflicting-source (value-function checked)
+
+
+rejects-forged-join? : Bool
+rejects-forged-join? =
+  propose-runtime-lowering conflicting-source
+    | Left _ = False
+    | Right erased =
+        verify-value-number 256 conflicting-source erased forged-join
+          (number-runtime forged-join conflicting-source)
+          | Left ValueInvalidInvariant = True
+          | _ = False
+
+
+;;; V. The equation must survive the backedge's simultaneous assignments
+
+loop-source : RuntimeFunction
+loop-source = HFunction "value_loop" 0 [RuntimeParam 0 Signed64] [] Signed64
+  [ HBlock 0 [] [HPrimitive (RuntimeBind 1 Signed64) Add [ParamAtom 0, LiteralAtom 1]]
+      (HJump (HTarget 1 [LocalAtom 1, ParamAtom 0]))
+  , HBlock 1 [RuntimeBind 10 Signed64, RuntimeBind 11 Signed64]
+      [ HPrimitive (RuntimeBind 12 Signed64) Add [ParamAtom 0, LiteralAtom 1]
+      , HPrimitive (RuntimeBind 13 Boolean64) Equal [LocalAtom 11, LiteralAtom 0]
+      , HPrimitive (RuntimeBind 14 Signed64) Sub [LocalAtom 11, LiteralAtom 1] ]
+      (HBranch (LocalAtom 13) (HTarget 2 [LocalAtom 12])
+        (HTarget 1 [LocalAtom 14, LocalAtom 14]))
+  , HBlock 2 [RuntimeBind 20 Signed64] [] (HReturn (LocalAtom 20)) ]
+
+
+forged-loop : List EntryEquations
+forged-loop = [AtEntry 0 [],
+  AtEntry 1 [Denotes 10 (WordKey Signed64 Add [ParamAtom 0, LiteralAtom 1])],
+  AtEntry 2 []]
+
+
+rejects-stale-loop? : Bool
+rejects-stale-loop? =
+  not (entry-invariant-valid? loop-source forged-loop) and
+  entry-invariant-valid? loop-source (solve-availability loop-source)
+
+
+;;; VI. The checker cannot accept an arbitrary type-correct replacement
+
+wrong-chain : RuntimeFunction
+wrong-chain = HFunction "value_chain" 0 [RuntimeParam 0 Signed64] [] Signed64
+  [ HBlock 9 [RuntimeBind 90 Signed64]
+      [HPrimitive (RuntimeBind 91 Signed64) Copy [ParamAtom 0]]
+      (HReturn (ParamAtom 0))
+  , HBlock 5 [RuntimeBind 50 Signed64] [] (HJump (HTarget 9 [LocalAtom 50]))
+  , HBlock 0 []
+      [HPrimitive (RuntimeBind 1 Signed64) Mul [LiteralAtom 3, ParamAtom 0]]
+      (HJump (HTarget 5 [LocalAtom 1])) ]
+
+
+rejects-wrong-leader? : Bool
+rejects-wrong-leader? =
+  propose-runtime-lowering chain-source
+    | Left _ = False
+    | Right erased =
+        verify-value-number 256 chain-source erased (solve-availability chain-source) wrong-chain
+          | Left ValueInvalidReplacement = True
+          | _ = False
+
+
+;;; VII. Typed execution and publication canaries
+
+value-observation? : RuntimeFunction → List TypedWord → List ExternalReply → Bool
+value-observation? source args replies =
+  optimize-runtime-pipeline 256 source
+    | Left _ = False
+    | Right stages =
+        execute-runtime-words 64 source args replies
+          | Left _ = False
+          | Right before =
+              execute-runtime-words 64 (stage-function stages) args replies
+                | Left _ = False
+                | Right after = same-outcome? before after
+
+
+value-observation-law : Bool
+value-observation-law =
+  value-observation? chain-source [Scalar Signed64 (word-of-int 17)] [] and
+  value-observation? loop-source [Scalar Signed64 (word-of-int 5)] [] and
+  value-observation? joined-source [Scalar Boolean64 word-zero, Scalar Signed64 (word-of-int 8)] [] and
+  value-observation? joined-source [Scalar Boolean64 word-one, Scalar Signed64 (word-of-int 8)] [] and
+  value-observation? local-source [Scalar Signed64 (word-of-int 3)]
+    [ Reply "observe_word" [Scalar Signed64 (word-of-int 10)] (Scalar Signed64 (word-of-int 11))
+    , Reply "observe_word" [Scalar Signed64 (word-of-int 10)] (Scalar Signed64 (word-of-int 12)) ]
+
+
+native-value-probe? : Bool
+native-value-probe? =
+  compile-optimized-runtime 256 chain-source
+    | Left _ = False
+    | Right object = runtime-source-identical? chain-final (optimized-demand-function object) and
+        (length (optimized-object-bytes object) > 0)
+
+
+;;; VIII. Both original branch arms must supply their positional arguments
+
+false-edge-source : RuntimeFunction
+false-edge-source = HFunction "value_false_edge" 0 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 0 [] [] (HBranch (ParamAtom 0)
+      (HTarget 1 [LiteralAtom 7]) (HTarget 2 [LiteralAtom 19]))
+  , HBlock 1 [RuntimeBind 10 Signed64] [] (HReturn (LocalAtom 10))
+  , HBlock 2 [RuntimeBind 20 Signed64] [] (HReturn (LocalAtom 20)) ]
+
+
+false-edge-law : Bool
+false-edge-law =
+  propose-runtime-lowering false-edge-source
+    | Left _ = False
+    | Right erased = runtime-erasure-accepted? 256 false-edge-source erased
+
+
+;;; IX. Explicit commutativity, not unrestricted operand permutation
+
+key-law : Bool
+key-law =
+  key-equal? (WordKey Signed64 Add [ParamAtom 0, LiteralAtom 7])
+             (WordKey Signed64 Add [LiteralAtom 7, ParamAtom 0]) and
+  not (key-equal? (WordKey Signed64 Sub [ParamAtom 0, LiteralAtom 7])
+                  (WordKey Signed64 Sub [LiteralAtom 7, ParamAtom 0])) and
+  not (key-equal? (WordKey Signed64 Add [ParamAtom 0, LiteralAtom 7])
+                  (WordKey Unsigned64 Add [ParamAtom 0, LiteralAtom 7]))
+
+
+tests
+  :cycle24-value-numbering:
+  assert-eq false-edge-law True "both arms supply original phi arguments"
+  assert-eq key-law True "only typed and explicitly commutative keys coincide"
+  assert-eq local-law True "copy propagation and CSE preserve both calls"
+  assert-eq join-law True "all incoming edges justify the carried expression"
+  assert-eq chain-law True "equation survives multiple argument renamings"
+  assert-eq conflict-law True "one disagreeing predecessor prevents reuse"
+  assert-eq rejects-forged-join? True "forged join certificate rejected"
+  assert-eq rejects-stale-loop? True "backedge invalidates stale availability"
+  assert-eq rejects-wrong-leader? True "type-correct wrong representative rejected"
+  assert-eq value-observation-law True "typed interpreter preserves observations"
+  assert-eq native-value-probe? True "checked pipeline reaches object emission"

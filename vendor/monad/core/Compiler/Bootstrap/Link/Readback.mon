@@ -1,0 +1,262 @@
+;;; Readback.mon --- Independent decode of Linux executable and all call sites
+
+:author Laluxx
+:version 0.16.0
+:keywords compiler ELF64 executable audit relocation verification proof
+
+;;; Commentary:
+
+| An ELF writer's own metadata is not evidence that the OS loader will see
+| matching bytes. Read back fields at fixed ELF specification offsets,
+| require complete file/segment lengths, and verify every CALL rel32 against
+| its original source-derived target name and symbol location. Separately
+| erase only the known relocation fields from the final text and demand
+| byte-for-byte identity with the *unmodified* original function streams.
+|
+| This establishes exact link-edit provenance for the restricted binary
+| layout. It does not prove actual Linux execution, syscall contracts,
+| System V stack alignment under all call paths or runtime memory safety.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Bootstrap.Link.Model
+import Compiler.Bootstrap.Link.Layout
+import Compiler.Bootstrap.Link.Relocate
+import Compiler.Bootstrap.Link.Executable
+
+module Compiler.Bootstrap.Link.Readback where
+
+
+;;; I. The ELF loader-visible header is compared by decoding file bytes
+
+field-equals? : Nat → Nat → Nat → ByteVector → Bool
+field-equals? offset width expected file =
+  read-u-at offset width file
+    | Nothing = False
+    | Just value = value == expected
+
+
+elf-linux-ident-valid? : ByteVector → Bool
+elf-linux-ident-valid? file =
+  read-range 0 16 file
+    | Left _ = False
+    | Right ident = byte-vector=? ident elf-ident
+
+
+elf-linux-header-valid? : ByteVector → Bool
+elf-linux-header-valid? file =
+  elf-linux-ident-valid? file and
+  field-equals? 16 2 linux-executable-type file and
+  field-equals? 18 2 linux-amd64-machine file and
+  field-equals? 20 4 1 file and
+  field-equals? 24 8 linux-code-address file and
+  field-equals? 32 8 linux-elf-header-length file and
+  field-equals? 40 8 0 file and
+  field-equals? 48 4 0 file and
+  field-equals? 52 2 linux-elf-header-length file and
+  field-equals? 54 2 linux-program-header-length file and
+  field-equals? 56 2 1 file and
+  field-equals? 58 2 0 file and
+  field-equals? 60 2 0 file and
+  field-equals? 62 2 0 file
+
+
+;;; II. A single RX segment with exact file length; no hidden appended bytes
+
+elf-linux-program-valid? : ByteVector → Bool
+elf-linux-program-valid? file =
+  field-equals? 64 4 1 file and
+  field-equals? 68 4 linux-program-flags-rx file and
+  field-equals? 72 8 0 file and
+  field-equals? 80 8 linux-image-base file and
+  field-equals? 88 8 linux-image-base file and
+  field-equals? 96 8 (length file) file and
+  field-equals? 104 8 (length file) file and
+  field-equals? 112 8 linux-page-size file and
+  length file >= linux-page-size
+
+
+;;; III. Headers and header padding must be exactly the canonical encoding
+
+elf-header-page-valid? : ByteVector → Bool
+elf-header-page-valid? file =
+  read-range 0 (linux-elf-header-length + linux-program-header-length) file
+    | Left _ = False
+    | Right prefix =
+        encode-linux-program-header (length file)
+          | Left _ = False
+          | Right phdr =
+              byte-vector=? prefix (encode-linux-elf-header ++ phdr) and
+              slice-zero? (linux-elf-header-length + linux-program-header-length)
+                (linux-page-size - (linux-elf-header-length + linux-program-header-length))
+                file
+
+
+;;; IV. One explicit target check per ELF64 PLT32 reference
+
+linked-call-correct? : LinkUnit → List LinkUnit → ByteVector →
+                       ExternalRelocation → Bool
+linked-call-correct? caller units image (ReferenceAt at target PLTRelative32 addend) =
+  if not (addend == negsuc 3)
+  then False
+  else lookup-target-offset target units
+         | Nothing = False
+         | Just destination =
+             let place = positioned-offset caller + at in
+             if at == 0 or at + 4 > length (positioned-code caller)
+             then False
+             else read-at (place - 1) image
+                    | Just 232 =
+                        read-signed32-at place image
+                          | Nothing = False
+                          | Just actual =
+                              actual == signed-difference destination (place + 4)
+                              and fits-signed-width? 4 actual
+                    | _ = False
+linked-call-correct? _ _ _ _ = False
+
+
+linked-unit-calls-correct? : LinkUnit → List LinkUnit → ByteVector → Bool
+linked-unit-calls-correct? caller units image =
+  linked-call-list-correct? caller units image
+    (positioned-relocations caller)
+
+
+linked-call-list-correct? : LinkUnit → List LinkUnit → ByteVector →
+                            List ExternalRelocation → Bool
+linked-call-list-correct? _ _ _ [] = True
+linked-call-list-correct? caller units image (reference ∷ rest) =
+  linked-call-correct? caller units image reference and
+  linked-call-list-correct? caller units image rest
+
+
+all-linked-calls-correct? : List LinkUnit → List LinkUnit → ByteVector → Bool
+all-linked-calls-correct? [] _ _ = True
+all-linked-calls-correct? (unit ∷ rest) all image =
+  linked-unit-calls-correct? unit all image and
+  all-linked-calls-correct? rest all image
+
+
+;;; V. Mask only the four-byte relocation holes to prove frame preservation
+
+mask-unit-calls : LinkUnit → List ExternalRelocation → ByteVector →
+                  Either ByteError ByteVector
+mask-unit-calls _ [] image = Right image
+mask-unit-calls unit (ReferenceAt at _ _ _ ∷ rest) image =
+  patch-range (positioned-offset unit + at) (zero-bytes 4) image
+    | Left err = Left err
+    | Right masked = mask-unit-calls unit rest masked
+
+
+mask-all-linked-calls : List LinkUnit → ByteVector → Either ByteError ByteVector
+mask-all-linked-calls [] image = Right image
+mask-all-linked-calls (unit ∷ rest) image =
+  mask-unit-calls unit (positioned-relocations unit) image
+    | Left err = Left err
+    | Right masked = mask-all-linked-calls rest masked
+
+
+mask-entry-and-calls : LinkLayout → ByteVector → Either ByteError ByteVector
+mask-entry-and-calls layout text =
+  patch-range 1 (zero-bytes 4) text
+    | Left err = Left err
+    | Right withoutEntry =
+        mask-all-linked-calls (layout-units layout) withoutEntry
+
+
+outside-relocations-preserved? : LinkLayout → ByteVector → Bool
+outside-relocations-preserved? layout linked =
+  if length linked /= length (layout-unpatched-text layout)
+  then False
+  else mask-entry-and-calls layout linked
+         | Left _ = False
+         | Right masked =
+             byte-vector=? masked (layout-unpatched-text layout)
+
+
+;;; VI. Read final entry CALL without relying on writer's rel32 helper
+
+linked-entry-call-correct? : String → List LinkUnit → ByteVector → Bool
+linked-entry-call-correct? name units image =
+  lookup-target-offset name units
+    | Nothing = False
+    | Just destination =
+        read-at 0 image
+          | Just 232 =
+              read-signed32-at 1 image
+                | Nothing = False
+                | Just actual =
+                    actual == signed-difference destination 5 and
+                    fits-signed-width? 4 actual
+          | _ = False
+
+
+entry-trampoline-tail-correct? : ByteVector → Bool
+entry-trampoline-tail-correct? image =
+  read-range 5 9 image
+    | Left _ = False
+    | Right tail = byte-vector=? tail [137,199,184,60,0,0,0,15,5]
+
+
+;;; VII. Publication is conditional on the independent whole-image audit
+
+verify-executable-image : ExecutableImage → Either LinkError ()
+verify-executable-image candidate =
+  let file = executable-bytes candidate in
+  let text = executable-text candidate in
+  let layout = executable-layout candidate in
+  let units = layout-units layout in
+  if not (elf-linux-header-valid? file)
+  then Left (LinkImageInvalid 16)
+  else if not (elf-linux-program-valid? file)
+       then Left (LinkImageInvalid 64)
+       else if not (elf-header-page-valid? file)
+            then Left (LinkImageInvalid 120)
+            else if length file /= linux-page-size + length text
+                 then Left (LinkImageInvalid (length file))
+                 else read-range linux-page-size (length text) file
+                        | Left _ = Left (LinkImageInvalid linux-page-size)
+                        | Right embedded =
+                            if not (byte-vector=? embedded text)
+                            then Left (LinkImageInvalid linux-page-size)
+                            else if not (layout-readback-valid? layout)
+                                 then Left (LinkImageInvalid 0)
+                                 else if not (linked-entry-call-correct?
+                                                (executable-owner candidate) units text and
+                                              entry-trampoline-tail-correct? text)
+                                      then Left (LinkRelocationDisagrees
+                                                 (executable-owner candidate) 1)
+                                      else if not (all-linked-calls-correct? units units text)
+                                           then Left (LinkImageInvalid 4096)
+                                           else if not (outside-relocations-preserved? layout text)
+                                                then Left (LinkImageInvalid 4097)
+                                                else Right ()
+
+
+;;; VIII. Byte accessors are safe only after successful audit
+
+data ExecutableReadback :: Set
+  ReadbackAccepted : ExecutableImage → ExecutableReadback
+
+
+admit-executable-readback : ExecutableImage →
+                            Either LinkError ExecutableReadback
+admit-executable-readback candidate =
+  verify-executable-image candidate
+    | Left err = Left err
+    | Right _ = Right (ReadbackAccepted candidate)
+
+
+readback-executable-bytes : ExecutableReadback → ByteVector
+readback-executable-bytes (ReadbackAccepted executable) =
+  executable-bytes executable

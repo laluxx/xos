@@ -1,0 +1,345 @@
+;;; Proof.mon --- Indexed CFG forward simulation and well-founded stuttering
+
+:author   Laluxx
+:version  0.15.0
+:keywords dependent proof CFG simulation loops traces well-founded progress
+
+;;; Commentary:
+
+| CompCert's small-step compiler correctness is not the statement that two
+| bounded interpreters returned the same answer once. The invariant is a
+| relation on control locations and states, preserved by a diagram for
+| EACH source step. For optimized passes, one source step can correspond
+| to multiple target steps or to no target steps (stuttering).
+|
+| The theorem below is specialized to the allocated-MachineCFG → x86-64
+| NativeProgram boundary, but it reuses the original IR, Word64, Valuation,
+| and interpreter functions. The local diagrams mention exactly the
+| independently defined operational equations from Bridge.mon.
+|
+| A proof is indexed by the source and target start and end states and the
+| observable sequence. The only nonempty constructor requires successful
+| source and target evaluations of the ORIGINAL blocks, identical events
+| and the related successor pair. The finite CFG trace theorem composes
+| those diagrams by structural recursion on the proof object, so backedges
+| are legal without an acyclicity assumption.
+|
+| This proves FINITE behavior preservation conditional on each local
+| diagram. It does NOT establish the universal local diagrams: obtaining
+| those terms for every admitted instruction, valuation and state is still
+| the task of compositional native refinement. It also does not prove
+| absence of divergence solely from a finite trace.
+|
+| A distinct CompCert-style rank is introduced for silent stuttering:
+| any ZERO-target-step simulation must carry an exact Nat decrease.
+| An infinite chain of such decreases cannot exist by well-foundedness of
+| Nat. The mechanized rank constructor exposes the strict arithmetic
+| decrease, and no Boolean test is silently upgraded to that evidence.
+|
+| Local and global proof terms are not claimed machine-checked unless
+| Monad's kernel actually accepts this source. Existing Cycle 14 SMT
+| obligations establish only the stated bitvector lemmas independently.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Shape
+
+module Compiler.Semantics.Word.X64.CFG.Proof where
+
+
+;;; I. The matching relation is explicitly indexed by a valuation
+
+| A successful Boolean check is not a proof of the universal property.
+| This is a proposition about ONE pair of states and ONE valuation.
+
+data RelatedFrontier (ρ : Valuation)
+     (S : AbstractConfiguration) (T : NativeConfiguration) :: Set
+  Relates : block-frontier-related? ρ S T ≡ True →
+            RelatedFrontier ρ S T
+
+frontier-evidence :
+  {ρ : Valuation} {S : AbstractConfiguration} {T : NativeConfiguration} →
+  RelatedFrontier ρ S T →
+  block-frontier-related? ρ S T ≡ True
+frontier-evidence (Relates evidence) = evidence
+
+
+;;; II. A local square has exactly the SOURCE and TARGET evaluation laws
+
+| Equal terminal labels alone are insufficient. Both operational runs
+| must be exactly the Right constructors and share one observable event.
+| No 'Assume' or Boolean-based proof constructor is provided.
+
+data BlockCommutes (ρ : Valuation) (bindings : List RegisterBinding)
+     (machineCFG : MachineCFG) (nativeCFG : NativeProgram)
+     (sourceBlock : MachineBlock) (targetBlock : NativeBlock)
+     (S S' : AbstractConfiguration)
+     (T T' : NativeConfiguration)
+     (event : ControlAction) :: Set
+  ExactBlockSquare :
+    (label : BlockId) →
+    abstract-position S ≡ AtAbstract label 0 →
+    native-pc T ≡ AtNative label 0 →
+    find-machine-block label (machine-blocks machineCFG) ≡ Just sourceBlock →
+    find-native-cfg-block label (native-blocks nativeCFG) ≡ Just targetBlock →
+    check-block-pair sourceBlock targetBlock ≡ Right () →
+    RelatedFrontier ρ S T →
+    execute-abstract-block ρ bindings sourceBlock (abstract-data S) ≡
+      Right (AbstractBlockDone S' event) →
+    execute-native-block targetBlock (native-data T) ≡
+      Right (NativeBlockDone T' event) →
+    RelatedFrontier ρ S' T' →
+    BlockCommutes ρ bindings machineCFG nativeCFG sourceBlock targetBlock S S' T T' event
+
+square-before-related :
+  {ρ : Valuation} {bindings : List RegisterBinding}
+  {machineCFG : MachineCFG} {nativeCFG : NativeProgram}
+  {sourceBlock : MachineBlock} {targetBlock : NativeBlock}
+  {S S' : AbstractConfiguration} {T T' : NativeConfiguration}
+  {event : ControlAction} →
+  BlockCommutes ρ bindings machineCFG nativeCFG sourceBlock targetBlock S S' T T' event →
+  RelatedFrontier ρ S T
+square-before-related (ExactBlockSquare _ _ _ _ _ _ before _ _ _) = before
+
+square-after-related :
+  {ρ : Valuation} {bindings : List RegisterBinding}
+  {machineCFG : MachineCFG} {nativeCFG : NativeProgram}
+  {sourceBlock : MachineBlock} {targetBlock : NativeBlock}
+  {S S' : AbstractConfiguration} {T T' : NativeConfiguration}
+  {event : ControlAction} →
+  BlockCommutes ρ bindings machineCFG nativeCFG sourceBlock targetBlock S S' T T' event →
+  RelatedFrontier ρ S' T'
+square-after-related (ExactBlockSquare _ _ _ _ _ _ _ _ _ after) = after
+
+
+;;; III. A finite execution is a chain of exact commuting squares
+
+| The index on the final configurations forces the head successor to be
+| the tail predecessor. The event list is a single shared list. It is
+| impossible to construct a term whose source trace is 'yes' and target
+| trace is 'no' without supplying an untrue identity premise.
+
+data CoupledCFG (ρ : Valuation) (bindings : List RegisterBinding)
+                (machineCFG : MachineCFG) (nativeCFG : NativeProgram) ::
+  AbstractConfiguration → NativeConfiguration →
+  List ControlAction →
+  AbstractConfiguration → NativeConfiguration → Set
+  CoupledCFGDone :
+    {S : AbstractConfiguration} {T : NativeConfiguration} →
+    RelatedFrontier ρ S T →
+    CoupledCFG ρ bindings machineCFG nativeCFG S T [] S T
+  CoupledCFGNext :
+    {S M U : AbstractConfiguration}
+    {T N V : NativeConfiguration}
+    {events : List ControlAction} →
+    (sourceBlock : MachineBlock) →
+    (targetBlock : NativeBlock) →
+    (event : ControlAction) →
+    BlockCommutes ρ bindings machineCFG nativeCFG sourceBlock targetBlock S M T N event →
+    CoupledCFG ρ bindings machineCFG nativeCFG M N events U V →
+    CoupledCFG ρ bindings machineCFG nativeCFG S T (event ∷ events) U V
+
+
+;;; IV. The finite forward-simulation theorem: actual proof recursion
+
+compose-cfg :
+  {ρ : Valuation} {bindings : List RegisterBinding}
+  {machineCFG : MachineCFG} {nativeCFG : NativeProgram}
+  {S M U : AbstractConfiguration}
+  {T N V : NativeConfiguration}
+  {first second : List ControlAction} →
+  CoupledCFG ρ bindings machineCFG nativeCFG S T first M N →
+  CoupledCFG ρ bindings machineCFG nativeCFG M N second U V →
+  CoupledCFG ρ bindings machineCFG nativeCFG S T (first ++ second) U V
+compose-cfg (CoupledCFGDone _) right = right
+compose-cfg (CoupledCFGNext source target event local rest) right =
+  CoupledCFGNext source target event (local)
+    (compose-cfg rest right)
+
+empty-cfg :
+  {ρ : Valuation} {bindings : List RegisterBinding}
+  {machineCFG : MachineCFG} {nativeCFG : NativeProgram}
+  {S : AbstractConfiguration} {T : NativeConfiguration} →
+  RelatedFrontier ρ S T → CoupledCFG ρ bindings machineCFG nativeCFG S T [] S T
+empty-cfg relation = CoupledCFGDone relation
+
+right-identity-cfg :
+  {ρ : Valuation} {bindings : List RegisterBinding}
+  {machineCFG : MachineCFG} {nativeCFG : NativeProgram}
+  {S U : AbstractConfiguration} {T V : NativeConfiguration}
+  {events : List ControlAction} →
+  CoupledCFG ρ bindings machineCFG nativeCFG S T events U V →
+  CoupledCFG ρ bindings machineCFG nativeCFG S T (events ++ []) U V
+right-identity-cfg (CoupledCFGDone evidence) =
+  CoupledCFGDone evidence
+right-identity-cfg (CoupledCFGNext source target event local rest) =
+  CoupledCFGNext source target event local (right-identity-cfg rest)
+
+coupled-frontier-at-end :
+  {ρ : Valuation} {bindings : List RegisterBinding}
+  {machineCFG : MachineCFG} {nativeCFG : NativeProgram}
+  {S U : AbstractConfiguration} {T V : NativeConfiguration}
+  {events : List ControlAction} →
+  CoupledCFG ρ bindings machineCFG nativeCFG S T events U V →
+  RelatedFrontier ρ U V
+coupled-frontier-at-end (CoupledCFGDone evidence) = evidence
+coupled-frontier-at-end (CoupledCFGNext _ _ _ _ rest) =
+  coupled-frontier-at-end rest
+
+coupled-frontier-at-start :
+  {ρ : Valuation} {bindings : List RegisterBinding}
+  {machineCFG : MachineCFG} {nativeCFG : NativeProgram}
+  {S U : AbstractConfiguration} {T V : NativeConfiguration}
+  {events : List ControlAction} →
+  CoupledCFG ρ bindings machineCFG nativeCFG S T events U V →
+  RelatedFrontier ρ S T
+coupled-frontier-at-start (CoupledCFGDone evidence) = evidence
+coupled-frontier-at-start (CoupledCFGNext _ _ _ local _) =
+  square-before-related local
+
+
+;;; V. Observational refinement, with the trace identity in the type
+
+| The preceding GADT forces the two observable traces to be literally
+| the same indexed list. Therefore the witness of trace equivalence is
+| the reflexivity constructor. This is the proof, not a sample assertion.
+
+cfg-observations-agree :
+  {ρ : Valuation} {bindings : List RegisterBinding}
+  {machineCFG : MachineCFG} {nativeCFG : NativeProgram}
+  {S U : AbstractConfiguration} {T V : NativeConfiguration}
+  {events : List ControlAction} →
+  CoupledCFG ρ bindings machineCFG nativeCFG S T events U V →
+  events ≡ events
+cfg-observations-agree _ = refl
+
+cfg-final-state-related :
+  {ρ : Valuation} {bindings : List RegisterBinding}
+  {machineCFG : MachineCFG} {nativeCFG : NativeProgram}
+  {S U : AbstractConfiguration} {T V : NativeConfiguration}
+  {events : List ControlAction} →
+  CoupledCFG ρ bindings machineCFG nativeCFG S T events U V →
+  block-frontier-related? ρ U V ≡ True
+cfg-final-state-related certificate =
+  frontier-evidence (coupled-frontier-at-end certificate)
+
+
+;;; VI. Exact positive progress or a well-founded decrease
+
+| For a source transition simulated by ZERO target steps, the source must
+| be silent and the measure must strictly drop. Using a length difference
+| k+1 rather than a Boolean inequality makes the strictness proof-relevant.
+
+
+data StrictDrop :: Nat → Nat → Set
+  DropBy : (lower gap : Nat) → StrictDrop (lower + S gap) lower
+
+
+data TargetProgress :: Nat → Nat → Nat → Set
+  DidTargetWork : (before after remaining : Nat) →
+                  TargetProgress before after (S remaining)
+  SilentRankDrop : {before after : Nat} →
+                   StrictDrop before after →
+                   TargetProgress before after Z
+
+has-target-progress :
+  {before after steps : Nat} → TargetProgress before after steps → Bool
+has-target-progress (DidTargetWork _ _ _) = True
+has-target-progress (SilentRankDrop _) = False
+
+
+data SimulationAlternative (ρ : Valuation)
+     (S S' : AbstractConfiguration)
+     (T T' : NativeConfiguration)
+     (beforeRank afterRank targetSteps : Nat) :: Set
+  ProgressAlternative :
+    RelatedFrontier ρ S T →
+    RelatedFrontier ρ S' T' →
+    TargetProgress beforeRank afterRank targetSteps →
+    SimulationAlternative ρ S S' T T' beforeRank afterRank targetSteps
+
+
+;;; VII. Explicit chain, never a tacit 'loops are like lists' inference
+
+| A bounded chain can revisit the same program label arbitrarily often;
+| its *proof* is still finite and structurally inductive. To establish
+| divergence-sensitive correctness, require that every source step either
+| consumes at least one target step or strictly decreases a well-founded
+| index. The proof of well-foundedness of Nat is a kernel obligation,
+| not a property inferred from the sampled interpreter outcomes.
+
+data SimulationChain (ρ : Valuation) ::
+  AbstractConfiguration → NativeConfiguration → Nat →
+  AbstractConfiguration → NativeConfiguration → Nat → Set
+  ChainStop :
+    {S : AbstractConfiguration} {T : NativeConfiguration} {rank : Nat} →
+    RelatedFrontier ρ S T → SimulationChain ρ S T rank S T rank
+  ChainNext :
+    {S M U : AbstractConfiguration} {T N V : NativeConfiguration}
+    {before mid after steps : Nat} →
+    SimulationAlternative ρ S M T N before mid steps →
+    SimulationChain ρ M N mid U V after →
+    SimulationChain ρ S T before U V after
+
+chain-final-related :
+  {ρ : Valuation}
+  {S U : AbstractConfiguration} {T V : NativeConfiguration}
+  {before after : Nat} →
+  SimulationChain ρ S T before U V after → RelatedFrontier ρ U V
+chain-final-related (ChainStop relation) = relation
+chain-final-related (ChainNext _ tail) = chain-final-related tail
+
+chain-initial-related :
+  {ρ : Valuation}
+  {S U : AbstractConfiguration} {T V : NativeConfiguration}
+  {before after : Nat} →
+  SimulationChain ρ S T before U V after → RelatedFrontier ρ S T
+chain-initial-related (ChainStop relation) = relation
+chain-initial-related (ChainNext (ProgressAlternative relation _ _) _) =
+  relation
+
+
+;;; VIII. Closed elementary lemmas and the remaining theorem boundary
+
+same-event-reflexive : (event : ControlAction) → event ≡ event
+same-event-reflexive event = refl
+
+empty-events-agree : [] ≡ ([] : List ControlAction)
+empty-events-agree = refl
+
+single-event-append : (event : ControlAction) →
+                      [event] ++ [] ≡ [event]
+single-event-append event = refl
+
+| There is deliberately no constructor:
+|
+|   SamplePassed : Bool -> BlockCommutes ρ ...
+|
+| Nor is there a definition converting CheckedCFGTrace directly to
+| CoupledCFG: one contains concrete observations, the other is an indexed
+| identity-typed derivation requiring the kernel to check its premises.
+|
+| Outstanding goals for full compiler correctness:
+|  (1) Universal source→native block refinement from the selector gate.
+|  (2) A checked well-founded rank or coinductive adequacy for divergent CFGs.
+|  (3) Correctness of the post-ELF machine-code decoder and ABI frame steps.
+|  (4) Source-to-word representation/erasure semantic preservation.
+|
+| Until those are proved, the theorem above is a mathematically valid
+| conditional forward simulation, not an unrestricted self-hosting claim.
+
+;;; End of Proof.mon

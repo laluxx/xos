@@ -1,0 +1,163 @@
+;;; InvariantRuntime.mon --- Composing preparation, invariant motion and native emission
+
+:author   Laluxx
+:version  0.29.0
+:keywords compiler driver LICM verified history native object
+
+;;; Commentary:
+
+ The ordinary optimizing driver is unchanged. The experimental loop tier
+ has a separate motion budget in addition to semantic validation fuel,
+ reducing rounds and preparation edits. It consumes only canonical
+ loops and compiles the actual admitted result, without running CFG
+ normalization again and thereby destroying the insertion boundaries.
+
+ Readback first reconstructs the reducing and preparation history from
+ the original source, then validates every supplied motion witness, and
+ finally reads back the native object against the final motion target.
+ The public artifact is not accepted solely on its constructor shape.
+ A resource-limited motion result is legal: every completed edit is
+ checked, even though optimization opportunities may remain.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Driver.LoopRuntime
+import Compiler.Pass.Loop.MotionPipeline
+import Compiler.Analysis.Loop.Scalar.Snapshot
+import Compiler.Analysis.Loop.Scalar.TripSnapshot
+
+module Compiler.Driver.InvariantRuntime where
+
+
+data InvariantRuntimeError :: Set
+  InvariantPreparationFailed : PreparedRuntimeError → InvariantRuntimeError
+  InvariantMotionFailed : MotionPipelineError → InvariantRuntimeError
+  InvariantBackendFailed : RuntimeObjectError → InvariantRuntimeError
+
+
+data InvariantRuntimeObject :: Set
+  InvariantRuntimeAccepted : PreparedRuntime → LoopMotion → VerifiedRuntimeObject →
+                             InvariantRuntimeObject
+
+
+| The source-only stage is shared by native emission and scalar analysis.
+| In particular, inspecting recurrences does not require generating an
+| ELF object or rerunning the reducing optimizer after loop preparation.
+record InvariantStage : Set where
+  constructor InvariantPrepared
+  field
+    prepared-stage : PreparedRuntime
+    motion-stage   : LoopMotion
+
+
+prepare-invariant-runtime : Nat → Nat → Nat → Nat → RuntimeFunction →
+                            Either InvariantRuntimeError InvariantStage
+prepare-invariant-runtime fuel rounds boundaries moves source =
+  prepare-runtime fuel rounds boundaries source
+    | Left failure = Left (InvariantPreparationFailed failure)
+    | Right prepared =
+        move-loop-words fuel moves (prepared-runtime-source prepared)
+          | Left failure = Left (InvariantMotionFailed failure)
+          | Right motion = Right (InvariantPrepared prepared motion)
+
+
+compile-invariant-runtime : Nat → Nat → Nat → Nat → RuntimeFunction →
+                            Either InvariantRuntimeError InvariantRuntimeObject
+compile-invariant-runtime fuel rounds boundaries moves source =
+  prepare-invariant-runtime fuel rounds boundaries moves source
+    | Left failure = Left failure
+    | Right (InvariantPrepared prepared motion) =
+        compile-runtime-object fuel (motion-target motion)
+          | Left failure = Left (InvariantBackendFailed failure)
+          | Right object = Right (InvariantRuntimeAccepted prepared motion object)
+
+
+;;; Scalar evolution on the admitted, prepared revision
+
+data InvariantScalarError :: Set
+  ScalarPreparationFailed : InvariantRuntimeError → InvariantScalarError
+  ScalarInspectionFailed  : ScalarAnalysisError → InvariantScalarError
+
+
+record AnalysedInvariantStage : Set where
+  constructor InvariantAnalysed
+  field
+    invariant-stage : InvariantStage
+    recurrence-info : ScalarSnapshot
+
+
+| Publication re-admits the actual motion target. The snapshot is
+| conditional on that exact revision, not on the pre-LICM graph shape.
+analyse-invariant-scalars : Nat → Nat → Nat → Nat → RuntimeFunction →
+                            Either InvariantScalarError AnalysedInvariantStage
+analyse-invariant-scalars fuel rounds boundaries moves source =
+  prepare-invariant-runtime fuel rounds boundaries moves source
+    | Left failure = Left (ScalarPreparationFailed failure)
+    | Right (InvariantPrepared prepared motion) =
+        capture-scalars fuel (motion-target motion)
+          | Left failure = Left (ScalarInspectionFailed failure)
+          | Right scalars = Right (InvariantAnalysed (InvariantPrepared prepared motion) scalars)
+
+
+;;; Iteration-space queries on the exact prepared revision
+
+| Distinguish failure to prepare typed code from rejection of an exit
+| witness. Unsupported individual exits are omitted by TripSnapshot.
+data InvariantTripError :: Set
+  TripPreparationFailed : InvariantScalarError → InvariantTripError
+  TripInspectionFailed  : TripAnalysisError → InvariantTripError
+
+
+record AnalysedIterationStage : Set where
+  constructor IterationsAnalysed
+  field
+    scalar-stage : AnalysedInvariantStage
+    iteration-info : TripSnapshot
+
+
+| No machine code is emitted by this query. Clients preparing a
+| recurrence-based rewrite must preserve the exact scalar revision.
+analyse-invariant-trips : Nat → Nat → Nat → Nat → RuntimeFunction →
+                          Either InvariantTripError AnalysedIterationStage
+analyse-invariant-trips fuel rounds boundaries moves source =
+  analyse-invariant-scalars fuel rounds boundaries moves source
+    | Left failure = Left (TripPreparationFailed failure)
+    | Right stage =
+        capture-trips fuel (scalar-source (recurrence-info stage)) (recurrence-info stage)
+          | Left failure = Left (TripInspectionFailed failure)
+          | Right trips  = Right (IterationsAnalysed stage trips)
+
+
+data InvariantReadbackError :: Set
+  InvariantReconstructionFailed : PreparedRuntimeError → InvariantReadbackError
+  InvariantPreparationMismatch : InvariantReadbackError
+  InvariantMotionMismatch : MotionPipelineError → InvariantReadbackError
+  InvariantObjectMismatch : RuntimeObjectReadbackError → InvariantReadbackError
+
+
+readback-invariant-runtime : Nat → Nat → Nat → Nat → RuntimeFunction → InvariantRuntimeObject →
+                             Either InvariantReadbackError InvariantRuntimeObject
+readback-invariant-runtime fuel rounds boundaries moves source
+  (InvariantRuntimeAccepted claimed motion object) =
+    prepare-runtime fuel rounds boundaries source
+      | Left failure = Left (InvariantReconstructionFailed failure)
+      | Right prepared =
+          prepared-runtime-identical? prepared claimed
+            | False = Left InvariantPreparationMismatch
+            | True = readback-motion-object fuel moves prepared motion object
+
+
+readback-motion-object : Nat → Nat → PreparedRuntime → LoopMotion → VerifiedRuntimeObject →
+                         Either InvariantReadbackError InvariantRuntimeObject
+readback-motion-object fuel moves prepared motion object =
+  readback-motion fuel moves (prepared-runtime-source prepared) motion
+    | Left failure = Left (InvariantMotionMismatch failure)
+    | Right _ =
+        readback-runtime-object fuel (motion-target motion) object
+          | Left failure = Left (InvariantObjectMismatch failure)
+          | Right native = Right (InvariantRuntimeAccepted prepared motion native)

@@ -1,0 +1,212 @@
+;;; Driver.mon --- Text → original Core audit → independent kernel → ELF64
+
+:author Laluxx
+:version 0.18.0
+:keywords compiler self-hosting text compiler trusted kernel Linux ELF
+
+;;; Commentary:
+
+| Public boundary for the restricted source grammar. The caller may supply
+| text and original Core-backed source registry, but cannot directly supply
+| a candidate RuntimeHIR for compilation. Every candidate is reconstructed
+| from the lexed string and compared alpha-structurally to the independently
+| re-erased ORIGINAL manifest. Only the original manifest is then sent to
+| the kernel-gated, executable-producing Cycle 16 pipeline.
+|
+| This design intentionally prevents a parser or elaborator from adding an
+| Agda kernel anchor, changing a Core declaration, erasing a proof field or
+| modifying the representation world. It also prevents the original manifest
+| from containing unmentioned functions. It is a conservative, frozen-source
+| subset, NOT arbitrary .mon elaboration. No stage1 compiler is claimed.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Compiler.IR.RuntimeHIR
+import Compiler.Frontend.Kernel.Source
+import Compiler.Frontend.Kernel.Driver
+import Compiler.Frontend.Kernel.Verify
+import Compiler.Bootstrap.Kernel.Source
+import Compiler.Bootstrap.Kernel.Executable
+import Compiler.Bootstrap.Link.Model
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Text.Lex
+import Compiler.Bootstrap.Text.Parse
+import Compiler.Bootstrap.Text.Resolve
+import Compiler.Bootstrap.Text.Lower
+import Compiler.Bootstrap.Text.Equivalence
+
+module Compiler.Bootstrap.Text.Driver where
+
+
+;;; I. Differentiate syntax/type/identity/kernel/backend error authority
+
+data TextBootstrapError :: Set
+  TextSourceError : TextFrontendError → TextBootstrapError
+  TextMissingOriginal : String → TextBootstrapError
+  TextUnmentionedOriginal : String → TextBootstrapError
+  TextAlphaMismatch : String → TextBootstrapError
+  TextErasureRejected : String → KernelCompilerError → TextBootstrapError
+  TextManifestHasHost : TextBootstrapError
+  TextLinkRejected : KernelExecutableError → TextBootstrapError
+
+
+;;; II. The original source is never reconstituted from untrusted text
+
+find-original-unit : String → KernelSourceManifest n →
+                     Maybe (KernelSourceUnit n)
+find-original-unit name manifest =
+  find-kernel-source name (kernel-manifest-units manifest)
+
+source-entry-arity? : RuntimeFunction → KernelSourceUnit n → Bool
+source-entry-arity? text original =
+  length (runtime-parameters text) ==
+  source-word-parameter-count
+    (source-function-parameters (kernel-unit-source original))
+
+
+;;; III. Independently re-erase original Core-backed functions and match
+
+check-text-function : RuntimeFunction → KernelSourceManifest n →
+                      Either TextBootstrapError ()
+check-text-function text manifest =
+  let symbol = runtime-owner text in
+  find-original-unit symbol manifest
+    | Nothing = Left (TextMissingOriginal symbol)
+    | Just original =
+        let originalSource = kernel-unit-source original in
+        if not (source-entry-arity? text original)
+        then Left (TextAlphaMismatch symbol)
+        else audit-source-projection originalSource
+          | Left error = Left (TextErasureRejected symbol error)
+          | Right projection =
+              if alpha-runtime-function? text
+                   (verified-kernel-runtime projection)
+              then Right ()
+              else Left (TextAlphaMismatch symbol)
+
+check-text-functions : List RuntimeFunction → KernelSourceManifest n →
+                       Either TextBootstrapError ()
+check-text-functions [] _ = Right ()
+check-text-functions (functionValue ∷ rest) manifest =
+  check-text-function functionValue manifest
+    | Left err = Left err
+    | Right _ = check-text-functions rest manifest
+
+
+;;; IV. Complete two-sided set match against the ORIGINAL source manifest
+
+in-text-functions? : String → List RuntimeFunction → Bool
+in-text-functions? _ [] = False
+in-text-functions? name (functionValue ∷ rest) =
+  primStringEquality name (runtime-owner functionValue) or
+  in-text-functions? name rest
+
+check-no-unmentioned-source : List (KernelSourceUnit n) →
+                              List RuntimeFunction →
+                              Either TextBootstrapError ()
+check-no-unmentioned-source [] _ = Right ()
+check-no-unmentioned-source (original ∷ rest) text =
+  let name = kernel-unit-name original in
+  if in-text-functions? name text
+  then check-no-unmentioned-source rest text
+  else Left (TextUnmentionedOriginal name)
+
+check-text-original-bijection : List RuntimeFunction →
+  KernelSourceManifest n → Either TextBootstrapError ()
+check-text-original-bijection functions original =
+  if not (kernel-manifest-closed? original)
+  then Left TextManifestHasHost
+  else if not (length functions == kernel-manifest-count original)
+       then check-no-unmentioned-source
+              (kernel-manifest-units original) functions
+         | Left err = Left err
+         | Right _ = Left (TextAlphaMismatch "manifest cardinality")
+       else check-text-functions functions original
+         | Left err = Left err
+         | Right _ = check-no-unmentioned-source
+             (kernel-manifest-units original) functions
+
+
+;;; V. Pure text elaborator; its success is not a typing judgment in Agda
+
+read-bootstrap-text : Nat → String →
+                      Either TextBootstrapError LoweredTextModule
+read-bootstrap-text fuel source =
+  lex-monad-text source
+    | Left error = Left (TextSourceError error)
+    | Right tokens = parse-monad-module fuel tokens
+        | Left error = Left (TextSourceError error)
+        | Right syntax = resolve-text-module syntax
+            | Left error = Left (TextSourceError error)
+            | Right resolved = lower-text-module resolved
+                | Left error = Left (TextSourceError error)
+                | Right lowered = Right lowered
+
+
+;;; VI. The *only* binary-producing entry uses the existing kernel driver
+
+compile-bootstrap-text :
+  Nat → (Σ : Signature k) → (Γ : Context n) → String →
+  KernelSourceManifest n → LinkEntryContract →
+  Either TextBootstrapError (SourceExecutable Σ Γ)
+compile-bootstrap-text fuel Σ Γ source original entry =
+  read-bootstrap-text fuel source
+    | Left error = Left error
+    | Right text =
+        check-text-original-bijection (lowered-functions text) original
+          | Left error = Left error
+          | Right _ =
+              compile-kernel-executable fuel Σ Γ original entry
+                | Left error = Left (TextLinkRejected error)
+                | Right executable = Right executable
+
+
+;;; VII. Diagnostics/probes cannot be used as admission tokens
+
+text-reads? : Nat → String → Bool
+text-reads? fuel source =
+  read-bootstrap-text fuel source
+    | Left _ = False
+    | Right _ = True
+
+text-matches-original? : Nat → String → KernelSourceManifest n → Bool
+text-matches-original? fuel source original =
+  read-bootstrap-text fuel source
+    | Left _ = False
+    | Right lowered =
+        check-text-original-bijection (lowered-functions lowered) original
+          | Left _ = False
+          | Right _ = True
+
+
+;;; VIII. Explicit open compiler proof obligations
+
+data TextBootstrapObligation :: Set
+  LexicalScalarSpanPreservation : TextBootstrapObligation
+  ParserConsumesWholeTokenStream : TextBootstrapObligation
+  TextLoweringPreservesStrictEvaluationOrder : TextBootstrapObligation
+  AlphaRenamingPreservesRuntimeHIRStep : TextBootstrapObligation
+  OriginalCoreKernelTypingRequired : TextBootstrapObligation
+  PrimitiveRepresentationSoundnessRequired : TextBootstrapObligation
+  SourceToMachineSimulationRequired : TextBootstrapObligation
+  ExecutableStageBuildRequired : TextBootstrapObligation
+
+text-bootstrap-open-obligations : List TextBootstrapObligation
+text-bootstrap-open-obligations =
+  [ LexicalScalarSpanPreservation
+  , ParserConsumesWholeTokenStream
+  , TextLoweringPreservesStrictEvaluationOrder
+  , AlphaRenamingPreservesRuntimeHIRStep
+  , OriginalCoreKernelTypingRequired
+  , PrimitiveRepresentationSoundnessRequired
+  , SourceToMachineSimulationRequired
+  , ExecutableStageBuildRequired
+  ]

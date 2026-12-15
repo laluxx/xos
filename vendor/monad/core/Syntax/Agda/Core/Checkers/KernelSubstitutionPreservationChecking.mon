@@ -1,0 +1,155 @@
+;;; KernelSubstitutionPreservationChecking.mon --- Recheck typing and equality after substitution
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core typed-substitution subject-preservation equality replay
+
+;;; Commentary:
+
+ Each operation checks source evidence and target evidence using the SAME
+ immutable kernel. A raw substitution is never accepted as a transport
+ certificate. A failed source check, target check, or equality replay
+ aborts without constructing any KernelPreserved* result.
+
+ These are algorithms running in Monad and building original derivations.
+ They are deliberately narrower than a general syntactic substitution
+ preservation theorem, which is still a metatheoretic task.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelTypedSubstitutions
+import Syntax.Agda.Core.Rules.KernelSubstitutionPreservation
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+import Syntax.Agda.Core.Checkers.KernelTypedSubstitutionChecking
+
+module Syntax.Agda.Core.Checkers.KernelSubstitutionPreservationChecking where
+
+
+;;; I. Separate provenance for each endpoint and each universe
+
+data PreservationError :: Set
+  PreservationMapRejected : TypedMapError → PreservationError
+  PreservationSourceRejected : NativeCheckError → PreservationError
+  PreservationTargetRejected : NativeCheckError → PreservationError
+  PreservationSourceSortRejected : NativeCheckError → PreservationError
+  PreservationTargetSortRejected : NativeCheckError → PreservationError
+  PreservationSourceEqualityRejected : DefinitionError → PreservationError
+  PreservationTargetEqualityRejected : DefinitionError → PreservationError
+
+
+;;; II. A specific derivation transported by typed replay
+
+check-preserved-typing-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  KernelTypedMap kernel Γ Δ σ → (t A : Term n) →
+  Either PreservationError (KernelPreservedTyping kernel Γ Δ σ t A)
+check-preserved-typing-with fuel kernel Γ Δ σ checked t A =
+  check-native fuel kernel Γ (map-source-context checked) t A
+    | Left err → Left (PreservationSourceRejected err)
+    | Right (NativeDone source) →
+        check-native fuel kernel Δ (map-target-context checked)
+          (reindex σ t) (reindex σ A)
+          | Left err → Left (PreservationTargetRejected err)
+          | Right (NativeDone target) →
+              Right (PreservedTyping checked source target)
+
+check-preserved-typing :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  (t A : Term n) →
+  Either PreservationError (KernelPreservedTyping kernel Γ Δ σ t A)
+check-preserved-typing fuel kernel Γ Δ σ t A =
+  check-typed-map fuel kernel Γ Δ σ
+    | Left err → Left (PreservationMapRejected err)
+    | Right checked →
+        check-preserved-typing-with fuel kernel Γ Δ σ checked t A
+
+
+;;; III. Formation is replayed at one universe on both sides
+
+check-preserved-formation-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  KernelTypedMap kernel Γ Δ σ → (A : Term n) →
+  Either PreservationError (KernelPreservedFormation kernel Γ Δ σ A)
+check-preserved-formation-with fuel kernel Γ Δ σ checked A =
+  native-sort fuel kernel Γ (map-source-context checked) A
+    | Left err → Left (PreservationSourceSortRejected err)
+    | Right (SortInKernel level source) →
+        check-native fuel kernel Δ (map-target-context checked)
+          (reindex σ A) (U level)
+          | Left err → Left (PreservationTargetSortRejected err)
+          | Right (NativeDone target) →
+              Right (PreservedFormation checked level source target)
+
+check-preserved-formation :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  (A : Term n) →
+  Either PreservationError (KernelPreservedFormation kernel Γ Δ σ A)
+check-preserved-formation fuel kernel Γ Δ σ A =
+  check-typed-map fuel kernel Γ Δ σ
+    | Left err → Left (PreservationMapRejected err)
+    | Right checked →
+        check-preserved-formation-with fuel kernel Γ Δ σ checked A
+
+
+;;; IV. Preserve a specific typed definitional equality
+
+| The target check recovers both target endpoint typings by itself.
+| In particular an identity proof in the source cannot be turned into
+| judgmental conversion without a valid original comparison.
+check-preserved-equality-with :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  KernelTypedMap kernel Γ Δ σ → (t u A : Term n) →
+  Either PreservationError (KernelPreservedEquality kernel Γ Δ σ t u A)
+check-preserved-equality-with comparisonFuel headBudget checkFuel
+    kernel Γ Δ σ checked t u A =
+  check-kernel-definitional comparisonFuel headBudget checkFuel
+    kernel Γ t u A
+    | Left err → Left (PreservationSourceEqualityRejected err)
+    | Right original →
+        check-kernel-definitional comparisonFuel headBudget checkFuel
+          kernel Δ (reindex σ t) (reindex σ u) (reindex σ A)
+          | Left err → Left (PreservationTargetEqualityRejected err)
+          | Right transported →
+              Right (PreservedEquality checked original transported)
+
+check-preserved-equality :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  (t u A : Term n) →
+  Either PreservationError (KernelPreservedEquality kernel Γ Δ σ t u A)
+check-preserved-equality comparisonFuel headBudget checkFuel
+    kernel Γ Δ σ t u A =
+  check-typed-map checkFuel kernel Γ Δ σ
+    | Left err → Left (PreservationMapRejected err)
+    | Right checked →
+        check-preserved-equality-with comparisonFuel headBudget checkFuel
+          kernel Γ Δ σ checked t u A
+
+
+;;; V. No untrusted bridge from well-typedness to preservation
+
+| Returning Right requires two genuine kernel derivations. A future
+| structural substitution theorem may eliminate redundant target replay;
+| this implementation cannot. A timeout, unknown declaration, mismatched
+| family index or unsupported case motive is an ordinary Left result.
+
+
+;;; VI. Compiler-facing complexity contract
+
+| Checking many goals separately would repeatedly certify σ. The atomic
+| batch module below performs the map replay ONCE, then reuses the same
+| KernelTypedMap for every goal, without caching unchecked reductions.

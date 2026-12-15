@@ -1,0 +1,194 @@
+;;; Names.mon --- Source-to-target code-table namespace correctness
+
+:author Laluxx
+:version 0.6.0
+:keywords CakeML bvl_to_bviProof names_ok installed code label injectivity
+
+;;; Commentary:
+
+| This port isolates the names_ok and code-table installation obligations
+| from CakeML's bvl_to_bviProofScript.sml. CakeML reserves stub namespaces
+| and relates source entries to target entries. Monad's smaller version
+| checks a deterministic mapping and exact installed entry ownership.
+|
+| An admitted BVI table cannot identify a source code twice, use a label
+| reserved for a runtime stub, alias distinct code identities, or refer to
+| an entry absent from the original first-order code table. This checker
+| does NOT trust the translator or compare candidate bytes with themselves.
+|
+| The obligations are executable Bool/Either predicates. Monad's native
+| kernel has not checked universal proofs of injectivity or lookup
+| preservation; no such claim is made by these functions.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.IR.BVI
+
+module Compiler.Proof.BVLToBVI.Names where
+
+
+;;; I. Disjoint code, wrapper and auxiliary-runtime namespaces
+
+bvi-code-label-not-stub? : Nat → Bool
+bvi-code-label-not-stub? label = 31 < label
+
+
+bvi-code-label-canonical? : BVICode → Bool
+bvi-code-label-canonical? code =
+  bvi-user-label-valid? (bvi-code-source code) (bvi-code-label code) and
+  bvi-code-label-not-stub? (bvi-code-label code)
+
+
+bvi-all-canonical? : List BVICode → Bool
+bvi-all-canonical? [] = True
+bvi-all-canonical? (code ∷ rest) =
+  bvi-code-label-canonical? code and bvi-all-canonical? rest
+
+
+bvi-contains-name? : Nat → List Nat → Bool
+bvi-contains-name? _ [] = False
+bvi-contains-name? target (name ∷ rest) =
+  nat-equal? target name or bvi-contains-name? target rest
+
+
+bvi-unique-names? : List Nat → Bool
+bvi-unique-names? [] = True
+bvi-unique-names? (name ∷ rest) =
+  not (bvi-contains-name? name rest) and bvi-unique-names? rest
+
+
+bvi-unique-sources? : List BVICode → Bool
+bvi-unique-sources? codes =
+  bvi-unique-names? (bvi-source-labels codes)
+
+
+bvi-unique-targets? : List BVICode → Bool
+bvi-unique-targets? codes =
+  bvi-unique-names? (bvi-target-labels codes)
+
+
+bvi-label-table-sound? : List BVICode → Bool
+bvi-label-table-sound? codes =
+  bvi-all-canonical? codes and
+  bvi-unique-sources? codes and
+  bvi-unique-targets? codes
+
+
+;;; II. An entry must be installed under its original code owner
+
+source-code-present? : CodeId → List FirstOrderCode → Bool
+source-code-present? source codes =
+  find-first-code source codes
+    | Nothing = False
+    | Just _ = True
+
+
+target-source-present? : CodeId → List BVICode → Bool
+target-source-present? source codes =
+  find-bvi-source source codes
+    | Nothing = False
+    | Just _ = True
+
+
+source-entry-installed? : FirstOrderCode → List BVICode → Bool
+source-entry-installed? original target =
+  find-bvi-code (bvi-user-label (first-code-id original)) target
+    | Nothing = False
+    | Just installed =
+        nat-equal? (first-code-id original) (bvi-code-source installed)
+
+
+all-source-entries-installed? : List FirstOrderCode → List BVICode → Bool
+all-source-entries-installed? [] _ = True
+all-source-entries-installed? (code ∷ rest) target =
+  source-entry-installed? code target and
+  all-source-entries-installed? rest target
+
+
+no-added-source-entries? : List BVICode → List FirstOrderCode → Bool
+no-added-source-entries? [] _ = True
+no-added-source-entries? (code ∷ rest) source =
+  source-code-present? (bvi-code-source code) source and
+  no-added-source-entries? rest source
+
+
+bvi-code-table-corresponds? : FirstOrderProgram → BVIProgram → Bool
+bvi-code-table-corresponds? source target =
+  bvi-label-table-sound? (bvi-codes target) and
+  length (first-codes source) == length (bvi-codes target) and
+  all-source-entries-installed? (first-codes source) (bvi-codes target) and
+  no-added-source-entries? (bvi-codes target) (first-codes source)
+
+
+;;; III. Exact rejection reasons are useful at the compiler boundary
+
+data BVINameError :: Set
+  BVIReservedLabel : BVINameError
+  BVIDuplicateSource : BVINameError
+  BVIDuplicateTarget : BVINameError
+  BVIWrongCodeTableSize : BVINameError
+  BVIMissingSourceCode : BVINameError
+  BVIExtraneousCode : BVINameError
+
+
+check-bvi-code-names : FirstOrderProgram → BVIProgram →
+                       Either BVINameError Nat
+check-bvi-code-names source candidate
+  | not (bvi-all-canonical? (bvi-codes candidate)) =
+      Left BVIReservedLabel
+  | not (bvi-unique-sources? (bvi-codes candidate)) =
+      Left BVIDuplicateSource
+  | not (bvi-unique-targets? (bvi-codes candidate)) =
+      Left BVIDuplicateTarget
+  | not (length (first-codes source) == length (bvi-codes candidate)) =
+      Left BVIWrongCodeTableSize
+  | not (all-source-entries-installed?
+          (first-codes source) (bvi-codes candidate)) =
+      Left BVIMissingSourceCode
+  | not (no-added-source-entries?
+          (bvi-codes candidate) (first-codes source)) =
+      Left BVIExtraneousCode
+  | otherwise = Right (length (bvi-codes candidate))
+
+
+;;; IV. Observational provenance for diagnostics and future derivations
+
+data BVINameRelation :: Set
+  CodeOwnerRel : CodeId → Nat → BVINameRelation
+
+
+name-relation-source : BVINameRelation → CodeId
+name-relation-source (CodeOwnerRel owner _) = owner
+
+
+name-relation-target : BVINameRelation → Nat
+name-relation-target (CodeOwnerRel _ target) = target
+
+
+name-relation-valid? : BVINameRelation → Bool
+name-relation-valid? (CodeOwnerRel owner target) =
+  bvi-user-label-valid? owner target
+
+
+find-installed-relation : CodeId → List BVICode → Maybe BVINameRelation
+find-installed-relation owner codes =
+  find-bvi-source owner codes
+    | Nothing = Nothing
+    | Just entry = Just (CodeOwnerRel owner (bvi-code-label entry))
+
+
+all-installed-relations-valid? : List FirstOrderCode → List BVICode → Bool
+all-installed-relations-valid? [] _ = True
+all-installed-relations-valid? (source ∷ rest) codes =
+  find-installed-relation (first-code-id source) codes
+    | Nothing = False
+    | Just relation =
+        name-relation-valid? relation and
+        all-installed-relations-valid? rest codes

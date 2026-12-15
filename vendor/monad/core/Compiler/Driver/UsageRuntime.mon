@@ -1,0 +1,120 @@
+;;; UsageRuntime.mon --- Strict closure strengthening before functional lowering
+
+:author   Laluxx
+:version  0.34.0
+:keywords compiler functional optimization phase witnesses ELF64
+
+;;; Commentary:
+
+ The projected ClosureProgram is input to the existing first-order/BVI/Data
+ and optimized RuntimeHIR route. There is no new calling convention. The
+ public artifact retains the original-to-projected relation; downstream
+ readback is performed relative to that exact projected source.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Either
+import Compiler.IR.Closure
+import Compiler.Pass.Closure.Usage.Projection
+import Compiler.Pass.Closure.Usage.Audit
+import Compiler.Proof.FirstOrder.UsageObservation
+import Compiler.Driver.Closure
+import Compiler.Support.Bytes
+
+module Compiler.Driver.UsageRuntime where
+
+
+data UsageRuntimeError :: Set
+  UsageProposalRejected : UsageProjectionError → UsageRuntimeError
+  UsageAuditRejected : UsageAuditError → UsageRuntimeError
+  UsageObservationRejected : UsageObservationError → UsageRuntimeError
+  UsageBackendRejected : ClosureCompilationError → UsageRuntimeError
+  UsageReadbackRejected : ClosureReadbackError → UsageRuntimeError
+  UsageOriginalMismatch : UsageRuntimeError
+
+
+| Preserve the original structural rejection tag for callers that use it.
+| Observation failures form a separate diagnostic category.
+usage-observation-error : UsageObservationError → UsageRuntimeError
+usage-observation-error (UsageRestrictionRejected err) = UsageAuditRejected err
+usage-observation-error err = UsageObservationRejected err
+
+
+record UsageRuntimeObject : Set where
+  constructor UsageObject
+  field
+    usage-relation : AuditedUsage
+    usage-object   : VerifiedClosureObject
+
+
+| The old driver is used unchanged. Every representation and runtime
+| conversion witness belongs to the projected closure program, not to
+| the original (which has a different private calling convention).
+compile-usage-runtime : Nat → ClosureProgram → Either UsageRuntimeError UsageRuntimeObject
+compile-usage-runtime fuel source =
+  propose-usage-projection source
+    | Left err = Left (UsageProposalRejected err)
+    | Right candidate =
+        verify-usage-observations source candidate
+          | Left err = Left (usage-observation-error err)
+          | Right observed =
+              compile-closure-object fuel (usage-target (observed-usage-relation observed))
+                | Left err = Left (UsageBackendRejected err)
+                | Right object = Right (UsageObject (observed-usage-relation observed) object)
+
+
+usage-object-bytes : UsageRuntimeObject → ByteVector
+usage-object-bytes artifact = closure-object-bytes (usage-object artifact)
+
+
+| Accept any sound restriction, not only the producer's maximal slice.
+| Recheck the source identity and the actual proposed projection; then
+| rebuild the downstream object from the independently admitted target.
+readback-usage-runtime : Nat → ClosureProgram → UsageRuntimeObject →
+                         Either UsageRuntimeError UsageRuntimeObject
+readback-usage-runtime fuel original claimed =
+  same-closure-source? original (usage-original (usage-relation claimed))
+    | False = Left UsageOriginalMismatch
+    | True  =
+        verify-usage-observations original (usage-target (usage-relation claimed))
+          | Left err = Left (usage-observation-error err)
+          | Right observed =
+              readback-closure-object fuel (usage-target (observed-usage-relation observed))
+                (usage-object claimed)
+                | Left err = Left (UsageReadbackRejected err)
+                | Right object = Right (UsageObject (observed-usage-relation observed) object)
+
+
+;;; Diagnostics
+
+| These are static source sizes, not ABI traffic or dynamic cost estimates.
+record ClosureSize : Set where
+  constructor SizeClosure
+  field
+    size-captures : Nat
+    size-arguments : Nat
+    size-body-instructions : Nat
+
+
+code-sizes : List ClosureCode → ClosureSize
+code-sizes [] = SizeClosure 0 0 0
+code-sizes (code ∷ rest) =
+  code-sizes rest
+    | SizeClosure cs args body = SizeClosure
+        (length (code-captures code) + cs)
+        (length (code-arguments code) + args)
+        (length (code-instructions code) + body)
+
+
+usage-original-size : UsageRuntimeObject → ClosureSize
+usage-original-size artifact =
+  code-sizes (closure-definitions (usage-original (usage-relation artifact)))
+
+
+usage-target-size : UsageRuntimeObject → ClosureSize
+usage-target-size artifact =
+  code-sizes (closure-definitions (usage-target (usage-relation artifact)))

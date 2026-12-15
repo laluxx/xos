@@ -1,0 +1,176 @@
+;;; IndexedIntroductions.mon --- Constructor authority from formed families
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core indexed-gadt constructor-typing certified-signature
+
+;;; Commentary:
+
+ Indexed family formation and an executable Con literal are distinct.
+ This module connects them with an inventory-indexed membership witness,
+ a checked constructor telescope, and a result type computed by actual
+ substitutions. An identifier or generated syntax token is never proof of
+ membership. This is an introduction judgment in the enlarged inductive
+ world, not a fraudulent HasType judgment in the ordinary signature alone.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.IndexedFamilies
+import Syntax.Agda.Core.Syntax.IndexConstraints
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.IndexTyping
+import Syntax.Agda.Core.Rules.IndexedConstructorFormation
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.IndexedAdmission
+import Syntax.Agda.Core.Checkers.ConstructorElaboration
+
+module Syntax.Agda.Core.Rules.IndexedIntroductions where
+
+
+;;; I. Membership in the ORIGINAL checked constructor inventory
+
+| Unlike a name lookup, this proof identifies the exact constructor
+| telescope, including its field types and indexed result.
+data InventoryConstructor :: (Σ : Signature k) → Nat → Context n →
+                             IndexTelescope n →
+                             (cs : List (Constructor n)) →
+                             Constructor n → Set
+  FirstConstructor : IndexedConstructorFormation Σ family Γ Δ c →
+                     InventoryConstructor Σ family Γ Δ (c ∷ cs) c
+  LaterConstructor : InventoryConstructor Σ family Γ Δ cs c →
+                     InventoryConstructor Σ family Γ Δ (other ∷ cs) c
+
+data SomeInventoryConstructor :: Signature k → Nat → Context n →
+                                 IndexTelescope n → List (Constructor n) → Set
+  FoundInventoryConstructor : (c : Constructor n) →
+                              InventoryConstructor Σ family Γ Δ cs c →
+                              SomeInventoryConstructor Σ family Γ Δ cs
+
+data InventoryLookupError :: Set
+  MissingIndexedConstructor : Nat → InventoryLookupError
+
+find-in-formed-inventory : (id : Nat) →
+                           (forms : IndexedConstructorInventory Σ family Γ Δ cs) →
+                           Either InventoryLookupError
+                             (SomeInventoryConstructor Σ family Γ Δ cs)
+find-in-formed-inventory id InventoryEnd = Left (MissingIndexedConstructor id)
+find-in-formed-inventory id (InventoryCons {c = c} form rest) =
+  equal-nat id (constructor-id c)
+    | Just refl → Right (FoundInventoryConstructor c (FirstConstructor form))
+    | Nothing →
+        find-in-formed-inventory id rest
+          | Left err → Left err
+          | Right (FoundInventoryConstructor member membership) →
+              Right (FoundInventoryConstructor member (LaterConstructor membership))
+
+
+;;; II. A checked constructor application retains its dependent return
+
+| Return indices are rechecked against the original dependent telescope.
+| A bare FamilyApplication (only a head and argument list) is insufficient:
+| an application with ill-typed indices must not be certified.
+data CheckedIndexedResult :: (Σ : Signature k) → (Γ : Context n) →
+                             Nat → IndexTelescope n → Term n → Set
+  IndexedResultProof :
+                       (indices : List (Term n)) →
+                       CheckedIndices Σ Γ Δ indices →
+                       (result ≡ apply-spine (Global family) indices) →
+                       CheckedIndexedResult Σ Γ family Δ result
+
+| The result is a family application whose indices arise from the original
+| constructor return after every field has been instantiated.
+data IndexedIntroduction :: (Σ : Signature k) → (Γ : Context n) →
+                            Nat → IndexTelescope n →
+                            List (Constructor n) → Term n → Term n → Set
+  IntroduceIndexed : (ctor : Constructor n) →
+                     InventoryConstructor Σ family Γ Δ cs ctor →
+                     (args : List (Term n)) →
+                     CheckedConstructorArguments Σ Γ ctor args result →
+                     CheckedIndexedResult Σ Γ family Δ result →
+                     IndexedIntroduction Σ Γ family Δ cs
+                       (Con (constructor-id ctor) args) result
+
+data SomeIndexedIntroduction :: Signature k → Context n → Nat →
+                                IndexTelescope n → List (Constructor n) → Set
+  IntroductionFound : (term result : Term n) →
+                      IndexedIntroduction Σ Γ family Δ cs term result →
+                      SomeIndexedIntroduction Σ Γ family Δ cs
+
+data IntroductionError :: Set
+  UnknownConstructor        : Nat → IntroductionError
+  ConstructorFieldsInvalid  : CheckedArgumentsError → IntroductionError
+  ConstructorReturnInvalid  : Nat → IntroductionError
+  ConstructorIndicesInvalid : IndexTypeError → IntroductionError
+
+| Total checking is fuel-bounded by the existing proof-producing checker.
+| The family and formation proofs are read from the checked inventory.
+introduce-indexed : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                    (Γ : Context n) → (family : Nat) →
+                    (Δ : IndexTelescope n) →
+                    (cs : List (Constructor n)) →
+                    (forms : IndexedConstructorInventory Σ family Γ Δ cs) →
+                    (id : Nat) → List (Term n) →
+                    Either IntroductionError
+                      (SomeIndexedIntroduction Σ Γ family Δ cs)
+introduce-indexed fuel checked Γ family Δ cs forms id args =
+  find-in-formed-inventory id forms
+    | Left _ → Left (UnknownConstructor id)
+    | Right (FoundInventoryConstructor ctor membership) →
+        check-arguments-proof fuel checked Γ ctor args
+          | Left err → Left (ConstructorFieldsInvalid err)
+          | Right (FullyApplied result evidence) →
+              family-application family result
+                | Nothing → Left (ConstructorReturnInvalid id)
+                | Just (AppliedFamily _ indices) →
+                    check-index-arguments fuel checked Γ Δ indices
+                      | Left err → Left (ConstructorIndicesInvalid err)
+                      | Right typed-indices →
+                          same-scoped result (apply-spine (Global family) indices)
+                            | Nothing → Left (ConstructorReturnInvalid id)
+                            | Just refl →
+                                Right (IntroductionFound (Con id args) result
+                                  (IntroduceIndexed ctor membership args evidence
+                                    (IndexedResultProof indices typed-indices refl)))
+
+
+;;; III. The enlarged typing judgment is indexed by its inductive world
+
+| The ordinary Σ alone does not contain family formation entries; so it
+| would be WRONG to add TyConstructor Σ Γ with no family ownership premise.
+| Instead, this judgment requires the formed inductive authority explicitly.
+data IndexedHasType :: (Σ : Signature k) → (Γ : Context n) →
+                       (family : Nat) → (Δ : IndexTelescope n) →
+                       (cs : List (Constructor n)) → Term n → Term n → Set
+  TyIndexedIntroduction :
+                          IndexedConstructorInventory Σ family Γ Δ cs →
+                          IndexedIntroduction Σ Γ family Δ cs term result →
+                          IndexedHasType Σ Γ family Δ cs term result
+
+| A formed world may contain numerous inductive families. Its indices
+| cannot be silently projected into the ordinary global signature.
+| In the fully self-hosted compiler, the trusted signature will include
+| family declarations and their canonical constructor introductions.
+| An ordinary HasType Σ Γ (Con ...) theorem cannot yet be constructed from
+| the CLOSED ordinary signature alone; the family is in IndexedExtension.
+
+
+;;; IV. Reification preserves the nominal constructor and computed indices
+
+introduced-term : IndexedIntroduction Σ Γ family Δ cs term result → Term n
+introduced-term (IntroduceIndexed ctor _ args _ _) =
+  Con (constructor-id ctor) args
+
+introduced-type : IndexedIntroduction Σ Γ family Δ cs term result → Term n
+introduced-type {result = result} _ = result
+
+| The following is intentionally NOT exported:
+|     checked syntax -> HasType Σ Γ (Con id args) arbitraryClaimedType
+| No arbitrary claimed result type appears in this interface.

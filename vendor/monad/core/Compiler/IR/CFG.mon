@@ -1,0 +1,253 @@
+;;; CFG.mon --- A nominal control-flow graph for Monad's first SSA compiler stage
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler control-flow SSA dominance nominal-blocks source-locations
+
+;;; Commentary:
+
+ A control-flow graph is an executable representation, not another syntax
+ for the dependent object language.  The frontend may emit this graph ONLY
+ after all source-level typing and erasure obligations have been discharged.
+ Nothing in this module claims that a raw graph was produced by an admitted
+ term; a graph describes ordinary runtime computation and can be rejected.
+
+ The distinction between source variables and SSA registers is essential.
+ Source variables may be assigned repeatedly.  SSA registers may have one
+ definition only.  Parameters are a third, disjoint namespace.  Constructor
+ switch labels retain their nominal constructor IDs; they are not small
+ ordinal positions in a generated datatype.
+
+ The graph has a unique entry, a finite set of uniquely named blocks, and
+ explicit terminators.  There are no implicit fall-through edges.  An
+ ordinary switch always has a default edge: only a separate, kernel-owned
+ exhaustiveness certificate may justify removing it in later lowering.
+
+ The operations here are pure and deterministic.  Their failures never
+ authorize publication of typed HIR, SSA, or code-generation artifacts.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.IR.CFG where
+
+
+;;; I. Two disjoint names and one operational instruction family
+
+data SourceOperand :: Set
+  FromLocal     : LocalId → SourceOperand
+  FromParameter : ParamId → SourceOperand
+  Immediate     : Int → SourceOperand
+
+
+data SSAOperand :: Set
+  Register  : ValueId → SSAOperand
+  Parameter : ParamId → SSAOperand
+  Constant  : Int → SSAOperand
+
+
+data SourceInstruction :: Set
+  Assign : LocalId → Operation → List SourceOperand → SourceInstruction
+
+
+data SSAInstruction :: Set
+  Bind : ValueId → LocalId → Operation → List SSAOperand → SSAInstruction
+
+
+;;; II. Total control-flow syntax and exact successor edges
+
+data SourceTerminator :: Set
+  JumpTo    : BlockId → SourceTerminator
+  BranchOn  : SourceOperand → BlockId → BlockId → SourceTerminator
+  SwitchOn  : SourceOperand → List (ConId, BlockId) → BlockId → SourceTerminator
+  Return    : SourceOperand → SourceTerminator
+  Trap      : Nat → SourceTerminator
+
+
+data SSATerminator :: Set
+  SSAJump   : BlockId → SSATerminator
+  SSABranch : SSAOperand → BlockId → BlockId → SSATerminator
+  SSASwitch : SSAOperand → List (ConId, BlockId) → BlockId → SSATerminator
+  SSAReturn : SSAOperand → SSATerminator
+  SSATrap   : Nat → SSATerminator
+
+
+data SourceBlock :: Set
+  RawBlock : BlockId → List SourceInstruction → SourceTerminator → SourceBlock
+
+
+data Phi :: Set
+  Merge : LocalId → ValueId → List (BlockId, SSAOperand) → Phi
+
+
+data SSABlock :: Set
+  BasicBlock : BlockId → List Phi → List SSAInstruction →
+               SSATerminator → SSABlock
+
+
+data SourceCFG :: Set
+  RawCFG : BlockId → List ParamId → List SourceBlock → SourceCFG
+
+
+data SSACFG :: Set
+  GraphSSA : BlockId → List ParamId → List SSABlock → SSACFG
+
+source-cfg-entry : SourceCFG → BlockId
+source-cfg-entry (RawCFG entry _ _) = entry
+
+source-cfg-parameters : SourceCFG → List ParamId
+source-cfg-parameters (RawCFG _ parameters _) = parameters
+
+source-cfg-blocks : SourceCFG → List SourceBlock
+source-cfg-blocks (RawCFG _ _ blocks) = blocks
+
+block-name : SourceBlock → BlockId
+block-name (RawBlock id _ _) = id
+
+ssa-block-name : SSABlock → BlockId
+ssa-block-name (BasicBlock id _ _ _) = id
+
+block-instructions : SourceBlock → List SourceInstruction
+block-instructions (RawBlock _ statements _) = statements
+
+block-terminator : SourceBlock → SourceTerminator
+block-terminator (RawBlock _ _ terminal) = terminal
+
+ssa-block-phis : SSABlock → List Phi
+ssa-block-phis (BasicBlock _ phis _ _) = phis
+
+ssa-block-instructions : SSABlock → List SSAInstruction
+ssa-block-instructions (BasicBlock _ _ instructions _) = instructions
+
+ssa-block-terminator : SSABlock → SSATerminator
+ssa-block-terminator (BasicBlock _ _ _ terminal) = terminal
+
+switch-destinations : List (ConId, BlockId) → List BlockId
+switch-destinations [] = []
+switch-destinations ((_ , destination) ∷ rest) =
+  destination ∷ switch-destinations rest
+
+switch-identifiers : SourceTerminator → List ConId
+switch-identifiers (SwitchOn _ cases _) = switch-case-identifiers cases
+switch-identifiers _ = []
+
+switch-case-identifiers : List (ConId, BlockId) → List ConId
+switch-case-identifiers [] = []
+switch-case-identifiers ((id , _) ∷ rest) =
+  id ∷ switch-case-identifiers rest
+
+successors : SourceTerminator → List BlockId
+successors (JumpTo next) = [next]
+successors (BranchOn _ yes no) = [yes , no]
+successors (SwitchOn _ cases fallback) =
+  switch-destinations cases ++ [fallback]
+successors (Return _) = []
+successors (Trap _) = []
+
+ssa-successors : SSATerminator → List BlockId
+ssa-successors (SSAJump next) = [next]
+ssa-successors (SSABranch _ yes no) = [yes , no]
+ssa-successors (SSASwitch _ cases fallback) =
+  switch-destinations cases ++ [fallback]
+ssa-successors (SSAReturn _) = []
+ssa-successors (SSATrap _) = []
+
+
+ ;;; III. Finite identifier sets are imported from Compiler.Support.NatSet
+
+;;; IV. Explicit lookup and the named program boundary
+
+find-block : BlockId → List SourceBlock → Maybe SourceBlock
+find-block _ [] = Nothing
+find-block wanted (block ∷ blocks) =
+  find-block-result wanted block blocks
+
+find-block-result : BlockId → SourceBlock → List SourceBlock →
+                    Maybe SourceBlock
+find-block-result wanted block blocks =
+  (_≡ᵇ_ (block-name block) wanted)
+    | True = Just block
+    | False = find-block wanted blocks
+
+find-ssa-block : BlockId → List SSABlock → Maybe SSABlock
+find-ssa-block _ [] = Nothing
+find-ssa-block wanted (block ∷ blocks) =
+  find-ssa-block-result wanted block blocks
+
+find-ssa-block-result : BlockId → SSABlock → List SSABlock →
+                        Maybe SSABlock
+find-ssa-block-result wanted block blocks =
+  (_≡ᵇ_ (ssa-block-name block) wanted)
+    | True = Just block
+    | False = find-ssa-block wanted blocks
+
+all-block-names : List SourceBlock → List BlockId
+all-block-names [] = []
+all-block-names (block ∷ blocks) = block-name block ∷ all-block-names blocks
+
+all-ssa-block-names : List SSABlock → List BlockId
+all-ssa-block-names [] = []
+all-ssa-block-names (block ∷ blocks) = ssa-block-name block ∷ all-ssa-block-names blocks
+
+source-operand-locals : SourceOperand → List LocalId
+source-operand-locals (FromLocal id) = [id]
+source-operand-locals _ = []
+
+instruction-local-uses : SourceInstruction → List LocalId
+instruction-local-uses (Assign _ _ operands) =
+  canonicalⁿ (source-operands-locals operands)
+
+source-operands-locals : List SourceOperand → List LocalId
+source-operands-locals [] = []
+source-operands-locals (x ∷ xs) =
+  _∪_ (source-operand-locals x) (source-operands-locals xs)
+
+instruction-local-def : SourceInstruction → LocalId
+instruction-local-def (Assign id _ _) = id
+
+instruction-operation : SourceInstruction → Operation
+instruction-operation (Assign _ operation _) = operation
+
+instruction-operands : SourceInstruction → List SourceOperand
+instruction-operands (Assign _ _ operands) = operands
+
+terminator-local-uses : SourceTerminator → List LocalId
+terminator-local-uses (JumpTo _) = []
+terminator-local-uses (BranchOn test _ _) = source-operand-locals test
+terminator-local-uses (SwitchOn test _ _) = source-operand-locals test
+terminator-local-uses (Return result) = source-operand-locals result
+terminator-local-uses (Trap _) = []
+
+source-operand-params : SourceOperand → List ParamId
+source-operand-params (FromParameter id) = [id]
+source-operand-params _ = []
+
+source-operands-params : List SourceOperand → List ParamId
+source-operands-params [] = []
+source-operands-params (x ∷ xs) =
+  _∪_ (source-operand-params x) (source-operands-params xs)
+
+instruction-params : SourceInstruction → List ParamId
+instruction-params (Assign _ _ values) = source-operands-params values
+
+terminator-params : SourceTerminator → List ParamId
+terminator-params (BranchOn x _ _) = source-operand-params x
+terminator-params (SwitchOn x _ _) = source-operand-params x
+terminator-params (Return x) = source-operand-params x
+terminator-params _ = []
+
+
+| The CFG declarations above are unverified input data. Their validation is
+| implemented separately in Compiler.Analysis.Validate.Source.

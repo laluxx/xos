@@ -1,0 +1,103 @@
+;;; AutomaticCases.mon --- ADT declarations generate typed case programs
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core total-pattern-matching first-class-ADT typed-cases
+
+;;; Commentary:
+
+ A new algebraic datatype does NOT require a bespoke pattern-matching
+ implementation. The datatype's constructor telescope generates each
+ branch's dependent Π-type, and its constructor inventory generates the
+ exhaustive decision tree. The result is directly executable by the
+ environment machine's canonical Case/Con eliminator.
+
+ The scrutinee, motive and ALL branches are checked against a certified
+ definition signature. This is intentionally NOT a TyCase constructor:
+ that stronger proof requires the self-hosted kernel to admit a dependent
+ inductive family and transport indexed patterns through equality.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.DependentBranches
+import Syntax.Agda.Core.Checkers.InductiveCoverage
+
+module Syntax.Agda.Core.Checkers.AutomaticCases where
+
+
+;;; I. A case has proof-carrying checked source premises
+
+data PreparedCase :: (Σ : Signature k) → (Γ : Context n) →
+                     List (Constructor n) → Term n → Term n →
+                     Term (S n) → Set
+  Prepared : HasType Σ Γ scrutinee scrutineeType →
+             HasType Σ (Extend Γ scrutineeType) motive (U level) →
+             CheckedBranchTelescope Σ Γ constructors motive →
+             GeneratedCase n →
+             PreparedCase Σ Γ constructors scrutinee scrutineeType motive
+
+| Every piece of the compiled case is checked or derived from the same
+| family constructor list. It is not enough to check only the supplied
+| branches, since an omitted constructor might be reachable.
+data CasePreparationError :: Set
+  ParameterizedFamily : CasePreparationError
+  IllTypedScrutinee   : DerivationError → CasePreparationError
+  IllTypedMotive      : DerivationError → CasePreparationError
+  IllTypedBranch      : BranchError → CasePreparationError
+  IncompleteCase      : CaseError → CasePreparationError
+
+
+;;; II. The dependent motive determines the result after substitution
+
+case-result : (n : Nat) → Term (S n) → Term n → Term n
+case-result n motive scrutinee = instantiate n motive scrutinee
+
+prepare-branches : (fuel : Nat) → CheckedSignature Σ →
+  (Γ : Context n) → List (Constructor n) → Term (S n) →
+  List (Nat, Term n) →
+  Either CasePreparationError
+    (CheckedBranchTelescope Σ Γ constructors motive)
+prepare-branches fuel checked Γ constructors motive bodies =
+  check-exact-branches fuel checked Γ constructors motive bodies
+    | Left err → Left (IllTypedBranch err)
+    | Right witnesses → Right witnesses
+
+
+;;; III. One executable branch compilation for any new datatype
+
+prepare-case : (fuel : Nat) → (checked : CheckedSignature Σ) →
+  (Γ : Context n) → (family : DataFamily n) →
+  (scrutinee : Term n) → (scrutineeType : Term n) →
+  (motive : Term (S n)) → (alternatives : List (Nat, Term n)) →
+  Either CasePreparationError
+    (Term n, Term n)
+prepare-case fuel checked Γ (DataBind parameter body)
+  scrutinee scrutineeType motive alternatives = Left ParameterizedFamily
+prepare-case fuel checked Γ (DataBody id mid name level constructors)
+  scrutinee scrutineeType motive alternatives = do
+    _ ← check-proof fuel checked Γ scrutinee scrutineeType
+           | Left err → Left (IllTypedScrutinee err)
+           | Right evidence → Right evidence
+    _ ← sort-proof fuel checked (Extend Γ scrutineeType) motive
+           | Left err → Left (IllTypedMotive err)
+           | Right (SortDone _ evidence) → Right evidence
+    branches ← prepare-branches fuel checked Γ constructors motive alternatives
+    generated ← compile-generated-case
+      (constructor-identifiers constructors) scrutinee motive alternatives
+        | Left err → Left (IncompleteCase err)
+        | Right case → Right case
+    Right (generated-term generated, case-result n motive scrutinee)
+
+| prepare-case returns the canonical SCExpr and its expected type.
+| The true dependent case introduction theorem and certified ι-conversion
+| must be implemented by the kernel; this function does not forge them.

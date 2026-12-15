@@ -1,0 +1,266 @@
+;;; Scope.mon --- Independent lexical and representation checker for ClosLang
+
+:author Laluxx
+:version 0.3.0
+:keywords compiler closure scoping static-call capture word-representation
+
+;;; Commentary:
+
+| All source validation is independent of the closure conversion producer.
+| A closure can only be introduced by SClosure, and its code identity is
+| resolved at construction. Closure names are linear declarations: there
+| is no reassignment and no coercion between closure identifiers and words.
+|
+| In each code body, the capture formals and call formals comprise a single
+| source-parameter namespace. No instruction may refer to an undeclared
+| value or a later result. The existing RuntimeHIR word-type signatures are
+| reused exactly, including its restrictions on pointer/Boolean literals.
+| No 'unknown' instruction is silently accepted as pure or safe to inline.
+|
+| We deliberately check a stronger invariant than needed by a bare AST
+| transformation: every word binder is globally fresh within its function
+| or code body. That gives an SSA-style immutable evaluation environment,
+| necessary for replaying captured operands without extra loads/stores.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.Support.NatSet
+import Compiler.Analysis.Validate.RuntimeHIR
+
+module Compiler.Analysis.Closure.Scope where
+
+
+;;; I. Generic unique-identifier predicates without hidden equality
+
+closure-names-unique? : List Nat → Bool
+closure-names-unique? [] = True
+closure-names-unique? (name ∷ remaining) =
+  (if (not (_∈?_ name remaining))
+      (closure-names-unique? remaining)
+      False)
+
+closure-parameters-unique? : List RuntimeParameter → Bool
+closure-parameters-unique? parameters =
+  closure-names-unique? (runtime-parameter-identities parameters)
+
+closure-binders-unique? : List RuntimeBinder → Bool
+closure-binders-unique? binders =
+  closure-names-unique? (runtime-binder-identities binders)
+
+code-formals : ClosureCode → List RuntimeParameter
+code-formals definition =
+  _++_ (code-captures definition) (code-arguments definition)
+
+
+;;; II. Validate one declaration in its isolated lexical environment
+
+| Reusing RuntimeHIR checks does not collapse lexical scopes: the supplied
+| code formals are exactly the code's own captures plus call parameters.
+| Free references to caller ParamAtoms cannot validate by coincidence.
+code-body-valid? : List RuntimeForeign → ClosureCode → Bool
+code-body-valid? foreigns definition =
+  code-formals definition
+    | formals =
+      code-local-binders definition
+        | locals =
+          (if (closure-parameters-unique? formals)
+              (if (closure-binders-unique? locals)
+                  (if (runtime-instructions-valid? formals foreigns []
+                        (code-instructions definition))
+                      (runtime-atom-has-type? formals locals
+                        (code-result definition) (code-return definition))
+                      False)
+                  False)
+              False)
+
+all-code-bodies-valid? : List RuntimeForeign → List ClosureCode → Bool
+all-code-bodies-valid? _ [] = True
+all-code-bodies-valid? foreigns (definition ∷ remaining) =
+  (if (code-body-valid? foreigns definition)
+      (all-code-bodies-valid? foreigns remaining)
+      False)
+
+
+;;; III. Source bindings are checked in evaluation order
+
+| An SClosure instruction records a typed capture environment. We retain
+| that immutable environment for a subsequent SInvoke; it may contain
+| word locals previously defined by any earlier step, including a call.
+| The environment is never interpreted as an untrusted heap pointer.
+data ClosureScope :: Set
+  ScopeAt : List RuntimeBinder → List BoundClosure → ClosureScope
+
+scope-locals : ClosureScope → List RuntimeBinder
+scope-locals (ScopeAt locals _) = locals
+
+scope-closures : ClosureScope → List BoundClosure
+scope-closures (ScopeAt _ closures) = closures
+
+new-local : RuntimeBinder → ClosureScope → ClosureScope
+new-local binder (ScopeAt locals closures) =
+  ScopeAt (binder ∷ locals) closures
+
+new-closure : BoundClosure → ClosureScope → ClosureScope
+new-closure closure (ScopeAt locals closures) =
+  ScopeAt locals (closure ∷ closures)
+
+| A constructor captures the concrete type sequence of a code declaration;
+| it is ill-typed if a source value is missing, out of scope or mismatched.
+constructor-typed? : ClosureProgram → ClosureScope →
+                     CodeId → List RuntimeAtom → Bool
+constructor-typed? source state identity arguments =
+  find-code identity (closure-definitions source)
+    | Nothing = False
+    | Just definition =
+        runtime-atoms-have-types?
+          (closure-parameters source) (scope-locals state)
+          (closure-formal-types (code-captures definition)) arguments
+
+closure-formal-types : List RuntimeParameter → List RuntimeType
+closure-formal-types [] = []
+closure-formal-types (parameter ∷ remaining) =
+  parameter-representation parameter ∷ closure-formal-types remaining
+
+| Code identity comes from the CONSTRUCTED closure, not directly from an
+| invocation. A call cannot redirect to a different code label at runtime.
+invocation-typed? : ClosureProgram → ClosureScope →
+                    RuntimeBinder → ClosureId → List RuntimeAtom → Bool
+invocation-typed? source state binder identity arguments =
+  find-bound identity (scope-closures state)
+    | Nothing = False
+    | Just captured =
+        invocation-code-typed? source state binder arguments captured
+
+invocation-code-typed? : ClosureProgram → ClosureScope → RuntimeBinder →
+                         List RuntimeAtom → BoundClosure → Bool
+invocation-code-typed? source state binder arguments captured =
+  find-code (bound-code captured) (closure-definitions source)
+    | Nothing = False
+    | Just definition =
+        invocation-definition-valid? source state binder arguments definition
+
+invocation-definition-valid? : ClosureProgram → ClosureScope →
+                              RuntimeBinder → List RuntimeAtom →
+                              ClosureCode → Bool
+invocation-definition-valid? source state binder arguments definition =
+  (if (runtime-type=? (binder-representation binder) (code-result definition))
+      (runtime-atoms-have-types? (closure-parameters source)
+        (scope-locals state) (closure-formal-types (code-arguments definition))
+        arguments)
+      False)
+
+
+;;; IV. Sequential inspection cannot forgive forward references
+
+check-closure-step : ClosureProgram → ClosureScope → ClosureStep → Maybe ClosureScope
+check-closure-step source state (SClosure id code captures) =
+  (if (constructor-typed? source state code captures)
+      (Just (new-closure (CapturedClosure id code captures) state))
+      Nothing)
+check-closure-step source state (SPrimitive binder operator arguments) =
+  (if (runtime-instruction-valid?
+        (closure-parameters source) (closure-foreigns source)
+        (scope-locals state) (HPrimitive binder operator arguments))
+      (Just (new-local binder state))
+      Nothing)
+check-closure-step source state (SForeign binder symbol arguments) =
+  (if (runtime-instruction-valid?
+        (closure-parameters source) (closure-foreigns source)
+        (scope-locals state) (HCall binder symbol arguments))
+      (Just (new-local binder state))
+      Nothing)
+check-closure-step source state (SInvoke binder identity arguments) =
+  (if (invocation-typed? source state binder identity arguments)
+      (Just (new-local binder state))
+      Nothing)
+
+check-closure-steps : ClosureProgram → ClosureScope →
+                      List ClosureStep → Maybe ClosureScope
+check-closure-steps _ state [] = Just state
+check-closure-steps source state (step ∷ remaining) =
+  check-closure-step source state step
+    | Nothing = Nothing
+    | Just next = check-closure-steps source next remaining
+
+
+;;; V. Admission checks disjoint closure and local namespaces
+
+closure-program-static-valid? : ClosureProgram → Bool
+closure-program-static-valid? source =
+  (if (closure-parameters-unique? (closure-parameters source))
+      (if (runtime-foreign-names-unique? (closure-foreigns source))
+          (if (closure-names-unique?
+                (code-identities (closure-definitions source)))
+              (if (closure-names-unique?
+                    (step-identities (closure-steps source)))
+                  (if (closure-binders-unique?
+                        (step-local-binders (closure-steps source)))
+                      (all-code-bodies-valid? (closure-foreigns source)
+                        (closure-definitions source))
+                      False)
+                  False)
+              False)
+          False)
+      False)
+
+closure-program-valid? : ClosureProgram → Bool
+closure-program-valid? source =
+  (if (closure-program-static-valid? source)
+      (closure-computation-valid? source)
+      False)
+
+closure-computation-valid? : ClosureProgram → Bool
+closure-computation-valid? source =
+  check-closure-steps source (ScopeAt [] []) (closure-steps source)
+    | Nothing = False
+    | Just state =
+        runtime-atom-has-type?
+          (closure-parameters source) (scope-locals state)
+          (closure-result source) (closure-return source)
+
+
+;;; VI. A checked syntactic boundary, not an unforgeable proof object
+
+data ClosureAdmissionError :: Set
+  IllScopedClosureProgram : ClosureAdmissionError
+
+| The constructor is public; downstream drivers MUST re-run admission.
+data ScopedClosureProgram :: Set
+  SourceClosureChecked : ClosureProgram → ScopedClosureProgram
+
+scoped-closure-source : ScopedClosureProgram → ClosureProgram
+scoped-closure-source (SourceClosureChecked source) = source
+
+check-closure-program : ClosureProgram →
+                        Either ClosureAdmissionError ScopedClosureProgram
+check-closure-program source =
+  if closure-program-valid? source
+  then Right (SourceClosureChecked source)
+  else Left IllScopedClosureProgram
+
+
+;;; VII. Collision and causality probes for source-only diagnostics
+
+closure-source-has-calls? : ClosureProgram → Bool
+closure-source-has-calls? source =
+  closure-all-call-count source > 0
+
+closure-source-has-code? : ClosureProgram → Bool
+closure-source-has-code? source =
+  closure-code-count source > 0
+
+closure-source-can-lower? : ClosureProgram → Bool
+closure-source-can-lower? source = closure-program-valid? source
+
+closure-program-rejects? : ClosureProgram → Bool
+closure-program-rejects? source = not (closure-program-valid? source)

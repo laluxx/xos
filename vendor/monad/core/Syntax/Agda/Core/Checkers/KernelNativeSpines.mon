@@ -1,0 +1,121 @@
+;;; KernelNativeSpines.mon --- Certified dependent application telescopes
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-substitution application-spine self-host
+
+;;; Commentary:
+
+ A dependent function applied to several arguments must not substitute all
+ arguments into the ORIGINAL codomain. After each argument, the next Π type
+ is exposed from the current checked result; its codomain is instantiated
+ capture-avoidantly with the immediately checked argument.
+
+     Γ ⊢ f : Π(x : A). B       Γ ⊢ a : A
+     -------------------------------------------------------
+     Γ ⊢ f a : B[a/x]
+
+ Applying this rule repeatedly constructs a proof for the *original*
+ apply-arguments SCExpr. This module is a derived checker over the existing
+ bidirectional rules, not another syntax or an independent type theory.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+
+module Syntax.Agda.Core.Checkers.KernelNativeSpines where
+
+
+;;; I. Exact result of checking the original application spine
+
+| The result term is definitionally apply-arguments f args, and the
+| evidence retains its correct (potentially dependent) result type.
+data KernelSpineResult :: KernelSignature Σ keys → Context n →
+                          Term n → List (Term n) → Set
+  SpineTyped : (A : Term n) →
+               KernelHasType kernel Γ (apply-arguments f args) A →
+               KernelSpineResult kernel Γ f args
+
+spine-result-type : KernelSpineResult kernel Γ f args → Term n
+spine-result-type (SpineTyped A _) = A
+
+spine-result-term : KernelSpineResult kernel Γ f args → Term n
+spine-result-term _ = apply-arguments f args
+
+
+;;; II. Typed accumulator: every argument is checked before substitution
+
+| The successor call is recursive on the remaining argument list. No
+| intermediate candidate or partial proof escapes after a later failure.
+apply-native-telescope : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  KernelValidContext kernel Γ → (f : Term n) →
+  (T : Term n) → KernelHasType kernel Γ f T →
+  (args : List (Term n)) →
+  Either NativeCheckError (KernelSpineResult kernel Γ f args)
+apply-native-telescope _ _ _ _ f T typed [] =
+  Right (SpineTyped T typed)
+apply-native-telescope Z _ _ _ _ _ _ (_ ∷ _) =
+  Left NativeOutOfFuel
+apply-native-telescope (S fuel) kernel Γ valid f T typed (arg ∷ rest) =
+  expose-native-function fuel kernel Γ valid f T typed
+    | Left err → Left err
+    | Right (NativePi A B function) →
+        check-native fuel kernel Γ valid arg A
+          | Left err → Left err
+          | Right (NativeDone argument) →
+              apply-native-telescope fuel kernel Γ valid
+                (App f arg) (instantiate n B arg)
+                (KApplication function argument) rest
+                | Left err → Left err
+                | Right (SpineTyped result final) →
+                    Right (SpineTyped result final)
+
+
+;;; III. Reconstruct the full spine from raw source, not from an HIR flag
+
+check-native-spine : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (f : Term n) → (args : List (Term n)) →
+  Either NativeCheckError (KernelSpineResult kernel Γ f args)
+check-native-spine Z _ _ _ _ = Left NativeOutOfFuel
+check-native-spine (S fuel) kernel Γ f args =
+  check-native-context fuel kernel Γ
+    | Left err → Left err
+    | Right valid →
+        synth-native fuel kernel Γ valid f
+          | Left err → Left err
+          | Right (NativeInferred T typed) →
+              apply-native-telescope fuel kernel Γ valid f T typed args
+
+
+;;; IV. Bidirectional checking of the final substituted type
+
+| The requested result type is untrusted. Only the original derivation,
+| possibly followed by an independently constructed conversion, may match.
+data CheckedKernelSpine :: KernelSignature Σ keys → Context n →
+                           Term n → List (Term n) → Term n → Set
+  SpineChecked : KernelHasType kernel Γ (apply-arguments f args) A →
+                 CheckedKernelSpine kernel Γ f args A
+
+check-native-spine-at : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (f : Term n) → (args : List (Term n)) → (A : Term n) →
+  Either NativeCheckError (CheckedKernelSpine kernel Γ f args A)
+check-native-spine-at Z _ _ _ _ _ = Left NativeOutOfFuel
+check-native-spine-at (S fuel) kernel Γ f args A =
+  | The canonical checked term is the same SCExpr that applications build.
+  check-native-term fuel kernel Γ (apply-arguments f args) A
+    | Left err → Left err
+    | Right (NativeDone typed) → Right (SpineChecked typed)
+
+| Composition of applications preserves original nominal constructor
+| identities; there is no synthetic constructor application AST.

@@ -1,0 +1,270 @@
+;;; Verify.mon --- Independent exact RuntimeHIR erasure validation
+
+:author Laluxx
+:version 0.1.0
+:keywords independently-checked lowering SSA phi effect preservation replay
+
+;;; Commentary:
+
+| Never accept a witness based on its constructor or on a hash. Re-derive
+| every SSA operand, instruction, predecessor-labelled phi and terminator
+| directly from the supplied RuntimeHIR. Compare each field, not merely
+| emitted call counts or CFG shape. Then use the existing dominance,
+| reachability, ownership and phi validator for the resulting EffectSSA.
+|
+| This establishes exact structural translation for the supported subset,
+| not a universal semantic equivalence theorem. The machine-word interpreters
+| in Semantics.Word.SSAReplay must still compare complete executions.
+|
+| The checker deliberately does not import Construct; it cannot accidentally
+| certify an output using the same function that generated that output.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Data.Tuple
+import Compiler.IR.Names
+import Compiler.IR.CFG
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.EffectSSA
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Pass.Effects.Verify
+
+module Compiler.Pass.Erasure.Verify where
+
+
+;;; I. Structural equality reimplemented independently from the constructor
+
+atom-corresponds? : RuntimeAtom → SSAOperand → Bool
+atom-corresponds? (LocalAtom a) (Register b) = nat-equal? a b
+atom-corresponds? (ParamAtom a) (Parameter b) = nat-equal? a b
+atom-corresponds? (LiteralAtom a) (Constant b) = integer-equal a b
+atom-corresponds? _ _ = False
+
+atoms-correspond? : List RuntimeAtom → List SSAOperand → Bool
+atoms-correspond? [] [] = True
+atoms-correspond? (a ∷ as) (b ∷ bs) =
+  atom-corresponds? a b and atoms-correspond? as bs
+atoms-correspond? _ _ = False
+
+instruction-corresponds? : RuntimeInstruction → EffectInstruction → Bool
+instruction-corresponds? (HPrimitive (RuntimeBind id _) op args) (Compute other otherOp operands) =
+  nat-equal? id other and operation-equal op otherOp and
+  atoms-correspond? args operands
+instruction-corresponds? (HCall (RuntimeBind id _) name args) (Invoke other otherName operands) =
+  nat-equal? id other and primStringEquality name otherName and
+  atoms-correspond? args operands
+instruction-corresponds? _ _ = False
+
+instructions-correspond? : List RuntimeInstruction →
+                          List EffectInstruction → Bool
+instructions-correspond? [] [] = True
+instructions-correspond? (a ∷ as) (b ∷ bs) =
+  instruction-corresponds? a b and instructions-correspond? as bs
+instructions-correspond? _ _ = False
+
+term-corresponds? : RuntimeTerminator → SSATerminator → Bool
+term-corresponds? (HJump (HTarget a _)) (SSAJump b) = nat-equal? a b
+term-corresponds? (HBranch source (HTarget yes _) (HTarget no _)) (SSABranch test trueBranch falseBranch) =
+  atom-corresponds? source test and
+  nat-equal? yes trueBranch and nat-equal? no falseBranch
+term-corresponds? (HReturn a) (SSAReturn b) = atom-corresponds? a b
+term-corresponds? (HTrap a) (SSATrap b) = nat-equal? a b
+term-corresponds? _ _ = False
+
+
+;;; II. Verify incoming phi values by reading the ORIGINAL terminators
+
+| Both arms belong to one constructor. A wildcard on the first arm would
+| shadow a second HBranch clause and lose all false-arm phi arguments.
+| Ambiguous equal destinations are rejected by runtime-erasure-agrees?.
+source-incoming : BlockId → RuntimeTerminator → BlockId →
+                  List RuntimeAtom
+source-incoming target (HJump (HTarget name args)) _ =
+  (if (nat-equal? name target) args [])
+source-incoming target (HBranch _ (HTarget yes left) (HTarget no right)) _ =
+  nat-equal? target yes
+    | True = left
+    | False =
+        nat-equal? target no
+          | True = right
+          | False = []
+source-incoming _ _ _ = []
+
+
+has-source-edge? : BlockId → RuntimeTerminator → Bool
+has-source-edge? target (HJump (HTarget name _)) = nat-equal? target name
+has-source-edge? target (HBranch _ (HTarget yes _) (HTarget no _)) =
+  nat-equal? target yes or nat-equal? target no
+has-source-edge? _ _ = False
+
+source-edge-duplicates? : RuntimeTerminator → Bool
+source-edge-duplicates? (HBranch _ (HTarget a _) (HTarget b _)) =
+  nat-equal? a b
+source-edge-duplicates? _ = False
+
+any-ambiguous-edges? : List RuntimeBlock → Bool
+any-ambiguous-edges? [] = False
+any-ambiguous-edges? (block ∷ rest) =
+  source-edge-duplicates? (runtime-block-terminator block) or
+  any-ambiguous-edges? rest
+
+nth-atom : Nat → List RuntimeAtom → Maybe RuntimeAtom
+nth-atom _ [] = Nothing
+nth-atom 0 (value ∷ _) = Just value
+nth-atom (S n) (_ ∷ rest) = nth-atom n rest
+
+nth-atom-agrees? : Nat → List RuntimeAtom → SSAOperand → Bool
+nth-atom-agrees? index atoms operand =
+  nth-atom index atoms
+    | Nothing = False
+    | Just atom = atom-corresponds? atom operand
+
+phi-edge-agrees? : BlockId → BlockId → Nat → RuntimeTerminator →
+                   List (BlockId, SSAOperand) → Bool
+phi-edge-agrees? destination predecessor index term [] =
+  not (has-source-edge? destination term)
+phi-edge-agrees? destination predecessor index term ((block , value) ∷ rest)
+  | nat-equal? predecessor block =
+      nth-atom-agrees? index (source-incoming destination term predecessor)
+        value
+  | otherwise = phi-edge-agrees? destination predecessor index term rest
+
+| Every expected incoming edge must have exactly one corresponding entry.
+| Every actual incoming entry must correspond to a real source edge.
+phi-entry-for : BlockId → List (BlockId, SSAOperand) → Nat → Nat
+phi-entry-for _ [] count = count
+phi-entry-for predecessor ((block, _) ∷ rest) count
+  | nat-equal? predecessor block =
+      phi-entry-for predecessor rest (S count)
+  | otherwise = phi-entry-for predecessor rest count
+
+phi-entry-valid? : Bool → Nat → Bool → Bool
+phi-entry-valid? True count edge-agrees =
+  _∧_ (nat-equal? count (S Z)) edge-agrees
+phi-entry-valid? False count _ = nat-equal? count Z
+
+verify-phi-sources : BlockId → Nat → List RuntimeBlock →
+                     List (BlockId, SSAOperand) → Bool
+verify-phi-sources _ _ [] _ = True
+verify-phi-sources destination index (block ∷ rest) incoming =
+  runtime-block-terminator block
+    | terminator =
+      _∧_ (phi-entry-valid? (has-source-edge? destination terminator)
+            (phi-entry-for (runtime-block-name block) incoming Z)
+            (phi-edge-agrees? destination (runtime-block-name block)
+                              index terminator incoming))
+        (verify-phi-sources destination index rest incoming)
+
+lookup-runtime-block? : BlockId → List RuntimeBlock → Maybe RuntimeBlock
+lookup-runtime-block? = find-runtime-block
+
+phi-source-exists? : List RuntimeBlock →
+                     List (BlockId, SSAOperand) → Bool
+phi-source-exists? _ [] = True
+phi-source-exists? sources ((name , _) ∷ rest) =
+  find-runtime-block name sources
+    | Nothing = False
+    | Just _ = phi-source-exists? sources rest
+
+phi-corresponds? : BlockId → Nat → RuntimeBinder →
+                   List RuntimeBlock → Phi → Bool
+phi-corresponds? owner index binder sources (Merge original version incoming) =
+  nat-equal? original (binder-identity binder) and
+  nat-equal? version (binder-identity binder) and
+  verify-phi-sources owner index sources incoming and
+  phi-source-exists? sources incoming
+
+phis-correspond? : BlockId → Nat → List RuntimeBinder →
+                   List RuntimeBlock → List Phi → Bool
+phis-correspond? _ _ [] _ [] = True
+phis-correspond? owner index (binder ∷ rest) sources (phi ∷ phis) =
+  phi-corresponds? owner index binder sources phi and
+  phis-correspond? owner (S index) rest sources phis
+phis-correspond? _ _ _ _ _ = False
+
+
+;;; III. Exact block order and definition identity
+
+block-corresponds? : List RuntimeBlock → RuntimeBlock → EffectBlock → Bool
+block-corresponds? sources source target =
+  nat-equal? (runtime-block-name source) (effect-name target) and
+  phis-correspond? (runtime-block-name source) 0
+    (runtime-block-parameters source) sources (effect-phis target) and
+  instructions-correspond? (runtime-block-instructions source)
+    (effect-instructions target) and
+  term-corresponds? (runtime-block-terminator source)
+    (effect-terminal target)
+
+blocks-correspond? : List RuntimeBlock → List RuntimeBlock →
+                    List EffectBlock → Bool
+blocks-correspond? _ [] [] = True
+blocks-correspond? sources (a ∷ as) (b ∷ bs) =
+  block-corresponds? sources a b and
+  blocks-correspond? sources as bs
+blocks-correspond? _ _ _ = False
+
+params-correspond? : List RuntimeParameter → List ParamId → Bool
+params-correspond? [] [] = True
+params-correspond? (a ∷ as) (b ∷ bs) =
+  nat-equal? (parameter-identity a) b and params-correspond? as bs
+params-correspond? _ _ = False
+
+runtime-erasure-agrees? : RuntimeFunction → EffectCFG → Bool
+runtime-erasure-agrees? source target =
+  not (any-ambiguous-edges? (runtime-blocks source)) and
+  nat-equal? (runtime-entry source) (effect-entry target) and
+  params-correspond? (runtime-parameters source)
+    (effect-parameters target) and
+  blocks-correspond? (runtime-blocks source)
+    (runtime-blocks source) (effect-blocks target)
+
+
+;;; IV. Independent check, then existing SSA dominance/effect certificate
+
+data RuntimeAuditError :: Set
+  RuntimeSourceRejected : RuntimeError → RuntimeAuditError
+  RuntimeErasureMismatch : RuntimeAuditError
+  RuntimeSSARejected : EffectError → RuntimeAuditError
+
+data VerifiedRuntimeLowering :: Set
+  RuntimeLoweringAccepted : RuntimeFunction → EffectCFG → VerifiedEffects →
+                            VerifiedRuntimeLowering
+
+runtime-lowering-source : VerifiedRuntimeLowering → RuntimeFunction
+runtime-lowering-source (RuntimeLoweringAccepted source _ _) = source
+
+runtime-lowering-graph : VerifiedRuntimeLowering → EffectCFG
+runtime-lowering-graph (RuntimeLoweringAccepted _ graph _) = graph
+
+runtime-lowering-ssa : VerifiedRuntimeLowering → VerifiedEffects
+runtime-lowering-ssa (RuntimeLoweringAccepted _ _ checked) = checked
+
+verify-runtime-lowering : Nat → RuntimeFunction → EffectCFG →
+                          Either RuntimeAuditError VerifiedRuntimeLowering
+verify-runtime-lowering fuel source graph =
+  check-runtime-hir source
+    | Left err = Left (RuntimeSourceRejected err)
+    | Right _
+      | not (runtime-erasure-agrees? source graph) =
+          Left RuntimeErasureMismatch
+      | otherwise =
+          verify-effect-ssa fuel graph
+            | Left err = Left (RuntimeSSARejected err)
+            | Right accepted =
+                Right (RuntimeLoweringAccepted source graph accepted)
+
+runtime-erasure-accepted? : Nat → RuntimeFunction → EffectCFG → Bool
+runtime-erasure-accepted? fuel source graph =
+  verify-runtime-lowering fuel source graph
+    | Left _ = False
+    | Right _ = True

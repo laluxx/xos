@@ -1,0 +1,400 @@
+;;; Encode.mon --- Restricted direct x86-64 instruction selection for LabLang
+
+:author Laluxx
+:version 0.12.0
+:keywords x64 machine bytes SysV source-directed encoding direct call
+
+;;; Commentary:
+
+| Each selected fragment carries relocation sites for its own control-flow
+| transfers. The existing byte writer checks i32/i64 and memory offsets.
+| The supported scalar operations execute modulo 2^64. No division,
+| unverified pointer dereference, allocation, shifts, external FFI, or
+| implicit source-language conversions are generated in this cycle.
+|
+| Register usage: RAX for results, R10 for the second operand, and the
+| six SysV integer argument registers only for the outgoing call. RBP
+| and RSP implement frames. No callee-saved register is silently clobbered.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.WordRecursive
+import Compiler.IR.StackRecursive
+import Compiler.IR.LabRecursive
+import Compiler.IR.NativeLab
+import Compiler.Pass.LabToX64.Frame
+import Compiler.X64.Object.Bytes
+
+module Compiler.Pass.LabToX64.Encode where
+
+
+;;; I. Fail-closed diagnostics distinguish operand and byte failures
+
+data NativeEncodeError :: Set
+  UnsupportedPrimitive : Operation → NativeEncodeError
+  UnsupportedForeign : NativeEncodeError
+  UnsupportedArguments : Nat → NativeEncodeError
+  InvalidFrame : NativeFrameError → NativeEncodeError
+  ImmediateOutOfRange : ByteError → NativeEncodeError
+  MissingCodeTarget : Nat → NativeEncodeError
+  UnsupportedRuntimeRepresentation : NativeEncodeError
+
+
+native-literal : ByteVector → NativeFragment
+native-literal = literal-fragment
+
+
+native-join : NativeFragment → NativeFragment → NativeFragment
+native-join = append-fragment
+
+
+native-add-literals : List ByteVector → NativeFragment
+native-add-literals [] = empty-fragment
+native-add-literals (head ∷ rest) =
+  append-fragment (literal-fragment head) (native-add-literals rest)
+
+
+;;; II. Exact scalar word loads and stores
+
+native-load-rax : WordAtom → Either NativeEncodeError NativeFragment
+native-load-rax (WConstant value) =
+  i64 value
+    | Left failure = Left (ImmediateOutOfRange failure)
+    | Right bytes = Right (native-literal (_++_ [72 , 184] bytes))
+native-load-rax (WParameter _ slot) = native-load-rax-slot slot
+native-load-rax (WLocal _ slot) = native-load-rax-slot slot
+
+
+native-load-rax-slot : Nat → Either NativeEncodeError NativeFragment
+native-load-rax-slot slot =
+  native-word-displacement slot
+    | Left failure = Left (InvalidFrame failure)
+    | Right disp = Right (native-literal (_++_ [72 , 139 , 133] disp))
+
+
+native-load-r10 : WordAtom → Either NativeEncodeError NativeFragment
+native-load-r10 (WConstant value) =
+  i64 value
+    | Left failure = Left (ImmediateOutOfRange failure)
+    | Right bytes = Right (native-literal (_++_ [73 , 186] bytes))
+native-load-r10 (WParameter _ slot) = native-load-r10-slot slot
+native-load-r10 (WLocal _ slot) = native-load-r10-slot slot
+
+
+native-load-r10-slot : Nat → Either NativeEncodeError NativeFragment
+native-load-r10-slot slot =
+  native-word-displacement slot
+    | Left failure = Left (InvalidFrame failure)
+    | Right disp = Right (native-literal (_++_ [76 , 139 , 149] disp))
+
+
+native-store-rax : WordBinder → Either NativeEncodeError NativeFragment
+native-store-rax (WordBoundAt _ slot _) =
+  native-word-displacement slot
+    | Left failure = Left (InvalidFrame failure)
+    | Right disp = Right (native-literal (_++_ [72 , 137 , 133] disp))
+
+
+native-store-formal : WordFormal → Either NativeEncodeError NativeFragment
+native-store-formal (WordFormalAt _ slot _) =
+  native-word-displacement slot
+    | Left failure = Left (InvalidFrame failure)
+    | Right disp = Right (native-literal (_++_ [72 , 137 , 133] disp))
+
+
+;;; III. Register argument transfer is indexed by the SysV ABI
+
+native-outgoing-register : Nat → Maybe ByteVector
+native-outgoing-register 0 = Just [72 , 137 , 199]
+native-outgoing-register 1 = Just [72 , 137 , 198]
+native-outgoing-register 2 = Just [72 , 137 , 194]
+native-outgoing-register 3 = Just [72 , 137 , 193]
+native-outgoing-register 4 = Just [73 , 137 , 192]
+native-outgoing-register 5 = Just [73 , 137 , 193]
+native-outgoing-register _ = Nothing
+
+
+native-incoming-register : Nat → Maybe ByteVector
+native-incoming-register 0 = Just [72 , 137 , 248]
+native-incoming-register 1 = Just [72 , 137 , 240]
+native-incoming-register 2 = Just [72 , 137 , 208]
+native-incoming-register 3 = Just [72 , 137 , 200]
+native-incoming-register 4 = Just [76 , 137 , 192]
+native-incoming-register 5 = Just [76 , 137 , 200]
+native-incoming-register _ = Nothing
+
+
+native-install-one-argument : Nat → WordAtom →
+                              Either NativeEncodeError NativeFragment
+native-install-one-argument index atom =
+  native-outgoing-register index
+    | Nothing = Left (UnsupportedArguments (S index))
+    | Just transfer =
+        native-load-rax atom
+          | Left failure = Left failure
+          | Right loaded =
+              Right (native-join loaded (native-literal transfer))
+
+
+native-install-arguments-from : Nat → List WordAtom →
+                                Either NativeEncodeError NativeFragment
+native-install-arguments-from _ [] = Right empty-fragment
+native-install-arguments-from index (atom ∷ rest) =
+  native-install-one-argument index atom
+    | Left failure = Left failure
+    | Right head =
+        native-install-arguments-from (S index) rest
+          | Left failure = Left failure
+          | Right tail = Right (native-join head tail)
+
+
+native-install-arguments : List WordAtom →
+                           Either NativeEncodeError NativeFragment
+native-install-arguments args = native-install-arguments-from 0 args
+
+
+native-capture-one-formal : Nat → WordFormal →
+                            Either NativeEncodeError NativeFragment
+native-capture-one-formal index formal =
+  native-incoming-register index
+    | Nothing = Left (UnsupportedArguments (S index))
+    | Just transfer =
+        native-store-formal formal
+          | Left failure = Left failure
+          | Right stored =
+              Right (native-join (native-literal transfer) stored)
+
+
+native-capture-formals-from : Nat → List WordFormal →
+                              Either NativeEncodeError NativeFragment
+native-capture-formals-from _ [] = Right empty-fragment
+native-capture-formals-from index (formal ∷ rest) =
+  native-capture-one-formal index formal
+    | Left failure = Left failure
+    | Right first =
+        native-capture-formals-from (S index) rest
+          | Left failure = Left failure
+          | Right tail = Right (native-join first tail)
+
+
+native-capture-formals : List WordFormal →
+                         Either NativeEncodeError NativeFragment
+native-capture-formals formals = native-capture-formals-from 0 formals
+
+
+;;; IV. Canonical word operations: no optimizer-specific semantics
+
+native-binary-opcode : Operation → Maybe ByteVector
+native-binary-opcode Add = Just [76 , 1 , 208]
+native-binary-opcode Sub = Just [76 , 41 , 208]
+native-binary-opcode Mul = Just [73 , 15 , 175 , 194]
+native-binary-opcode BitAnd = Just [76 , 33 , 208]
+native-binary-opcode BitOr = Just [76 , 9 , 208]
+native-binary-opcode BitXor = Just [76 , 49 , 208]
+native-binary-opcode Equal = Just [76 , 57 , 208 , 15 , 148 , 192 , 15 , 182 , 192]
+native-binary-opcode Less = Just [76 , 57 , 208 , 15 , 156 , 192 , 15 , 182 , 192]
+native-binary-opcode _ = Nothing
+
+
+native-compile-unary : WordBinder → Operation → WordAtom →
+                       Either NativeEncodeError NativeFragment
+native-compile-unary binder operation atom =
+  native-load-rax atom
+    | Left failure = Left failure
+    | Right loaded =
+        native-unary-operation operation
+          | Nothing = Left (UnsupportedPrimitive operation)
+          | Just body =
+              native-store-rax binder
+                | Left failure = Left failure
+                | Right stored =
+                    Right (append-fragments
+                      [ loaded , native-literal body , stored ])
+
+
+native-unary-operation : Operation → Maybe ByteVector
+native-unary-operation Copy = Just []
+native-unary-operation Negate = Just [72 , 247 , 216]
+native-unary-operation _ = Nothing
+
+
+native-compile-binary : WordBinder → Operation → WordAtom → WordAtom →
+                        Either NativeEncodeError NativeFragment
+native-compile-binary binder operation first second =
+  native-binary-opcode operation
+    | Nothing = Left (UnsupportedPrimitive operation)
+    | Just opcode =
+        native-load-rax first
+          | Left failure = Left failure
+          | Right lhs =
+              native-load-r10 second
+                | Left failure = Left failure
+                | Right rhs =
+                    native-store-rax binder
+                      | Left failure = Left failure
+                      | Right stored =
+                          Right (append-fragments
+                            [ lhs , rhs , native-literal opcode , stored ])
+
+
+native-compile-instruction : StackInstruction →
+                             Either NativeEncodeError NativeFragment
+native-compile-instruction (SForeign _ _ _) = Left UnsupportedForeign
+native-compile-instruction (SPrimitive binder operation [atom]) =
+  native-compile-unary binder operation atom
+native-compile-instruction (SPrimitive binder operation [first , second]) =
+  native-compile-binary binder operation first second
+native-compile-instruction (SPrimitive _ operation _) =
+  Left (UnsupportedPrimitive operation)
+
+
+;;; V. Every transfer is a rel32 fixup until layout resolves it
+
+native-jump : LabAddress → NativeFragment
+native-jump destination =
+  relative-fragment [233 , 0 , 0 , 0 , 0] 1 destination Jump32
+
+
+native-branch-zero : LabAddress → NativeFragment
+native-branch-zero destination =
+  relative-fragment [15 , 132 , 0 , 0 , 0 , 0] 2
+    destination ConditionalZero32
+
+
+native-direct-call : LabAddress → NativeFragment
+native-direct-call destination =
+  relative-fragment [232 , 0 , 0 , 0 , 0] 1 destination DirectCall32
+
+
+native-tail-jump : LabAddress → NativeFragment
+native-tail-jump destination =
+  relative-fragment [233 , 0 , 0 , 0 , 0] 1 destination TailJump32
+
+
+native-test-zero : ByteVector
+native-test-zero = [72 , 133 , 192]
+
+
+native-epilogue-return : NativeFragment
+native-epilogue-return = native-literal [201 , 195]
+
+
+native-epilogue : NativeFragment
+native-epilogue = native-literal [201]
+
+
+native-prologue : Nat → Either NativeEncodeError NativeFragment
+native-prologue frame =
+  native-frame-immediate frame
+    | Left failure = Left (InvalidFrame failure)
+    | Right immediate =
+        Right (native-literal
+          (_++_ [85 , 72 , 137 , 229 , 72 , 129 , 236] immediate))
+
+
+native-compile-call : LabProgram → WordBinder → Nat → List WordAtom →
+                      LabAddress → Either NativeEncodeError NativeFragment
+native-compile-call program binder label args next =
+  lab-find-code label (lab-program-code-table program)
+    | Nothing = Left (MissingCodeTarget label)
+    | Just code =
+        native-install-arguments args
+          | Left failure = Left failure
+          | Right marshalled =
+              native-store-rax binder
+                | Left failure = Left failure
+                | Right result =
+                    Right (append-fragments
+                      [ marshalled , native-direct-call (lab-code-entry code) ,
+                        result , native-jump next ])
+
+
+native-compile-tail : LabProgram → Nat → List WordAtom →
+                      Either NativeEncodeError NativeFragment
+native-compile-tail program label args =
+  lab-find-code label (lab-program-code-table program)
+    | Nothing = Left (MissingCodeTarget label)
+    | Just code =
+        native-install-arguments args
+          | Left failure = Left failure
+          | Right marshalled =
+              Right (append-fragments
+                [ marshalled , native-epilogue ,
+                  native-tail-jump (lab-code-entry code) ])
+
+
+native-compile-transfer : LabProgram → LabTransfer →
+                          Either NativeEncodeError NativeFragment
+native-compile-transfer _ (LNext (LSave _ _ []) next) =
+  Right (native-jump next)
+native-compile-transfer _ (LNext (LSave _ _ _) _) =
+  Left UnsupportedRuntimeRepresentation
+native-compile-transfer _ (LNext (LExecute instruction) next) =
+  native-compile-instruction instruction
+    | Left failure = Left failure
+    | Right fragment = Right (native-join fragment (native-jump next))
+native-compile-transfer program (LNext (LCall binder label _ args _) next) =
+  native-compile-call program binder label args next
+native-compile-transfer _ (LBranchZero atom yes no) =
+  native-load-rax atom
+    | Left failure = Left failure
+    | Right loaded =
+        Right (append-fragments
+          [ loaded , native-literal native-test-zero ,
+            native-branch-zero yes , native-jump no ])
+native-compile-transfer _ (LReturn atom) =
+  native-load-rax atom
+    | Left failure = Left failure
+    | Right loaded = Right (native-join loaded native-epilogue-return)
+native-compile-transfer program (LTail label _ args) =
+  native-compile-tail program label args
+
+
+;;; VI. Prologues are emitted at actual entry labels, not ordinal zero
+
+native-compile-block : LabProgram → LabAddress → Nat →
+                       List WordFormal → LabBlock →
+                       Either NativeEncodeError NativeBlock
+native-compile-block program entry frame formals (LabBasic address transfer) =
+  native-compile-transfer program transfer
+    | Left failure = Left failure
+    | Right body =
+        native-block-with-entry address entry frame formals body
+          | Left failure = Left failure
+          | Right complete = Right (CompiledBlock address frame complete)
+
+
+native-block-with-entry : LabAddress → LabAddress → Nat →
+                          List WordFormal → NativeFragment →
+                          Either NativeEncodeError NativeFragment
+native-block-with-entry address entry frame formals body
+  | not (lab-address-equal? address entry) = Right body
+  | otherwise =
+      native-prologue frame
+        | Left failure = Left failure
+        | Right start =
+            native-capture-formals formals
+              | Left failure = Left failure
+              | Right captures =
+                  Right (append-fragments [ start , captures , body ])
+
+
+native-compile-blocks : LabProgram → LabAddress → Nat →
+                        List WordFormal → List LabBlock →
+                        Either NativeEncodeError (List NativeBlock)
+native-compile-blocks _ _ _ _ [] = Right []
+native-compile-blocks program entry frame formals (head ∷ rest) =
+  native-compile-block program entry frame formals head
+    | Left failure = Left failure
+    | Right compiled =
+        native-compile-blocks program entry frame formals rest
+          | Left failure = Left failure
+          | Right tail = Right (compiled ∷ tail)

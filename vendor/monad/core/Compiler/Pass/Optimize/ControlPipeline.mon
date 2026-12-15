@@ -1,0 +1,83 @@
+;;; ControlPipeline.mon --- Audited normalization with a structural budget
+
+:author   Laluxx
+:version  0.25.0
+:keywords compiler CFG normal form terminating rewriting audited pass composition
+
+;;; Commentary:
+
+ Normalization repeatedly reduces one redex. Let B(F) be the number of
+ blocks in F. The checker accepts F -> G only when B(F) = B(G) + 1.
+ Therefore every sequence has length at most B(F) - 1 for an admitted
+ nonempty function. We reserve one additional observation to establish
+ that the producer has no further proposal. The budget is structural,
+ independent of numeric block labels and instruction count.
+
+ The resulting normal form is relative to our deterministic producer and
+ its conservative same-destination branch restriction. We do not claim
+ confluence or global minimality. The public artifact includes the source
+ and ordered edit history for diagnostics; a forged artifact is not a
+ certificate of correctness. The native driver reconstructs its result
+ from the original source at readback.
+
+ Each step is audited before it can become the input of another step.
+ This avoids a circular argument in which a malformed intermediate is
+ repaired later. The independent typed admission is intentionally repeated
+ in this initial implementation. An incremental checker is future work.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Control.Contract
+import Compiler.Pass.Optimize.Control
+import Compiler.Pass.Optimize.ControlAudit
+
+module Compiler.Pass.Optimize.ControlPipeline where
+
+
+data CheckedControl :: Set
+  ControlAccepted : RuntimeFunction → RuntimeFunction → List ControlEdit → CheckedControl
+
+
+control-original : CheckedControl → RuntimeFunction
+control-original (ControlAccepted source _ _) = source
+
+
+control-function : CheckedControl → RuntimeFunction
+control-function (ControlAccepted _ candidate _) = candidate
+
+
+control-history : CheckedControl → List ControlEdit
+control-history (ControlAccepted _ _ edits) = edits
+
+
+;;; I. Each successful recursive call consumes one verified redex
+
+normalize-control : Nat → Nat → RuntimeFunction → RuntimeFunction →
+                    Either ControlAuditError CheckedControl
+normalize-control _ Z _ _ = Left ControlBudgetExhausted
+normalize-control fuel (S remaining) original current =
+  propose-control current
+    | Nothing = Right (ControlAccepted original current [])
+    | Just (ProposeControl edit candidate) =
+        verify-control-edit fuel current edit candidate
+          | Left failure = Left failure
+          | Right _ =
+              normalize-control fuel remaining original candidate
+                | Left failure = Left failure
+                | Right (ControlAccepted source final edits) =
+                    Right (ControlAccepted source final (edit ∷ edits))
+
+
+;;; II. No unadmitted input can be returned as an unchanged normal form
+
+optimize-control : Nat → RuntimeFunction → Either ControlAuditError CheckedControl
+optimize-control fuel source =
+  admit-control fuel source
+    | Left failure = Left failure
+    | Right _ = normalize-control fuel (S (length (runtime-blocks source))) source source

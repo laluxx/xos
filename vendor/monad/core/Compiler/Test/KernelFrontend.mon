@@ -1,0 +1,471 @@
+;;; KernelFrontend.mon --- Executable positive and hostile canaries for Cycle 10
+
+:author Laluxx
+:version 0.10.0
+:keywords compiler original-kernel erasure evidence replay adversarial
+
+;;; Commentary:
+
+ Every canary starts with original source syntax and, when required,
+ compares it to a *separately supplied* runtime proposal. No unit test
+ infers kernel authority from a Boolean. All functions whose names end in
+ ? are executable observations for the native Monad test harness.
+
+ Positive structural canaries test proof-only arguments of foreign calls,
+ proof-only edge arguments, live runtime call results, and preservation of
+ lexical code order. Negative canaries check phase confusion, unknown proof
+ references, source type mismatch on erased arguments, duplicate binders,
+ changed operation/return/branch, extra calls and reordered arguments.
+
+ Full kernel replay is included as an executable entry point with a raw
+ SigNil, Empty context and closed SCStar : SCUnit goals. The test claims
+ no native execution until the actual monadc harness runs it.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Frontend.Kernel.Source
+import Compiler.Frontend.Kernel.Goals
+import Compiler.Frontend.Kernel.Erase
+import Compiler.Frontend.Kernel.Verify
+import Compiler.Frontend.Kernel.Driver
+import Compiler.Frontend.Kernel.Representation.World
+
+module Compiler.Test.KernelFrontend where
+
+
+;;; I. KernelOriginal closed term annotations
+
+| The canonical Core inhabitant of Unit is checked by KernelProgramReplay.
+| These annotations do not assert that Unit represents a native machine word.
+anchor-unit : KernelAnchor 0
+anchor-unit = KernelOriginal Trivial Unit
+
+anchor-universe : KernelAnchor 0
+anchor-universe = KernelOriginal Unit (U DCZero)
+
+
+;;; II. Positive call with erased parameter, runtime word and live result
+
+source-call-with-proof : SourceFunction 0
+source-call-with-proof =
+  SourceFunctionBody "kernel_call" 1 anchor-unit
+    [ SourceErasedParameter 9 anchor-unit
+    , SourceWordParameter (RuntimeParam 0 Signed64) anchor-unit ]
+    [ SourceExternal "word_external"
+        [ProofFormal anchor-unit , WordFormal Signed64] Signed64 ]
+    Signed64
+    [ SourceBasicBlock 1 []
+        [SourceCall (RuntimeBind 10 Signed64) anchor-unit "word_external"
+          [ProofArgument (ProofParameter 9), WordArgument (ParamAtom 0)]
+        ,SourcePrimitive (RuntimeBind 11 Signed64) anchor-unit Add
+          [WordArgument (LocalAtom 10), WordArgument (LiteralAtom 4)] ]
+        (SourceReturn (WordArgument (LocalAtom 11))) ]
+
+expected-word-call : RuntimeFunction
+expected-word-call =
+  HFunction "kernel_call" 1 [RuntimeParam 0 Signed64]
+    [ForeignWord "word_external" [Signed64] Signed64] Signed64
+    [HBlock 1 []
+      [ HCall (RuntimeBind 10 Signed64) "word_external" [ParamAtom 0]
+      , HPrimitive (RuntimeBind 11 Signed64) Add
+                   [LocalAtom 10, LiteralAtom 4] ]
+      (HReturn (LocalAtom 11))]
+
+source-call-projects? : Bool
+source-call-projects? =
+  propose-kernel-erasure source-call-with-proof
+    | Left _ = False
+    | Right result =
+        verify-kernel-erasure source-call-with-proof result
+          | Left _ = False
+          | Right _ = True
+
+source-call-audits-reference? : Bool
+source-call-audits-reference? =
+  verify-kernel-erasure source-call-with-proof expected-word-call
+    | Left _ = False
+    | Right _ = True
+
+source-call-goal-count? : Bool
+source-call-goal-count? =
+  source-proof-obligations source-call-with-proof == 6 and
+  ledger-complete? source-call-with-proof
+
+source-call-runtime-parameters? : Bool
+source-call-runtime-parameters? =
+  propose-kernel-erasure source-call-with-proof
+    | Left _ = False
+    | Right result =
+        length (runtime-parameters result) == 1 and
+        length (runtime-foreigns result) == 1
+
+source-call-kernel-replay? : Bool
+source-call-kernel-replay? =
+  replay-source-anchors 150 SigNil Empty [] source-call-with-proof
+    | Left _ = False
+    | Right program = committed-goal-count program == 6
+
+| Cycle 10's Unit-as-Signed64 example must not be compiled in Cycle 11.
+| It remains a valid erasure example, but has no runtime representation.
+source-call-end-to-end? : Bool
+source-call-end-to-end? =
+  kernel-source-rejects? 200 SigNil Empty []
+    (World [] [] [] [] Unit) source-call-with-proof
+
+source-call-driver? : Bool
+source-call-driver? =
+  kernel-source-rejects? 200 SigNil Empty []
+    (World [] [] [] [] Unit) source-call-with-proof
+
+
+;;; III. Proof-only block arguments never get phi nodes
+
+source-proof-edge : SourceFunction 0
+source-proof-edge =
+  SourceFunctionBody "kernel_edge" 2 anchor-unit
+    [ SourceWordParameter (RuntimeParam 0 Boolean64) anchor-unit
+    , SourceErasedParameter 9 anchor-unit
+    , SourceWordParameter (RuntimeParam 1 Signed64) anchor-unit ]
+    [] Signed64
+    [ SourceBasicBlock 2 [] []
+        (SourceBranch (WordArgument (ParamAtom 0))
+          (TargetWithEvidence 3
+            [ProofArgument (ProofParameter 9), WordArgument (ParamAtom 1)])
+          (TargetWithEvidence 4
+            [WordArgument (ParamAtom 1)]))
+    , SourceBasicBlock 3
+        [SourceErasedBinder 20 anchor-unit,
+         SourceWordBinder (RuntimeBind 21 Signed64) anchor-unit]
+        [SourceProofDefinition 22 anchor-unit]
+        (SourceJump (TargetWithEvidence 5
+          [ProofArgument (ProofLocal 22), WordArgument (LocalAtom 21)]))
+    , SourceBasicBlock 4
+        [SourceWordBinder (RuntimeBind 23 Signed64) anchor-unit] []
+        (SourceJump (TargetWithEvidence 5
+          [ProofArgument (ProofParameter 9), WordArgument (LocalAtom 23)]))
+    , SourceBasicBlock 5
+        [SourceErasedBinder 30 anchor-unit,
+         SourceWordBinder (RuntimeBind 31 Signed64) anchor-unit] []
+        (SourceReturn (WordArgument (LocalAtom 31))) ]
+
+source-proof-edge-projects? : Bool
+source-proof-edge-projects? = kernel-source-projects? source-proof-edge
+
+source-proof-edge-no-phi-for-erased? : Bool
+source-proof-edge-no-phi-for-erased? =
+  propose-kernel-erasure source-proof-edge
+    | Left _ = False
+    | Right runtime =
+        find-runtime-block 5 (runtime-blocks runtime)
+          | Nothing = False
+          | Just block =
+              length (runtime-block-parameters block) == 1
+
+source-proof-edge-kernel-replay? : Bool
+source-proof-edge-kernel-replay? =
+  replay-source-anchors 200 SigNil Empty [] source-proof-edge
+    | Left _ = False
+    | Right _ = True
+
+
+;;; IV. Illegal runtime observation of proof arguments
+
+source-proof-in-arithmetic : SourceFunction 0
+source-proof-in-arithmetic =
+  SourceFunctionBody "bad_arithmetic" 1 anchor-unit
+    [SourceErasedParameter 9 anchor-unit]
+    [] Signed64
+    [SourceBasicBlock 1 []
+      [SourcePrimitive (RuntimeBind 10 Signed64) anchor-unit Add
+        [ProofArgument (ProofParameter 9), WordArgument (LiteralAtom 1)]]
+      (SourceReturn (WordArgument (LocalAtom 10)))]
+
+source-proof-in-arithmetic-rejected? : Bool
+source-proof-in-arithmetic-rejected? =
+  propose-kernel-erasure source-proof-in-arithmetic
+    | Left (ProofAtRuntimeUse _) = True
+    | _ = False
+
+source-proof-in-branch : SourceFunction 0
+source-proof-in-branch =
+  SourceFunctionBody "bad_branch" 1 anchor-unit
+    [SourceErasedParameter 9 anchor-unit] [] Signed64
+    [SourceBasicBlock 1 [] []
+      (SourceBranch (ProofArgument (ProofParameter 9))
+                    (TargetWithEvidence 2 []) (TargetWithEvidence 3 [])),
+     SourceBasicBlock 2 [] [] (SourceReturn (WordArgument (LiteralAtom 0))),
+     SourceBasicBlock 3 [] [] (SourceReturn (WordArgument (LiteralAtom 1)))]
+
+source-proof-in-branch-rejected? : Bool
+source-proof-in-branch-rejected? =
+  propose-kernel-erasure source-proof-in-branch
+    | Left (ProofAtRuntimeUse _) = True
+    | _ = False
+
+source-proof-in-return : SourceFunction 0
+source-proof-in-return =
+  SourceFunctionBody "bad_return" 1 anchor-unit
+    [SourceErasedParameter 9 anchor-unit] [] Signed64
+    [SourceBasicBlock 1 [] []
+      (SourceReturn (ProofArgument (ProofParameter 9)))]
+
+source-proof-in-return-rejected? : Bool
+source-proof-in-return-rejected? =
+  propose-kernel-erasure source-proof-in-return
+    | Left (ProofAtRuntimeUse _) = True
+    | _ = False
+
+
+;;; V. PhaseErased ABI formal cannot be populated by a runtime word
+
+source-word-as-proof-call : SourceFunction 0
+source-word-as-proof-call =
+  SourceFunctionBody "bad_formal" 1 anchor-unit
+    [SourceWordParameter (RuntimeParam 0 Signed64) anchor-unit]
+    [SourceExternal "f" [ProofFormal anchor-unit] Signed64]
+    Signed64
+    [SourceBasicBlock 1 []
+      [SourceCall (RuntimeBind 10 Signed64) anchor-unit "f"
+        [WordArgument (ParamAtom 0)]]
+      (SourceReturn (WordArgument (LocalAtom 10)))]
+
+source-word-as-proof-call-rejected? : Bool
+source-word-as-proof-call-rejected? =
+  propose-kernel-erasure source-word-as-proof-call
+    | Left (RuntimeAtProofUse _) = True
+    | _ = False
+
+source-unknown-proof-call : SourceFunction 0
+source-unknown-proof-call =
+  SourceFunctionBody "unknown_proof" 1 anchor-unit []
+    [SourceExternal "f" [ProofFormal anchor-unit] Signed64]
+    Signed64
+    [SourceBasicBlock 1 []
+      [SourceCall (RuntimeBind 10 Signed64) anchor-unit "f"
+        [ProofArgument (ProofParameter 88)]]
+      (SourceReturn (WordArgument (LocalAtom 10)))]
+
+source-unknown-proof-call-rejected? : Bool
+source-unknown-proof-call-rejected? =
+  propose-kernel-erasure source-unknown-proof-call
+    | Left (ErasedProofUnbound _ _) = True
+    | _ = False
+
+
+;;; VI. Type confusion in an erased argument must fail independent audit
+
+source-mismatched-proof-type : SourceFunction 0
+source-mismatched-proof-type =
+  SourceFunctionBody "wrong_proof_type" 1 anchor-unit
+    [SourceErasedParameter 9 anchor-universe]
+    [SourceExternal "f" [ProofFormal anchor-unit] Signed64]
+    Signed64
+    [SourceBasicBlock 1 []
+      [SourceCall (RuntimeBind 10 Signed64) anchor-unit "f"
+        [ProofArgument (ProofParameter 9)]]
+      (SourceReturn (WordArgument (LocalAtom 10)))]
+
+source-mismatched-proof-type-rejected? : Bool
+source-mismatched-proof-type-rejected? =
+  propose-kernel-erasure source-mismatched-proof-type
+    | Left _ = False
+    | Right runtime =
+        verify-kernel-erasure source-mismatched-proof-type runtime
+          | Left (AuditProofTypeChanged _) = True
+          | _ = False
+
+source-proof-forward-reference : SourceFunction 0
+source-proof-forward-reference =
+  SourceFunctionBody "forward_proof" 1 anchor-unit []
+    [SourceExternal "f" [ProofFormal anchor-unit] Signed64]
+    Signed64
+    [SourceBasicBlock 1 []
+      [SourceCall (RuntimeBind 10 Signed64) anchor-unit "f"
+        [ProofArgument (ProofLocal 20)],
+       SourceProofDefinition 20 anchor-unit]
+      (SourceReturn (WordArgument (LocalAtom 10)))]
+
+source-proof-forward-reference-rejected? : Bool
+source-proof-forward-reference-rejected? =
+  propose-kernel-erasure source-proof-forward-reference
+    | Left (ErasedProofUnbound _ _) = True
+    | _ = False
+
+
+;;; VII. Spoofed code is not accepted by the readback validator
+
+forged-extra-call : RuntimeFunction
+forged-extra-call =
+  HFunction "kernel_call" 1 [RuntimeParam 0 Signed64]
+    [ForeignWord "word_external" [Signed64] Signed64] Signed64
+    [HBlock 1 []
+      [HCall (RuntimeBind 10 Signed64) "word_external" [ParamAtom 0],
+       HCall (RuntimeBind 40 Signed64) "word_external" [ParamAtom 0],
+       HPrimitive (RuntimeBind 11 Signed64) Add
+                  [LocalAtom 10, LiteralAtom 4]]
+      (HReturn (LocalAtom 11))]
+
+forged-extra-call-rejected? : Bool
+forged-extra-call-rejected? =
+  verify-kernel-erasure source-call-with-proof forged-extra-call
+    | Left _ = True
+    | Right _ = False
+
+forged-opcode : RuntimeFunction
+forged-opcode =
+  HFunction "kernel_call" 1 [RuntimeParam 0 Signed64]
+    [ForeignWord "word_external" [Signed64] Signed64] Signed64
+    [HBlock 1 []
+      [HCall (RuntimeBind 10 Signed64) "word_external" [ParamAtom 0],
+       HPrimitive (RuntimeBind 11 Signed64) Sub
+                  [LocalAtom 10, LiteralAtom 4]]
+      (HReturn (LocalAtom 11))]
+
+forged-opcode-rejected? : Bool
+forged-opcode-rejected? =
+  verify-kernel-erasure source-call-with-proof forged-opcode
+    | Left (AuditRuntimeInstructionChanged _ _) = True
+    | _ = False
+
+forged-return : RuntimeFunction
+forged-return =
+  HFunction "kernel_call" 1 [RuntimeParam 0 Signed64]
+    [ForeignWord "word_external" [Signed64] Signed64] Signed64
+    [HBlock 1 []
+      [HCall (RuntimeBind 10 Signed64) "word_external" [ParamAtom 0],
+       HPrimitive (RuntimeBind 11 Signed64) Add
+                  [LocalAtom 10, LiteralAtom 4]]
+      (HReturn (LocalAtom 10))]
+
+forged-return-rejected? : Bool
+forged-return-rejected? =
+  verify-kernel-erasure source-call-with-proof forged-return
+    | Left (AuditIllegalProofPosition _) = True
+    | _ = False
+
+forged-parameter-resurrection : RuntimeFunction
+forged-parameter-resurrection =
+  HFunction "kernel_call" 1
+    [RuntimeParam 9 Pointer64, RuntimeParam 0 Signed64]
+    [ForeignWord "word_external" [Signed64] Signed64] Signed64
+    [HBlock 1 []
+      [HCall (RuntimeBind 10 Signed64) "word_external" [ParamAtom 0],
+       HPrimitive (RuntimeBind 11 Signed64) Add
+                  [LocalAtom 10, LiteralAtom 4]]
+      (HReturn (LocalAtom 11))]
+
+forged-parameter-resurrection-rejected? : Bool
+forged-parameter-resurrection-rejected? =
+  verify-kernel-erasure source-call-with-proof forged-parameter-resurrection
+    | Left _ = True
+    | Right _ = False
+
+forged-ABI-proof-resurrection : RuntimeFunction
+forged-ABI-proof-resurrection =
+  HFunction "kernel_call" 1 [RuntimeParam 0 Signed64]
+    [ForeignWord "word_external" [Pointer64, Signed64] Signed64]
+    Signed64
+    [HBlock 1 []
+      [HCall (RuntimeBind 10 Signed64) "word_external" [ParamAtom 0],
+       HPrimitive (RuntimeBind 11 Signed64) Add
+                  [LocalAtom 10, LiteralAtom 4]]
+      (HReturn (LocalAtom 11))]
+
+forged-ABI-proof-resurrection-rejected? : Bool
+forged-ABI-proof-resurrection-rejected? =
+  verify-kernel-erasure source-call-with-proof forged-ABI-proof-resurrection
+    | Left _ = True
+    | Right _ = False
+
+
+;;; VIII. Duplicates and phase-confused target positions
+
+source-repeated-erased-local : SourceFunction 0
+source-repeated-erased-local =
+  SourceFunctionBody "repeated" 1 anchor-unit [] [] Signed64
+    [SourceBasicBlock 1 []
+      [SourceProofDefinition 8 anchor-unit,
+       SourceProofDefinition 8 anchor-unit]
+      (SourceReturn (WordArgument (LiteralAtom 2)))]
+
+source-repeated-erased-local-rejected? : Bool
+source-repeated-erased-local-rejected? =
+  propose-kernel-erasure source-repeated-erased-local
+    | Left (DuplicateSourceLocal _) = True
+    | _ = False
+
+source-repeated-proof-param : SourceFunction 0
+source-repeated-proof-param =
+  SourceFunctionBody "repeated_param" 1 anchor-unit
+    [SourceErasedParameter 9 anchor-unit,
+     SourceErasedParameter 9 anchor-unit]
+    [] Signed64
+    [SourceBasicBlock 1 [] []
+      (SourceReturn (WordArgument (LiteralAtom 2)))]
+
+source-repeated-proof-param-rejected? : Bool
+source-repeated-proof-param-rejected? =
+  propose-kernel-erasure source-repeated-proof-param
+    | Left (DuplicateSourceParameter _) = True
+    | _ = False
+
+source-reversed-edge : SourceFunction 0
+source-reversed-edge =
+  SourceFunctionBody "wrong_edge_phase" 1 anchor-unit
+    [SourceErasedParameter 9 anchor-unit]
+    [] Signed64
+    [SourceBasicBlock 1 [] []
+      (SourceJump (TargetWithEvidence 2 [WordArgument (LiteralAtom 3)])),
+     SourceBasicBlock 2 [SourceErasedBinder 20 anchor-unit] []
+      (SourceReturn (WordArgument (LiteralAtom 0)))]
+
+source-reversed-edge-rejected? : Bool
+source-reversed-edge-rejected? =
+  propose-kernel-erasure source-reversed-edge
+    | Left (RuntimeAtProofUse _) = True
+    | _ = False
+
+
+;;; IX. Total regression probe of the structural subset
+
+structural-kernel-canaries? : Bool
+structural-kernel-canaries? =
+  source-call-projects? and
+  source-call-audits-reference? and
+  source-call-goal-count? and
+  source-call-runtime-parameters? and
+  source-proof-edge-projects? and
+  source-proof-edge-no-phi-for-erased? and
+  source-proof-in-arithmetic-rejected? and
+  source-proof-in-branch-rejected? and
+  source-proof-in-return-rejected? and
+  source-word-as-proof-call-rejected? and
+  source-unknown-proof-call-rejected? and
+  source-mismatched-proof-type-rejected? and
+  source-proof-forward-reference-rejected? and
+  forged-extra-call-rejected? and
+  forged-opcode-rejected? and
+  forged-return-rejected? and
+  forged-parameter-resurrection-rejected? and
+  forged-ABI-proof-resurrection-rejected? and
+  source-repeated-erased-local-rejected? and
+  source-repeated-proof-param-rejected? and
+  source-reversed-edge-rejected?
+
+| These are native-Monad canaries, not a Python-derived claim of execution.
+| The source-level kernel replay canaries are intentionally reported
+| separately so missing native integration cannot be masked by a passing
+| structural fixture.

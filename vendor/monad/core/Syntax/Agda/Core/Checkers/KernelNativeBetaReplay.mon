@@ -1,0 +1,151 @@
+;;; KernelNativeBetaReplay.mon --- Proof-producing β for the admitted kernel
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-beta substitution-preservation self-hosting
+
+;;; Commentary:
+
+ An ordinary β converter cannot certify the reduction of a lambda whose
+ argument or result belongs to a kernel-admitted inductive family. Such
+ inhabitants are justified by KernelHasType, not by the older HasType.
+
+ The β rule is intrinsically indexed by the ORIGINAL redex and by the
+ canonical capture-avoiding substitution from Syntax.Substitute:
+
+      K ; Γ ⊢ (λ (x : D) → b) a : B[a/x]
+      K ; Γ ⊢ b[a/x]             : B[a/x]
+      ------------------------------------------------------ βK
+      K ; Γ ⊢ (λ (x : D) → b) a ≡ b[a/x]
+
+ The second premise is deliberately independent: it is RECONSTRUCTED by
+ the kernel checker, not deduced from an unproved substitution theorem.
+ This makes subject reduction a checked invariant of the supported
+ fragment while leaving the general substitution lemma an explicit
+ theorem obligation. The input does not contain an evaluator-supplied
+ reduct or a caller-supplied proof object.
+
+ The source and the target are SCExpr and no additional term representation
+ is needed. Unknown heads, ill-typed arguments, ill-formed dependent
+ codomains and insufficient fuel are all observable failures.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelNativeBetaReplay where
+
+
+;;; I. The three native judgments determine the endpoints, not a tag
+
+| A β certificate cannot be constructed for an arbitrary pair of terms.
+| Its domain, body, argument and target are all tied to SCExpr reduction.
+data NativeBetaCertificate :: KernelSignature Σ keys → Context n →
+                              Term n → Term n → Term n → Set
+  NativeBetaChecked :
+    (D : Term n) → (body : Term (S n)) → (argument : Term n) →
+    KernelHasType kernel Γ (App (Lam D body) argument) A →
+    KernelHasType kernel Γ (instantiate n body argument) A →
+    KernelConverts kernel Γ (App (Lam D body) argument)
+      (instantiate n body argument) →
+    NativeBetaCertificate kernel Γ (App (Lam D body) argument)
+      (instantiate n body argument) A
+
+data SomeNativeBeta :: KernelSignature Σ keys → Context n → Set
+  NativeBetaFound : (source target A : Term n) →
+    NativeBetaCertificate kernel Γ source target A →
+    SomeNativeBeta kernel Γ
+
+beta-source-typing : NativeBetaCertificate kernel Γ source target A →
+                     KernelHasType kernel Γ source A
+beta-source-typing (NativeBetaChecked _ _ _ source _ _) = source
+
+beta-target-typing : NativeBetaCertificate kernel Γ source target A →
+                     KernelHasType kernel Γ target A
+beta-target-typing (NativeBetaChecked _ _ _ _ target _) = target
+
+beta-conversion : NativeBetaCertificate kernel Γ source target A →
+                  KernelConverts kernel Γ source target
+beta-conversion (NativeBetaChecked _ _ _ _ _ equality) = equality
+
+
+;;; II. Explicit failure algebra, no success by syntactic β alone
+
+data NativeBetaError :: Set
+  BetaFuelExhausted : NativeBetaError
+  BetaNotARedex : NativeBetaError
+  BetaSourceRejected : NativeCheckError → NativeBetaError
+  BetaReductRejected : NativeCheckError → NativeBetaError
+  BetaWrongSource : NativeBetaError
+  BetaWrongTarget : NativeBetaError
+  BetaWrongType : NativeBetaError
+
+
+;;; III. Reconstruct both typing derivations from an untrusted source
+
+| The target is calculated only by the canonical instantiate function.
+| The reconstructed source proof must synthesize the application type.
+| The SAME type is then demanded of the reduct. No successful source proof
+| is reinterpreted as evidence about the substituted body.
+reconstruct-native-beta : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) → (source : Term n) →
+  Either NativeBetaError (SomeNativeBeta kernel Γ)
+reconstruct-native-beta Z _ _ _ = Left BetaFuelExhausted
+reconstruct-native-beta (S fuel) kernel Γ (App (Lam D body) argument) =
+  public-synth-native fuel kernel Γ (App (Lam D body) argument)
+    | Left err → Left (BetaSourceRejected err)
+    | Right (NativeInferred A source-proof) →
+        let target = instantiate n body argument
+        in check-native-term fuel kernel Γ target A
+          | Left err → Left (BetaReductRejected err)
+          | Right (NativeDone target-proof) →
+              Right (NativeBetaFound (App (Lam D body) argument) target A
+                (NativeBetaChecked D body argument source-proof target-proof
+                  (KCBetaNative source-proof target-proof)))
+reconstruct-native-beta (S fuel) _ _ _ = Left BetaNotARedex
+
+
+;;; IV. External claims are compared against independently reconstructed data
+
+| A client must name the exact source, exact reduct and common type.
+| Structural equality REFINES the dependent certificate indices; it is
+| never used as a substitute for well-typedness or conversion evidence.
+replay-exact-native-beta : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) →
+  Either NativeBetaError (NativeBetaCertificate kernel Γ source target A)
+replay-exact-native-beta fuel kernel Γ source target A =
+  reconstruct-native-beta fuel kernel Γ source
+    | Left err → Left err
+    | Right (NativeBetaFound original reduct result proof) →
+        same-scoped original source
+          | Nothing → Left BetaWrongSource
+          | Just refl →
+              same-scoped reduct target
+                | Nothing → Left BetaWrongTarget
+                | Just refl →
+                    same-scoped result A
+                      | Nothing → Left BetaWrongType
+                      | Just refl → Right proof
+
+
+;;; V. Observations are not certificates
+
+data NativeBetaReport :: Set
+  BetaAccepted : NativeBetaReport
+  BetaRejected : NativeBetaError → NativeBetaReport
+
+inspect-native-beta : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) → NativeBetaReport
+inspect-native-beta fuel kernel Γ source target A =
+  replay-exact-native-beta fuel kernel Γ source target A
+    | Left err → BetaRejected err
+    | Right _ → BetaAccepted

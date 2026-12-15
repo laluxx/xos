@@ -1,0 +1,379 @@
+;;; Correspondence.mon --- Reconstruct Core-term meaning of runtime operations
+
+:author Laluxx
+:version 0.11.0
+:keywords compiler source-to-word application-spines types operands effects
+
+;;; Commentary:
+
+ This phase checks a stronger contract than Cycle 10's structural erasure:
+ the Core term attached to each retained primitive is EXACTLY the application
+ of the registered primitive global to the terms attached to its arguments.
+ For foreign calls, the same rule is applied to an opaque registered foreign
+ global in source order, including the proof arguments that are erased only
+ after the kernel recheck. We never guess operands from pretty names.
+
+ The reconstructed expression is not executed or evaluated by this pass.
+ KernelProgramReplay separately checks that it has the claimed Core type.
+ The runtime compiler separately implements the Operation semantics. The
+ bridge between those semantics remains a clearly stated host primitive
+ assumption. This checker closes the serious *syntactic correspondence* gap.
+
+ Phi transfers must have matching original Core types at the outgoing edge.
+ A type with the same RuntimeType but a different Global id is rejected on
+ the edge, avoiding an implicit cast through a machine register. Return
+ values likewise must match the declared result's Core type exactly.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Rules.Conversion
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Frontend.Kernel.Source
+import Compiler.Frontend.Kernel.Representation.World
+import Compiler.Frontend.Kernel.Representation.Registry
+import Compiler.Frontend.Kernel.Representation.Types
+
+module Compiler.Frontend.Kernel.Representation.Correspondence where
+
+
+;;; I. Failures are confined to the exact operation or graph edge
+
+data CorrespondenceError :: Set
+  MissingPrimitiveLink : BlockId → Operation → CorrespondenceError
+  MissingForeignLink : BlockId → String → CorrespondenceError
+  MissingOriginalAtom : BlockId → AtomTypingError → CorrespondenceError
+  SourceValueTypeChanged : BlockId → CorrespondenceError
+  SourceOperationTermChanged : BlockId → Nat → CorrespondenceError
+  SourceForeignTermChanged : BlockId → Nat → CorrespondenceError
+  SourceOperationSignatureChanged : BlockId → Nat → CorrespondenceError
+  SourceForeignSignatureChanged : BlockId → Nat → CorrespondenceError
+  SourceOperationArityChanged : BlockId → Nat → CorrespondenceError
+  SourceForeignArityChanged : BlockId → Nat → CorrespondenceError
+  SourceReturnRepresentationChanged : BlockId → CorrespondenceError
+  SourceBranchRepresentationChanged : BlockId → CorrespondenceError
+  SourceMissingTargetBlock : BlockId → BlockId → CorrespondenceError
+  SourcePhiArityChanged : BlockId → BlockId → CorrespondenceError
+  SourcePhiTypeChanged : BlockId → BlockId → Nat → CorrespondenceError
+  SourcePhiPhaseChanged : BlockId → BlockId → Nat → CorrespondenceError
+
+
+;;; II. Recover the original term from one runtime atom
+
+resolve-word-term : RepresentationWorld n → SourceFunction n → BlockId →
+  RuntimeType → RuntimeAtom → Either CorrespondenceError (Term n)
+resolve-word-term world source block expected atom =
+  audit-word-atom world source atom expected
+    | Left err = Left (MissingOriginalAtom block err)
+    | Right anchor =
+        check-world-type world (anchor-type anchor) expected
+          | Left _ = Left (SourceValueTypeChanged block)
+          | Right _ = Right (anchor-term anchor)
+
+resolve-proof-term : SourceFunction n → BlockId → ProofReference →
+  Either CorrespondenceError (Term n)
+resolve-proof-term source block reference =
+  audit-proof-reference source reference
+    | Left err = Left (MissingOriginalAtom block err)
+    | Right anchor = Right (anchor-term anchor)
+
+| This is the single way to obtain source terms for source arguments.
+| Proofs are not reinterpreted as Word64; they retain original Core syntax.
+resolve-source-term : RepresentationWorld n → SourceFunction n →
+  BlockId → RuntimeType → SourceArgument →
+  Either CorrespondenceError (Term n)
+resolve-source-term world source block expected (WordArgument atom) =
+  resolve-word-term world source block expected atom
+resolve-source-term _ source block _ (ProofArgument reference) =
+  resolve-proof-term source block reference
+
+
+;;; III. Canonical primitive signature controls every operand type
+
+check-primitive-inputs : RepresentationWorld n → SourceFunction n →
+  BlockId → Nat → List RuntimeType → List SourceArgument →
+  Either CorrespondenceError (List (Term n))
+check-primitive-inputs _ _ _ _ [] [] = Right []
+check-primitive-inputs world source block index
+  (expected ∷ types) (WordArgument operand ∷ rest) =
+  resolve-word-term world source block expected operand
+    | Left err = Left err
+    | Right term =
+        check-primitive-inputs world source block index types rest
+          | Left err = Left err
+          | Right terms = Right (term ∷ terms)
+check-primitive-inputs _ _ block index _ _ =
+  Left (SourceOperationArityChanged block index)
+
+check-primitive-application : RepresentationWorld n → SourceFunction n →
+  BlockId → Nat → RuntimeBinder → KernelAnchor n → Operation →
+  List SourceArgument → Either CorrespondenceError ()
+check-primitive-application world source block index binder anchor op args =
+  find-primitive-bridge op (world-primitives world)
+    | Nothing = Left (MissingPrimitiveLink block op)
+    | Just bridge =
+        primitive-signature (binder-representation binder) op
+          | Nothing = Left (SourceOperationSignatureChanged block index)
+          | Just signature =
+              check-primitive-inputs world source block index
+                (signature-arguments signature) args
+                | Left err = Left err
+                | Right terms =
+                    if same-term
+                         (apply-arguments (Global (primitive-bridge-id bridge))
+                                          terms)
+                         (anchor-term anchor)
+                    then Right ()
+                    else Left (SourceOperationTermChanged block index)
+
+
+;;; IV. Foreign proof arguments remain visible to original kernel typing
+
+| Foreign source signatures are checked positionally against exact Core
+| types supplied in the representation world. An omitted proof position
+| is still an argument to the original Core term, NOT to the native ABI.
+check-foreign-inputs : RepresentationWorld n → SourceFunction n →
+  BlockId → Nat → String → List (SourceFormal n) →
+  List (Maybe (Term n)) → List SourceArgument →
+  Either CorrespondenceError (List (Term n))
+check-foreign-inputs _ _ _ _ _ [] [] [] = Right []
+check-foreign-inputs world source block index symbol
+  (ProofFormal proofType ∷ formals) (Nothing ∷ declared)
+  (ProofArgument reference ∷ args) =
+  audit-proof-reference source reference
+    | Left err = Left (MissingOriginalAtom block err)
+    | Right anchor =
+        if same-term (anchor-type anchor) (anchor-type proofType)
+        then check-foreign-inputs world source block index symbol
+               formals declared args
+               | Left err = Left err
+               | Right terms = Right (anchor-term anchor ∷ terms)
+        else Left (SourceForeignSignatureChanged block index)
+check-foreign-inputs world source block index symbol
+  (WordFormal runtime ∷ formals) (Just originalType ∷ declared)
+  (WordArgument atom ∷ args) =
+  audit-word-atom world source atom runtime
+    | Left err = Left (MissingOriginalAtom block err)
+    | Right anchor =
+        if same-term (anchor-type anchor) originalType
+        then check-foreign-inputs world source block index symbol
+               formals declared args
+               | Left err = Left err
+               | Right terms = Right (anchor-term anchor ∷ terms)
+        else Left (SourceForeignSignatureChanged block index)
+check-foreign-inputs _ _ block index _ _ _ _ =
+  Left (SourceForeignArityChanged block index)
+
+check-call-application : RepresentationWorld n → SourceFunction n →
+  BlockId → Nat → RuntimeBinder → KernelAnchor n → String →
+  List SourceArgument → Either CorrespondenceError ()
+check-call-application world source block index binder anchor symbol args =
+  find-foreign-bridge symbol (world-foreigns world)
+    | Nothing = Left (MissingForeignLink block symbol)
+    | Just contract =
+        find-source-external symbol (source-function-foreigns source)
+          | Nothing = Left (MissingForeignLink block symbol)
+          | Just sourceForeign =
+              if runtime-type=? (binder-representation binder)
+                                (source-foreign-result sourceForeign)
+              then check-call-application-body world source block index
+                     anchor sourceForeign contract args
+              else Left (SourceForeignSignatureChanged block index)
+
+check-call-application-body : RepresentationWorld n → SourceFunction n →
+  BlockId → Nat → KernelAnchor n → SourceForeign n → ForeignBridge n →
+  List SourceArgument → Either CorrespondenceError ()
+check-call-application-body world source block index anchor original contract args =
+  check-foreign-inputs world source block index
+    (source-foreign-name original) (source-foreign-formals original)
+    (foreign-bridge-formals contract) args
+    | Left err = Left err
+    | Right originalTerms =
+        if same-term
+             (apply-arguments (Global (foreign-bridge-id contract))
+                              originalTerms)
+             (anchor-term anchor)
+        then Right ()
+        else Left (SourceForeignTermChanged block index)
+
+
+;;; V. Compare original definition with the registered global application
+
+check-definition-meaning : RepresentationWorld n → SourceFunction n →
+  BlockId → Nat → SourceInstruction n → Either CorrespondenceError ()
+check-definition-meaning world source block index
+  (SourcePrimitive binder anchor op args) =
+  check-primitive-application world source block index binder anchor op args
+check-definition-meaning world source block index
+  (SourceCall binder anchor symbol args) =
+  check-call-application world source block index binder anchor symbol args
+check-definition-meaning _ _ _ _ (SourceProofDefinition _ _) = Right ()
+
+check-definitions-meaning : RepresentationWorld n → SourceFunction n →
+  BlockId → Nat → List (SourceInstruction n) →
+  Either CorrespondenceError ()
+check-definitions-meaning _ _ _ _ [] = Right ()
+check-definitions-meaning world source block index (instr ∷ rest) =
+  check-definition-meaning world source block index instr
+    | Left err = Left err
+    | Right _ = check-definitions-meaning world source block (S index) rest
+
+
+;;; VI. Erased edge binders and represented edge binders stay distinct
+
+| A proof edge must be checked by the independent Cycle 10 erasure verifier.
+| Here we check only that its original anchor has the Core type of the
+| destination proof binder; it never receives a runtime representation.
+check-proof-edge : SourceFunction n → BlockId → BlockId → Nat →
+  KernelAnchor n → ProofReference → Either CorrespondenceError ()
+check-proof-edge source owner dest index expected reference =
+  audit-proof-reference source reference
+    | Left err = Left (MissingOriginalAtom owner err)
+    | Right actual =
+        if same-term (anchor-type actual) (anchor-type expected)
+        then Right ()
+        else Left (SourcePhiTypeChanged owner dest index)
+
+check-word-edge : RepresentationWorld n → SourceFunction n →
+  BlockId → BlockId → Nat → RuntimeBinder → KernelAnchor n → RuntimeAtom →
+  Either CorrespondenceError ()
+check-word-edge world source owner dest index binder expected atom =
+  audit-word-atom world source atom (binder-representation binder)
+    | Left err = Left (MissingOriginalAtom owner err)
+    | Right actual =
+        if same-term (anchor-type actual) (anchor-type expected)
+        then check-world-type world (anchor-type actual)
+                              (binder-representation binder)
+               | Left _ = Left (SourcePhiTypeChanged owner dest index)
+               | Right _ = Right ()
+        else Left (SourcePhiTypeChanged owner dest index)
+
+check-edge-arguments : RepresentationWorld n → SourceFunction n →
+  BlockId → BlockId → Nat → List (SourceBinder n) →
+  List SourceArgument → Either CorrespondenceError ()
+check-edge-arguments _ _ _ _ _ [] [] = Right ()
+check-edge-arguments world source owner dest index
+  (SourceErasedBinder _ expected ∷ binders)
+  (ProofArgument reference ∷ arguments) =
+  check-proof-edge source owner dest index expected reference
+    | Left err = Left err
+    | Right _ = check-edge-arguments world source owner dest (S index)
+                                     binders arguments
+check-edge-arguments world source owner dest index
+  (SourceWordBinder binder expected ∷ binders)
+  (WordArgument atom ∷ arguments) =
+  check-word-edge world source owner dest index binder expected atom
+    | Left err = Left err
+    | Right _ = check-edge-arguments world source owner dest (S index)
+                                     binders arguments
+check-edge-arguments _ _ owner dest index _ _ =
+  Left (SourcePhiPhaseChanged owner dest index)
+
+check-original-edge : RepresentationWorld n → SourceFunction n → BlockId →
+  SourceTarget → Either CorrespondenceError ()
+check-original-edge world source owner (TargetWithEvidence dest args) =
+  find-source-block dest (source-function-blocks source)
+    | Nothing = Left (SourceMissingTargetBlock owner dest)
+    | Just block =
+        if length (source-block-parameters block) == length args
+        then check-edge-arguments world source owner dest 0
+               (source-block-parameters block) args
+        else Left (SourcePhiArityChanged owner dest)
+
+
+;;; VII. Branch and return are representation-sensitive operations
+
+check-return-atom : RepresentationWorld n → SourceFunction n → BlockId →
+  SourceArgument → Either CorrespondenceError ()
+check-return-atom world source block (WordArgument atom) =
+  audit-word-atom world source atom (source-function-result source)
+    | Left err = Left (MissingOriginalAtom block err)
+    | Right anchor =
+        if same-term (anchor-type anchor) (world-result-type world)
+        then Right ()
+        else Left (SourceReturnRepresentationChanged block)
+check-return-atom _ _ block _ = Left (SourceReturnRepresentationChanged block)
+
+check-branch-test : RepresentationWorld n → SourceFunction n → BlockId →
+  SourceArgument → Either CorrespondenceError ()
+check-branch-test world source block (WordArgument atom) =
+  audit-word-atom world source atom Boolean64
+    | Left err = Left (MissingOriginalAtom block err)
+    | Right anchor =
+        check-world-type world (anchor-type anchor) Boolean64
+          | Left _ = Left (SourceBranchRepresentationChanged block)
+          | Right _ = Right ()
+check-branch-test _ _ block _ = Left (SourceBranchRepresentationChanged block)
+
+check-terminator-meaning : RepresentationWorld n → SourceFunction n →
+  BlockId → SourceTerminator → Either CorrespondenceError ()
+check-terminator-meaning world source block (SourceJump dest) =
+  check-original-edge world source block dest
+check-terminator-meaning world source block
+  (SourceBranch condition yes no) =
+  check-branch-test world source block condition
+    | Left err = Left err
+    | Right _ =
+        check-original-edge world source block yes
+          | Left err = Left err
+          | Right _ = check-original-edge world source block no
+check-terminator-meaning world source block (SourceReturn atom) =
+  check-return-atom world source block atom
+check-terminator-meaning _ _ _ (SourceTrap _) = Right ()
+
+
+;;; VIII. The full program graph: all blocks, not only reachable blocks
+
+check-block-meaning : RepresentationWorld n → SourceFunction n →
+  SourceBlock n → Either CorrespondenceError ()
+check-block-meaning world source block =
+  check-definitions-meaning world source (source-block-name block) 0
+    (source-block-instructions block)
+    | Left err = Left err
+    | Right _ = check-terminator-meaning world source
+                     (source-block-name block) (source-block-terminator block)
+
+check-blocks-meaning : RepresentationWorld n → SourceFunction n →
+  List (SourceBlock n) → Either CorrespondenceError ()
+check-blocks-meaning _ _ [] = Right ()
+check-blocks-meaning world source (block ∷ rest) =
+  check-block-meaning world source block
+    | Left err = Left err
+    | Right _ = check-blocks-meaning world source rest
+
+check-source-correspondence : RepresentationWorld n → SourceFunction n →
+  Either CorrespondenceError ()
+check-source-correspondence world source =
+  check-blocks-meaning world source (source-function-blocks source)
+
+
+;;; IX. Observation helpers for rejection canaries
+
+source-corresponds? : RepresentationWorld n → SourceFunction n → Bool
+source-corresponds? world source =
+  check-source-correspondence world source
+    | Left _ = False
+    | Right _ = True
+
+source-correspondence-rejects? : RepresentationWorld n →
+  SourceFunction n → Bool
+source-correspondence-rejects? world source =
+  not (source-corresponds? world source)
+
+;;; X. Trust boundary
+
+| If a registered global's implementation disagrees with the declared
+| primitive law, the host has violated an explicit assumption. The Monad
+| checker does not conclude otherwise by structural matching of Core terms.
+| Similarly, an external function may mutate state or trap: it is an ordered
+| effect both before and after lowering. No purity theorem is implied.

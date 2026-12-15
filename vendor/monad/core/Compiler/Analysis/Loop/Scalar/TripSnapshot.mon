@@ -1,0 +1,183 @@
+;;; TripSnapshot.mon --- Source-anchored exit counts and progress evidence
+
+:author   Laluxx
+:version  0.31.0
+:keywords scalar evolution iteration space snapshot publication diagnostics
+
+;;; Commentary:
+
+| Publish only arithmetic claims checked against a certified scalar
+| snapshot. A second, optional witness upgrades a conditional header
+| exit index to an exact per-activation count. This deliberately
+| distinguishes lack of progress evidence from an invalid certificate.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Queries
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Analysis.Loop.Scalar.Certificate
+import Compiler.Analysis.Loop.Scalar.Snapshot
+import Compiler.Analysis.Loop.Scalar.Exit
+import Compiler.Analysis.Loop.Scalar.TripCount
+import Compiler.Analysis.Loop.Scalar.TripAudit
+import Compiler.Analysis.Loop.Scalar.Progress
+import Compiler.Analysis.Loop.Scalar.ProgressAudit
+
+module Compiler.Analysis.Loop.Scalar.TripSnapshot where
+
+
+record TripClaim : Set where
+  constructor TripWitness
+  field
+    trip-header   : BlockId
+    trip-seed     : LocalId
+    trip-exit     : ExitWitness
+    trip-progress : Maybe ProgressOrder
+
+
+| A conditional index is useful to future transformations, but it must
+| not justify loop deletion. Only ExactActivation has the progress
+| premise. Even it says nothing about reaching the preheader itself.
+data CountKnowledge :: Set
+  ConditionalVisits : ExitOutcome → CountKnowledge
+  ExactActivation   : ExitOutcome → CountKnowledge
+
+
+claim-knowledge : TripClaim → CountKnowledge
+claim-knowledge (TripWitness _ _ witness Nothing) = ConditionalVisits (exit-outcome witness)
+claim-knowledge (TripWitness _ _ witness (Just _)) = ExactActivation (exit-outcome witness)
+
+
+record TripSnapshot : Set where
+  constructor SnapshotTrips
+  field
+    trip-scalars : ScalarSnapshot
+    trip-claims  : List TripClaim
+
+
+data TripAnalysisError :: Set
+  TripScalarFailed    : ScalarAnalysisError → TripAnalysisError
+  TripWitnessRejected : TripAnalysisError
+
+
+;;; Candidate discovery
+
+| Do not attach a progress certificate if the producer cannot find
+| one. The arithmetic result may still be useful on actual visits.
+propose-trip : RuntimeFunction → NaturalLoop → ScalarCertificate → Maybe TripClaim
+propose-trip source row witness =
+  header-exit source row witness
+    | Nothing        = Nothing
+    | Just predicate =
+        solve-exit predicate
+          | Nothing   = Nothing
+          | Just exit = Just (TripWitness (scalar-header witness) (scalar-seed witness) exit
+                              (discover-progress source row))
+
+
+propose-in-forest : RuntimeFunction → List NaturalLoop → ScalarCertificate → Maybe TripClaim
+propose-in-forest source rows witness =
+  find-loop (scalar-header witness) rows
+    | Nothing  = Nothing
+    | Just row = propose-trip source row witness
+
+
+collect-trips : RuntimeFunction → List NaturalLoop → List ScalarCertificate → List TripClaim
+collect-trips _ _ [] = []
+collect-trips source rows (witness ∷ rest) =
+  propose-in-forest source rows witness
+    | Nothing    = collect-trips source rows rest
+    | Just claim = claim ∷ collect-trips source rows rest
+
+
+;;; Check the supplied claims, not a reconstructed producer result
+
+optional-progress? : RuntimeFunction → NaturalLoop → Maybe ProgressOrder → Bool
+optional-progress? _ _ Nothing = True
+optional-progress? source row (Just order) = progress-relation? source row order
+
+
+check-trip-in-loop? : RuntimeFunction → NaturalLoop → ScalarCertificate → TripClaim → Bool
+check-trip-in-loop? source row witness (TripWitness _ _ exit progress) =
+  header-exit source row witness
+    | Nothing        = False
+    | Just predicate = exit-witness-agrees? predicate exit and optional-progress? source row progress
+
+
+trip-claim-agrees? : ScalarSnapshot → TripClaim → Bool
+trip-claim-agrees? snapshot claim =
+  query-scalar snapshot (trip-header claim) (trip-seed claim)
+    | Nothing      = False
+    | Just witness =
+        find-loop (trip-header claim) (forest-loops (loop-snapshot-forest (scalar-loops snapshot)))
+          | Nothing  = False
+          | Just row = check-trip-in-loop? (scalar-source snapshot) row witness claim
+
+
+contains-trip? : BlockId → LocalId → List TripClaim → Bool
+contains-trip? _ _ [] = False
+contains-trip? header seed (TripWitness h s _ _ ∷ rest) =
+  (nat-equal? header h and nat-equal? seed s) or contains-trip? header seed rest
+
+
+| Sparse claims are admissible. Uniqueness avoids inconsistent client
+| lookup behavior even when several seeds describe the same predicate.
+trip-claims-agree? : ScalarSnapshot → List TripClaim → Bool
+trip-claims-agree? _ [] = True
+trip-claims-agree? snapshot (claim ∷ rest) =
+  not (contains-trip? (trip-header claim) (trip-seed claim) rest) and
+  trip-claim-agrees? snapshot claim and trip-claims-agree? snapshot rest
+
+
+| Internal publication helper: the scalar snapshot must already have
+| passed readback-scalars. The public entry point below enforces this.
+publish-trips : ScalarSnapshot → Either TripAnalysisError TripSnapshot
+publish-trips scalars =
+  check-trip-publication scalars (collect-trips (scalar-source scalars)
+    (forest-loops (loop-snapshot-forest (scalar-loops scalars))) (scalar-claims scalars))
+
+
+| Same admitted-anchor precondition as publish-trips.
+check-trip-publication : ScalarSnapshot → List TripClaim → Either TripAnalysisError TripSnapshot
+check-trip-publication scalars claims =
+  trip-claims-agree? scalars claims
+    | True  = Right (SnapshotTrips scalars claims)
+    | False = Left TripWitnessRejected
+
+
+| Validate the scalar anchor even when the caller has obtained it from
+| a previous analysis. Public constructors are not proof of admission.
+capture-trips : Nat → RuntimeFunction → ScalarSnapshot → Either TripAnalysisError TripSnapshot
+capture-trips fuel source scalars =
+  readback-scalars fuel source scalars
+    | Left failure = Left (TripScalarFailed failure)
+    | Right valid  = publish-trips valid
+
+
+readback-trips : Nat → RuntimeFunction → TripSnapshot → Either TripAnalysisError TripSnapshot
+readback-trips fuel source (SnapshotTrips scalars claims) =
+  readback-scalars fuel source scalars
+    | Left failure = Left (TripScalarFailed failure)
+    | Right valid  = check-trip-publication valid claims
+
+
+| Only query a snapshot that has passed capture-trips or readback-trips.
+find-trip : BlockId → LocalId → List TripClaim → Maybe CountKnowledge
+find-trip _ _ [] = Nothing
+find-trip header seed (claim ∷ rest) =
+  nat-equal? header (trip-header claim) and nat-equal? seed (trip-seed claim)
+    | True  = Just (claim-knowledge claim)
+    | False = find-trip header seed rest
+
+
+query-trip : TripSnapshot → BlockId → LocalId → Maybe CountKnowledge
+query-trip (SnapshotTrips _ claims) header seed = find-trip header seed claims

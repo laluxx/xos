@@ -1,0 +1,195 @@
+;;; Navigation.mon --- Structural navigation of incomplete indexed derivations
+
+:author   Laluxx
+:version  0.1.0
+:keywords derivation typed-goal navigation structural-path bounded-tactic
+
+;;; Commentary:
+
+ Abstract
+
+ A =GoalPath= is an address into one immutable =Refinement= snapshot, not
+ a permanent metavariable identity. A path ending at =OpenGoal= may be
+ inspected as a =GoalFocus= containing its exact object-language scope,
+ expression and expected type. An absent, stale, or non-hole address
+ returns nil. There is no constructor for a proof in this module.
+
+ =solve-at= changes only the selected open goal, and only when the existing
+ =discover-plan= returns a =RulePlan= with exactly its original indices.
+ A failed search, zero fuel, closed goal, or invalid path leaves the entire
+ refinement unchanged. This local tactic cannot certify a proof: a caller
+ must still use the independent =certify-refinement= check.
+
+ Path enumeration is deterministic, left to right, and covers only open
+ leaves. Session-local stable IDs are implemented by =Session.mon=, which
+ builds a checked registry from these transient paths. Do not use paths as
+ stable IDs after an edit, or treat a =Focused= value as proof evidence.
+
+ The implementation is authored Monad source. Dependent pattern matching,
+ totality and native execution still require production compiler validation.
+
+;;; Navigation:
+
+  Navigation · structural addresses without proof authority
+  ├─ Paths and read-only focused goal projections
+  ├─ Deterministic enumeration of open leaves
+  ├─ Exact indexed local search and reconstruction
+  └─ Laws documenting stale-path and zero-fuel behavior
+
+;;; Code:
+
+import Data.Bool
+import Data.Tuple
+import Logic.Derivation.Indexed
+import Logic.Derivation.Judgment
+import Logic.Derivation.Admissibility
+import Logic.Derivation.ConcreteSearch
+import Logic.Derivation.Refinement
+
+module Logic.Derivation.Navigation where
+  :types
+    GoalPath GoalFocus
+  :constructors
+    ThisGoal LeftOperand RightOperand LambdaBody FunctionTerm ArgumentTerm
+    Focused
+  :navigation
+    goal-paths select-goal
+  :editing
+    solve-at
+  :unexported
+    GoalBranch StepLeft StepRight StepBody StepFunction StepArgument
+    under-branch prefix-paths
+
+
+;;; A path is local to one refinement-tree revision
+
+;;; I. Mathematical declarations and constructors
+
+data GoalPath :: Set
+  ThisGoal     : GoalPath
+  LeftOperand  : GoalPath → GoalPath
+  RightOperand : GoalPath → GoalPath
+  LambdaBody   : GoalPath → GoalPath
+  FunctionTerm : GoalPath → GoalPath
+  ArgumentTerm : GoalPath → GoalPath
+
+
+| A =Focused= result exposes the judgment to the editor, not an inhabitation
+| of that judgment. In particular it contains neither =Derives= nor =Proof=.
+data GoalFocus :: Set
+  Focused : (gamma : Scope) → JudgedExpr gamma → Ty → GoalFocus
+
+
+;;; Left-to-right hole traversal
+
+| Separate branch tags avoid five nearly identical list traversals. They
+| are only a representation device; no tag adds a proof-system constructor.
+data GoalBranch :: Set
+  StepLeft     : GoalBranch
+  StepRight    : GoalBranch
+  StepBody     : GoalBranch
+  StepFunction : GoalBranch
+  StepArgument : GoalBranch
+
+
+under-branch : GoalBranch → GoalPath → GoalPath
+under-branch StepLeft path = LeftOperand path
+under-branch StepRight path = RightOperand path
+under-branch StepBody path = LambdaBody path
+under-branch StepFunction path = FunctionTerm path
+under-branch StepArgument path = ArgumentTerm path
+
+
+prefix-paths : GoalBranch → [GoalPath] → [GoalPath]
+prefix-paths _ [] = []
+prefix-paths branch [path|rest] =
+    [(under-branch branch path) | (prefix-paths branch rest)]
+
+
+| Only an =OpenGoal= contributes a path. The root address is =ThisGoal=;
+| recursive addresses identify a unique child under an indexed constructor.
+goal-paths : (tel : PremiseTel) → (gamma : Scope) →
+                     (expression : JudgedExpr gamma) → (ty : Ty) →
+                     Refinement tel gamma expression ty → [GoalPath]
+goal-paths OpenGoal = [ThisGoal]
+goal-paths (ExactGoal _) = []
+goal-paths (RefinePlus _ _ lhs rhs) =
+    prefix-paths StepLeft (goal-paths lhs) ++
+      prefix-paths StepRight (goal-paths rhs)
+goal-paths (RefineLambda _ _ _ body) =
+    prefix-paths StepBody (goal-paths body)
+goal-paths (RefineApplication _ _ _ _ function argument) =
+    prefix-paths StepFunction (goal-paths function) ++
+      prefix-paths StepArgument (goal-paths argument)
+
+
+;;; Read-only focus: a stale path carries no authority
+
+select-goal : (tel : PremiseTel) → (gamma : Scope) →
+                      (expression : JudgedExpr gamma) → (ty : Ty) →
+                      Refinement tel gamma expression ty → GoalPath → GoalFocus?
+select-goal OpenGoal ThisGoal = Focused gamma expression ty
+select-goal (RefinePlus _ _ lhs _) (LeftOperand path) = select-goal lhs path
+select-goal (RefinePlus _ _ _ rhs) (RightOperand path) = select-goal rhs path
+select-goal (RefineLambda _ _ _ body) (LambdaBody path) = select-goal body path
+select-goal (RefineApplication _ _ _ _ function _) (FunctionTerm path) =
+    select-goal function path
+select-goal (RefineApplication _ _ _ _ _ argument) (ArgumentTerm path) =
+    select-goal argument path
+select-goal _ _ = nil
+
+
+;;; A bounded tactic is not a proof constructor
+
+| A successful search supplies exactly the plan demanded by the hole's
+| indices. Rebuilding the surrounding constructors preserves all sibling
+| subtrees and never invents a coercion between scopes or types.
+solve-at : (tel : PremiseTel) → (gamma : Scope) →
+                   (expression : JudgedExpr gamma) → (ty : Ty) →
+                   Refinement tel gamma expression ty → GoalPath → Int →
+                   Refinement tel gamma expression ty
+solve-at state _ fuel | fuel <= 0 = state
+solve-at OpenGoal ThisGoal fuel =
+    discover-plan tel gamma expression ty fuel
+      | PlanFound plan -> ExactGoal plan
+      _ -> OpenGoal
+solve-at (RefinePlus left right lhs rhs) (LeftOperand path) fuel =
+    RefinePlus left right (solve-at lhs path fuel) rhs
+solve-at (RefinePlus left right lhs rhs) (RightOperand path) fuel =
+    RefinePlus left right lhs (solve-at rhs path fuel)
+solve-at (RefineLambda domain body codomain premise) (LambdaBody path) fuel =
+    RefineLambda domain body codomain (solve-at premise path fuel)
+solve-at = (RefineApplication function argument domain codomain f x)
+    (FunctionTerm path) fuel ->
+      RefineApplication function argument domain codomain
+        (solve-at f path fuel) x
+solve-at = (RefineApplication function argument domain codomain f x)
+    (ArgumentTerm path) fuel ->
+      RefineApplication function argument domain codomain
+        f (solve-at x path fuel)
+solve-at state _ _ = state
+
+
+;;; Executable-paper laws (require native compilation for actual evidence)
+
+class NavigationLaws where
+  law initial-holes-are-enumerated :: Bool
+    length (goal-paths example-open-derivation) = 2
+
+  law stale-root-is-not-a-focused-hole :: Bool
+    select-goal example-open-derivation ThisGoal
+      | nil -> True
+      _ -> False
+
+  law left-goal-is-focused :: Bool
+    select-goal example-open-derivation
+      (LambdaBody (LeftOperand ThisGoal))
+        | Focused _ _ TInt -> True
+        _ -> False
+
+  law empty-fuel-preserves-holes :: Bool
+    pending-goals (solve-at example-open-derivation
+      (LambdaBody (LeftOperand ThisGoal)) 0) = 2
+
+  law nonexistent-goal-cannot-be-solved :: Bool
+    pending-goals (solve-at example-open-derivation ThisGoal 16) = 2

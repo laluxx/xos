@@ -1,0 +1,367 @@
+;;; Canaries.mon --- Executable object-emission laws and byte adversaries
+
+:author   Laluxx
+:version  0.4.0
+:keywords compiler x86-64 elf machine-code executable-canaries defects
+
+;;; Commentary:
+
+ These Monad functions are finite, executable checks against known
+ instruction encodings, binary-format fields and adversarial mutations.
+ The byte expectations were chosen for encodings that are easily confused:
+ REX.R/B, RBP memory disp32, 64-bit immediate materialization, the
+ distinct byte-register REX rule, branch displacement measured from the
+ end of its field, and ELF local/global symbol ordering.
+
+ Tests here are *source* and not claimed to have executed in native
+ Monad: no `monadc` executable was present in this session. An independent
+ Python/GNU fixture validates the binary design outside Monad, but does
+ not substitute for running these exact definitions in the compiler.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.SSA.Canaries
+import Compiler.X64.ABI
+import Compiler.X64.ISA
+import Compiler.X64.Emit
+import Compiler.X64.Object.Bytes
+import Compiler.X64.Object.Encoding
+import Compiler.X64.Object.Layout
+import Compiler.X64.Object.ELF
+import Compiler.X64.Object.Verify
+
+module Compiler.X64.Object.Canaries where
+
+
+;;; I. Exact boundary arithmetic, with both signs of 2^63
+
+byte-arithmetic-laws : Bool
+byte-arithmetic-laws =
+  roundtrip-u32? 0 and
+  roundtrip-u32? 1 and
+  roundtrip-u32? 255 and
+  roundtrip-u32? 256 and
+  roundtrip-u32? 65535 and
+  roundtrip-u32? 4294967295 and
+  roundtrip-u32? 4294967296 and
+  roundtrip-positive-i32? 0 and
+  roundtrip-positive-i32? 2147483647 and
+  roundtrip-positive-i32? 2147483648 and
+  negative-one-law and
+  (signed-difference 0 2147483648 == negsuc 2147483647) and
+  (signed-difference 2147483647 0 == pos 2147483647)
+
+check-unsigned-boundary : Nat → Nat → Bool
+check-unsigned-boundary size value =
+  write-unsigned size value
+    | Left _ = not (fits-unsigned? size value)
+    | Right octets =
+        length octets == size and read-unsigned octets == value
+
+check-signed-negative : Nat → Nat → Bool
+check-signed-negative width magnitudeMinusOne =
+  write-signed width (negsuc magnitudeMinusOne)
+    | Left _ = not (fits-signed-width? width (negsuc magnitudeMinusOne))
+    | Right bytes =
+        length bytes == width and
+        read-unsigned (complement-octets bytes) == magnitudeMinusOne
+
+signed-arithmetic-laws : Bool
+signed-arithmetic-laws =
+  check-unsigned-boundary 2 65535 and
+  check-unsigned-boundary 2 65536 and
+  check-unsigned-boundary 8 18446744073709551615 and
+  check-unsigned-boundary 8 18446744073709551616 and
+  check-signed-negative 4 0 and
+  check-signed-negative 4 2147483647 and
+  check-signed-negative 4 2147483648 and
+  check-signed-negative 8 0 and
+  check-signed-negative 8 9223372036854775807 and
+  check-signed-negative 8 9223372036854775808
+
+patching-laws : Bool
+patching-laws =
+  patch-preserves-length? 1 [42 , 43] [1 , 2 , 3 , 4 , 5] and
+  patch-preserves-prefix? 1 [42 , 43] [1 , 2 , 3 , 4 , 5] and
+  patch-preserves-suffix? 1 [42 , 43] [1 , 2 , 3 , 4 , 5] and
+  (slice-zero? 1 4 [233 , 0 , 0 , 0 , 0]) and
+  (not (slice-zero? 1 4 [233 , 0 , 0 , 1 , 0]))
+
+
+canary-frame : FramePlan
+canary-frame = NativeFrame 2 [ParameterInFrame 17 2] 32
+
+word-mov-laws : Bool
+word-mov-laws =
+  exact-mov-encoding? canary-frame RAX RCX [72 , 139 , 193] and
+  exact-mov-encoding? canary-frame R9 R12 [77 , 139 , 204] and
+  exact-mov-encoding? canary-frame R8 R9 [77 , 139 , 193] and
+  exact-mov-encoding? canary-frame RBP RSP [72 , 139 , 236]
+
+frame-memory-laws : Bool
+frame-memory-laws =
+  exact-stack-load? canary-frame R10 (LocalWord 0)
+    [76 , 139 , 149 , 248 , 255 , 255 , 255] and
+  exact-stack-load? canary-frame R10 (ParameterWord 17)
+    [76 , 139 , 149 , 232 , 255 , 255 , 255] and
+  exact-stack-load? canary-frame R10 (IncomingArgument 16)
+    [76 , 139 , 149 , 16 , 0 , 0 , 0]
+
+setcc-laws : Bool
+setcc-laws =
+  exact-setcc? canary-frame RAX IfEqual [15 , 148 , 192] and
+  exact-setcc? canary-frame RSP IfSignedLess [64 , 15 , 156 , 196] and
+  exact-setcc? canary-frame R12 IfSignedLess [65 , 15 , 156 , 196] and
+  exact-setcc? canary-frame R9 IfEqual [65 , 15 , 148 , 193]
+
+
+;;; III. Constant and frame instruction examples checked against GNU as
+
+matches-instruction? : Instruction → ByteVector → Bool
+matches-instruction? instruction expected =
+  encode-instruction canary-frame instruction
+    | Left _ = False
+    | Right observed = byte-vector=? observed expected
+
+opcode-laws : Bool
+opcode-laws =
+  matches-instruction? PushFramePointer [85] and
+  matches-instruction? SetFramePointer [72 , 137 , 229] and
+  matches-instruction? (ReserveFrame 32) [72 , 129 , 236 , 32 , 0 , 0 , 0] and
+  matches-instruction? ReleaseFrame [201] and
+  matches-instruction? (Move64 RAX (FromSigned32 (negsuc 0)))
+    [72 , 199 , 192 , 255 , 255 , 255 , 255] and
+  matches-instruction? (MoveImmediate64 R8 (negsuc 0))
+    [73 , 184 , 255 , 255 , 255 , 255 , 255 , 255 , 255 , 255] and
+  matches-instruction? (Add64 R8 (FromGPR R9)) [77 , 3 , 193] and
+  matches-instruction? (Compare64 RAX (FromSigned32 (negsuc 0)))
+    [72 , 129 , 248 , 255 , 255 , 255 , 255] and
+  matches-instruction? (Neg64 R10) [73 , 247 , 218] and
+  matches-instruction? (Test64 R8 R9) [77 , 133 , 200]
+
+rejects-encoding? : Instruction → Bool
+rejects-encoding? instruction =
+  encode-instruction canary-frame instruction
+    | Left _ = True
+    | Right _ = False
+
+unsupported-encoding-laws : Bool
+unsupported-encoding-laws =
+  rejects-encoding? (Multiply64 RAX (FromSigned32 (pos 2))) and
+  rejects-encoding? (SetLowByte IfNonzero RAX) and
+  rejects-encoding? (Move64 RAX (FromMemory (LocalWord 99))) and
+  rejects-encoding? (Move64 RAX (FromMemory (ParameterWord 99))) and
+  rejects-encoding? (Move64 RAX (FromMemory (IncomingArgument 8))) and
+  rejects-encoding? (Move64 RAX (FromSigned32 (pos 2147483648)))
+
+
+;;; IV. Real two-pass branch layout, with an entry block out of order
+
+canary-native : NativeProgram
+canary-native =
+  NativeCFG 9 [] (NativeFrame 0 [] 0)
+    [PushFramePointer , SetFramePointer , ReserveFrame 0]
+    [ NativeBasicBlock 2 [] [] ReturnWord
+    , NativeBasicBlock 9 [] [] (JumpBlock 2)
+    ]
+
+canary-native-text : ByteVector
+canary-native-text =
+  [ 85 , 72 , 137 , 229 , 72 , 129 , 236 , 0 , 0 , 0 , 0
+  , 233 , 1 , 0 , 0 , 0
+  , 195
+  , 233 , 250 , 255 , 255 , 255
+  ]
+
+entry-and-backward-branch-law : Bool
+entry-and-backward-branch-law =
+  layout-native canary-native
+    | Left _ = False
+    | Right laid =
+        byte-vector=? (text-bytes laid) canary-native-text and
+        branch-refinement-accepts? canary-native laid and
+        text-entry-address laid == 17 and
+        length (text-patches laid) == 2
+
+forged-entry-displacement-law : Bool
+forged-entry-displacement-law =
+  layout-native canary-native
+    | Left _ = False
+    | Right laid =
+        laid
+          | TextOf bytes labels patches extents entry =
+              patch-range 12 [0 , 0 , 0 , 0] bytes
+                | Left _ = False
+                | Right corrupted =
+                    branch-refinement-rejects? canary-native
+                      (TextOf corrupted labels patches extents entry)
+
+forged-branch-opcode-law : Bool
+forged-branch-opcode-law =
+  layout-native canary-native
+    | Left _ = False
+    | Right (TextOf bytes labels patches extents entry) =
+        patch-range 17 [144] bytes
+          | Left _ = False
+          | Right forged =
+              branch-refinement-rejects? canary-native
+                (TextOf forged labels patches extents entry)
+
+missing-label-law : Bool
+missing-label-law =
+  layout-native (NativeCFG 77 [] (NativeFrame 0 [] 0)
+    [PushFramePointer , SetFramePointer , ReserveFrame 0]
+    [NativeBasicBlock 2 [] [] ReturnWord])
+    | Left _ = True
+    | Right _ = False
+
+
+;;; V. Complete ELF64 section table without relying on an assembler
+
+single-return-object : Either ELFError ELFObject
+single-return-object =
+  write-elf64-relocatable "monad_native_9" [195] [] []
+
+elf-empty-relocation-laws : Bool
+elf-empty-relocation-laws =
+  single-return-object
+    | Left _ = False
+    | Right file =
+        elf-is-relocatable-x64? (elf-file-bytes file) and
+        elf-total-file-size? (elf-file-bytes file) and
+        readback-accepts? file []
+
+
+;;; VI. RELA with an imported PLT symbol and the essential -4 addend
+
+external-call-bytes : ByteVector
+external-call-bytes = [232 , 0 , 0 , 0 , 0 , 195]
+
+linked-stub : Either ELFError ELFObject
+linked-stub =
+  write-elf64-relocatable "monad_test_call" external-call-bytes
+    ["external_fn"]
+    [ReferenceAt 1 "external_fn" PLTRelative32 (negsuc 3)]
+
+elf-plt-relocation-law : Bool
+elf-plt-relocation-law =
+  linked-stub
+    | Left _ = False
+    | Right object =
+        (length (elf-relocations object) == 1) and
+        readback-accepts? object ["external_fn"]
+
+rejects-relocation : List String → List ExternalRelocation → Bool
+rejects-relocation symbols relocations =
+  write-elf64-relocatable "monad_test_call" external-call-bytes
+    symbols relocations
+    | Left _ = True
+    | Right _ = False
+
+relocation-rejection-laws : Bool
+relocation-rejection-laws =
+  rejects-relocation []
+    [ReferenceAt 1 "external_fn" PLTRelative32 (negsuc 3)] and
+  rejects-relocation ["external_fn"]
+    [ReferenceAt 0 "external_fn" PLTRelative32 (negsuc 3)] and
+  rejects-relocation ["external_fn"]
+    [ReferenceAt 4 "external_fn" PLTRelative32 (negsuc 3)] and
+  rejects-relocation ["external_fn"]
+    [ ReferenceAt 1 "external_fn" PLTRelative32 (negsuc 3)
+    , ReferenceAt 2 "external_fn" PCRelative32 (negsuc 3)
+    ] and
+  rejects-relocation ["external_fn" , "external_fn"] []
+
+
+;;; VII. Corrupt the completed ELF metadata and require rejection
+
+rejected-corrupted-elf : Nat → ByteVector → Bool
+rejected-corrupted-elf offset patch =
+  single-return-object
+    | Left _ = False
+    | Right (RelocatableELF file text references name) =
+        patch-range offset patch file
+          | Left _ = False
+          | Right corrupted =
+              readback-rejects?
+                (RelocatableELF corrupted text references name) []
+
+object-adversarial-laws : Bool
+object-adversarial-laws =
+  rejected-corrupted-elf 0 [0] and
+  rejected-corrupted-elf 16 [2] and
+  rejected-corrupted-elf 18 [0] and
+  rejected-corrupted-elf 58 [0] and
+  rejected-corrupted-elf 60 [7] and
+  rejected-corrupted-elf 62 [0]
+
+
+;;; VIII. Full compiler handoff (Cycle 1→2→3→4)
+
+data ObjectCanary :: Set
+  ObjectSucceeded : Nat → Nat → Nat → ObjectCanary
+  ObjectFailed : Nat → ObjectFailure → ObjectCanary
+
+observe-object : Nat → Nat → SourceCFG → ObjectCanary
+observe-object identifier fuel source =
+  compile-to-object fuel amd64-word-bank amd64-binding source
+    | Left err = ObjectFailed identifier err
+    | Right accepted =
+        ObjectSucceeded identifier
+          (length (accepted-object-text accepted))
+          (length (accepted-object-file accepted))
+
+object-canary-passed? : ObjectCanary → Bool
+object-canary-passed? (ObjectSucceeded _ _ _) = True
+object-canary-passed? _ = False
+
+object-canary-failed? : ObjectCanary → Bool
+object-canary-failed? (ObjectFailed _ _) = True
+object-canary-failed? _ = False
+
+object-suite : Nat → List ObjectCanary
+object-suite fuel =
+  [ observe-object 1 fuel diamond
+  , observe-object 2 fuel countdown
+  , observe-object 3 fuel dominated-diamond
+  , observe-object 4 fuel shadowed-local
+  , observe-object 5 fuel constructor-switch
+  ]
+
+
+;;; IX. Small numbered acceptance table to run as a single value
+
+data ObjectLaw :: Set
+  BinaryLaw : Nat → Bool → ObjectLaw
+
+binary-laws : List ObjectLaw
+binary-laws =
+  [ BinaryLaw 1 byte-arithmetic-laws
+  , BinaryLaw 2 signed-arithmetic-laws
+  , BinaryLaw 3 patching-laws
+  , BinaryLaw 4 word-mov-laws
+  , BinaryLaw 5 frame-memory-laws
+  , BinaryLaw 6 setcc-laws
+  , BinaryLaw 7 opcode-laws
+  , BinaryLaw 8 unsupported-encoding-laws
+  , BinaryLaw 9 entry-and-backward-branch-law
+  , BinaryLaw 10 forged-entry-displacement-law
+  , BinaryLaw 11 forged-branch-opcode-law
+  , BinaryLaw 12 missing-label-law
+  , BinaryLaw 13 elf-empty-relocation-laws
+  , BinaryLaw 14 elf-plt-relocation-law
+  , BinaryLaw 15 relocation-rejection-laws
+  , BinaryLaw 16 object-adversarial-laws
+  ]
+
+all-binary-laws? : List ObjectLaw → Bool
+all-binary-laws? [] = True
+all-binary-laws? (BinaryLaw _ result ∷ rest) =
+  result and all-binary-laws? rest

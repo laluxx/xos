@@ -1,0 +1,451 @@
+;;; Constraints.mon --- Stratified Horn bounds for predicative universes
+
+:author   Laluxx
+:version  0.1.0
+:keywords universe constraints difference bounds max-plus occurs-check graph
+
+;;; Commentary:
+
+  General max-plus inequality solving is not the same problem as checking
+  rigid level equality.  This module chooses a sound, deliberately partial
+  fragment: each lower-bound Horn clause ends in a *bare* flexible hole.
+
+      L ≤ ?α                  compiled as Lower α L
+
+  All input inequalities remain in the original immutable ledger, including
+  clauses the fragment cannot orient.  After producing a candidate we
+  recheck every original constraint with the rigid universe checker.
+
+  Dependencies ?β ∈ free(L) produce directed edges ?β → ?α.  Cyclic
+  dependencies remain blocked, even when one might have a zero-weight
+  solution.  An acyclic graph determines a finite topological schedule.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Logic.Derivation.DependentCore
+import Logic.Derivation.LevelConstraints
+import Logic.Derivation.Universe.Polynomial
+
+module Logic.Derivation.Universe.Constraints where
+
+
+;;; I. Original source constraints and oriented Horn lower bounds
+
+data ConstraintOrigin :: Set
+  SourceConstraint : Nat → ConstraintOrigin
+  DeclarationConstraint : Nat → Nat → ConstraintOrigin
+  GeneratedConstraint : Nat → ConstraintOrigin
+
+
+data SourcedConstraint :: Set
+  Stated : ConstraintOrigin → LevelConstraint → SourcedConstraint
+
+
+data Direction :: Set
+  LeftToRight : Direction
+  RightToLeft : Direction
+
+
+data Bound :: Set
+  Lower : Nat → Polynomial → ConstraintOrigin → Direction → Bound
+
+
+data Obligation :: Set
+  MustBeBelow : Polynomial → Polynomial → ConstraintOrigin → Direction → Obligation
+
+
+data CompiledConstraints :: Set
+  Compiled : List Nat → List Bound → List Obligation → CompiledConstraints
+
+
+data CompileError :: Set
+  InvalidLeft : ConstraintOrigin → AlgebraError → CompileError
+  InvalidRight : ConstraintOrigin → AlgebraError → CompileError
+  MalformedConstraint : ConstraintOrigin → CompileError
+  CompileExhausted : CompileError
+
+
+bound-target : Bound → Nat
+bound-target (Lower id _ _ _) = id
+
+
+bound-body : Bound → Polynomial
+bound-body (Lower _ p _ _) = p
+
+
+bound-origin : Bound → ConstraintOrigin
+bound-origin (Lower _ _ origin _) = origin
+
+
+obligation-origin : Obligation → ConstraintOrigin
+obligation-origin (MustBeBelow _ _ origin _) = origin
+
+
+obligation-left : Obligation → Polynomial
+obligation-left (MustBeBelow p _ _ _) = p
+
+
+obligation-right : Obligation → Polynomial
+obligation-right (MustBeBelow _ p _ _) = p
+
+
+| Only a *bare* flexible variable on the right forms a Horn lower bound.
+| ?α ⊔ ?β cannot be oriented without a disjunction; suc ?α also cannot.
+| Both forms remain obligations and may become decidable after solving.
+bare-target : DCLevel → Maybe Nat
+bare-target (DCMeta id) = Just id
+bare-target _ = Nothing
+
+
+rigid-metas-of : DCLevel → Either AlgebraError (List Nat)
+rigid-metas-of level =
+  polynomial-of level
+    | Left err = Left err
+    | Right p = Right (flexible-support p)
+
+
+compile-directed : ConstraintOrigin → Direction →
+                   DCLevel → DCLevel →
+                   Either CompileError (List Nat, List Bound, List Obligation)
+compile-directed origin direction left right =
+  polynomial-of left
+    | Left err = Left (InvalidLeft origin err)
+    | Right p → polynomial-of right
+        | Left err = Left (InvalidRight origin err)
+        | Right q =
+            let ids = merge-nats (flexible-support p) (flexible-support q) in
+            let bounds = oriented-bound right p origin direction in
+            Right (ids, bounds, [MustBeBelow p q origin direction])
+
+
+oriented-bound : DCLevel → Polynomial → ConstraintOrigin → Direction → List Bound
+oriented-bound right lhs origin direction =
+  bare-target right
+    | Nothing = []
+    | Just id = [Lower id lhs origin direction]
+
+
+merge-nats : List Nat → List Nat → List Nat
+merge-nats xs ys = foldl (λ acc n → insert-nat n acc) xs ys
+
+
+| Equality is *two* directed inequalities.  We preserve the same source
+| origin and distinguish the direction in error reporting.
+compile-one : SourcedConstraint → Either CompileError CompiledConstraints
+compile-one (Stated origin (BelowLevel left right)) =
+  compile-directed origin LeftToRight left right
+    | Left err = Left err
+    | Right (ids, bounds, obligations) =
+        Right (Compiled ids bounds obligations)
+compile-one (Stated origin (SameLevel left right)) =
+  compile-directed origin LeftToRight left right
+    | Left err = Left err
+    | Right (leftIds, leftBounds, leftChecks) →
+        compile-directed origin RightToLeft right left
+          | Left err = Left err
+          | Right (rightIds, rightBounds, rightChecks) =
+              Right (Compiled (merge-nats leftIds rightIds)
+                              (leftBounds ++ rightBounds)
+                              (leftChecks ++ rightChecks))
+
+
+append-compiled : CompiledConstraints → CompiledConstraints → CompiledConstraints
+append-compiled (Compiled ids bs os) (Compiled js cs ps) =
+  Compiled (merge-nats ids js) (bs ++ cs) (os ++ ps)
+
+
+empty-compiled : CompiledConstraints
+empty-compiled = Compiled [] [] []
+
+
+compile-batch : List SourcedConstraint → Either CompileError CompiledConstraints
+compile-batch [] = Right empty-compiled
+compile-batch (x :: xs) =
+  compile-one x
+    | Left err = Left err
+    | Right head → compile-batch xs
+        | Left err = Left err
+        | Right tail = Right (append-compiled head tail)
+
+
+;;; II. The directed graph of demanded lower bounds
+
+data Edge :: Set
+  Depends : Nat → Nat → ConstraintOrigin → Edge
+
+
+data Vertex :: Set
+  VertexOf : Nat → Vertex
+
+
+data DependencyGraph :: Set
+  Graph : List Nat → List Edge → DependencyGraph
+
+
+edge-from : Edge → Nat
+edge-from (Depends src _ _) = src
+
+
+edge-to : Edge → Nat
+edge-to (Depends _ dst _) = dst
+
+
+edges-of-bound : Bound → List Edge
+edges-of-bound (Lower dst body origin _) =
+  map (λ source → Depends source dst origin) (flexible-support body)
+
+
+graph-of : CompiledConstraints → DependencyGraph
+graph-of (Compiled ids bounds _) =
+  Graph ids (concat (map edges-of-bound bounds))
+
+
+incoming : Nat → List Edge → List Nat
+incoming id [] = []
+incoming id (Depends src dst _ :: es)
+  | dst == id = insert-nat src (incoming id es)
+  | otherwise = incoming id es
+
+
+outgoing : Nat → List Edge → List Nat
+outgoing id [] = []
+outgoing id (Depends src dst _ :: es)
+  | src == id = insert-nat dst (outgoing id es)
+  | otherwise = outgoing id es
+
+
+| An edge from a solved predecessor no longer blocks a destination.
+unsolved-predecessors : Nat → List Nat → List Edge → List Nat
+unsolved-predecessors id pending edges =
+  filter (λ src → contains? src pending) (incoming id edges)
+
+
+ready? : Nat → List Nat → List Edge → Bool
+ready? id pending edges =
+  empty? (unsolved-predecessors id pending edges)
+
+
+ready-vertices : List Nat → List Edge → List Nat
+ready-vertices pending edges = filter (λ id → ready? id pending edges) pending
+
+
+remove-vertex : Nat → List Nat → List Nat
+remove-vertex _ [] = []
+remove-vertex id (x :: xs)
+  | id == x = xs
+  | otherwise = x :: remove-vertex id xs
+
+
+remove-vertices : List Nat → List Nat → List Nat
+remove-vertices pending [] = pending
+remove-vertices pending (x :: xs) = remove-vertices (remove-vertex x pending) xs
+
+
+;;; III. Topological layers, rather than guessing an order
+
+data TopologyError :: Set
+  CyclicBounds : List Nat → TopologyError
+  TopologyFuelExhausted : List Nat → TopologyError
+  UnknownGraphVertex : Nat → TopologyError
+
+
+data TopologicalLayers :: Set
+  Layers : List (List Nat) → TopologicalLayers
+
+
+| Each layer contains all currently ready vertices.  The canonical
+| sorted order of meta IDs makes independent runs produce the same plan.
+layers : Nat → List Nat → List Edge →
+         List (List Nat) → Either TopologyError TopologicalLayers
+layers Z pending _ _ = Left (TopologyFuelExhausted pending)
+layers (S _) [] _ accumulated = Right (Layers (reverse accumulated))
+layers (S fuel) pending edges accumulated =
+  ready-vertices pending edges
+    | [] = Left (CyclicBounds pending)
+    | ready = layers fuel (remove-vertices pending ready)
+                     edges (ready :: accumulated)
+
+
+topological-layers : Nat → DependencyGraph → Either TopologyError TopologicalLayers
+topological-layers fuel (Graph vertices edges) =
+  layers fuel vertices edges []
+
+
+flatten-layers : TopologicalLayers → List Nat
+flatten-layers (Layers rows) = concat rows
+
+
+rank-of : Nat → List (List Nat) → Maybe Nat
+rank-of _ [] = Nothing
+rank-of id (row :: rest)
+  | contains? id row = Just Z
+  | otherwise =
+      rank-of id rest
+        | Nothing = Nothing
+        | Just n = Just (S n)
+
+
+| This check is independent of the topological scheduling implementation.
+| Every predecessor must be assigned a strictly smaller rank.
+check-edge-order : List (List Nat) → Edge → Bool
+check-edge-order rows (Depends src dst _) =
+  rank-of src rows
+    | Nothing = False
+    | Just i → rank-of dst rows
+        | Nothing = False
+        | Just j = i < j
+
+
+valid-layering? : DependencyGraph → TopologicalLayers → Bool
+valid-layering? (Graph vertices edges) (Layers rows) =
+  same-set? vertices (concat rows) and
+  all (check-edge-order rows) edges and
+  no-duplicates? (concat rows)
+
+
+same-set? : List Nat → List Nat → Bool
+same-set? xs ys =
+  all (λ x → contains? x ys) xs and
+  all (λ y → contains? y xs) ys
+
+
+no-duplicates? : List Nat → Bool
+no-duplicates? [] = True
+no-duplicates? (x :: xs) = not (contains? x xs) and no-duplicates? xs
+
+
+;;; IV. Source-preserving constraint analysis
+
+| Do not report an UNSAT result just because the Horn fragment cannot
+| orient a disjunctive upper bound.  Those cases are postponed to replay.
+data ConstraintClassification :: Set
+  ExactRigid : LevelDecision → ConstraintClassification
+  OrientedLower : Nat → ConstraintClassification
+  ResidualGuard : ConstraintClassification
+  InvalidSource : AlgebraError → ConstraintClassification
+
+
+classify-directed : DCLevel → DCLevel → ConstraintClassification
+classify-directed lhs rhs =
+  polynomial-of lhs
+    | Left err = InvalidSource err
+    | Right p → polynomial-of rhs
+        | Left err = InvalidSource err
+        | Right q =
+            bare-target rhs
+              | Just id = OrientedLower id
+              | Nothing =
+                  if closed-rigid? p and closed-rigid? q
+                    then ExactRigid (rigid-below p q)
+                    else ResidualGuard
+
+
+| Rigid contradictions can be detected without a candidate substitution.
+| This fact is independent of metas because neither rigid term contains one.
+data RigidPrecheck :: Set
+  RigidConsistent : RigidPrecheck
+  RigidContradiction : ConstraintOrigin → RigidPrecheck
+  RigidMalformed : ConstraintOrigin → RigidPrecheck
+
+
+precheck-one : Obligation → RigidPrecheck
+precheck-one (MustBeBelow p q origin _)
+  | not (closed-rigid? p and closed-rigid? q) = RigidConsistent
+  | otherwise = rigid-below p q
+    | Solved = RigidConsistent
+    | Rejected = RigidContradiction origin
+    | Unknown = RigidMalformed origin
+
+
+precheck-all : List Obligation → RigidPrecheck
+precheck-all [] = RigidConsistent
+precheck-all (o :: os) =
+  precheck-one o
+    | RigidConsistent = precheck-all os
+    | other = other
+
+
+;;; V. Human-readable, source-located diagnostics are plain data
+
+data ConstraintWitness :: Set
+  LocatedLower : ConstraintOrigin → Nat → Polynomial → ConstraintWitness
+  LocatedGuard : ConstraintOrigin → Polynomial → Polynomial → ConstraintWitness
+  LocatedCycle : List Nat → ConstraintWitness
+
+
+witness-bound : Bound → ConstraintWitness
+witness-bound (Lower id p origin _) = LocatedLower origin id p
+
+
+witness-obligation : Obligation → ConstraintWitness
+witness-obligation (MustBeBelow p q origin _) = LocatedGuard origin p q
+
+
+witness-graph-failure : TopologyError → ConstraintWitness
+witness-graph-failure (CyclicBounds xs) = LocatedCycle xs
+witness-graph-failure (TopologyFuelExhausted xs) = LocatedCycle xs
+witness-graph-failure (UnknownGraphVertex id) = LocatedCycle [id]
+
+
+| These generated witnesses are diagnostics, not unification proofs.
+| A separately checked assignment is required for every positive result.
+all-witnesses : CompiledConstraints → List ConstraintWitness
+all-witnesses (Compiled _ bounds obligations) =
+  map witness-bound bounds ++ map witness-obligation obligations
+
+
+;;; VI. Graph conservativity and transparent work accounting
+
+number-of-metas : CompiledConstraints → Nat
+number-of-metas (Compiled ids _ _) = length ids
+
+
+number-of-lower-bounds : CompiledConstraints → Nat
+number-of-lower-bounds (Compiled _ bounds _) = length bounds
+
+
+number-of-inequalities : CompiledConstraints → Nat
+number-of-inequalities (Compiled _ _ obligations) = length obligations
+
+
+bound-dependencies : Bound → List Nat
+bound-dependencies bound = flexible-support (bound-body bound)
+
+
+is-ground-lower? : Bound → Bool
+is-ground-lower? bound = empty? (bound-dependencies bound)
+
+
+is-recursive-lower? : Bound → Bool
+is-recursive-lower? (Lower id body _ _) = occurs-flexible? id body
+
+
+nonhorn-obligations : CompiledConstraints → List Obligation
+nonhorn-obligations (Compiled _ bounds obligations) =
+  filter (λ o → not (covered-by-bound? o bounds)) obligations
+
+
+covered-by-bound? : Obligation → List Bound → Bool
+covered-by-bound? _ [] = False
+covered-by-bound? (MustBeBelow p q origin direction)
+                  (Lower id body from fromDir :: rest) =
+  (same-origin? origin from and same-direction? direction fromDir and
+   polynomial-same? p body and polynomial-same? q (metaᵘ id)) or
+  covered-by-bound? (MustBeBelow p q origin direction) rest
+
+
+same-origin? : ConstraintOrigin → ConstraintOrigin → Bool
+same-origin? (SourceConstraint x) (SourceConstraint y) = x == y
+same-origin? (GeneratedConstraint x) (GeneratedConstraint y) = x == y
+same-origin? (DeclarationConstraint i j) (DeclarationConstraint k l) =
+  i == k and j == l
+same-origin? _ _ = False
+
+
+same-direction? : Direction → Direction → Bool
+same-direction? LeftToRight LeftToRight = True
+same-direction? RightToLeft RightToLeft = True
+same-direction? _ _ = False

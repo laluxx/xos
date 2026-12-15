@@ -1,0 +1,155 @@
+;;; ParameterUsage.mon --- Constructing absence evidence under every binder
+
+:author Laluxx
+:version 0.1.0
+:keywords dependent-syntax structural-search erased-parameters
+
+;;; Commentary:
+
+  certify-unused i t returns a derivation of i ∉ t. Each recursive result
+  is a premise of the rule for the original term constructor. A failed
+  premise aborts the search; a Bool is never reflected into a proof.
+
+  A top-level erased parameter is index FZ. Descending through one binder
+  searches for FS i; J's motive searches for FS (FS i). This is the same
+  binding discipline as lifted substitution, rather than textual names.
+
+  https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Substitute.agda
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Rules.ParameterUsage
+
+module Syntax.Agda.Core.Checkers.ParameterUsage where
+
+
+;;; I. Finite-variable separation, without equality reflection
+
+separate-variable : (i j : Fin n) → Maybe (VariablesApart i j)
+separate-variable FZ FZ = Nothing
+separate-variable FZ (FS _) = Just ZeroApartSuccessor
+separate-variable (FS _) FZ = Just SuccessorApartZero
+separate-variable (FS i) (FS j) =
+  separate-variable i j
+    | Nothing → Nothing
+    | Just proof → Just (SuccessorsApart proof)
+
+
+;;; II. Structural proof search over terms and their original field lists
+
+mutual
+  certify-unused : (i : Fin n) → (term : Term n) → Maybe (Unused i term)
+  certify-unused i (V j) = do
+    apart ← separate-variable i j
+    Just (UnusedVariable apart)
+  certify-unused _ (Global _) = Just UnusedGlobal
+  certify-unused _ (U _) = Just UnusedUniverse
+  certify-unused _ Unit = Just UnusedUnit
+  certify-unused _ Trivial = Just UnusedTrivial
+  certify-unused i (Pi A B) = do
+    domain ← certify-unused i A
+    codomain ← certify-unused (FS i) B
+    Just (UnusedPi domain codomain)
+  certify-unused i (Sigma A B) = do
+    domain ← certify-unused i A
+    codomain ← certify-unused (FS i) B
+    Just (UnusedSigma domain codomain)
+  certify-unused i (Lam A body) = do
+    annotation ← certify-unused i A
+    inside ← certify-unused (FS i) body
+    Just (UnusedLambda annotation inside)
+  certify-unused i (App f x) = do
+    function ← certify-unused i f
+    argument ← certify-unused i x
+    Just (UnusedApplication function argument)
+  certify-unused i (Pair x y T) = do
+    first ← certify-unused i x
+    second ← certify-unused i y
+    annotation ← certify-unused i T
+    Just (UnusedPair first second annotation)
+  certify-unused i (First pair) = do
+    inside ← certify-unused i pair
+    Just (UnusedFirst inside)
+  certify-unused i (Second pair) = do
+    inside ← certify-unused i pair
+    Just (UnusedSecond inside)
+  certify-unused i (Equal A x y) = do
+    domain ← certify-unused i A
+    left ← certify-unused i x
+    right ← certify-unused i y
+    Just (UnusedIdentity domain left right)
+  certify-unused i (Refl A x) = do
+    domain ← certify-unused i A
+    anchor ← certify-unused i x
+    Just (UnusedReflexivity domain anchor)
+  certify-unused i (ElimJ A x P base y path) = do
+    domain ← certify-unused i A
+    anchor ← certify-unused i x
+    motive ← certify-unused (FS (FS i)) P
+    initial ← certify-unused i base
+    endpoint ← certify-unused i y
+    equality ← certify-unused i path
+    Just (UnusedJ domain anchor motive initial endpoint equality)
+  certify-unused i (Let A value body) = do
+    annotation ← certify-unused i A
+    definition ← certify-unused i value
+    inside ← certify-unused (FS i) body
+    Just (UnusedLet annotation definition inside)
+  certify-unused i (Ascribe term A) = do
+    inside ← certify-unused i term
+    annotation ← certify-unused i A
+    Just (UnusedAscription inside annotation)
+  certify-unused i (Con _ arguments) = do
+    fields ← certify-unused-terms i arguments
+    Just (UnusedConstructor fields)
+  certify-unused i (Record _ fields) = do
+    checked ← certify-unused-fields i fields
+    Just (UnusedRecord checked)
+  certify-unused i (Proj _ term) = do
+    inside ← certify-unused i term
+    Just (UnusedProjection inside)
+  certify-unused i (Case scrutinee P branches) = do
+    source ← certify-unused i scrutinee
+    motive ← certify-unused (FS i) P
+    methods ← certify-unused-fields i branches
+    Just (UnusedCase source motive methods)
+
+  certify-unused-terms : (i : Fin n) → (terms : List (Term n)) →
+    Maybe (UnusedTerms i terms)
+  certify-unused-terms _ [] = Just UnusedTermsNil
+  certify-unused-terms i (term ∷ rest) = do
+    head ← certify-unused i term
+    tail ← certify-unused-terms i rest
+    Just (UnusedTermsCons head tail)
+
+  certify-unused-fields : (i : Fin n) → (fields : List (Nat, Term n)) →
+    Maybe (UnusedFields i fields)
+  certify-unused-fields _ [] = Just UnusedFieldsNil
+  certify-unused-fields i ((_, term) ∷ rest) = do
+    head ← certify-unused i term
+    tail ← certify-unused-fields i rest
+    Just (UnusedFieldsCons head tail)
+
+
+;;; III. The runtime boundary retains its structural certificate
+
+check-certified-runtime-binder : (parameter : Parameter n) →
+  (body : Term (S n)) →
+  Either QuantityError (RuntimeBodyChecked (parameter-quantity parameter) body)
+check-certified-runtime-binder (Parameter name _ Zero _) body =
+  certify-unused FZ body
+    | Nothing → Left (ErasedRuntimeUse name)
+    | Just proof → Right (ErasedBody proof)
+check-certified-runtime-binder (Parameter name _ One _) _ =
+  Left (LinearUseNeedsCounting name)
+check-certified-runtime-binder (Parameter _ _ Many _) _ =
+  Right UnrestrictedBody
+
+| Success says only that this conservative usage condition holds.
+| The same exact body must still receive a genuine kernel typing proof.

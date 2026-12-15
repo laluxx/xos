@@ -1,0 +1,127 @@
+;;; Exit.mon --- Recovering a header predicate from certified scalar facts
+
+:author   Laluxx
+:version  0.31.0
+:keywords loop exit polarity concrete recurrence signed comparison
+
+;;; Commentary:
+
+| The iteration index counts visits to a particular header, starting
+| at zero. A solved predicate does not imply that the visit is reached:
+| another exit, trap, or nonreturning call may intervene. Progress is
+| certified separately. Only the header's actual branch is inspected.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Loop.Natural
+import Compiler.Semantics.Word.Canonical
+import Compiler.Analysis.Loop.Scalar.Expression
+import Compiler.Analysis.Loop.Scalar.Recurrence
+import Compiler.Analysis.Loop.Scalar.Certificate
+
+module Compiler.Analysis.Loop.Scalar.Exit where
+
+
+| Concrete specialization of a recurrence. Both fields are residues.
+record ConcreteSequence : Set where
+  constructor Concrete
+  field
+    sequence-start  : Word64
+    sequence-stride : Word64
+
+
+| An exit occurs when the comparison yields the specified Boolean.
+| The signed-less case currently requires a constant right operand.
+data ExitPredicate :: Set
+  EqualityExit   : Bool → ConcreteSequence → ExitPredicate
+  SignedLessExit : Bool → ConcreteSequence → Word64 → ExitPredicate
+
+
+| x-y = 0 iff x=y, in the original word ring. This also handles
+| two independently evolving affine forms of the same certified seed.
+difference-sequence : ConcreteSequence → ConcreteSequence → ConcreteSequence
+difference-sequence (Concrete a d) (Concrete b e) =
+  Concrete (subtract-word a b) (subtract-word d e)
+
+
+| A symbolic preheader actual is deliberately not treated as a literal.
+concrete-form : Word64 → Word64 → AffineForm → ConcreteSequence
+concrete-form start step form =
+  Concrete (evaluate-affine form start) (step-word (derive-sequence form step))
+
+
+concrete-operand : ScalarCertificate → RuntimeAtom → Maybe ConcreteSequence
+concrete-operand (ScalarWitness _ _ _ (AddRec (LiteralAtom initial) step) facts) atom =
+  affine-atom facts atom
+    | Nothing   = Nothing
+    | Just form = Just (concrete-form (word-of-int initial) step form)
+concrete-operand _ _ = Nothing
+
+
+| Match the branch's actual definition, not an arbitrary comparison
+| found in the same block. The source has already passed typed admission.
+comparison-definition : LocalId → List RuntimeInstruction → Maybe RuntimeInstruction
+comparison-definition _ [] = Nothing
+comparison-definition name (instruction ∷ rest) =
+  nat-equal? name (binder-identity (runtime-instruction-binder instruction))
+    | True  = Just instruction
+    | False = comparison-definition name rest
+
+
+| Return the Boolean polarity of the exiting arm. Two internal arms,
+| or two external arms, do not express a supported header exit.
+exit-polarity : NaturalLoop → RuntimeTarget → RuntimeTarget → Maybe Bool
+exit-polarity row yes no =
+  polarity-view (_∈?_ (runtime-target-name yes) (loop-members row))
+                (_∈?_ (runtime-target-name no) (loop-members row))
+
+
+polarity-view : Bool → Bool → Maybe Bool
+polarity-view False True = Just True
+polarity-view True False = Just False
+polarity-view _ _        = Nothing
+
+
+comparison-predicate : Bool → Operation → ConcreteSequence → ConcreteSequence →
+                       Maybe ExitPredicate
+comparison-predicate wanted Equal left right =
+  Just (EqualityExit wanted (difference-sequence left right))
+comparison-predicate wanted Less left (Concrete bound d) =
+  word-is-zero? d
+    | True  = Just (SignedLessExit wanted left bound)
+    | False = Nothing
+comparison-predicate _ _ _ _ = Nothing
+
+
+extract-comparison : ScalarCertificate → Bool → Maybe RuntimeInstruction →
+                     Maybe ExitPredicate
+extract-comparison witness wanted (Just (HPrimitive (RuntimeBind _ Boolean64) op [x, y])) =
+  concrete-operand witness x
+    | Nothing   = Nothing
+    | Just left =
+        concrete-operand witness y
+          | Nothing    = Nothing
+          | Just right = comparison-predicate wanted op left right
+extract-comparison _ _ _ = Nothing
+
+
+| Precondition: row and witness refer to the same audited source and
+| loop. The checked publication API enforces this at its boundary.
+header-exit : RuntimeFunction → NaturalLoop → ScalarCertificate → Maybe ExitPredicate
+header-exit source row witness =
+  find-runtime-block (loop-header row) (runtime-blocks source)
+    | Just (HBlock _ _ body (HBranch (LocalAtom condition) yes no)) =
+        exit-polarity row yes no
+          | Nothing     = Nothing
+          | Just wanted = extract-comparison witness wanted
+                            (comparison-definition condition body)
+    | _ = Nothing

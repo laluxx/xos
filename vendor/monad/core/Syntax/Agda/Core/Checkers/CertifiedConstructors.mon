@@ -1,0 +1,201 @@
+;;; CertifiedConstructors.mon --- Constructor elaboration from admitted families
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core selfhost constructor-lookup typed-arguments nominal-resolution
+
+;;; Commentary:
+
+ A constructor literal is first-class executable syntax precisely because
+ a family declaration induces its constructors. Lookup is now performed over
+ the proof-indexed inductive world, not the raw grammar's list of names.
+ Constructor telescopes remain dependent and checked arguments instantiate
+ their later types in order. Direct recursive arguments are accepted only
+ when they themselves are checked constructor trees of the SAME admitted
+ family. This is a conservative constructor-introduction fragment; it is
+ not a general proof of the dependent elimination principle.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Unit
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.InductiveSignature
+import Syntax.Agda.Core.Rules.InductiveFormation
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.Derivations
+
+module Syntax.Agda.Core.Checkers.CertifiedConstructors where
+
+
+;;; I. An independently checked constructor entry is an inventory member
+
+| The returned witness keeps the exact (constructor, formation) pair.
+| The only way to construct it is by traversing the admitted proof spine.
+data FormedConstructor :: Signature k → Nat → Context n →
+                          List (Constructor n) → Set
+  FormedHere  : ConstructorFormation Σ family Γ c →
+                FormedConstructor Σ family Γ (c ∷ rest)
+  FormedLater : FormedConstructor Σ family Γ rest →
+                FormedConstructor Σ family Γ (c ∷ rest)
+
+data ConstructorWitness :: Signature k → Nat → Context n → Set
+  Witness : (c : Constructor n) →
+            ConstructorFormation Σ family Γ c →
+            ConstructorWitness Σ family Γ
+
+find-formed : (id : Nat) → (cs : List (Constructor n)) →
+              ConstructorFormations Σ family Γ cs →
+              Maybe (ConstructorWitness Σ family Γ)
+find-formed _ [] FormsNil = Nothing
+find-formed id (c ∷ rest) (FormsCons current later) =
+  equal-nat id (constructor-id c)
+    | Just refl → Just (Witness c current)
+    | Nothing → find-formed id rest later
+
+| A located family is not just an ID lookup. Its certified fields, safety
+| derivation and constructor origins stay attached to the entire operation.
+data LocatedCertifiedConstructor :: Signature k → Set
+  LocatedCertified : (family : DataFamily 0) →
+                     CertifiedInductive Σ family →
+                     (constructor : Constructor 0) →
+                     ConstructorFormation Σ (family-id family) Empty constructor →
+                     LocatedCertifiedConstructor Σ
+
+find-certified-constructor : (family : DataFamily 0) → CertifiedInductive Σ family → Nat →
+                             Maybe (LocatedCertifiedConstructor Σ)
+find-certified-constructor (DataBody familyId moduleId name level constructors)
+                           (CertifiedClosed checked universe safe forms bounds distinct fresh) id =
+  let family = DataBody familyId moduleId name level constructors
+  in find-formed id constructors forms
+       | Just (Witness c formation) →
+           Just (LocatedCertified family
+                   (CertifiedClosed checked universe safe forms bounds distinct fresh)
+                   c formation)
+       | Nothing → Nothing
+
+
+;;; II. Typed argument observations cannot manufacture kernel derivations
+
+data ConstructorCheckError :: Set
+  NoSuchFamily       : Nat → ConstructorCheckError
+  NoSuchConstructor  : Nat → ConstructorCheckError
+  IncompleteArgs     : Nat → ConstructorCheckError
+  ExtraArgs          : Nat → ConstructorCheckError
+  WrongOrdinaryField : DerivationError → ConstructorCheckError
+  WrongRecursiveTree : Nat → ConstructorCheckError
+  ExhaustedCtorFuel  : ConstructorCheckError
+  InvalidHead        : ConstructorCheckError
+
+| This is a successful CHECKING OBSERVATION paired with immutable authority.
+| Its result is a canonical Term, NOT a fabricated TyConstructor witness.
+data CheckedConstructorCall :: Signature k → Nat → Set
+  CheckedCall : (family : DataFamily 0) →
+                CertifiedInductive Σ family →
+                (constructor : Constructor 0) →
+                ConstructorFormation Σ (family-id family) Empty constructor →
+                (arguments : List (Term n)) →
+                CheckedConstructorCall Σ n
+
+| The checker is bounded and structurally descends into constructor
+| arguments. Recursive children consume fuel and must belong to the SAME
+| certified inventory as the outer constructor, so a foreign family cannot
+| impersonate a recursive field.
+mutual
+  check-arguments : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                    (family : Nat) →
+                    (constructors : List (Constructor n)) →
+                    (formations : ConstructorFormations Σ family Γ constructors) →
+                    (Γ : Context n) → (c : Constructor n) →
+                    List (Term n) →
+                    Either ConstructorCheckError (Term n)
+  check-arguments Z _ _ _ _ _ _ _ = Left ExhaustedCtorFuel
+  check-arguments (S fuel) checked family cs forms Γ
+                  (Returns id name target) [] =
+    same-scoped target (Global family)
+      | Just refl → Right target
+      | Nothing → Left InvalidHead
+  check-arguments (S fuel) checked family cs forms Γ
+                  (Returns id name target) (_ ∷ _) = Left (ExtraArgs id)
+  check-arguments (S fuel) checked family cs forms Γ
+                  (Takes p rest) [] =
+    Left (IncompleteArgs (constructor-id rest))
+  check-arguments (S fuel) checked family cs forms Γ
+                  (Takes p rest) (argument ∷ arguments) = do
+    check-field-value fuel checked family cs forms Γ
+      (parameter-type p) argument
+    let instantiated = substitute-constructor (single n argument) rest
+    check-arguments fuel checked family cs forms Γ instantiated arguments
+
+  check-field-value : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                      (family : Nat) →
+                      (constructors : List (Constructor n)) →
+                      (formations : ConstructorFormations Σ family Γ constructors) →
+                      (Γ : Context n) → (expected term : Term n) →
+                      Either ConstructorCheckError Builtin.Unit.Unit
+  check-field-value fuel checked family cs forms Γ expected term =
+    same-scoped expected (Global family)
+      | Just refl →
+          term
+            | Con child arguments →
+                find-formed child cs forms
+                  | Nothing → Left (WrongRecursiveTree child)
+                  | Just (Witness c proof) → do
+                      _ ← check-arguments fuel checked family cs forms Γ c arguments
+                      Right Builtin.Unit.tt
+            _ → Left (WrongRecursiveTree family)
+      | Nothing →
+          check-proof fuel checked Γ term expected
+            | Right (Done _) → Right Builtin.Unit.tt
+            | Left err → Left (WrongOrdinaryField err)
+
+
+;;; III. Closed-call entry point from the admission certificate
+
+| The actual family and constructor are recovered from a certificate.
+| A request cannot provide a replacement type or a forged field telescope.
+check-closed-call : (fuel : Nat) → (family : DataFamily 0) →
+                    CertifiedInductive Σ family →
+                    (constructorId : Nat) → List (Term 0) →
+                    Either ConstructorCheckError (CheckedConstructorCall Σ 0)
+check-closed-call fuel (DataBody familyId moduleId name level constructors)
+                  (CertifiedClosed checked universe safe forms bounds unique fresh) id arguments =
+  let family = DataBody familyId moduleId name level constructors
+  in find-formed id constructors forms
+       | Nothing → Left (NoSuchConstructor id)
+       | Just (Witness c formation) → do
+           _ ← check-arguments fuel checked familyId constructors forms Empty c arguments
+           Right (CheckedCall family
+             (CertifiedClosed checked universe safe forms bounds unique fresh)
+             c formation arguments)
+
+| A checked call is directly reified as the canonical executable term.
+| Its type is the family head in the supported non-indexed fragment.
+checked-call-term : CheckedConstructorCall Σ n → Term n
+checked-call-term (CheckedCall _ _ constructor _ arguments) =
+  Con (constructor-id constructor) arguments
+
+checked-call-type : CheckedConstructorCall Σ n → Term n
+checked-call-type (CheckedCall family _ _ _ _) = Global (family-id family)
+
+| World lookup guarantees that a source-provided family ID is attached to
+| a genuinely admitted constructor inventory before any term is generated.
+check-world-call : (fuel : Nat) → InductiveWorld Σ used →
+                   Nat → Nat → List (Term 0) →
+                   Either ConstructorCheckError (CheckedConstructorCall Σ 0)
+check-world-call fuel world familyId constructorId arguments =
+  lookup-family world familyId
+    | Nothing → Left (NoSuchFamily familyId)
+    | Just (Located family certificate _) →
+        check-closed-call fuel family certificate constructorId arguments
+
+| Indexed constructors will use exactly this lookup route, but substitute
+| checked index witnesses and produce an indexed HasType rule in Cycle 74.

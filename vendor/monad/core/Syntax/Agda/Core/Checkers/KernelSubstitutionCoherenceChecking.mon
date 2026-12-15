@@ -1,0 +1,209 @@
+;;; KernelSubstitutionCoherenceChecking.mon --- Compose, lift and replay dependent morphisms
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-substitution binder-lift J composition
+
+;;; Commentary:
+
+ Each source-to-target map is established from original kernel typing
+ derivations, not merely from its CMSubstitution arity. A composed map is
+ reconstructed in the final target context, while exact substitution
+ composition is verified by KernelStructuralFusionChecking. Under a binder
+ and under J, the new target context is checked before the lifted map.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelTypedSubstitutions
+import Syntax.Agda.Core.Rules.KernelSubstitutionPreservation
+import Syntax.Agda.Core.Rules.KernelSubstitutionCoherence
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypedSubstitutionChecking
+import Syntax.Agda.Core.Checkers.KernelSubstitutionPreservationChecking
+import Syntax.Agda.Core.Checkers.KernelStructuralFusionChecking
+
+module Syntax.Agda.Core.Checkers.KernelSubstitutionCoherenceChecking where
+
+
+;;; I. Independent errors for all three relevant contexts
+
+data CoherenceError :: Set
+  CoherenceFirstMap : TypedMapError → CoherenceError
+  CoherenceSecondMap : TypedMapError → CoherenceError
+  CoherenceComposedMap : TypedMapError → CoherenceError
+  CoherenceValueFusion : StructuralFusionError → CoherenceError
+  CoherenceTypeFusion : StructuralFusionError → CoherenceError
+  CoherenceFinalTyping : PreservationError → CoherenceError
+  CoherenceDomainPreservation : PreservationError → CoherenceError
+  CoherenceSourceBinder : NativeCheckError → CoherenceError
+  CoherenceTargetBinder : NativeCheckError → CoherenceError
+  CoherenceOneBinderMap : TypedMapError → CoherenceError
+  CoherenceJSource : NativeCheckError → CoherenceError
+  CoherenceJTarget : NativeCheckError → CoherenceError
+  CoherenceTwoBinderMap : TypedMapError → CoherenceError
+  CoherenceAnchorSource : NativeCheckError → CoherenceError
+  CoherenceAnchorTarget : NativeCheckError → CoherenceError
+  CoherenceMotive : PreservationError → CoherenceError
+
+
+;;; II. Certify composition by rechecking σ;τ at every dependent image
+
+check-map-composition-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (Θ : Context k) →
+  (σ : Sub n m) → (τ : Sub m k) →
+  KernelTypedMap kernel Γ Δ σ →
+  KernelTypedMap kernel Δ Θ τ →
+  Either CoherenceError (KernelTypedComposition kernel Γ Δ Θ σ τ)
+check-map-composition-with fuel kernel Γ Δ Θ σ τ first second =
+  check-typed-map-with fuel kernel Γ Θ
+    (map-target-context second) (compose σ τ)
+    | Left err → Left (CoherenceComposedMap err)
+    | Right combined → Right (TypedComposition first second combined)
+
+check-map-composition :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (Θ : Context k) →
+  (σ : Sub n m) → (τ : Sub m k) →
+  Either CoherenceError (KernelTypedComposition kernel Γ Δ Θ σ τ)
+check-map-composition fuel kernel Γ Δ Θ σ τ =
+  check-typed-map fuel kernel Γ Δ σ
+    | Left err → Left (CoherenceFirstMap err)
+    | Right first →
+        check-typed-map fuel kernel Δ Θ τ
+          | Left err → Left (CoherenceSecondMap err)
+          | Right second →
+              check-map-composition-with fuel kernel Γ Δ Θ σ τ first second
+
+
+;;; III. Obtain a structural proof for a particular composed expression
+
+check-composed-term-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (Θ : Context k) →
+  (σ : Sub n m) → (τ : Sub m k) →
+  KernelTypedComposition kernel Γ Δ Θ σ τ → (t : Term n) →
+  Either CoherenceError (KernelComposedTerm kernel Γ Δ Θ σ τ t)
+check-composed-term-with fuel kernel Γ Δ Θ σ τ combined t =
+  derive-fusion fuel σ τ t
+    | Left err → Left (CoherenceValueFusion err)
+    | Right equality → Right (ComposedTerm combined equality)
+
+
+;;; IV. Fusion BOTH term and type before claiming preserved typing
+
+check-composed-preservation-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (Θ : Context k) →
+  (σ : Sub n m) → (τ : Sub m k) →
+  KernelTypedComposition kernel Γ Δ Θ σ τ → (t A : Term n) →
+  Either CoherenceError (KernelComposedPreservation kernel Γ Δ Θ σ τ t A)
+check-composed-preservation-with fuel kernel Γ Δ Θ σ τ combined t A =
+  derive-fusion fuel σ τ t
+    | Left err → Left (CoherenceValueFusion err)
+    | Right values →
+        derive-fusion fuel σ τ A
+          | Left err → Left (CoherenceTypeFusion err)
+          | Right types →
+              check-preserved-typing-with fuel kernel Γ Θ (compose σ τ)
+                (composition-map combined) t A
+                | Left err → Left (CoherenceFinalTyping err)
+                | Right result →
+                    Right (ComposedPreservation combined values types result)
+
+
+;;; V. Lift σ beneath ONE genuine dependent binder
+
+check-one-binder-lift-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  KernelTypedMap kernel Γ Δ σ → (A : Term n) →
+  Either CoherenceError (KernelOneBinderLift kernel Γ Δ σ A)
+check-one-binder-lift-with fuel kernel Γ Δ σ checked A =
+  check-preserved-formation-with fuel kernel Γ Δ σ checked A
+    | Left err → Left (CoherenceDomainPreservation err)
+    | Right formed →
+        check-native-context fuel kernel (Extend Γ A)
+          | Left err → Left (CoherenceSourceBinder err)
+          | Right source →
+              check-native-context fuel kernel
+                (Extend Δ (reindex σ A))
+                | Left err → Left (CoherenceTargetBinder err)
+                | Right target →
+                    check-typed-map-with fuel kernel (Extend Γ A)
+                      (Extend Δ (reindex σ A)) target (lift σ)
+                      | Left err → Left (CoherenceOneBinderMap err)
+                      | Right lifted →
+                          Right (OneBinderLift checked formed lifted)
+
+check-one-binder-lift :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) → (A : Term n) →
+  Either CoherenceError (KernelOneBinderLift kernel Γ Δ σ A)
+check-one-binder-lift fuel kernel Γ Δ σ A =
+  check-typed-map fuel kernel Γ Δ σ
+    | Left err → Left (CoherenceFirstMap err)
+    | Right checked →
+        check-one-binder-lift-with fuel kernel Γ Δ σ checked A
+
+
+;;; VI. Build the TWO-binder J map and independently replay its motive
+
+check-two-binder-lift-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  KernelTypedMap kernel Γ Δ σ → (A x : Term n) →
+  Either CoherenceError (KernelTwoBinderLift kernel Γ Δ σ A x)
+check-two-binder-lift-with fuel kernel Γ Δ σ checked A x =
+  check-one-binder-lift-with fuel kernel Γ Δ σ checked A
+    | Left err → Left err
+    | Right first →
+        check-native fuel kernel Γ (map-source-context checked) x A
+          | Left err → Left (CoherenceAnchorSource err)
+          | Right (NativeDone source-anchor) →
+              check-native fuel kernel Δ (map-target-context checked)
+                (reindex σ x) (reindex σ A)
+                | Left err → Left (CoherenceAnchorTarget err)
+                | Right (NativeDone target-anchor) →
+                    check-native-context fuel kernel (source-J-context Γ A x)
+                      | Left err → Left (CoherenceJSource err)
+                      | Right source →
+                          check-native-context fuel kernel
+                            (target-J-context Δ σ A x)
+                            | Left err → Left (CoherenceJTarget err)
+                            | Right target →
+                                check-typed-map-with fuel kernel
+                                  (source-J-context Γ A x)
+                                  (target-J-context Δ σ A x) target
+                                  (lift (lift σ))
+                                  | Left err → Left (CoherenceTwoBinderMap err)
+                                  | Right certified →
+                                      Right (TwoBinderLift first
+                                        source-anchor target-anchor certified)
+
+check-preserved-J-motive-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  KernelTwoBinderLift kernel Γ Δ σ A x →
+  (P : Term (S (S n))) →
+  Either CoherenceError (KernelPreservedJMotive kernel Γ Δ σ A x P)
+check-preserved-J-motive-with fuel kernel Γ Δ σ checked P =
+  check-preserved-formation-with fuel kernel
+    (source-J-context Γ A x) (target-J-context Δ σ A x)
+    (lift (lift σ)) (J-lift-map checked) P
+    | Left err → Left (CoherenceMotive err)
+    | Right formed → Right (PreservedJMotive checked formed)
+
+
+;;; VII. Rejection boundaries
+
+| A late J-motive failure cannot yield any KernelPreservedJMotive.
+| Recursion uses the SAME kernel and a strictly smaller binder problem.
+| The two-binder path uses lift(lift σ), not σ, so no capture-unsafe
+| substitution of the identity proof variable can be concealed.

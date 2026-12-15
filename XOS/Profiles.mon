@@ -1,0 +1,124 @@
+;;; Profiles.mon --- Pure profile inheritance and lineage, owned by Monad
+import XOS.System
+import Sequence
+import Text.Format
+
+module XOS.Profiles
+  [Profile emit-profiles select-packages]
+
+
+layout Profile
+  [id :: String]
+  [name :: String]
+  [parent :: String]
+  [summary :: String]
+  [accent :: String]
+  [add :: [Package]]
+  [remove :: [String]]
+  [desktop :: Bool]
+  [services :: [String]]
+
+
+define profile-id :: Profile -> String
+  profile -> profile.id
+
+
+define package-name :: Package -> String
+  package -> package.nix
+
+
+define string-member? :: String -> [String] -> Bool
+  _ [] -> False
+  value [item|rest] -> (if (= value item) True (string-member? value rest))
+
+
+define package-member? :: String -> [Package] -> Bool
+  _ [] -> False
+  value [item|rest] -> (if (= value (package-name item)) True (package-member? value rest))
+
+
+define select-packages :: [String] -> [Package] -> [Package]
+  _ [] -> list
+  names [item|rest] -> (if (string-member? (package-name item) names)
+                           (cons item (select-packages names rest))
+                           (select-packages names rest))
+
+
+define filter-packages :: [String] -> [Package] -> [Package] -> [Package]
+  _ _ [] -> list
+  removed additions [item|rest] ->
+    (if ((string-member? (package-name item) removed) or (package-member? (package-name item) additions))
+        (filter-packages removed additions rest)
+        (cons item (filter-packages removed additions rest)))
+
+
+define join-packages :: [Package] -> [Package] -> [Package]
+  [] right -> right
+  [item|rest] right -> cons item (join-packages rest right)
+
+
+define find-profile :: [Profile] -> String -> Profile
+  [] identifier -> error ("unknown profile parent: " ++ identifier)
+  [item|rest] identifier -> (if (= (profile-id item) identifier) item (find-profile rest identifier))
+
+
+define resolve-packages :: [Profile] -> [String] -> Profile -> [Package]
+  profiles seen profile ->
+    (if (string-member? profile.id seen)
+        (error ("profile inheritance cycle at " ++ profile.id))
+        (if (= profile.parent "")
+            profile.add
+            (join-packages
+              (filter-packages profile.remove profile.add
+                (resolve-packages profiles (cons profile.id seen) (find-profile profiles profile.parent)))
+              profile.add)))
+
+
+define append-identifier :: [String] -> String -> [String]
+  [] identifier -> list identifier
+  [item|rest] identifier -> cons item (append-identifier rest identifier)
+
+
+define ancestry :: [Profile] -> [String] -> Profile -> [String]
+  profiles seen profile ->
+    (if (string-member? profile.id seen)
+        (error ("profile inheritance cycle at " ++ profile.id))
+        (if (= profile.parent "")
+            (list profile.id)
+            (append-identifier
+              (ancestry profiles (cons profile.id seen) (find-profile profiles profile.parent))
+              profile.id)))
+
+
+define profile-palette :: Palette -> String -> Palette
+  theme accent -> Palette theme.background theme.surface theme.foreground theme.muted accent theme.secondary theme.warning theme.error
+
+
+define emit-profile-system :: System -> [Profile] -> Profile -> String
+  base profiles profile ->
+    def resolved (System base.schema base.name base.version base.system (resolve-packages profiles (list) profile) (profile-palette base.theme profile.accent))
+    def plain (emit-system resolved)
+    (take ((length plain) - 1) plain) ++ ",\"desktop\":" ++ (if profile.desktop "true" "false") ++ ",\"services\":" ++ (json-strings profile.services) ++ ",\"profile\":" ++ (json-string profile.id) ++ "}"
+
+
+define emit-profile :: System -> [Profile] -> Profile -> String
+  base profiles profile ->
+    "{\"id\":" ++ (json-string profile.id) ++ ",\"name\":" ++ (json-string profile.name) ++ ",\"parent\":" ++ (json-string profile.parent) ++ ",\"summary\":" ++ (json-string profile.summary) ++ ",\"accent\":" ++ (json-string profile.accent) ++ ",\"ancestry\":" ++ (json-strings (ancestry profiles (list) profile)) ++ ",\"manifest\":" ++ (emit-profile-system base profiles profile) ++ "}"
+
+
+define emit-profile-items :: System -> [Profile] -> [Profile] -> String
+  _ _ [] -> ""
+  base profiles [item] -> emit-profile base profiles item
+  base profiles [item|rest] -> (emit-profile base profiles item) ++ "," ++ (emit-profile-items base profiles rest)
+
+
+define unique-profiles? :: [String] -> [Profile] -> Bool
+  _ [] -> True
+  seen [item|rest] -> (if (string-member? (profile-id item) seen) False (unique-profiles? (cons (profile-id item) seen) rest))
+
+
+define emit-profiles :: System -> [Profile] -> String
+  base profiles ->
+    (if (unique-profiles? (list) profiles)
+        ("{\"schema\":1,\"default\":\"pixel\",\"profiles\":[" ++ (emit-profile-items base profiles profiles) ++ "]}")
+        (error "duplicate profile identifier"))

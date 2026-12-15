@@ -1,0 +1,349 @@
+;;; LineEditor.mon --- Pure line-editing state transitions
+
+:author   Laluxx
+:version  0.3.0
+:keywords readline emacs editing text sequence pure
+
+;;; Commentary:
+
+ This module is the testable core of a readline implementation. It models
+ Emacs-style movement and deletion over character-code lists. Terminal
+ acquisition, raw-mode lifecycle, and byte input live in IO.Readline so this
+ module remains deterministic, freely testable, and memoizable.
+
+ Ordered prefix, suffix, length, construction, and concatenation behavior is
+ inherited from Sequence. This module owns only cursor/editing policy; it must
+ not maintain local list algorithms parallel to the sequence abstraction.
+
+ Every public state transition treats the cursor as an index *between* elements
+ and normalizes it into the closed interval [0, length text] before editing.
+ Terminal drivers may temporarily observe stale cursor values while history or
+ completion replaces the buffer, but those values cannot turn into out-of-range
+ indexing or a cursor beyond the resulting line.
+
+;;; Code:
+
+import Data.Bool
+import Sequence
+
+module Text.LineEditor
+  [key-ctrl-a key-ctrl-b key-ctrl-d key-ctrl-e key-ctrl-f
+   key-ctrl-k key-ctrl-r key-ctrl-t key-ctrl-u key-ctrl-y
+   key-backspace key-ctrl-h key-ctrl-backspace
+   key-meta-b key-meta-d key-meta-f
+   key-escape key-arrow-left key-arrow-right key-home key-end key-delete
+   key-arrow-up key-arrow-down key-function
+   normalize-cursor move-begin move-end move-forward move-backward
+   insert-char delete-forward delete-backward
+   kill-line-backward kill-line-forward
+   kill-word-backward kill-word-forward transpose-characters
+   decode-escape2 line-complete?
+   apply-key-text apply-key-cursor]
+
+
+define key-ctrl-a :: Int 1
+define key-ctrl-b :: Int 2
+define key-ctrl-d :: Int 4
+define key-ctrl-e :: Int 5
+define key-ctrl-f :: Int 6
+define key-ctrl-k :: Int 11
+define key-ctrl-r :: Int 18
+define key-ctrl-t :: Int 20
+define key-ctrl-u :: Int 21
+define key-ctrl-y :: Int 25
+define key-backspace :: Int 127
+define key-ctrl-h :: Int 8
+define key-ctrl-backspace :: Int 23
+define key-meta-d :: Int 1000
+define key-meta-b :: Int 1005
+define key-meta-f :: Int 1006
+define key-escape :: Int 27
+define key-arrow-left :: Int 1001
+define key-arrow-right :: Int 1002
+define key-home :: Int 1003
+define key-end :: Int 1004
+define key-delete :: Int 1007
+define key-arrow-up :: Int 1008
+define key-arrow-down :: Int 1009
+define key-function :: Int 1010
+
+
+define normalize-cursor :: Int -> [Int] -> Int
+  cursor _ | (< cursor 0) -> 0
+  cursor text | (> cursor (length text)) -> length text
+  cursor _ -> cursor
+
+
+define insert-at :: Int -> Int -> [Int] -> [Int]
+  index c xs     | (<= index 0) -> prepend c xs
+  index c []                    -> prepend c []
+  index c [x|xs]                -> prepend x (insert-at (- index 1) c xs)
+
+
+define delete-at :: Int -> [Int] -> [Int]
+  index xs     | (<= index 0) -> delete-head xs
+  index []                    -> []
+  index [x|xs]                -> prepend x (delete-at (- index 1) xs)
+
+
+define delete-head :: [Int] -> [Int]
+  []     -> []
+  [x|xs] -> xs
+
+
+define word-char? :: Int -> Bool
+  c | >= 0x30 and <= 0x39 -> True
+    | >= 0x41 and <= 0x5a -> True
+    | >= 0x61 and <= 0x7a -> True
+    | = 0x5f              -> True
+    | otherwise           -> False
+
+
+define drop-forward-word :: [Int] -> [Int]
+  []                     -> []
+  [x|xs]
+    | word-char? x -> drop-forward-word xs
+    | otherwise    -> prepend x xs
+
+
+define word-start-loop :: Int -> Int -> Int -> [Int] -> Int
+  target index boundary _      | (>= index target) -> boundary
+  target index boundary []                         -> boundary
+  target index boundary [x|xs]
+    | word-char? x -> word-start-loop target (+ index 1) boundary xs
+    | otherwise    -> word-start-loop target (+ index 1) (+ index 1) xs
+
+
+define word-start :: Int -> [Int] -> Int
+  cursor text -> word-start-loop (normalize-cursor cursor text) 0 0 text
+
+
+define word-end-skip :: Int -> [Int] -> Int
+  cursor [] -> cursor
+  cursor [character|rest]
+    | word-char? character -> cursor
+    | otherwise            -> word-end-skip (cursor + 1) rest
+
+
+define word-end-take :: Int -> [Int] -> Int
+  cursor [] -> cursor
+  cursor [character|rest]
+    | word-char? character -> word-end-take (cursor + 1) rest
+    | otherwise            -> cursor
+
+
+define word-end :: Int -> [Int] -> Int
+  cursor text ->
+    def position (normalize-cursor cursor text)
+    def start (word-end-skip position (drop position text))
+    word-end-take start (drop start text)
+
+
+define move-begin :: Int -> [Int] -> Int
+  _ _ -> 0
+
+
+define move-end :: Int -> [Int] -> Int
+  _ text -> length text
+
+
+define move-forward :: Int -> [Int] -> Int
+  cursor text ->
+    def position (normalize-cursor cursor text)
+    (if (< position (length text)) (+ position 1) position)
+
+
+define move-backward :: Int -> [Int] -> Int
+  cursor text ->
+    def position (normalize-cursor cursor text)
+    (if (> position 0) (- position 1) position)
+
+
+define insert-char :: Int -> Int -> [Int] -> [Int]
+  cursor c text -> insert-at (normalize-cursor cursor text) c text
+
+
+define delete-forward :: Int -> [Int] -> [Int]
+  cursor text -> delete-at (normalize-cursor cursor text) text
+
+
+define delete-backward :: Int -> [Int] -> [Int]
+  cursor text ->
+    def position (normalize-cursor cursor text)
+    if (<= position 0) then text
+    else delete-at (- position 1) text
+
+
+define kill-word-forward :: Int -> [Int] -> [Int]
+  cursor text ->
+    def position (normalize-cursor cursor text)
+    concat (take position text) (drop-forward-word (drop position text))
+
+
+define kill-word-backward :: Int -> [Int] -> [Int]
+  cursor text ->
+    def position (normalize-cursor cursor text)
+    concat (take (word-start position text) text) (drop position text)
+
+
+define kill-line-backward :: Int -> [Int] -> [Int]
+  cursor text -> drop (normalize-cursor cursor text) text
+
+
+define kill-line-forward :: Int -> [Int] -> [Int]
+  cursor text -> take (normalize-cursor cursor text) text
+
+
+define transpose-position :: Int -> [Int] -> Int
+  _ text | (< (length text) 2) -> 0
+  cursor text | (>= cursor (length text)) -> (- (length text) 2)
+  cursor _ | (<= cursor 0) -> 0
+  cursor _ -> (- cursor 1)
+
+
+define transpose-characters :: Int -> [Int] -> [Int]
+  _ text | (< (length text) 2) -> text
+  cursor text ->
+    def position (transpose-position (normalize-cursor cursor text) text)
+    def before (take position text)
+    def after (drop (+ position 2) text)
+    def swapped (prepend (nth text (+ position 1)) (prepend (nth text position) after))
+    concat before swapped
+
+
+define apply-key-text-at :: Int -> Int -> [Int] -> [Int]
+  key cursor text
+    | (= key key-ctrl-d)         -> delete-forward cursor text
+    | (= key key-backspace)      -> delete-backward cursor text
+    | (= key key-ctrl-h)         -> delete-backward cursor text
+    | (= key key-ctrl-backspace) -> kill-word-backward cursor text
+    | (= key key-meta-d)         -> kill-word-forward cursor text
+    | (= key key-ctrl-u)         -> kill-line-backward cursor text
+    | (= key key-ctrl-k)         -> kill-line-forward cursor text
+    | (= key key-ctrl-t)         -> transpose-characters cursor text
+    | (= key key-ctrl-r)         -> text
+    | (= key key-ctrl-y)         -> text
+    | (= key key-ctrl-a)         -> text
+    | (= key key-ctrl-e)         -> text
+    | (= key key-ctrl-f)         -> text
+    | (= key key-ctrl-b)         -> text
+    | (= key key-arrow-left)     -> text
+    | (= key key-arrow-right)    -> text
+    | (= key key-home)           -> text
+    | (= key key-end)            -> text
+    | (= key key-delete)         -> delete-forward cursor text
+    | (= key key-arrow-up)       -> text
+    | (= key key-arrow-down)     -> text
+    | (= key key-function)       -> text
+    | (= key key-meta-b)         -> text
+    | (= key key-meta-f)         -> text
+    | otherwise                  -> insert-char cursor key text
+
+
+define apply-key-cursor-at :: Int -> Int -> [Int] -> Int
+  key cursor text
+    | (= key key-ctrl-a)         -> move-begin cursor text
+    | (= key key-ctrl-e)         -> move-end cursor text
+    | (= key key-ctrl-f)         -> move-forward cursor text
+    | (= key key-ctrl-b)         -> move-backward cursor text
+    | (= key key-arrow-left)     -> move-backward cursor text
+    | (= key key-arrow-right)    -> move-forward cursor text
+    | (= key key-home)           -> move-begin cursor text
+    | (= key key-end)            -> move-end cursor text
+    | (= key key-delete)         -> cursor
+    | (= key key-arrow-up)       -> cursor
+    | (= key key-arrow-down)     -> cursor
+    | (= key key-function)       -> cursor
+    | (= key key-meta-b)         -> word-start cursor text
+    | (= key key-meta-f)         -> word-end cursor text
+    | (= key key-ctrl-d)         -> cursor
+    | (= key key-backspace)      -> move-backward cursor text
+    | (= key key-ctrl-h)         -> move-backward cursor text
+    | (= key key-ctrl-backspace) -> word-start cursor text
+    | (= key key-meta-d)         -> cursor
+    | (= key key-ctrl-u)         -> move-begin cursor text
+    | (= key key-ctrl-k)         -> cursor
+    | (= key key-ctrl-t)         -> (if (< cursor (length text)) (+ cursor 1) cursor)
+    | (= key key-ctrl-r)         -> cursor
+    | (= key key-ctrl-y)         -> cursor
+    | otherwise                  -> (+ cursor 1)
+
+
+define apply-key-text :: Int -> Int -> [Int] -> [Int]
+  key cursor text -> apply-key-text-at key (normalize-cursor cursor text) text
+
+
+define apply-key-cursor :: Int -> Int -> [Int] -> Int
+  key cursor text -> apply-key-cursor-at key (normalize-cursor cursor text) text
+
+
+define decode-escape2 :: Int -> Int -> Int
+  second third
+    | (and (= second 0x5b) (= third 0x44)) -> key-arrow-left
+    | (and (= second 0x5b) (= third 0x43)) -> key-arrow-right
+    | (and (= second 0x5b) (= third 0x48)) -> key-home
+    | (and (= second 0x5b) (= third 0x46)) -> key-end
+    | (and (= second 0x5b) (= third 0x41)) -> key-arrow-up
+    | (and (= second 0x5b) (= third 0x42)) -> key-arrow-down
+    | (= second 0x64)                      -> key-meta-d
+    | (= second 0x62)                      -> key-meta-b
+    | (= second 0x66)                      -> key-meta-f
+    | otherwise                            -> key-escape
+
+
+define line-complete? :: Int -> Bool
+  key | < 0       -> True
+      | = 0x0a    -> True
+      | = 0x0d    -> True
+      | otherwise -> False
+
+
+tests
+
+  :cursor:
+  assert-eq (apply-key-cursor 0x63 2 (list 0x61 0x62)) 3 "Readline printable advances cursor"
+  assert-eq (normalize-cursor -3 (list 0x61 0x62)) 0 "negative cursors normalize to the start"
+  assert-eq (normalize-cursor 9 (list 0x61 0x62)) 2 "oversized cursors normalize to the end"
+  assert-eq (apply-key-cursor key-ctrl-b 9 (list 0x61 0x62)) 1 "editing commands normalize stale oversized cursors before movement"
+  assert-eq (show (apply-key-text 0x63 -4 (list 0x61 0x62))) "(99 97 98)" "insertion normalizes stale negative cursors"
+  :cursor:
+
+  :movement:
+  assert-eq (apply-key-cursor key-ctrl-a 2 (list 0x61 0x62)) 0 "Readline C-a"
+  assert-eq (apply-key-cursor key-ctrl-e 0 []) 0 "Readline C-e empty"
+  assert-eq (apply-key-cursor key-ctrl-b 2 (list 0x61 0x62)) 1 "Readline C-b"
+  assert-eq (apply-key-cursor key-ctrl-f 0 []) 0 "Readline C-f empty"
+  assert-eq (apply-key-cursor key-arrow-left 2 (list 0x61 0x62)) 1 "Readline left arrow"
+  assert-eq (apply-key-cursor key-home 2 (list 0x61 0x62)) 0 "Readline home"
+  assert-eq (decode-escape2 0x5b 0x44) key-arrow-left "Readline decodes left arrow"
+  assert-eq (decode-escape2 0x5b 0x43) key-arrow-right "Readline decodes right arrow"
+  assert-eq (decode-escape2 0x5b 0x41) key-arrow-up "Readline decodes up arrow"
+  assert-eq (decode-escape2 0x5b 0x42) key-arrow-down "Readline decodes down arrow"
+  assert-eq (decode-escape2 0x64 0) key-meta-d "Readline decodes M-d"
+  assert-eq (decode-escape2 0x62 0) key-meta-b "Readline decodes M-b"
+  assert-eq (decode-escape2 0x66 0) key-meta-f "Readline decodes M-f"
+  :movement:
+
+  :word-cursor:
+  assert-eq (apply-key-cursor key-ctrl-backspace 0 []) 0 "Readline C-Backspace empty"
+  assert-eq (apply-key-cursor key-meta-d 0 []) 0 "Readline M-d cursor"
+  assert-eq (apply-key-cursor key-ctrl-u 3 (list 0x61 0x62 0x63)) 0 "Readline C-u cursor"
+  assert-eq (apply-key-cursor key-ctrl-k 3 (list 0x61 0x62 0x63)) 3 "Readline C-k cursor"
+  assert-eq (apply-key-cursor key-meta-b 7 ⌜0x6f 0x6e 0x65 0x20 0x74 0x77 0x6f⌝) 4 "Readline M-b moves by one word"
+  assert-eq (apply-key-cursor key-meta-f 0 ⌜0x6f 0x6e 0x65 0x20 0x74 0x77 0x6f⌝) 3 "Readline M-f moves by one word"
+  :word-cursor:
+
+  :text-edit:
+  assert-eq (show (insert-char 0 0x61 (list 0x62))) "(97 98)" "Readline insert at start"
+  assert-eq (show (insert-char 1 0x62 (list 0x61 0x63))) "(97 98 99)" "Readline insert at cursor"
+  assert-eq (show (apply-key-text key-backspace 2 (list 0x61 0x62))) "(97)" "Readline Backspace"
+  assert-eq (show (apply-key-text key-ctrl-h 2 (list 0x61 0x62))) "(97)" "Readline C-h is Backspace"
+  assert-eq (apply-key-cursor key-ctrl-h 2 (list 0x61 0x62)) 1 "Readline C-h moves back once"
+  assert-eq (show (apply-key-text key-ctrl-d 0 (list 0x61 0x62))) "(98)" "Readline C-d"
+  assert-eq (show (apply-key-text key-delete 0 (list 0x61 0x62))) "(98)" "Readline Delete"
+  assert-eq (apply-key-cursor key-ctrl-a 1 (apply-key-text key-delete 1 ⌜0x61 0x62⌝)) 0 "Delete followed by C-a stays at column zero"
+  assert-eq (show (apply-key-text key-function 1 ⌜0x61 0x62⌝)) "(97 98)" "Function keys do not enter text"
+  assert-eq (show (apply-key-text key-ctrl-backspace 3 (list 0x61 0x62 0x63))) "()" "Readline C-Backspace"
+  assert-eq (show (apply-key-text key-meta-d 0 (list 0x61 0x62 0x63))) "()" "Readline M-d"
+  assert-eq (show (apply-key-text key-ctrl-t 2 ⌜0x61 0x62 0x63⌝)) "(98 97 99)" "Readline C-t transposes characters"
+  :text-edit:

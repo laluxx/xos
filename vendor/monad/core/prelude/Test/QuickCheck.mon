@@ -1,0 +1,200 @@
+;;; QuickCheck.mon --- Property generation and shrinking evidence
+
+:author   Laluxx
+:version  0.5.0
+:keywords testing property quickcheck arbitrary shrink deterministic replay
+
+;;; Commentary:
+
+ Property predicates belong to their classes; this module supplies evidence
+ for types whose inhabitants cannot be enumerated exhaustively. Arbitrary
+ receives an explicit deterministic seed and a non-negative size. Keeping
+ both inputs visible makes every generated case replayable and lets recursive
+ instances bound their output structurally.
+
+ Finite type sets do not need Arbitrary instances: check-laws enumerates them
+ completely in source order and reports EXHAUSTIVE. Infinite and opaque types
+ opt into sampled checking by implementing arbitrary. Shrinking has a lawful,
+ allocation-free empty default for first-order Arbitrary, so its minimal
+ definition is arbitrary. Higher-kinded Arbitrary1 cannot manufacture a
+ generic =c (c Int)= empty value without an additional Empty/Alternative
+ premise, so =shrink1= is intentionally part of that class's minimal basis.
+
+ Seed splitting and output mixing use SplitMix64's Weyl increment and
+ Stafford variant-13 finalizer with deliberate two's-complement wrapping.
+ Logical right shifts make the bit-level specification independent of signed
+ comparison. Bounded generation uses rejection sampling rather than =%=
+ alone, avoiding modulo bias.
+
+ The compiler owns seed scheduling, exact 64-bit replay coordinates, and the
+ bounded greedy traversal of shrink candidates. It specializes the property
+ once, keeps generated arguments in native slots, ignores candidates equal
+ to the current value, and stops after a defensive global budget if an
+ instance supplies a cycle. This module owns candidate order: Int proposes
+ zero first and then approaches the original in logarithmically many steps.
+ A shrink list is therefore an ordered search strategy, not an unordered bag.
+
+;;; Code:
+
+import Data.Bool
+import Numeric
+
+module Test.QuickCheck
+  [Arbitrary arbitrary shrink
+   Arbitrary1 arbitrary1 shrink1
+   quickcheck-default-tests quickcheck-default-seed quickcheck-size
+   quickcheck-next-seed quickcheck-mix64-step1 quickcheck-mix64-step2
+   quickcheck-mix64-final quickcheck-mix64
+   quickcheck-bounded-from quickcheck-bounded]
+
+
+define [quickcheck-default-tests :: Int] 100
+define [quickcheck-default-seed  :: Int]   0
+
+
+method quickcheck-size :: Int -> Int
+  test-index ->
+    test-index % 100
+
+
+method quickcheck-next-seed :: Int -> Int
+  seed ->
+    seed + 0x9e3779b97f4a7c15
+
+
+method quickcheck-mix64-step1 :: Int -> Int
+  z ->
+    (bit-xor z (>>> z 30)) * 0xbf58476d1ce4e5b9
+
+
+method quickcheck-mix64-step2 :: Int -> Int
+  z ->
+    (bit-xor z (>>> z 27)) * 0x94d049bb133111eb
+
+
+method quickcheck-mix64-final :: Int -> Int
+  z ->
+    (bit-xor z (>>> z 31))
+
+
+method quickcheck-mix64 :: Int -> Int
+  z ->
+    quickcheck-mix64-final
+      (quickcheck-mix64-step2 (quickcheck-mix64-step1 z))
+
+
+method quickcheck-bounded-from :: Int -> Int -> Int -> Int
+  seed bound random ->
+    if (random < (0x7fffffffffffffff - (0x7fffffffffffffff % bound))) then (random % bound) else (quickcheck-bounded (quickcheck-next-seed seed) bound)
+
+
+method quickcheck-bounded :: Int -> Int -> Int
+  seed bound
+    | bound <= 0 -> error "Test.QuickCheck.quickcheck-bounded: bound must be positive"
+    | otherwise ->
+        (quickcheck-bounded-from
+          seed
+          bound
+          (>>> (quickcheck-mix64 (quickcheck-next-seed seed)) 1))
+
+
+define quickcheck-shrink-integral :: Int -> Int -> [Int]
+  original 0     -> []
+  original delta ->
+    (__rt_prepend
+      (original - delta)
+      (quickcheck-shrink-integral original (div delta 2)))
+
+
+class Arbitrary a where
+  arbitrary :: Int -> Int -> a
+  shrink    :: a -> [a]
+
+  shrink x ->
+    list
+
+  | minimal complete definition: arbitrary
+  | Generator determinism: equal seed and size inputs produce equal values.
+  | Shrink progress: candidates should be structurally simpler than the input.
+
+define quickcheck-size-bound :: Int -> Int
+  size | size < 0 -> 0
+  size -> size
+
+
+instance Arbitrary Bool
+  arbitrary seed _ ->
+    bool False True (= (quickcheck-bounded seed 2) 1)
+
+  shrink False -> []
+  shrink True  -> [False]
+
+
+instance Arbitrary Int
+  arbitrary seed size ->
+    (quickcheck-bounded seed (((quickcheck-size-bound size) * 2) + 1)) - (quickcheck-size-bound size)
+
+  shrink x ->
+    quickcheck-shrink-integral x x
+
+
+class Arbitrary1 c where
+  arbitrary1 :: Int -> Int -> c Int
+  shrink1    :: c Int -> c (c Int)
+
+  | Higher-kinded generation evidence for laws over c a. The concrete Int
+  | element domain keeps a constructor law monomorphic and reproducible while
+  | exercising its shape independently of element generation.
+  | Minimal complete definition: arbitrary1 and shrink1. There is no generic
+  | empty `c (c Int)` available from this class alone.
+
+
+instance Arbitrary1 Coll
+  arbitrary1 seed size ->
+    if size <= 0
+      []
+    else
+      (list seed size)
+
+  shrink1 xs ->
+    if rt_coll_is_empty xs then [] else (list [])
+
+
+tests
+  :splitmix64-golden-vectors:
+  assert-eq
+    (quickcheck-mix64-final
+      (quickcheck-mix64-step2 (quickcheck-mix64-step1 (quickcheck-next-seed 0))))
+    0xe220a8397b1dcdaf
+    "SplitMix64 finalizer consumes the mixed intermediate once"
+  assert-eq
+    (quickcheck-mix64 (quickcheck-next-seed 0))
+    0xe220a8397b1dcdaf
+    "SplitMix64 seed 0 golden vector"
+  assert-eq
+    (quickcheck-mix64 (quickcheck-next-seed 1))
+    0x910a2dec89025cc1
+    "SplitMix64 seed 1 golden vector"
+  assert-eq
+    (quickcheck-mix64 (quickcheck-next-seed 42))
+    0xbdd732262feb6e95
+    "SplitMix64 seed 42 golden vector"
+  :splitmix64-golden-vectors:
+
+  :determinism:
+  assert-eq (arbitrary 0 10) (arbitrary 0 10) "Arbitrary Int replays a seed"
+  assert-eq (arbitrary 17 0) 0 "Arbitrary Int respects size zero"
+  assert-eq (arbitrary 17 -10) 0 "Arbitrary Int normalizes an invalid negative size to zero"
+  :determinism:
+
+  :shrinking:
+  assert-eq (show (shrink 0)) "()" "zero is already minimal"
+  assert-eq
+    (show (shrink 10))
+    "(0 5 8 9)"
+    "positive Int shrinking is logarithmic"
+  assert-eq
+    (show (shrink -10))
+    "(0 -5 -8 -9)"
+    "negative Int shrinking is logarithmic"
+  :shrinking:

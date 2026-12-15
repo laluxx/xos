@@ -1,0 +1,173 @@
+;;; KernelSigmaFiberReplay.mon --- Typed conversion of dependent Σ fibres
+
+:author Laluxx
+:version 0.1.0
+:keywords dependent-sums congruence conversion proof-replay second-projection
+
+;;; Commentary:
+
+ Abstract. A dependent pair introduces b at B[a], whereas its second
+ projection synthesizes B[fst (a,b)]. Their equality is not syntactic and
+ must not be obtained from an untyped evaluator, propositional identity
+ reflection, K or UIP. The first-projection β-rule already supplies a
+ judgmental equality fst (a,b) ≡ a. Congruence of the *well-formed fibre*
+ B in a context extended by A transports that equality to types:
+
+             Γ,x:A ⊢ B : U ℓ           Γ ⊢ fst p ≡ a : A
+             -------------------------------------------
+                    Γ ⊢ B[fst p] ≡ B[a]
+
+ The original second component is checked at B[a]. The destination
+ B[fst p] is formed independently, and the original KernelHasType proof
+ is transported using KKernelConversion and KCFibreInstantiation.
+
+ All proofs are constructed from the one admitted signature, the original
+ kernel-native checker and the exact first-projection source. In
+ particular the client may not provide its own allegedly equal fibre,
+ converter result, or reduction certificate.
+
+ The algorithm is deliberately restricted to explicitly annotated Sigma
+ pair redexes. It is NOT an arbitrary equality solver or a general NbE.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelSigmaFiberReplay where
+
+
+;;; I. Immutable, type-indexed dependent-fibre evidence
+
+| The source and target are exact original instances. In particular the
+| expected target type contains the FIRST PROJECTION, not the first field.
+data CheckedSecondFibre :: KernelSignature Σ keys → Context n →
+                           Term n → Term n → Term n → Term (S n) → Set
+  SecondFibreChecked :
+    KernelHasType kernel Γ (First (Pair x y (Sigma A B))) A →
+    KernelHasType kernel Γ x A →
+    KernelHasType kernel (Extend Γ A) B (U ℓ) →
+    KernelHasType kernel Γ y (instantiate n B x) →
+    KernelHasType kernel Γ
+      (instantiate n B (First (Pair x y (Sigma A B)))) (U k) →
+    KernelConverts kernel Γ (First (Pair x y (Sigma A B))) x →
+    KernelConverts kernel Γ (instantiate n B x)
+      (instantiate n B (First (Pair x y (Sigma A B)))) →
+    KernelHasType kernel Γ y
+      (instantiate n B (First (Pair x y (Sigma A B)))) →
+    CheckedSecondFibre kernel Γ x y A B
+
+| The certificate carries the resulting proof, not a Boolean indicating
+| whether a conversion was found. Users cannot independently construct a
+| successful recheck from the conversion error code.
+second-fibre-result :
+  CheckedSecondFibre kernel Γ x y A B →
+  KernelHasType kernel Γ y (instantiate n B (First (Pair x y (Sigma A B))))
+second-fibre-result (SecondFibreChecked _ _ _ _ _ _ _ typed) = typed
+
+
+;;; II. Precise errors for each required checking premise
+
+data SecondFibreError :: Set
+  FibreNoFuel : SecondFibreError
+  FibreContextInvalid : NativeCheckError → SecondFibreError
+  FibreDomainInvalid : NativeCheckError → SecondFibreError
+  FibreFormationInvalid : NativeCheckError → SecondFibreError
+  FibreFirstProjectionInvalid : NativeCheckError → SecondFibreError
+  FibreFirstFieldInvalid : NativeCheckError → SecondFibreError
+  FibreSecondFieldInvalid : NativeCheckError → SecondFibreError
+  FibreTargetFormationInvalid : NativeCheckError → SecondFibreError
+
+
+;;; III. Reconstruction: the first-projection computation is the witness
+
+| No branch can invoke KCFibreInstantiation without first producing the
+| two endpoint typings and the well-formed dependent fibre. The *only*
+| initial conversion is KCFirstNative, which demands typed source and
+| target. These are the original term/typing constructors, not new ASTs.
+recheck-second-fibre : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (x y A : Term n) → (B : Term (S n)) →
+  Either SecondFibreError (CheckedSecondFibre kernel Γ x y A B)
+recheck-second-fibre Z _ _ _ _ _ _ = Left FibreNoFuel
+recheck-second-fibre (S fuel) kernel Γ x y A B =
+  check-native-context fuel kernel Γ
+    | Left err → Left (FibreContextInvalid err)
+    | Right valid →
+        native-sort fuel kernel Γ valid A
+          | Left err → Left (FibreDomainInvalid err)
+          | Right (SortInKernel ℓ domain) →
+              native-sort fuel kernel (Extend Γ A)
+                (KernelContextExtend valid domain) B
+                | Left err → Left (FibreFormationInvalid err)
+                | Right (SortInKernel k fibre) →
+                    let pair = Pair x y (Sigma A B)
+                        first = First pair
+                        T = instantiate n B first
+                    in check-native fuel kernel Γ valid first A
+                      | Left err → Left (FibreFirstProjectionInvalid err)
+                      | Right (NativeDone first-proof) →
+                          check-native fuel kernel Γ valid x A
+                            | Left err → Left (FibreFirstFieldInvalid err)
+                            | Right (NativeDone x-proof) →
+                                check-native fuel kernel Γ valid y
+                                  (instantiate n B x)
+                                  | Left err → Left (FibreSecondFieldInvalid err)
+                                  | Right (NativeDone y-proof) →
+                                      native-sort fuel kernel Γ valid T
+                                        | Left err →
+                                            Left (FibreTargetFormationInvalid err)
+                                        | Right (SortInKernel q formed-T) →
+                                            let first-beta =
+                                                  KCFirstNative first-proof x-proof
+                                                fibre-beta =
+                                                  KCFibreInstantiation B fibre
+                                                    first-proof x-proof first-beta
+                                                fibre-reverse =
+                                                  KCSymmetric fibre-beta
+                                                target =
+                                                  KKernelConversion y-proof
+                                                    formed-T fibre-reverse
+                                            in Right (SecondFibreChecked
+                                              first-proof x-proof fibre y-proof
+                                              formed-T first-beta fibre-reverse target)
+
+
+;;; IV. Exact endpoint interface used by the old primitive-replay kernel
+
+| This reuses the general proof-indexed reconstruction. In particular no
+| special case is declared for a non-pair Second, and all invalid pairs
+| still fail through the ordinary checked Σ introduction rules.
+data ExactSecondFibre :: KernelSignature Σ keys → Context n →
+                         Term n → Term n → Term n → Set
+  SecondFibreExact :
+    CheckedSecondFibre kernel Γ x y A B →
+    ExactSecondFibre kernel Γ
+      (Second (Pair x y (Sigma A B))) y
+      (instantiate n B (First (Pair x y (Sigma A B))))
+
+replay-exact-second-fibre : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (x y A : Term n) → (B : Term (S n)) →
+  Either SecondFibreError
+    (ExactSecondFibre kernel Γ
+      (Second (Pair x y (Sigma A B))) y
+      (instantiate n B (First (Pair x y (Sigma A B)))))
+replay-exact-second-fibre fuel kernel Γ x y A B =
+  recheck-second-fibre fuel kernel Γ x y A B
+    | Left err → Left err
+    | Right proof → Right (SecondFibreExact proof)
+
+
+;;; V. Computational laws and non-principles
+
+| The two projection fibres differ syntactically in general. Their
+| equality is a judgmental congruence witnessed by the typed fst step.
+| Nothing here turns p : Id A u v into a judgmental equality u ≡ v.
+| In particular, this is compatible with --without-K and univalence.

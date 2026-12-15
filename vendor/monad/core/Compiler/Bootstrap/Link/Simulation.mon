@@ -1,0 +1,240 @@
+;;; Simulation.mon --- Link relocation and loader representation obligations
+
+:author Laluxx
+:version 0.16.0
+:keywords compiler correctness forward simulation relocation proof architecture
+
+;;; Commentary:
+
+| CakeML's lab_to_targetProof relates labelled assembly states to machine
+| states under a concrete code installation and separate FFI assumptions.
+| Monad needs an analogous linking lemma between the pre-link object call
+| edges and the installed executable's concrete program counters.
+|
+| The finite checks below discharge ONLY the arithmetic and representation
+| part of that obligation: addresses, in-bounds relocation sites, instruction
+| shape, ABI closure and an unmodified instruction stream outside relocations.
+| They are executable predicates. They are not HOL/Agda proof terms of
+| small-step simulation, calling-convention preservation or Linux semantics.
+|
+| Distinguish 'a rel32 reaches the right symbol' from 'executing the
+| program preserves its source meaning'. A linker can prove the former
+| without ever observing a source program's effects, divergence or traps.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Bootstrap.Interface
+import Compiler.Bootstrap.Resolve
+import Compiler.Bootstrap.Kernel.Compile
+import Compiler.Bootstrap.Link.Model
+import Compiler.Bootstrap.Link.Layout
+import Compiler.Bootstrap.Link.Relocate
+import Compiler.Bootstrap.Link.Executable
+import Compiler.Bootstrap.Link.Readback
+
+module Compiler.Bootstrap.Link.Simulation where
+
+
+;;; I. A relocation frame captures source symbol and concrete call site
+
+data CallFrame :: Set
+  SourceCallFrame : String → String → Nat → Nat → CallFrame
+
+
+frame-owner : CallFrame → String
+frame-owner (SourceCallFrame owner _ _ _) = owner
+
+
+frame-target : CallFrame → String
+frame-target (SourceCallFrame _ target _ _) = target
+
+
+frame-field : CallFrame → Nat
+frame-field (SourceCallFrame _ _ at _) = at
+
+
+frame-destination : CallFrame → Nat
+frame-destination (SourceCallFrame _ _ _ address) = address
+
+
+;;; II. Independent relocation map is derived from original object metadata
+
+frames-for-unit : LinkUnit → List LinkUnit →
+                  List ExternalRelocation → Maybe (List CallFrame)
+frames-for-unit _ _ [] = Just []
+frames-for-unit unit units (ReferenceAt at symbol PLTRelative32 addend ∷ rest) =
+  if not (addend == negsuc 3)
+  then Nothing
+  else lookup-target-offset symbol units
+         | Nothing = Nothing
+         | Just destination =
+             frames-for-unit unit units rest
+               | Nothing = Nothing
+               | Just later = Just
+                   (SourceCallFrame (positioned-name unit) symbol
+                     (positioned-offset unit + at) destination ∷ later)
+frames-for-unit _ _ _ = Nothing
+
+
+collect-symbolic-frames : List LinkUnit → List LinkUnit →
+                          Maybe (List CallFrame)
+collect-symbolic-frames [] _ = Just []
+collect-symbolic-frames (unit ∷ rest) all =
+  frames-for-unit unit all (positioned-relocations unit)
+    | Nothing = Nothing
+    | Just current =
+        collect-symbolic-frames rest all
+          | Nothing = Nothing
+          | Just later = Just (current ++ later)
+
+
+;;; III. Installed-address function is injective for non-overlapping units
+
+installed-address : Nat → Nat
+installed-address offset = linux-code-address + offset
+
+
+installed-symbol-address : LinkUnit → Nat
+installed-symbol-address unit = installed-address (positioned-offset unit)
+
+
+installed-call-site : CallFrame → Nat
+installed-call-site frame = installed-address (frame-field frame)
+
+
+installed-target : CallFrame → Nat
+installed-target frame = installed-address (frame-destination frame)
+
+
+;;; IV. Check frame equations using checked signed machine-byte readback
+
+frame-rel32-valid? : ByteVector → CallFrame → Bool
+frame-rel32-valid? text frame =
+  let site = frame-field frame in
+  if site == 0 or site + 4 > length text
+  then False
+  else read-at (site - 1) text
+         | Just 232 =
+             read-signed32-at site text
+               | Nothing = False
+               | Just displacement =
+                   displacement == signed-difference
+                     (frame-destination frame) (site + 4)
+         | _ = False
+
+
+frames-rel32-valid? : ByteVector → List CallFrame → Bool
+frames-rel32-valid? _ [] = True
+frames-rel32-valid? text (frame ∷ rest) =
+  frame-rel32-valid? text frame and frames-rel32-valid? text rest
+
+
+;;; V. Symbol uniqueness and disjoint text intervals are proof premises
+
+unique-unit-ownership? : LinkLayout → Bool
+unique-unit-ownership? layout =
+  first-duplicate-link-unit (layout-units layout)
+    | Nothing = True
+    | Just _ = False
+
+
+ordered-disjoint-unit-intervals? : LinkLayout → Bool
+ordered-disjoint-unit-intervals? layout =
+  layout-intervals-valid? (layout-units layout)
+                          (layout-unpatched-text layout)
+
+
+all-signed-sites-accepted? : LinkLayout → Bool
+all-signed-sites-accepted? layout =
+  check-all-relocations (layout-units layout) (layout-units layout)
+    | Left _ = False
+    | Right _ = True
+
+
+;;; VI. A finite arithmetic witness is not a semantic preservation theorem
+
+data FiniteLinkRelation :: Set
+  RelocatedImageRelation : LinkLayout → ByteVector →
+                           List CallFrame → FiniteLinkRelation
+
+
+check-finite-link-relation : ExecutableReadback →
+                             Maybe FiniteLinkRelation
+check-finite-link-relation (ReadbackAccepted executable) =
+  let layout = executable-layout executable in
+  let text = executable-text executable in
+  if not (unique-unit-ownership? layout and
+          ordered-disjoint-unit-intervals? layout and
+          all-signed-sites-accepted? layout and
+          outside-relocations-preserved? layout text)
+  then Nothing
+  else collect-symbolic-frames (layout-units layout) (layout-units layout)
+         | Nothing = Nothing
+         | Just frames =
+             if frames-rel32-valid? text frames
+             then Just (RelocatedImageRelation layout text frames)
+             else Nothing
+
+
+relation-frames : FiniteLinkRelation → List CallFrame
+relation-frames (RelocatedImageRelation _ _ frames) = frames
+
+
+relation-frame-count : FiniteLinkRelation → Nat
+relation-frame-count relation = length (relation-frames relation)
+
+
+;;; VII. Proof obligations are indexed by the *actual* compiler boundary
+
+data LinkSimulationObligation :: Set
+  SourceToRuntimeStepPreservation : LinkSimulationObligation
+  RuntimeToEffectSSATracePreservation : LinkSimulationObligation
+  EffectSSAToMachineControlSimulation : LinkSimulationObligation
+  SystemVEntryAndReturnSimulation : LinkSimulationObligation
+  PLT32LinkEditPCPreservation : LinkSimulationObligation
+  CodeInstallRespectsELFProgramHeaders : LinkSimulationObligation
+  HostFFIObservationalContract : LinkSimulationObligation
+  LinuxSyscallExitRefinement : LinkSimulationObligation
+  InfiniteTraceAndTrapPreservation : LinkSimulationObligation
+
+
+link-simulation-obligations : List LinkSimulationObligation
+link-simulation-obligations =
+  [ SourceToRuntimeStepPreservation
+  , RuntimeToEffectSSATracePreservation
+  , EffectSSAToMachineControlSimulation
+  , SystemVEntryAndReturnSimulation
+  , PLT32LinkEditPCPreservation
+  , CodeInstallRespectsELFProgramHeaders
+  , HostFFIObservationalContract
+  , LinuxSyscallExitRefinement
+  , InfiniteTraceAndTrapPreservation
+  ]
+
+
+;;; VIII. Stage claims require distinct evidence, not a success Bool
+
+data LinkTheoryStatus :: Set
+  FiniteArithmeticAndFrameAudited : LinkTheoryStatus
+  AgdaKernelAdmitsAllOriginals : LinkTheoryStatus
+  RelationalMachineSimulationProved : LinkTheoryStatus
+  WholeProgramCompilerCorrectnessProved : LinkTheoryStatus
+
+
+finite-link-status : LinkTheoryStatus
+finite-link-status = FiniteArithmeticAndFrameAudited
+
+
+full-link-correctness-proved? : Bool
+full-link-correctness-proved? = False

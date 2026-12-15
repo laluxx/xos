@@ -1,0 +1,165 @@
+;;; Represent.mon --- ClosureLang to explicit first-order representation
+
+:author Laluxx
+:version 0.4.0
+:keywords CakeML ClosLang BVL environments lambda lifting representations
+
+;;; Commentary:
+
+| This is an untrusted producer. The independent RepresentAudit module
+| reconstructs expected layouts, lifted declarations and evaluation steps
+| from the original ClosureProgram without importing this producer.
+|
+| Source SClosure becomes DeclareEnvironment, storing the environment
+| at its original definition position, never moving captures to calls.
+| Source SInvoke becomes InvokeFirstOrder with an explicit CodeId, resolved
+| only through the prior environment declaration. Effect ordering remains
+| unchanged. No environment word is reinterpreted as a runtime pointer.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Data.Maybe
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.Analysis.Closure.Scope
+
+module Compiler.Pass.Closure.Represent where
+
+
+;;; I. Reified code and logical environment layouts
+
+lift-code : ClosureCode → FirstOrderCode
+lift-code (CCode code captured arguments result body returned) =
+  LiftedCode code captured arguments result body returned
+
+lift-codes : List ClosureCode → List FirstOrderCode
+lift-codes [] = []
+lift-codes (code ∷ rest) = lift-code code ∷ lift-codes rest
+
+lift-layouts : List ClosureCode → List EnvironmentLayout
+lift-layouts [] = []
+lift-layouts (code ∷ rest) =
+  layout-from-code code ∷ lift-layouts rest
+
+
+;;; II. Source-ordered construction with no speculative allocation
+
+data RepresentationError :: Set
+  NotWellScopedClosure : RepresentationError
+  MissingRepresentationCode : RepresentationError
+  MissingRepresentationEnvironment : RepresentationError
+  MissingRepresentationLayout : RepresentationError
+  RepresentationResultRejected : RepresentationError
+
+data RepresentationState :: Set
+  AtRepresentation : List FirstOrderStep →
+                     List FirstOrderEnvironment → RepresentationState
+
+representation-steps-reversed : RepresentationState → List FirstOrderStep
+representation-steps-reversed (AtRepresentation reversed _) = reversed
+
+representation-environments : RepresentationState → List FirstOrderEnvironment
+representation-environments (AtRepresentation _ environments) = environments
+
+represent-one : ClosureProgram → RepresentationState → ClosureStep →
+                Either RepresentationError RepresentationState
+represent-one source (AtRepresentation instructions known) (SClosure identity code captures) =
+  find-code code (closure-definitions source)
+    | Nothing = Left MissingRepresentationCode
+    | Just _ =
+        MakeEnvironment identity code captures
+          | environment =
+            Right (AtRepresentation
+              (DeclareEnvironment environment ∷ instructions)
+              (environment ∷ known))
+represent-one source (AtRepresentation instructions known) (SPrimitive binder operation arguments) =
+  Right (AtRepresentation
+    (ExecuteWord (HPrimitive binder operation arguments) ∷ instructions)
+    known)
+represent-one source (AtRepresentation instructions known) (SForeign binder symbol arguments) =
+  Right (AtRepresentation
+    (ExecuteWord (HCall binder symbol arguments) ∷ instructions)
+    known)
+represent-one source (AtRepresentation instructions known) (SInvoke binder closure arguments) =
+  find-environment closure known
+    | Nothing = Left MissingRepresentationEnvironment
+    | Just environment =
+        find-code (environment-code environment) (closure-definitions source)
+          | Nothing = Left MissingRepresentationCode
+          | Just code =
+              Right (AtRepresentation
+                (InvokeFirstOrder binder (code-id code) closure arguments ∷ instructions)
+                known)
+
+represent-sequence : ClosureProgram → RepresentationState →
+                     List ClosureStep → Either RepresentationError RepresentationState
+represent-sequence _ state [] = Right state
+represent-sequence source state (step ∷ rest) =
+  represent-one source state step
+    | Left failure = Left failure
+    | Right next = represent-sequence source next rest
+
+reverse-represented : List FirstOrderStep → List FirstOrderStep →
+                      List FirstOrderStep
+reverse-represented [] suffix = suffix
+reverse-represented (step ∷ rest) suffix =
+  reverse-represented rest (step ∷ suffix)
+
+
+;;; III. Preserve the external signature exactly
+
+represent-closure : ClosureProgram →
+                    Either RepresentationError FirstOrderProgram
+represent-closure source =
+  check-closure-program source
+    | Left _ = Left NotWellScopedClosure
+    | Right _ =
+        represent-sequence source (AtRepresentation [] []) (closure-steps source)
+          | Left failure = Left failure
+          | Right state =
+              Right (FirstOrderFunction
+                (closure-owner source)
+                (closure-parameters source)
+                (closure-foreigns source)
+                (closure-result source)
+                (lift-layouts (closure-definitions source))
+                (lift-codes (closure-definitions source))
+                (reverse-represented (representation-steps-reversed state) [])
+                (closure-return source))
+
+
+;;; IV. A proposal is NOT an audited phase artifact
+
+data ProposedFirstOrder :: Set
+  ProposedRepresentation : ClosureProgram → FirstOrderProgram →
+                           ProposedFirstOrder
+
+representation-source : ProposedFirstOrder → ClosureProgram
+representation-source (ProposedRepresentation source _) = source
+
+representation-candidate : ProposedFirstOrder → FirstOrderProgram
+representation-candidate (ProposedRepresentation _ candidate) = candidate
+
+propose-representation : ClosureProgram →
+                         Either RepresentationError ProposedFirstOrder
+propose-representation source =
+  represent-closure source
+    | Left failure = Left failure
+    | Right result = Right (ProposedRepresentation source result)
+
+representation-preserves-calls? : ProposedFirstOrder → Bool
+representation-preserves-calls? proposal =
+  nat-equal? (closure-all-call-count (representation-source proposal))
+    (first-program-call-count (representation-candidate proposal))
+
+representation-preserves-environments? : ProposedFirstOrder → Bool
+representation-preserves-environments? proposal =
+  nat-equal?
+    (length (step-identities (closure-steps (representation-source proposal))))
+    (first-environment-count (representation-candidate proposal))

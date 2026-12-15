@@ -1,0 +1,79 @@
+;;; ProgressAudit.mon --- Validate a ranking directly against the source
+
+:author   Laluxx
+:version  0.31.0
+:keywords progress certificate strict ranking loop execution
+
+;;; Commentary:
+
+| Audit the claimed order by inspecting actual terminals, not by
+| replaying the peeling algorithm or its edge index. Coverage rules
+| out an omitted nested cycle. A verified decrease rules out an
+| infinite chain of nonheader steps within one iteration.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Scalar.Exit
+import Compiler.Analysis.Loop.Scalar.Progress
+
+module Compiler.Analysis.Loop.Scalar.ProgressAudit where
+
+
+ranked-target? : BlockId → List BlockId → RuntimeTarget → Bool
+ranked-target? header earlier (HTarget target _) =
+  nat-equal? header target or _∈?_ target earlier
+
+
+| Returns and traps have no continuation to the header. Neither is
+| a progress edge. Both branch arms must pass the obligation.
+ranked-terminal? : BlockId → List BlockId → RuntimeTerminator → Bool
+ranked-terminal? header earlier (HJump target) = ranked-target? header earlier target
+ranked-terminal? header earlier (HBranch _ yes no) =
+  ranked-target? header earlier yes and ranked-target? header earlier no
+ranked-terminal? _ _ _ = False
+
+
+check-ranked-block? : BlockId → List BlockId → Maybe RuntimeBlock → Bool
+check-ranked-block? header earlier (Just (HBlock _ _ body term)) =
+  total-body? body and ranked-terminal? header earlier term
+check-ranked-block? _ _ Nothing = False
+
+
+| Maintain a prefix containing exactly the previously checked vertices.
+| It serves as a set of strictly smaller ranks; duplicates are rejected.
+rank-prefix? : List RuntimeBlock → BlockId → List BlockId → List BlockId → Bool
+rank-prefix? _ _ _ [] = True
+rank-prefix? blocks header earlier (vertex ∷ rest) =
+  not (nat-equal? header vertex) and not (_∈?_ vertex earlier) and
+  check-ranked-block? header earlier (find-runtime-block vertex blocks) and
+  rank-prefix? blocks header (vertex ∷ earlier) rest
+
+
+| The header must itself be total and have exactly one exiting arm.
+| Combined with the rank, each continuing visit reaches the header
+| again in at most |L| transfers; no other exit or trap is possible.
+header-progress? : NaturalLoop → Maybe RuntimeBlock → Bool
+header-progress? row (Just (HBlock _ _ body (HBranch _ yes no))) =
+  total-body? body and polarity-exists? (exit-polarity row yes no)
+header-progress? _ _ = False
+
+
+polarity-exists? : Maybe Bool → Bool
+polarity-exists? (Just _) = True
+polarity-exists? Nothing  = False
+
+
+progress-relation? : RuntimeFunction → NaturalLoop → ProgressOrder → Bool
+progress-relation? source row (ReturnsInOrder order) =
+  set=? order (_∖_ (loop-members row) [loop-header row]) and
+  header-progress? row (find-runtime-block (loop-header row) (runtime-blocks source)) and
+  rank-prefix? (runtime-blocks source) (loop-header row) [] order

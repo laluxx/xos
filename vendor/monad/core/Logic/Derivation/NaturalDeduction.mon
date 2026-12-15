@@ -1,0 +1,323 @@
+;;; NaturalDeduction.mon --- Intrinsic intuitionistic sequent proofs and admissible cut
+
+:author   Laluxx
+:version  0.1.0
+:keywords constructive-logic Curry-Howard natural-deduction sequent-calculus GADT weakening cut Unicode proof-theory
+
+;;; Commentary:
+
+ Abstract
+
+ This module is a *small* and deliberately constructive foundation for a
+ theorem prover. =NDProof Γ φ= is a proof object indexed by its assumptions
+ Γ and conclusion φ. Formulas are *object-language* propositions, not Monad's
+ ambient =Type= or a sealed =Proof=. A syntactic atom has no introduction rule.
+
+ It is not a second trusted kernel. It is a finite, inspectable candidate
+ calculus whose constructors must eventually be checked by monadc. In
+ particular its presence does not prove normalization, consistency of the
+ ambient language, or native GADT support. No Boolean or String can be
+ reinterpreted as proof evidence. This design follows the proof-term discipline
+ of dependent type theory without claiming yet to implement dependent Π/Σ.
+
+ Natural deduction, Γ is an ordered telescope; Γ ▷ P is Γ extended by P:
+
+                         ────────────────  ⊤I
+                          Γ ⊢ ⋆ : ⊤
+
+                          Γ ⊢ e : ⊥
+                         ────────────────  ⊥E
+                          Γ ⊢ abort e : P
+
+                 Γ ⊢ a : P        Γ ⊢ b : Q
+                ──────────────────────────────  ∧I
+                        Γ ⊢ ⟨a,b⟩ : P ∧ Q
+
+                   Γ ⊢ e : P ∧ Q
+                ───────────────────  ∧E₁ / ∧E₂
+                   Γ ⊢ π₁ e : P
+
+                   Γ ⊢ a : P
+                ───────────────────  ∨I₁
+                   Γ ⊢ inl a : P ∨ Q
+
+          Γ ⊢ d : P ∨ Q    Γ ▷ P ⊢ l : R    Γ ▷ Q ⊢ r : R
+         ───────────────────────────────────────────────  ∨E
+                           Γ ⊢ case d l r : R
+
+                     Γ ▷ P ⊢ b : Q
+                ───────────────────────────  ⇒I
+                   Γ ⊢ λh. b : P ⇒ Q
+
+             Γ ⊢ f : P ⇒ Q        Γ ⊢ a : P
+            ──────────────────────────────────  ⇒E
+                      Γ ⊢ f a : Q
+
+ Structural metatheory
+
+ A typed weakening is an order-preserving embedding Γ ↪ Δ. The binder case
+ preserves the newest hypothesis with =KeepAssumption=; skipping a target
+ hypothesis is =SkipAssumption=. Renaming acts on proof terms by recursion.
+
+ A simultaneous substitution σ : Γ ⇒ Δ assigns a *proof in Δ* to every
+ hypothesis of Γ, with exactly the same proposition index. =lift-evidence=
+ extends σ beneath a bound hypothesis; it weakens all old images and maps
+ the new hypothesis to itself. =substitute-proof= is the constructive cut
+ admissibility transformation, NOT an inference rule that expands trusted
+ kernel authority. Its recursion visits strict subproofs; the finite
+ environment lookup is structural on the hypothesis witness.
+
+                    Δ ⊢ σ : Γ      Γ ⊢ d : P
+                   ─────────────────────────  Subst
+                           Δ ⊢ d[σ] : P
+
+ A one-hole cut is =cut-assumption=:
+
+                 Γ ⊢ a : P       Γ ▷ P ⊢ b : Q
+                ───────────────────────────────  Cut
+                           Γ ⊢ b[a] : Q
+
+ No primitive Cut constructor exists in =NDProof=. This ensures admissible
+ cut is a metatheorem to implement and verify, not an axiom.
+
+ The directed computation laws for implication and disjunction eliminators
+ are β reductions of ordinary proof terms; η laws and normalization remain
+ obligations of the future trusted reduction semantics. Proof irrelevance,
+ excluded middle, choice, quotient computation and univalence are NOT added.
+
+ See docs/Derivation-Foundations.org for a larger λΠΣ𝑈 identity-type agenda,
+ distinctions between Agda/Lean design choices, and Unicode notation policy.
+
+;;; Navigation:
+
+  NaturalDeduction · finite constructive proof objects
+  ├─ Formulas and typed telescope membership
+  ├─ Introduction / elimination of ⊤ ⊥ ∧ ∨ ⇒
+  ├─ Type-preserving contextual embeddings (renaming)
+  ├─ Simultaneous substitution and derivable cut
+  └─ Closed proof examples, no axioms or Boolean certificates
+
+;;; Code:
+
+module Logic.Derivation.NaturalDeduction where
+  :types
+    NDFormula Assumptions AssumptionAt NDProof AssumptionEmbedding EvidenceEnv
+  :constructors
+    TopFormula BottomFormula AtomFormula AndFormula OrFormula ImpliesFormula
+    NoAssumptions AssumeThis FirstAssumption OlderAssumption
+    Hypothesis TopIntroduction BottomElimination
+    AndIntroduction AndProjectionLeft AndProjectionRight
+    OrIntroductionLeft OrIntroductionRight OrElimination
+    ImpliesIntroduction ImpliesElimination
+    IdentityEmbedding KeepAssumption SkipAssumption
+    NoEvidence ExtendEvidence
+  :structural
+    rename-assumption rename-proof weaken-proof
+  :substitution
+    evidence-at rename-evidence lift-evidence identity-evidence
+    substitute-proof cut-assumption
+  :examples
+    example-identity example-compose example-commute-and example-disjunction-commutes
+
+
+;;; I. Object-language formulas and ordered contexts
+
+| No constructor produces evidence for BottomFormula or an arbitrary atom.
+| These are codes, not new Monad universe or Prop primitives.
+data NDFormula :: Set
+  TopFormula     : NDFormula
+  BottomFormula  : NDFormula
+  AtomFormula    : String → NDFormula
+  AndFormula     : NDFormula → NDFormula → NDFormula
+  OrFormula      : NDFormula → NDFormula → NDFormula
+  ImpliesFormula : NDFormula → NDFormula → NDFormula
+
+
+data Assumptions :: Set
+  NoAssumptions : Assumptions
+  AssumeThis    : NDFormula → Assumptions → Assumptions
+
+
+| Here/There are de Bruijn *distances*, not String lookups. The nearest
+| hypothesis is FirstAssumption even if two propositions have equal shape.
+data AssumptionAt :: Assumptions → NDFormula → Set
+  FirstAssumption : AssumptionAt (AssumeThis p gamma) p
+  OlderAssumption : AssumptionAt gamma p → AssumptionAt (AssumeThis q gamma) p
+
+
+;;; II. Introductory and eliminatory proof constructors
+
+| Each conclusion is a result *index*. There is deliberately no constructor
+| for arbitrary formula equality, free axiom insertion or global assumptions.
+data NDProof :: Assumptions → NDFormula → Set
+  Hypothesis        : AssumptionAt gamma p → NDProof gamma p
+  TopIntroduction   : NDProof gamma TopFormula
+  BottomElimination : NDProof gamma BottomFormula → NDProof gamma p
+
+  AndIntroduction : NDProof gamma p → NDProof gamma q →
+                    NDProof gamma (AndFormula p q)
+  AndProjectionLeft : NDProof gamma (AndFormula p q) → NDProof gamma p
+  AndProjectionRight : NDProof gamma (AndFormula p q) → NDProof gamma q
+
+  OrIntroductionLeft : NDProof gamma p → NDProof gamma (OrFormula p q)
+  OrIntroductionRight : NDProof gamma q → NDProof gamma (OrFormula p q)
+  OrElimination : NDProof gamma (OrFormula p q) →
+                  NDProof (AssumeThis p gamma) r →
+                  NDProof (AssumeThis q gamma) r → NDProof gamma r
+
+  ImpliesIntroduction : NDProof (AssumeThis p gamma) q →
+                        NDProof gamma (ImpliesFormula p q)
+  ImpliesElimination : NDProof gamma (ImpliesFormula p q) →
+                       NDProof gamma p → NDProof gamma q
+
+
+;;; III. Admissible structural weakening
+
+| The embedding constructors preserve order and proposition indices.
+| No map from integer offsets or names to evidence is trusted.
+data AssumptionEmbedding :: Assumptions → Assumptions → Set
+  IdentityEmbedding : AssumptionEmbedding gamma gamma
+  KeepAssumption    : AssumptionEmbedding gamma delta →
+                      AssumptionEmbedding (AssumeThis p gamma) (AssumeThis p delta)
+  SkipAssumption    : AssumptionEmbedding gamma delta →
+                      AssumptionEmbedding gamma (AssumeThis q delta)
+
+
+rename-assumption : AssumptionEmbedding gamma delta →
+                            AssumptionAt gamma p → AssumptionAt delta p
+rename-assumption IdentityEmbedding position = position
+rename-assumption (SkipAssumption emb) position = OlderAssumption (rename-assumption emb position)
+rename-assumption (KeepAssumption _) FirstAssumption = FirstAssumption
+rename-assumption (KeepAssumption emb) (OlderAssumption position) =
+    OlderAssumption (rename-assumption emb position)
+
+
+| Every binder introduces the SAME proposition in source and target.
+rename-proof : AssumptionEmbedding gamma delta → NDProof gamma p → NDProof delta p
+rename-proof emb (Hypothesis position) = Hypothesis (rename-assumption emb position)
+rename-proof _ TopIntroduction = TopIntroduction
+rename-proof emb (BottomElimination absurd) = BottomElimination (rename-proof emb absurd)
+rename-proof emb (AndIntroduction lhs rhs) =
+    AndIntroduction (rename-proof emb lhs) (rename-proof emb rhs)
+rename-proof emb (AndProjectionLeft proof) = AndProjectionLeft (rename-proof emb proof)
+rename-proof emb (AndProjectionRight proof) = AndProjectionRight (rename-proof emb proof)
+rename-proof emb (OrIntroductionLeft proof) = OrIntroductionLeft (rename-proof emb proof)
+rename-proof emb (OrIntroductionRight proof) = OrIntroductionRight (rename-proof emb proof)
+rename-proof emb (OrElimination scrutinee left right) =
+    OrElimination (rename-proof emb scrutinee)
+      (rename-proof (KeepAssumption emb) left)
+      (rename-proof (KeepAssumption emb) right)
+rename-proof emb (ImpliesIntroduction body) =
+    ImpliesIntroduction (rename-proof (KeepAssumption emb) body)
+rename-proof emb (ImpliesElimination function argument) =
+    ImpliesElimination (rename-proof emb function) (rename-proof emb argument)
+
+
+weaken-proof : NDProof gamma p → NDProof (AssumeThis q gamma) p
+weaken-proof proof = rename-proof (SkipAssumption IdentityEmbedding) proof
+
+
+;;; IV. Substitution — cut is derived rather than admitted
+
+| An environment of proofs in Δ for every hypothesis of Γ.
+| NoEvidence is valid for empty *source* contexts, regardless of Δ.
+data EvidenceEnv :: Assumptions → Assumptions → Set
+  NoEvidence     : EvidenceEnv NoAssumptions delta
+  ExtendEvidence : EvidenceEnv gamma delta → NDProof delta p →
+                   EvidenceEnv (AssumeThis p gamma) delta
+
+
+| There is intentionally no empty-context fallback returning fabricated
+| evidence. The impossible pair (NoEvidence, AssumptionAt NoAssumptions p)
+| is eliminated by dependent pattern refinement in the native checker.
+evidence-at : EvidenceEnv gamma delta → AssumptionAt gamma p → NDProof delta p
+evidence-at (ExtendEvidence _ proof) FirstAssumption = proof
+evidence-at (ExtendEvidence older _) (OlderAssumption position) = evidence-at older position
+
+
+rename-evidence : AssumptionEmbedding delta epsilon → EvidenceEnv gamma delta →
+                          EvidenceEnv gamma epsilon
+rename-evidence _ NoEvidence = NoEvidence
+rename-evidence emb (ExtendEvidence older proof) =
+    ExtendEvidence (rename-evidence emb older) (rename-proof emb proof)
+
+
+lift-evidence : EvidenceEnv gamma delta →
+                        EvidenceEnv (AssumeThis p gamma) (AssumeThis p delta)
+lift-evidence env = ExtendEvidence (rename-evidence (SkipAssumption IdentityEmbedding) env)
+                        (Hypothesis FirstAssumption)
+
+
+identity-evidence : (gamma : Assumptions) → EvidenceEnv gamma gamma
+identity-evidence NoAssumptions = NoEvidence
+identity-evidence (AssumeThis _ outer) = lift-evidence (identity-evidence outer)
+
+
+| The variable case uses its precise environment witness, while all rules
+| commute with substitution. The two ∨E branches lift DIFFERENT binders.
+substitute-proof : EvidenceEnv gamma delta → NDProof gamma p → NDProof delta p
+substitute-proof env (Hypothesis position) = evidence-at env position
+substitute-proof _ TopIntroduction = TopIntroduction
+substitute-proof env (BottomElimination absurd) = BottomElimination (substitute-proof env absurd)
+substitute-proof env (AndIntroduction lhs rhs) =
+    AndIntroduction (substitute-proof env lhs) (substitute-proof env rhs)
+substitute-proof env (AndProjectionLeft proof) = AndProjectionLeft (substitute-proof env proof)
+substitute-proof env (AndProjectionRight proof) = AndProjectionRight (substitute-proof env proof)
+substitute-proof env (OrIntroductionLeft proof) = OrIntroductionLeft (substitute-proof env proof)
+substitute-proof env (OrIntroductionRight proof) = OrIntroductionRight (substitute-proof env proof)
+substitute-proof env (OrElimination scrutinee left right) =
+    OrElimination (substitute-proof env scrutinee)
+      (substitute-proof (lift-evidence env) left)
+      (substitute-proof (lift-evidence env) right)
+substitute-proof env (ImpliesIntroduction body) =
+    ImpliesIntroduction (substitute-proof (lift-evidence env) body)
+substitute-proof env (ImpliesElimination function argument) =
+    ImpliesElimination (substitute-proof env function) (substitute-proof env argument)
+
+
+| Derived cut: only ordinary, indexed proof constructors remain afterward.
+cut-assumption : (gamma : Assumptions) → NDProof gamma p →
+                         NDProof (AssumeThis p gamma) q → NDProof gamma q
+cut-assumption gamma witness body =
+    substitute-proof (ExtendEvidence (identity-evidence gamma) witness) body
+
+
+;;; V. Constructive examples (universally quantified at the meta-level)
+
+| ⊢ P ⇒ P
+example-identity : (p : NDFormula) →
+                           NDProof NoAssumptions (ImpliesFormula p p)
+example-identity p = ImpliesIntroduction (Hypothesis FirstAssumption)
+
+
+| ⊢ (Q ⇒ R) ⇒ (P ⇒ Q) ⇒ P ⇒ R
+example-compose : (p : NDFormula) → (q : NDFormula) → (r : NDFormula) →
+    NDProof NoAssumptions
+      (ImpliesFormula (ImpliesFormula q r)
+        (ImpliesFormula (ImpliesFormula p q) (ImpliesFormula p r)))
+example-compose p q r =
+    ImpliesIntroduction
+      (ImpliesIntroduction
+        (ImpliesIntroduction
+          (ImpliesElimination
+            (Hypothesis (OlderAssumption (OlderAssumption FirstAssumption)))
+            (ImpliesElimination
+              (Hypothesis (OlderAssumption FirstAssumption))
+              (Hypothesis FirstAssumption)))))
+
+
+| ⊢ P ∧ Q ⇒ Q ∧ P
+example-commute-and : (p : NDFormula) → (q : NDFormula) →
+    NDProof NoAssumptions (ImpliesFormula (AndFormula p q) (AndFormula q p))
+example-commute-and p q = ImpliesIntroduction
+    (AndIntroduction (AndProjectionRight (Hypothesis FirstAssumption))
+                     (AndProjectionLeft (Hypothesis FirstAssumption)))
+
+
+| ⊢ P ∨ Q ⇒ Q ∨ P
+example-disjunction-commutes : (p : NDFormula) → (q : NDFormula) →
+    NDProof NoAssumptions (ImpliesFormula (OrFormula p q) (OrFormula q p))
+example-disjunction-commutes _ _ = ImpliesIntroduction
+    (OrElimination (Hypothesis FirstAssumption)
+      (OrIntroductionRight (Hypothesis FirstAssumption))
+      (OrIntroductionLeft (Hypothesis FirstAssumption)))

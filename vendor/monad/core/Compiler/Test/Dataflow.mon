@@ -1,0 +1,487 @@
+;;; Dataflow.mon --- Adversarial Cycle 8 executable liveness laws
+
+:author   Laluxx
+:version  0.8.0
+:keywords compiler dataflow fixedpoint phi-edge leastness worklist canaries
+
+;;; Commentary:
+
+ These are source-level executable predicates, not axioms.  They exercise
+ the canonical engine directly so that unrelated source, virtual, effect,
+ and x86-64 frontends cannot mask its errors.  Three classes of hostile
+ input matter especially:
+
+   * a cyclic CFG supporting an oversized (but equation-satisfying)
+     fixed point;
+   * an edge whose phi use is incorrectly moved into the target block;
+   * program-point facts whose apparent block liveness was manufactured
+     without the actual instruction sequence.
+
+ The tests below should eventually run inside the native Monad compiler
+ test runner.  They must not be reported as native passes until that runner
+ actually evaluates them.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.Support.NatSet
+import Compiler.Analysis.Dataflow.Graph
+import Compiler.Analysis.Dataflow.Backward
+import Compiler.Analysis.Dataflow.Certificate
+import Compiler.Analysis.Dataflow.ProgramPoint
+
+module Compiler.Test.Dataflow where
+
+
+;;; I. A one-block boundary has no invented successors
+
+single-node : FlowGraph
+single-node = plain-flow-graph [Node 9 [4] [5] []]
+
+single-check : Either GraphFailure CheckedFlowGraph
+single-check = check-flow-graph single-node
+
+single-liveness : Bool
+single-liveness =
+  single-check
+    | Left _ = False
+    | Right checked =
+        analyze-flow-complete checked
+          | Left _ = False
+          | Right certified =
+              verified-in 9 certified
+                | Nothing = False
+                | Just ins =
+                    verified-out 9 certified
+                      | Nothing = False
+                      | Just outs = set=? ins [4] and set=? outs []
+
+
+;;; II. A diamond retains both outgoing arm requirements
+
+diamond-graph : FlowGraph
+diamond-graph = plain-flow-graph
+  [ Node 0 [] [] [10 , 20]
+  , Node 10 [1] [] [30]
+  , Node 20 [2] [] [30]
+  , Node 30 [3] [] []
+  ]
+
+diamond-in : Nat → Maybe (List Nat)
+diamond-in name =
+  check-flow-graph diamond-graph
+    | Left _ = Nothing
+    | Right checked =
+        analyze-flow-complete checked
+          | Left _ = Nothing
+          | Right certified = verified-in name certified
+
+diamond-reaches-three-uses : Bool
+diamond-reaches-three-uses =
+  diamond-in 0
+    | Nothing = False
+    | Just values = set=? values [1 , 2 , 3]
+
+diamond-branch-asymmetry : Bool
+diamond-branch-asymmetry =
+  diamond-in 10
+    | Nothing = False
+    | Just left =
+        diamond-in 20
+          | Nothing = False
+          | Just right =
+              set=? left [1 , 3] and set=? right [2 , 3]
+
+
+;;; III. A cyclic mutable virtual value converges from bottom
+
+loop-graph : FlowGraph
+loop-graph = plain-flow-graph
+  [ Node 0 [] [1] [10]
+  , Node 10 [1] [1] [10 , 20]
+  , Node 20 [1] [] []
+  ]
+
+loop-liveness : Bool
+loop-liveness =
+  check-flow-graph loop-graph
+    | Left _ = False
+    | Right checked =
+        analyze-flow-complete checked
+          | Left _ = False
+          | Right certified =
+              verified-in 0 certified
+                | Nothing = False
+                | Just entrance =
+                    verified-in 10 certified
+                      | Nothing = False
+                      | Just header =
+                          verified-out 10 certified
+                            | Nothing = False
+                            | Just backedge =
+                                set=? entrance [] and
+                                set=? header [1] and
+                                set=? backedge [1]
+
+
+;;; IV. An oversized cyclic fixed point satisfies equations but is rejected
+
+nonleast-graph : FlowGraph
+nonleast-graph = plain-flow-graph
+  [ Node 0 [] [] [0]
+  , Node 8 [4] [] []
+  ]
+
+fabricated-fixpoint : List FlowRow
+fabricated-fixpoint = [Row 0 [4] [4] , Row 8 [4] []]
+
+fabricated-satisfies-equations : Bool
+fabricated-satisfies-equations =
+  check-flow-graph nonleast-graph
+    | Left _ = False
+    | Right checked =
+        check-equations checked fabricated-fixpoint
+          | Left _ = False
+          | Right _ = True
+
+fabricated-rejected-as-nonleast : Bool
+fabricated-rejected-as-nonleast =
+  check-flow-graph nonleast-graph
+    | Left _ = False
+    | Right checked =
+        check-least checked fabricated-fixpoint
+          | Left (NonleastFixedPoint _) = True
+          | Left _ = False
+          | Right _ = False
+
+
+;;; V. Phi uses live on predecessor edges, not inside the target
+
+phi-edge-graph : FlowGraph
+phi-edge-graph = FiniteGraph
+  [ Node 0 [] [] [1 , 2]
+  , Node 1 [] [7] [3]
+  , Node 2 [] [8] [3]
+  , Node 3 [] [9] []
+  ]
+  [ Edge 0 1 [] []
+  , Edge 0 2 [] []
+  , Edge 1 3 [9] [7]
+  , Edge 2 3 [9] [8]
+  ]
+
+phi-live-on-own-edge : Bool
+phi-live-on-own-edge =
+  check-flow-graph phi-edge-graph
+    | Left _ = False
+    | Right checked =
+        analyze-flow-complete checked
+          | Left _ = False
+          | Right certified =
+              verified-out 1 certified
+                | Nothing = False
+                | Just left =
+                    verified-out 2 certified
+                      | Nothing = False
+                      | Just right =
+                          verified-in 3 certified
+                            | Nothing = False
+                            | Just entry =
+                                set=? left [7] and
+                                set=? right [8] and
+                                set=? entry []
+
+phi-no-fake-join-uses : Bool
+phi-no-fake-join-uses =
+  check-flow-graph phi-edge-graph
+    | Left _ = False
+    | Right checked =
+        analyze-flow-complete checked
+          | Left _ = False
+          | Right certified =
+              verified-out 0 certified
+                | Nothing = False
+                | Just outgoing = set=? outgoing []
+
+
+;;; VI. Malformed graphs cannot be normalized into accepted programs
+
+duplicate-edge-rejected : Bool
+duplicate-edge-rejected =
+  check-flow-graph (FiniteGraph [Node 0 [] [] [1], Node 1 [] [] []]
+    [Edge 0 1 [] [], Edge 0 1 [] []])
+      | Left (RepeatedFlowEdge 0 1) = True
+      | _ = False
+
+missing-edge-rejected : Bool
+missing-edge-rejected =
+  check-flow-graph (FiniteGraph [Node 0 [] [] [1], Node 1 [] [] []] [])
+    | Left (MissingFlowEdge 0 1) = True
+    | _ = False
+
+undeclared-edge-rejected : Bool
+undeclared-edge-rejected =
+  check-flow-graph (FiniteGraph [Node 0 [] [] [], Node 1 [] [] []]
+    [Edge 0 1 [] []])
+      | Left (UndeclaredFlowEdge 0 1) = True
+      | _ = False
+
+unknown-target-rejected : Bool
+unknown-target-rejected =
+  check-flow-graph (FiniteGraph [Node 0 [] [] [88]] [Edge 0 88 [] []])
+    | Left (UnknownFlowTarget 0 88) = True
+    | _ = False
+
+repeated-node-rejected : Bool
+repeated-node-rejected =
+  check-flow-graph (plain-flow-graph [Node 5 [] [] [], Node 5 [] [] []])
+    | Left (RepeatedFlowBlock 5) = True
+    | _ = False
+
+
+;;; VII. Worklist fuel is not a partial-result escape hatch
+
+bounded-budget-rejected : Bool
+bounded-budget-rejected =
+  check-flow-graph diamond-graph
+    | Left _ = False
+    | Right checked =
+        solve-backward 1 checked
+          | Left (WorklistFuelExhausted _) = True
+          | _ = False
+
+worklist-and-replay-agree : Bool
+worklist-and-replay-agree =
+  check-flow-graph loop-graph
+    | Left _ = False
+    | Right checked =
+        solve-backward-complete checked
+          | Left _ = False
+          | Right candidate =
+              check-least checked (candidate-rows candidate)
+                | Left _ = False
+                | Right _ = True
+
+
+;;; VIII. Program points must match lexical read/definition order
+
+program-point-graph : FlowGraph
+program-point-graph = plain-flow-graph
+  [Node 12 [1] [2 , 3] []]
+
+program-point-source : BlockProgram
+program-point-source = ProgramSteps 12 []
+  [Step [1] [2] , Step [2] [3]] [3]
+
+program-point-law : Bool
+program-point-law =
+  check-flow-graph program-point-graph
+    | Left _ = False
+    | Right graph =
+        analyze-flow-complete graph
+          | Left _ = False
+          | Right certified =
+              analyze-block-points certified program-point-source
+                | Left _ = False
+                | Right accepted =
+                    block-point-sequence (accepted-block-points accepted)
+                      | [PointAt 12 0 before0 after0,
+                         PointAt 12 1 before1 after1] =
+                            set=? before0 [1] and
+                            set=? after0 [2] and
+                            set=? before1 [2] and
+                            set=? after1 [3]
+                      | _ = False
+
+
+;;; IX. Read/write overlap is not a dead use
+
+read-write-graph : FlowGraph
+read-write-graph = plain-flow-graph [Node 5 [1] [1] []]
+
+read-write-program : BlockProgram
+read-write-program = ProgramSteps 5 [] [Step [1] [1]] [1]
+
+read-write-law : Bool
+read-write-law =
+  check-flow-graph read-write-graph
+    | Left _ = False
+    | Right graph =
+        analyze-flow-complete graph
+          | Left _ = False
+          | Right certified =
+              analyze-block-points certified read-write-program
+                | Left _ = False
+                | Right accepted =
+                    block-point-sequence (accepted-block-points accepted)
+                      | [PointAt 5 0 before after] =
+                          set=? before [1] and set=? after [1]
+                      | _ = False
+
+
+;;; X. Forged point traces are rejected independently
+
+forged-point-rejected : Bool
+forged-point-rejected =
+  check-flow-graph program-point-graph
+    | Left _ = False
+    | Right graph =
+        analyze-flow-complete graph
+          | Left _ = False
+          | Right certified =
+              check-block-points certified program-point-source
+                (PointsFor 12 [1]
+                  [PointAt 12 0 [1] [999], PointAt 12 1 [2] [3]] [])
+                    | Left _ = True
+                    | Right _ = False
+
+forged-step-facts-rejected : Bool
+forged-step-facts-rejected =
+  check-flow-graph program-point-graph
+    | Left _ = False
+    | Right graph =
+        analyze-flow-complete graph
+          | Left _ = False
+          | Right certified =
+              analyze-block-points certified
+                (ProgramSteps 12 [] [Step [99] [2] , Step [2] [3]] [3])
+                  | Left (PointUsesMismatch 12) = True
+                  | _ = False
+
+
+
+;;; XI. A changed phi edge invalidates a previously correct certificate
+
+corrupted-phi-graph : FlowGraph
+corrupted-phi-graph = FiniteGraph
+  [ Node 0 [] [] [1 , 2]
+  , Node 1 [] [7] [3]
+  , Node 2 [] [8] [3]
+  , Node 3 [] [9] []
+  ]
+  [ Edge 0 1 [] []
+  , Edge 0 2 [] []
+  , Edge 1 3 [9] [8]
+  , Edge 2 3 [9] [8]
+  ]
+
+corrupted-phi-certificate-rejected : Bool
+corrupted-phi-certificate-rejected =
+  check-flow-graph phi-edge-graph
+    | Left _ = False
+    | Right correctGraph =
+        analyze-flow-complete correctGraph
+          | Left _ = False
+          | Right accepted =
+              check-flow-graph corrupted-phi-graph
+                | Left _ = False
+                | Right corruptGraph =
+                    check-least corruptGraph (verified-flow-rows accepted)
+                      | Left _ = True
+                      | Right _ = False
+
+
+;;; XII. Empty-universe cycles must terminate without inventing values
+
+empty-loop : FlowGraph
+empty-loop = plain-flow-graph [Node 100 [] [] [100]]
+
+empty-loop-does-not-invent-liveness : Bool
+empty-loop-does-not-invent-liveness =
+  check-flow-graph empty-loop
+    | Left _ = False
+    | Right checked =
+        analyze-flow-complete checked
+          | Left _ = False
+          | Right certified =
+              verified-in 100 certified
+                | Nothing = False
+                | Just inside =
+                    verified-out 100 certified
+                      | Nothing = False
+                      | Just outside =
+                          (flow-complete-budget checked == 1) and
+                          set=? inside [] and set=? outside []
+
+
+;;; XIII. Reachability belongs to the CFG validator, not this lattice
+
+nominal-blocks-are-not-indices : Bool
+nominal-blocks-are-not-indices =
+  check-flow-graph (plain-flow-graph
+    [Node 900 [8] [] [1000], Node 1000 [9] [] []])
+      | Left _ = False
+      | Right checked =
+          analyze-flow-complete checked
+            | Left _ = False
+            | Right certified =
+                verified-in 900 certified
+                  | Nothing = False
+                  | Just inside =
+                      set=? inside [8 , 9] and
+                      not (900 ∈? inside) and
+                      not (1000 ∈? inside)
+
+
+;;; XIV. A terminal read after a prior write is not a block-entry use
+
+terminal-after-write : BlockProgram
+terminal-after-write = ProgramSteps 5 [] [Step [] [1]] [1]
+
+terminal-after-write-program : FlowGraph
+terminal-after-write-program = plain-flow-graph
+  [Node 5 [] [1] []]
+
+terminal-after-write-law : Bool
+terminal-after-write-law =
+  check-flow-graph terminal-after-write-program
+    | Left _ = False
+    | Right checked =
+        analyze-flow-complete checked
+          | Left _ = False
+          | Right certified =
+              analyze-block-points certified terminal-after-write
+                | Left _ = False
+                | Right accepted =
+                    block-point-sequence (accepted-block-points accepted)
+                      | [PointAt 5 0 before after] =
+                          set=? before [] and set=? after [1]
+                      | _ = False
+
+
+;;; XI. One exported aggregate for a future native runner
+
+cycle8-graph-laws : Bool
+cycle8-graph-laws =
+  single-liveness and
+  diamond-reaches-three-uses and
+  diamond-branch-asymmetry and
+  loop-liveness and
+  fabricated-satisfies-equations and
+  fabricated-rejected-as-nonleast and
+  phi-live-on-own-edge and
+  phi-no-fake-join-uses and
+  nominal-blocks-are-not-indices and
+  empty-loop-does-not-invent-liveness
+
+cycle8-rejection-laws : Bool
+cycle8-rejection-laws =
+  duplicate-edge-rejected and missing-edge-rejected and
+  undeclared-edge-rejected and unknown-target-rejected and
+  repeated-node-rejected and bounded-budget-rejected and
+  worklist-and-replay-agree and
+  corrupted-phi-certificate-rejected
+
+cycle8-point-laws : Bool
+cycle8-point-laws =
+  program-point-law and read-write-law and
+  forged-point-rejected and forged-step-facts-rejected and
+  terminal-after-write-law
+
+cycle8-all-laws : Bool
+cycle8-all-laws = cycle8-graph-laws and cycle8-rejection-laws and
+                  cycle8-point-laws

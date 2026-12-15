@@ -1,0 +1,246 @@
+;;; FirstOrder.mon --- Phase-separated first-order lowering to checked ELF64
+
+:author Laluxx
+:version 0.7.0
+:keywords self hosting CakeML BVL translator validators compiler driver
+
+;;; Commentary:
+
+| This driver never trusts a first-order phase artifact by its constructor.
+| It needs the ORIGINAL ClosureProgram on every call. It first validates
+| the first-order representation against the original, installs BVI code
+| labels, checks BVI translation and call/return traces, then lowers to
+| RuntimeHIR, then invokes Cycle 03's independent
+| flat-code auditor against the same original source. Only after both gates
+| succeed may the Cycle 02 optimized object compiler produce ELF64 bytes.
+|
+| This is a genuine staged compiler path but not yet escaping heap closures,
+| indirect calls, an end-to-end forward simulation, or self-hosting.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.IR.RuntimeHIR
+import Compiler.Pass.Closure.RepresentAudit
+import Compiler.Pass.FirstOrder.Lower
+import Compiler.Pass.Closure.Audit
+import Compiler.Proof.FirstOrder.Call
+import Compiler.Proof.FirstOrder.Simulation
+import Compiler.Pass.BVLToBVI.Translate
+import Compiler.Proof.BVLToBVI.Translation
+import Compiler.Proof.BVLToBVI.Simulation
+import Compiler.Pass.BVIToData.Translate
+import Compiler.Proof.BVIToData.Translation
+import Compiler.Proof.BVIToData.Simulation
+import Compiler.Driver.OptimizedRuntime
+import Compiler.Support.Bytes
+
+module Compiler.Driver.FirstOrder where
+
+
+;;; I. Every check is a visible phase boundary
+
+data FirstOrderCompilationError :: Set
+  FirstRepresentationAuditFailed : RepresentationAuditError →
+                                   FirstOrderCompilationError
+  FirstOrderRuntimeLoweringFailed : FirstOrderLowerError →
+                                    FirstOrderCompilationError
+  FirstOrderRuntimeAuditFailed : ClosureAuditError →
+                                 FirstOrderCompilationError
+  FirstOrderCallProofFailed : CallProofError →
+                              FirstOrderCompilationError
+  FirstOrderSimulationFailed : SimulationFailure →
+                               FirstOrderCompilationError
+  FirstOrderBVIProposalFailed : BVITranslationError →
+                                FirstOrderCompilationError
+  FirstOrderBVIAuditFailed : BVITranslationFailure →
+                             FirstOrderCompilationError
+  FirstOrderBVISimulationFailed : BVISimulationError →
+                                  FirstOrderCompilationError
+  FirstOrderDataAuditFailed : DataTranslationFailure →
+                               FirstOrderCompilationError
+  FirstOrderDataSimulationFailed : DataSimulationError →
+                                    FirstOrderCompilationError
+  FirstOrderBackendFailed : OptimizedRuntimeError →
+                            FirstOrderCompilationError
+
+
+data VerifiedFirstOrderObject :: Set
+  FirstOrderObjectAccepted : ClosureProgram → AuditedFirstOrder →
+                             AuditedBVI → BVISimulationObservation →
+                             AuditedData → DataSimulation →
+                             AuditedClosureConversion →
+                             OptimizedRuntimeObject → VerifiedFirstOrderObject
+
+
+first-object-source : VerifiedFirstOrderObject → ClosureProgram
+first-object-source (FirstOrderObjectAccepted source _ _ _ _ _ _ _) = source
+
+
+first-object-representation : VerifiedFirstOrderObject → AuditedFirstOrder
+first-object-representation (FirstOrderObjectAccepted _ audited _ _ _ _ _ _) = audited
+
+
+first-object-bvi : VerifiedFirstOrderObject → AuditedBVI
+first-object-bvi (FirstOrderObjectAccepted _ _ audited _ _ _ _ _) = audited
+
+
+first-object-bvi-simulation : VerifiedFirstOrderObject → BVISimulationObservation
+first-object-bvi-simulation (FirstOrderObjectAccepted _ _ _ observed _ _ _ _) = observed
+
+
+first-object-data : VerifiedFirstOrderObject → AuditedData
+first-object-data (FirstOrderObjectAccepted _ _ _ _ audited _ _ _) = audited
+
+
+first-object-data-simulation : VerifiedFirstOrderObject → DataSimulation
+first-object-data-simulation (FirstOrderObjectAccepted _ _ _ _ _ observed _ _) = observed
+
+
+first-object-runtime-audit : VerifiedFirstOrderObject → AuditedClosureConversion
+first-object-runtime-audit (FirstOrderObjectAccepted _ _ _ _ _ _ audit _) = audit
+
+
+first-object-optimized : VerifiedFirstOrderObject → OptimizedRuntimeObject
+first-object-optimized (FirstOrderObjectAccepted _ _ _ _ _ _ _ object) = object
+
+
+first-object-runtime : VerifiedFirstOrderObject → RuntimeFunction
+first-object-runtime object =
+  audited-closure-runtime (first-object-runtime-audit object)
+
+
+first-object-bytes : VerifiedFirstOrderObject → ByteVector
+first-object-bytes object =
+  optimized-object-bytes (first-object-optimized object)
+
+
+first-object-byte-count : VerifiedFirstOrderObject → Nat
+first-object-byte-count object = length (first-object-bytes object)
+
+
+;;; II. The original source remains the authority across both transformations
+
+| The separately interpreted code-table stages are evidence about the
+| first-order program. They are not the native backend's execution trace.
+record FirstOrderStages : Set where
+  constructor FirstStages
+  field
+    stages-bvi          : AuditedBVI
+    stages-bvi-observed : BVISimulationObservation
+    stages-data         : AuditedData
+    stages-data-observed : DataSimulation
+
+
+| Every stage starts from the preceding audited syntax. A successful
+| symbolic comparison does not bypass the structural translation checks.
+audit-first-order-stages : FirstOrderProgram →
+                           Either FirstOrderCompilationError FirstOrderStages
+audit-first-order-stages source =
+  verify-first-order-calls source
+    | Left err = Left (FirstOrderCallProofFailed err)
+    | Right _ =
+        propose-bvi source
+          | Left err = Left (FirstOrderBVIProposalFailed err)
+          | Right proposal =
+              verify-bvl-to-bvi source (bvi-proposal-target proposal)
+                | Left err = Left (FirstOrderBVIAuditFailed err)
+                | Right bvi = audit-first-bvi source bvi
+
+
+| This helper publishes no object and its result is consumed only after
+| audit-first-order-stages has established the original code relation.
+audit-first-bvi : FirstOrderProgram → AuditedBVI →
+                  Either FirstOrderCompilationError FirstOrderStages
+audit-first-bvi source bvi =
+  verify-bvi-simulation source (audited-bvi-target bvi)
+    | Left err = Left (FirstOrderBVISimulationFailed err)
+    | Right observed =
+        verify-bvi-to-data (audited-bvi-target bvi)
+          (data-proposal-target (propose-data (audited-bvi-target bvi)))
+          | Left err = Left (FirstOrderDataAuditFailed err)
+          | Right dat =
+              verify-bvi-data-simulation (audited-bvi-target bvi) (audited-data-target dat)
+                | Left err = Left (FirstOrderDataSimulationFailed err)
+                | Right result = Right (FirstStages bvi observed dat result)
+
+
+| Direct machine calls are not implemented by this route. Audit the flat
+| expansion separately, including a three-way symbolic comparison.
+audit-first-order-expansion : ClosureProgram → FirstOrderProgram →
+                              Either FirstOrderCompilationError AuditedClosureConversion
+audit-first-order-expansion original first =
+  propose-first-order-runtime first
+    | Left err = Left (FirstOrderRuntimeLoweringFailed err)
+    | Right lowered =
+        verify-closure-conversion original (first-runtime-candidate lowered)
+          | Left err = Left (FirstOrderRuntimeAuditFailed err)
+          | Right audited =
+              verify-first-order-simulation original first (audited-closure-runtime audited)
+                | Left err = Left (FirstOrderSimulationFailed err)
+                | Right _ = Right audited
+
+
+| The sole object-producing path starts with both raw inputs. In particular
+| it does not accept externally constructed BVI/Data phase ledgers.
+compile-first-order-object : Nat → ClosureProgram → FirstOrderProgram →
+                             Either FirstOrderCompilationError VerifiedFirstOrderObject
+compile-first-order-object fuel original proposed =
+  verify-representation original proposed
+    | Left err = Left (FirstRepresentationAuditFailed err)
+    | Right represented =
+        audit-first-order-stages (audited-first-program represented)
+          | Left err = Left err
+          | Right stages =
+              audit-first-order-expansion original (audited-first-program represented)
+                | Left err = Left err
+                | Right audited =
+                    compile-optimized-runtime fuel (audited-closure-runtime audited)
+                      | Left err = Left (FirstOrderBackendFailed err)
+                      | Right object = Right (FirstOrderObjectAccepted original represented
+                          (stages-bvi stages) (stages-bvi-observed stages)
+                          (stages-data stages) (stages-data-observed stages) audited object)
+
+
+| Compatibility entry point: supplied stage witnesses are not authority.
+| Previously a caller could attach unrelated BVI/Data ledgers to an otherwise
+| valid runtime object. Reconstruct them from the raw source instead.
+compile-audited-first-order-runtime : Nat → ClosureProgram →
+  AuditedFirstOrder → AuditedBVI → BVISimulationObservation →
+  AuditedData → DataSimulation →
+  Either FirstOrderCompilationError VerifiedFirstOrderObject
+compile-audited-first-order-runtime fuel original represented _ _ _ _ =
+  compile-first-order-object fuel original (audited-first-program represented)
+
+
+;;; III. Safely expose source identity and compilation diagnostics
+
+first-object-accepts? : Nat → ClosureProgram → FirstOrderProgram → Bool
+first-object-accepts? fuel source program =
+  compile-first-order-object fuel source program
+    | Left _ = False
+    | Right _ = True
+
+first-object-rejects? : Nat → ClosureProgram → FirstOrderProgram → Bool
+first-object-rejects? fuel source program =
+  not (first-object-accepts? fuel source program)
+
+first-object-nonempty? : Nat → ClosureProgram → FirstOrderProgram → Bool
+first-object-nonempty? fuel source program =
+  compile-first-order-object fuel source program
+    | Left _ = False
+    | Right result = first-object-byte-count result > 0
+
+first-object-instruction-count : VerifiedFirstOrderObject → Nat
+first-object-instruction-count object =
+  runtime-program-instruction-count (runtime-blocks (first-object-runtime object))
+
+first-object-call-count : VerifiedFirstOrderObject → Nat
+first-object-call-count object =
+  first-program-call-count
+    (audited-first-program (first-object-representation object))

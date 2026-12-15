@@ -1,0 +1,353 @@
+;;; Audit.mon --- Independent source-directed closure expansion validation
+
+:author Laluxx
+:version 0.3.0
+:keywords compiler translation validation ClosLang BVL alpha renaming
+
+;;; Commentary:
+
+| This module never imports Convert. It reads a proposed RuntimeFunction
+| while replaying the ORIGINAL ClosureProgram with a separate cursor,
+| independent parameter mapping and monotonically increasing fresh-name
+| ledger. Each output instruction is compared at the exact position where
+| source evaluation requires it. No call can disappear, move, or duplicate.
+|
+| Every inlined binder must be alpha-renamed to the audit ledger's next ID.
+| Every captured parameter must denote the source atom fixed at closure
+| creation. Every argument must denote the atom passed at this invocation.
+| The Code body is replayed in order and the return Copy is mandatory.
+|
+| Thus, a candidate cannot smuggle a new FFI call, substitute a different
+| captured value, reuse a binder from another invocation, change a symbol,
+| reorder an effect or leave trailing instructions. RuntimeHIR's existing
+| checker validates the emitted result independently as typed machine words.
+|
+| This is *translation validation*, not an end-to-end semantic-preservation
+| theorem. The relation is intentionally closed to nonescaping functions.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Compiler.IR.Closure
+import Compiler.Analysis.Closure.Scope
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+
+module Compiler.Pass.Closure.Audit where
+
+
+;;; I. Checker-only environments: not the producer's data structures
+
+data FormalWitness :: Set
+  WitnessFormal : ParamId → RuntimeAtom → FormalWitness
+
+data LocalWitness :: Set
+  WitnessLocal : LocalId → LocalId → LocalWitness
+
+witness-formal-name : FormalWitness → ParamId
+witness-formal-name (WitnessFormal source _) = source
+
+witness-formal-atom : FormalWitness → RuntimeAtom
+witness-formal-atom (WitnessFormal _ value) = value
+
+witness-local-before : LocalWitness → LocalId
+witness-local-before (WitnessLocal source _) = source
+
+witness-local-after : LocalWitness → LocalId
+witness-local-after (WitnessLocal _ fresh) = fresh
+
+find-witness-formal : ParamId → List FormalWitness → Maybe RuntimeAtom
+find-witness-formal _ [] = Nothing
+find-witness-formal wanted (witness ∷ remaining)
+  | nat-equal? wanted (witness-formal-name witness) =
+      Just (witness-formal-atom witness)
+  | otherwise = find-witness-formal wanted remaining
+
+find-witness-local : LocalId → List LocalWitness → Maybe LocalId
+find-witness-local _ [] = Nothing
+find-witness-local wanted (witness ∷ remaining)
+  | nat-equal? wanted (witness-local-before witness) =
+      Just (witness-local-after witness)
+  | otherwise = find-witness-local wanted remaining
+
+bind-witnesses : List RuntimeParameter → List RuntimeAtom →
+                 List FormalWitness
+bind-witnesses [] [] = []
+bind-witnesses (RuntimeParam name _ ∷ remaining) (value ∷ others) =
+  WitnessFormal name value ∷ bind-witnesses remaining others
+bind-witnesses _ _ = []
+
+
+;;; II. Every original atom must resolve in the audited lexical scope
+
+data ClosureAuditError :: Set
+  RejectedOriginalClosure : ClosureAuditError
+  RejectedLoweredRuntime : ClosureAuditError
+  MismatchedFunctionInterface : ClosureAuditError
+  MismatchedRuntimeBlock : ClosureAuditError
+  MismatchedInstruction : ClosureAuditError
+  UnexpectedEndOfCandidate : ClosureAuditError
+  UnexpectedTrailingInstructions : ClosureAuditError
+  UnavailableCaptureInReplay : ClosureAuditError
+  UnavailableCodeInReplay : ClosureAuditError
+
+resolve-original-atom : List FormalWitness → List LocalWitness →
+                        RuntimeAtom → Maybe RuntimeAtom
+resolve-original-atom formals _ (ParamAtom name) =
+  find-witness-formal name formals
+resolve-original-atom _ locals (LocalAtom name) =
+  find-witness-local name locals
+    | Nothing = Nothing
+    | Just fresh = Just (LocalAtom fresh)
+resolve-original-atom _ _ (LiteralAtom value) = Just (LiteralAtom value)
+
+resolve-original-atoms : List FormalWitness → List LocalWitness →
+                         List RuntimeAtom → Maybe (List RuntimeAtom)
+resolve-original-atoms _ _ [] = Just []
+resolve-original-atoms formals locals (value ∷ remaining) =
+  resolve-original-atom formals locals value
+    | Nothing = Nothing
+    | Just rewritten =
+        resolve-original-atoms formals locals remaining
+          | Nothing = Nothing
+          | Just tail = Just (rewritten ∷ tail)
+
+
+;;; III. Cursor checks one emitted instruction at a time
+
+data AuditCursor :: Set
+  CursorAt : List RuntimeInstruction → Nat → AuditCursor
+
+cursor-remainder : AuditCursor → List RuntimeInstruction
+cursor-remainder (CursorAt remainder _) = remainder
+
+cursor-fresh : AuditCursor → Nat
+cursor-fresh (CursorAt _ next) = next
+
+expect-exact : RuntimeInstruction → AuditCursor →
+               Either ClosureAuditError AuditCursor
+expect-exact expected (CursorAt [] fresh) = Left UnexpectedEndOfCandidate
+expect-exact expected (CursorAt (actual ∷ remainder) fresh)
+  | same-runtime-instruction? expected actual =
+      Right (CursorAt remainder fresh)
+  | otherwise = Left MismatchedInstruction
+
+| Source names from the callee are not source names from the caller. The
+| checker *must* replace each one with the next fresh destination identity.
+expect-code-instruction : List FormalWitness → List LocalWitness →
+                          AuditCursor → RuntimeInstruction →
+                          Either ClosureAuditError AuditCursor
+expect-code-instruction formals locals cursor
+                        (HPrimitive binder operator arguments) =
+  resolve-original-atoms formals locals arguments
+    | Nothing = Left UnavailableCaptureInReplay
+    | Just resolved =
+        expect-exact
+          (HPrimitive (RuntimeBind (cursor-fresh cursor)
+                         (binder-representation binder))
+             operator resolved) cursor
+          | Left failure = Left failure
+          | Right after =
+              Right (CursorAt (cursor-remainder after)
+                (S (cursor-fresh cursor)))
+expect-code-instruction formals locals cursor
+                        (HCall binder symbol arguments) =
+  resolve-original-atoms formals locals arguments
+    | Nothing = Left UnavailableCaptureInReplay
+    | Just resolved =
+        expect-exact
+          (HCall (RuntimeBind (cursor-fresh cursor)
+                   (binder-representation binder)) symbol resolved) cursor
+          | Left failure = Left failure
+          | Right after =
+              Right (CursorAt (cursor-remainder after)
+                (S (cursor-fresh cursor)))
+
+
+;;; IV. Replay body binds while continuously increasing fresh IDs
+
+data AuditBody :: Set
+  BodyChecked : AuditCursor → List LocalWitness → AuditBody
+
+checked-body-cursor : AuditBody → AuditCursor
+checked-body-cursor (BodyChecked cursor _) = cursor
+
+checked-body-locals : AuditBody → List LocalWitness
+checked-body-locals (BodyChecked _ locals) = locals
+
+check-body-instructions : List FormalWitness → List LocalWitness →
+                          AuditCursor → List RuntimeInstruction →
+                          Either ClosureAuditError AuditBody
+check-body-instructions _ locals cursor [] =
+  Right (BodyChecked cursor locals)
+check-body-instructions formals locals cursor (instruction ∷ remaining) =
+  expect-code-instruction formals locals cursor instruction
+    | Left failure = Left failure
+    | Right advanced =
+        WitnessLocal
+          (binder-identity (runtime-instruction-binder instruction))
+          (cursor-fresh cursor) ∷ locals
+          | extended =
+              check-body-instructions formals extended advanced remaining
+
+
+;;; V. Check the exact result Copy and prohibit a changed result binder
+
+check-closure-invocation : ClosureCode → List RuntimeAtom →
+                           List RuntimeAtom → RuntimeBinder →
+                           AuditCursor → Either ClosureAuditError AuditCursor
+check-closure-invocation definition captured arguments binder cursor =
+  _++_ (bind-witnesses (code-captures definition) captured)
+       (bind-witnesses (code-arguments definition) arguments)
+    | formals =
+        check-body-instructions formals [] cursor (code-instructions definition)
+          | Left failure = Left failure
+          | Right audited =
+              resolve-original-atom formals (checked-body-locals audited)
+                (code-return definition)
+                | Nothing = Left UnavailableCaptureInReplay
+                | Just result =
+                    expect-exact (HPrimitive binder Copy [result])
+                      (checked-body-cursor audited)
+
+
+;;; VI. Evaluate source steps with independent closure-state reconstruction
+
+data AuditorState :: Set
+  AuditorAt : List BoundClosure → AuditCursor → AuditorState
+
+auditor-closures : AuditorState → List BoundClosure
+auditor-closures (AuditorAt closures _) = closures
+
+auditor-cursor : AuditorState → AuditCursor
+auditor-cursor (AuditorAt _ cursor) = cursor
+
+audit-source-step : ClosureProgram → AuditorState → ClosureStep →
+                    Either ClosureAuditError AuditorState
+audit-source-step source (AuditorAt closures cursor)
+                  (SClosure identity code captures) =
+  Right (AuditorAt (CapturedClosure identity code captures ∷ closures)
+    cursor)
+audit-source-step source (AuditorAt closures cursor)
+                  (SPrimitive binder operator arguments) =
+  expect-exact (HPrimitive binder operator arguments) cursor
+    | Left failure = Left failure
+    | Right advanced = Right (AuditorAt closures advanced)
+audit-source-step source (AuditorAt closures cursor)
+                  (SForeign binder symbol arguments) =
+  expect-exact (HCall binder symbol arguments) cursor
+    | Left failure = Left failure
+    | Right advanced = Right (AuditorAt closures advanced)
+audit-source-step source (AuditorAt closures cursor)
+                  (SInvoke binder identity arguments) =
+  find-bound identity closures
+    | Nothing = Left UnavailableCaptureInReplay
+    | Just captured =
+        find-code (bound-code captured) (closure-definitions source)
+          | Nothing = Left UnavailableCodeInReplay
+          | Just definition =
+              check-closure-invocation definition
+                (bound-environment captured) arguments binder cursor
+                | Left failure = Left failure
+                | Right advanced = Right (AuditorAt closures advanced)
+
+audit-source-steps : ClosureProgram → AuditorState → List ClosureStep →
+                     Either ClosureAuditError AuditorState
+audit-source-steps _ state [] = Right state
+audit-source-steps source state (step ∷ remaining) =
+  audit-source-step source state step
+    | Left failure = Left failure
+    | Right advanced = audit-source-steps source advanced remaining
+
+
+;;; VII. Exact public interface and block shape are mandatory
+
+same-audited-interface? : ClosureProgram → RuntimeFunction → Bool
+same-audited-interface? source candidate =
+  primStringEquality (closure-owner source) (runtime-owner candidate) and
+  nat-equal? (runtime-entry candidate) 0 and
+  same-runtime-parameters? (closure-parameters source)
+    (runtime-parameters candidate) and
+  same-runtime-foreigns? (closure-foreigns source)
+    (runtime-foreigns candidate) and
+  runtime-type=? (closure-result source) (runtime-result candidate)
+
+same-audited-terminator? : ClosureProgram → RuntimeTerminator → Bool
+same-audited-terminator? source (HReturn result) =
+  same-runtime-atom? (closure-return source) result
+same-audited-terminator? _ _ = False
+
+
+;;; VIII. Public checker starts from ORIGINAL input each time
+
+data AuditedClosureConversion :: Set
+  ClosureConversionAudited : ClosureProgram → RuntimeFunction →
+                             AuditedClosureConversion
+
+audited-closure-source : AuditedClosureConversion → ClosureProgram
+audited-closure-source (ClosureConversionAudited source _) = source
+
+audited-closure-runtime : AuditedClosureConversion → RuntimeFunction
+audited-closure-runtime (ClosureConversionAudited _ runtime) = runtime
+
+verify-closure-conversion : ClosureProgram → RuntimeFunction →
+  Either ClosureAuditError AuditedClosureConversion
+verify-closure-conversion source candidate
+  | not (closure-program-valid? source) = Left RejectedOriginalClosure
+  | not (runtime-hir-valid? candidate) = Left RejectedLoweredRuntime
+  | not (same-audited-interface? source candidate) =
+      Left MismatchedFunctionInterface
+  | otherwise =
+      runtime-blocks candidate
+        | [HBlock 0 [] instructions terminator]
+          | same-audited-terminator? source terminator =
+              audit-source-steps source
+                (AuditorAt []
+                  (CursorAt instructions (audit-initial-fresh source)))
+                (closure-steps source)
+                | Left failure = Left failure
+                | Right audited =
+                    cursor-remainder (auditor-cursor audited)
+                      | [] = Right (ClosureConversionAudited source candidate)
+                      | _ = Left UnexpectedTrailingInstructions
+          | otherwise = Left MismatchedRuntimeBlock
+        | _ = Left MismatchedRuntimeBlock
+
+
+;;; IX. Independent fresh seed (not imported from Convert)
+
+audit-next-greater : Nat → Nat → Nat
+audit-next-greater a b = if a < b then b else a
+
+audit-largest-caller : List RuntimeBinder → Nat → Nat
+audit-largest-caller [] accumulated = accumulated
+audit-largest-caller (binder ∷ remaining) accumulated =
+  audit-largest-caller remaining
+    (audit-next-greater (binder-identity binder) accumulated)
+
+audit-initial-fresh : ClosureProgram → Nat
+audit-initial-fresh source =
+  S (audit-largest-caller
+       (step-local-binders (closure-steps source)) 0)
+
+
+;;; X. Boolean adapters for compiler regression canaries
+
+closure-conversion-accepted? : ClosureProgram → RuntimeFunction → Bool
+closure-conversion-accepted? source candidate =
+  verify-closure-conversion source candidate
+    | Left _ = False
+    | Right _ = True
+
+closure-conversion-rejected? : ClosureProgram → RuntimeFunction → Bool
+closure-conversion-rejected? source candidate =
+  not (closure-conversion-accepted? source candidate)

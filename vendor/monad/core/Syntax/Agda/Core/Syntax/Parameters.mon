@@ -1,0 +1,215 @@
+;;; Parameters.mon --- Modal, dependent module telescopes in the canonical core
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core first-class-modules erased instance dependent-telescope
+
+;;; Commentary:
+
+ A parameter is a dependent binder, not a positional object in a dictionary.
+ Its type lives in the preceding context. Visibility governs source inference;
+ quantity governs whether its witness may survive into executable terms.
+
+ No extra term calculus is introduced: the binder types are the SAME Term n
+ (= SCExpr n) consumed by the certified global checker. An erased parameter
+ has ordinary typing obligations even though its runtime payload is absent.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Fin
+import Logic.Derivation.ContextMorphisms
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Context
+import Logic.Derivation.ScopedKernel
+
+module Syntax.Agda.Core.Syntax.Parameters where
+
+
+;;; I. Parameters are mathematical binders with source modalities
+
+data Visibility :: Set
+  Explicit : Visibility
+  Hidden   : Visibility
+  Instance : Visibility
+
+
+data Quantity :: Set
+  Zero : Quantity
+  One  : Quantity
+  Many : Quantity
+
+
+data Phase :: Set
+  CompileTime : Phase
+  Runtime     : Phase
+
+
+data Parameter :: Nat → Set
+  Parameter : String → Visibility → Quantity → Term n → Parameter n
+
+parameter-name : Parameter n → String
+parameter-name (Parameter name _ _ _) = name
+
+parameter-type : Parameter n → Term n
+parameter-type (Parameter _ _ _ term-type) = term-type
+
+parameter-visibility : Parameter n → Visibility
+parameter-visibility (Parameter _ hidden _ _) = hidden
+
+parameter-quantity : Parameter n → Quantity
+parameter-quantity (Parameter _ _ quantity _) = quantity
+
+| An ordinary explicit binder is runtime-relevant by default.
+explicit : String → Term n → Parameter n
+explicit name term-type = Parameter name Explicit Many term-type
+
+| {{@0 x : A}} is an erased *instance* binder, not an erased ordinary binder.
+erased-instance : String → Term n → Parameter n
+erased-instance name term-type = Parameter name Instance Zero term-type
+
+
+data Parameters :: Nat → Nat → Set
+  PDone : Parameters n Z
+  PBind : Parameter n → Parameters (S n) k → Parameters n (S k)
+
+
+parameter-count : Parameters n m → Nat
+parameter-count PDone = Z
+parameter-count (PBind _ rest) = S (parameter-count rest)
+
+
+
+
+;;; II. Structural reindexing preserves every parameter modality
+
+rename-parameter : Ren n m → Parameter n → Parameter m
+rename-parameter ρ (Parameter name vis qty term-type) =
+  Parameter name vis qty (rename ρ term-type)
+
+substitute-parameter : Sub n m → Parameter n → Parameter m
+substitute-parameter σ (Parameter name vis qty term-type) =
+  Parameter name vis qty (reindex σ term-type)
+
+rename-parameters : Ren n m → Parameters n k → Parameters m k
+rename-parameters ρ PDone = PDone
+rename-parameters ρ (PBind p rest) =
+  PBind (rename-parameter ρ p) (rename-parameters (lift-renaming ρ) rest)
+
+| A telescope reindexing is the same capture-free operation used by Pi/Sigma.
+| Output scope arithmetic is an inference obligation for monadc; no unsafe
+| integer coercion, telescope flattening, or erasure of dependent indices.
+substitute-parameters : Sub n m → Parameters n k → Parameters m k
+substitute-parameters σ PDone = PDone
+substitute-parameters σ (PBind p rest) =
+  PBind (substitute-parameter σ p) (substitute-parameters (lift σ) rest)
+
+
+;;; III. Quantity is checked by a total, binder-sensitive use analysis
+
+| Scope reference: the same indexed substitution/binder grammar as
+| https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Substitute.agda
+| The conservative quantity policy is a Monad extension, not upstream code.
+| The two binders in J's motive require TWO successive shifts.
+| Inductive syntax was added after the original archived parameter module.
+| Motives bind one variable; labels do not bind variables in field bodies.
+
+same-variable : Fin n → Fin n → Bool
+same-variable FZ FZ = True
+same-variable (FS i) (FS j) = same-variable i j
+same-variable _ _ = False
+
+occurs : Fin n → SCExpr n → Bool
+occurs i (SCVariable j) = same-variable i j
+occurs _ (SCGlobal _) = False
+occurs _ (SCSort _) = False
+occurs i (SCProduct domain codomain) =
+  _∨_ (occurs i domain) (occurs (FS i) codomain)
+occurs i (SCSum domain codomain) =
+  _∨_ (occurs i domain) (occurs (FS i) codomain)
+occurs i (SCLambda domain body) =
+  _∨_ (occurs i domain) (occurs (FS i) body)
+occurs i (SCApplication function argument) =
+  _∨_ (occurs i function) (occurs i argument)
+occurs i (SCPair left right pair-type) = occurs-pair i left right pair-type
+occurs i (SCFirst scrutinee) = occurs i scrutinee
+occurs i (SCSecond scrutinee) = occurs i scrutinee
+occurs _ SCUnit = False
+occurs _ SCStar = False
+occurs i (SCIdentity type-term left right) =
+  _∨_ (occurs i type-term) (_∨_ (occurs i left) (occurs i right))
+occurs i (SCReflexivity type-term value) =
+  _∨_ (occurs i type-term) (occurs i value)
+occurs i (SCJ type-term value motive base target equality-proof) =
+  _∨_ (occurs i type-term)
+    (_∨_ (occurs i value)
+      (_∨_ (occurs (FS (FS i)) motive)
+        (_∨_ (occurs i base)
+          (_∨_ (occurs i target) (occurs i equality-proof)))))
+occurs i (SCLet type-term value body) =
+  _∨_ (occurs i type-term)
+    (_∨_ (occurs i value) (occurs (FS i) body))
+occurs i (SCAnnotation term type-term) =
+  _∨_ (occurs i term) (occurs i type-term)
+occurs i (SCConstructor _ arguments) =
+  foldr (λ term rest → _∨_ (occurs i term) rest) False arguments
+occurs i (SCRecordValue _ fields) =
+  foldr (λ field rest → _∨_ (occurs i (record-field-term field)) rest)
+    False fields
+occurs i (SCProjection _ term) = occurs i term
+occurs i (SCCase scrutinee motive branches) =
+  _∨_ (occurs i scrutinee)
+    (_∨_ (occurs (FS i) motive)
+      (foldr (λ field rest → _∨_ (occurs i (record-field-term field)) rest)
+        False branches))
+
+occurs-pair : Fin n → SCExpr n → SCExpr n → SCExpr n → Bool
+occurs-pair i left right pair-type =
+  _∨_ (occurs i left) (_∨_ (occurs i right) (occurs i pair-type))
+
+record-field-term : (Nat, Term n) → Term n
+record-field-term (_ , term) = term
+
+
+| Type expressions are allowed to refer to erased variables; runtime
+| computation is not. A structural occurrence test is conservative and
+| total, not a replacement for graded quantitative type checking.
+can-use-in : Quantity → Phase → Bool
+can-use-in Zero Runtime = False
+can-use-in _ _ = True
+
+data QuantityError :: Set
+  ErasedRuntimeUse       : String → QuantityError
+  LinearUseNeedsCounting : String → QuantityError
+
+check-runtime-binder : Parameter n → Term (S n) → Either QuantityError (Term (S n))
+check-runtime-binder (Parameter name _ Zero _) body =
+  occurs FZ body
+    | True  → Left (ErasedRuntimeUse name)
+    | False → Right body
+check-runtime-binder (Parameter name _ One _) _ =
+  Left (LinearUseNeedsCounting name)
+check-runtime-binder _ body = Right body
+
+
+;;; IV. Erasure only follows an already checked term and type
+
+data RuntimeWitness :: Quantity → Set → Set
+  Retained : A → RuntimeWitness Many A
+  Erased   : RuntimeWitness Zero A
+  Once     : A → RuntimeWitness One A
+
+| Erased is NOT an inhabitant of A; the typing witness must be retained in
+| a proof-relevant, compile-time environment before payload elimination.
+erase-certified : (q : Quantity) → (value : A) → RuntimeWitness q A
+erase-certified Zero _ = Erased
+erase-certified One x = Once x
+erase-certified Many x = Retained x
+| RuntimeWitness One retains the linear payload. A separate quantitative
+| usage proof is required before it may actually be compiled as linear.

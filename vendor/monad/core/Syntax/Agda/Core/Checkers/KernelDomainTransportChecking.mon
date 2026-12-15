@@ -1,0 +1,161 @@
+;;; KernelDomainTransportChecking.mon --- Replay-based dependent binder admission
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core type-directed-binders domain-bridge checked-codomains
+
+;;; Commentary:
+
+ The public entrypoint receives only ordinary scoped expressions. No
+ certificate of binder compatibility is taken from the caller. The left
+ universe is synthesized first, then both domains are independently checked
+ and compared at that EXACT universe. The source codomain determines the
+ second universe. Its proposed replacement is checked in the old context
+ before conversion, then checked again in the NEW context.
+
+ A successful result is an indexed certificate with no unchecked fallback.
+ This checker makes the domain change usable by later trusted kernel rules;
+ it does not mistake formation agreement for judgmental Pi/Sigma equality.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelDefinitionalEquality
+import Syntax.Agda.Core.Rules.KernelDomainTransport
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+
+module Syntax.Agda.Core.Checkers.KernelDomainTransportChecking where
+
+
+;;; I. Typed errors preserve which context rejected the proposed binder
+
+data DomainBridgeError :: Set
+  DomainFuelExhausted : DomainBridgeError
+  DomainLeftNotAType : KernelSortError → DomainBridgeError
+  DomainSourceContextRejected : NativeCheckError → DomainBridgeError
+  DomainLeftNativeSortRejected : NativeCheckError → DomainBridgeError
+  DomainNotConvertible : DefinitionError → DomainBridgeError
+  DomainCodomainNotAType : NativeCheckError → DomainBridgeError
+  DomainCodomainNotConvertible : DefinitionError → DomainBridgeError
+  DomainTargetContextRejected : NativeCheckError → DomainBridgeError
+  DomainTargetNotAType : NativeCheckError → DomainBridgeError
+
+
+;;; II. Construct a domain comparison at the synthesized universe
+
+check-domain-bridge : (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (A D : Term n) →
+  Either DomainBridgeError (KernelDomainBridge kernel Γ A D)
+check-domain-bridge Z _ _ _ _ _ _ = Left DomainFuelExhausted
+check-domain-bridge (S comparisonFuel) headBudget checkFuel kernel Γ A D =
+  check-native-context checkFuel kernel Γ
+    | Left err → Left (DomainSourceContextRejected err)
+    | Right valid →
+        native-sort checkFuel kernel Γ valid A
+          | Left (NativeTypeError err) → Left (DomainLeftNotAType err)
+          | Left err → Left (DomainLeftNativeSortRejected err)
+          | Right (SortInKernel ℓ _) →
+              check-kernel-definitional (S comparisonFuel) headBudget checkFuel
+                kernel Γ A D (U ℓ)
+                | Left err → Left (DomainNotConvertible err)
+                | Right proof → Right (DomainBridge ℓ proof)
+
+
+;;; III. Dependent codomain replay in BOTH binder contexts
+
+| The mandatory third check is syntactically distinct from comparison:
+| it checks C under Γ,D, not just under Γ,A. It therefore rejects a
+| codomain that was accepted only by assuming the contexts interchangeable.
+check-codomain-bridge : (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (A D : Term n) → (B C : Term (S n)) →
+  Either DomainBridgeError (KernelCodomainBridge kernel Γ A D B C)
+check-codomain-bridge Z _ _ _ _ _ _ _ _ = Left DomainFuelExhausted
+check-codomain-bridge (S comparisonFuel) headBudget checkFuel kernel Γ A D B C =
+  check-domain-bridge (S comparisonFuel) headBudget checkFuel kernel Γ A D
+    | Left err → Left err
+    | Right domains →
+        check-native-context checkFuel kernel (Extend Γ A)
+          | Left err → Left (DomainCodomainNotAType err)
+          | Right source-context →
+              native-sort checkFuel kernel (Extend Γ A) source-context B
+                | Left err → Left (DomainCodomainNotAType err)
+                | Right (SortInKernel k _) →
+                    check-kernel-definitional (S comparisonFuel)
+                      headBudget checkFuel kernel (Extend Γ A) B C (U k)
+                      | Left err → Left (DomainCodomainNotConvertible err)
+                      | Right comparison →
+                          check-native-context checkFuel kernel (Extend Γ D)
+                            | Left err → Left (DomainTargetContextRejected err)
+                            | Right target-context →
+                                check-native checkFuel kernel (Extend Γ D)
+                                  target-context C (U k)
+                                  | Left err → Left (DomainTargetNotAType err)
+                                  | Right (NativeDone target) →
+                                      Right (CodomainBridge domains k
+                                        target comparison)
+
+
+;;; IV. Complete one-binder Pi and Sigma replay
+
+check-pi-domains : (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (A D : Term n) → (B C : Term (S n)) →
+  Either DomainBridgeError (KernelPiDomainAgreement kernel Γ A D B C)
+check-pi-domains comparisonFuel headBudget checkFuel kernel Γ A D B C =
+  check-codomain-bridge comparisonFuel headBudget checkFuel kernel Γ A D B C
+    | Left err → Left err
+    | Right bridge → Right (PiDomainsAgree bridge)
+
+check-sigma-domains : (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (A D : Term n) → (B C : Term (S n)) →
+  Either DomainBridgeError (KernelSigmaDomainAgreement kernel Γ A D B C)
+check-sigma-domains comparisonFuel headBudget checkFuel kernel Γ A D B C =
+  check-codomain-bridge comparisonFuel headBudget checkFuel kernel Γ A D B C
+    | Left err → Left err
+    | Right bridge → Right (SigmaDomainsAgree bridge)
+
+check-binder-domains : (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (kind : KernelBinderKind) → (A D : Term n) →
+  (B C : Term (S n)) →
+  Either DomainBridgeError (KernelBinderAgreement kernel Γ kind A D B C)
+check-binder-domains comparisonFuel headBudget checkFuel kernel Γ
+    FunctionBinder A D B C =
+  check-pi-domains comparisonFuel headBudget checkFuel kernel Γ A D B C
+    | Left err → Left err
+    | Right proof → Right (FunctionAgreement proof)
+check-binder-domains comparisonFuel headBudget checkFuel kernel Γ
+    PairBinder A D B C =
+  check-sigma-domains comparisonFuel headBudget checkFuel kernel Γ A D B C
+    | Left err → Left err
+    | Right proof → Right (PairAgreement proof)
+
+
+;;; V. No reporting API can manufacture a kernel derivation
+
+data DomainBridgeReport :: Set
+  DomainBridgeAccepted : Level → Level → DomainBridgeReport
+  DomainBridgeRejected : DomainBridgeError → DomainBridgeReport
+
+inspect-binder-domains : (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (kind : KernelBinderKind) → (A D : Term n) →
+  (B C : Term (S n)) → DomainBridgeReport
+inspect-binder-domains comparisonFuel headBudget checkFuel kernel Γ
+    kind A D B C =
+  check-binder-domains comparisonFuel headBudget checkFuel kernel Γ
+    kind A D B C
+    | Left err → DomainBridgeRejected err
+    | Right proof →
+        let bridge = binder-codomain proof
+        in DomainBridgeAccepted
+          (domain-level (codomain-domains bridge)) (codomain-level bridge)

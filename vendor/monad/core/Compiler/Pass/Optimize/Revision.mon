@@ -1,0 +1,181 @@
+;;; Revision.mon --- Exact identity and preservation contracts for analyses
+
+:author   Laluxx
+:version  0.26.0
+:keywords compiler pass manager analysis invalidation structural identity
+
+;;; Commentary:
+
+ A revision denotes an immutable RuntimeHIR function, not a counter or
+ a hash. Two equal revision numbers belonging to different compilation
+ sessions carry no evidence that the underlying functions are equal.
+ A numeric epoch is useful for diagnostics, never as cache authority.
+
+ Consider an analysis A with a projection pi_A on program syntax. Reuse
+ of its result from F at G requires pi_A(F) = pi_A(G), together with
+ correctness of the original result. This is an extensional preservation
+ contract, stronger than an optimizer's self-reported "preserved" flag.
+
+ This module identifies three progressively stronger observations:
+
+   shape      : ordered block labels and ordered successor occurrences;
+   incidence  : shape with complete transfer argument vectors;
+   definition : ordered block binders and complete instruction bodies.
+
+ Shape suffices for a future dominance or loop forest cache. Incidence
+ suffices for our edge occurrence index. Neither suffices for SCCP,
+ which also observes branch predicates and primitive definitions.
+ The current scheduler conservatively recomputes semantic analyses in
+ every round. The only reusable index is an incidence-bound snapshot.
+ The projection checks are not semantic-equivalence tests.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Analysis.Control.Index
+import Compiler.Analysis.Control.IndexAudit
+
+module Compiler.Pass.Optimize.Revision where
+
+
+;;; I. Preserve arm identity as well as the nominal destination
+
+same-arm? : TransferArm → TransferArm → Bool
+same-arm? JumpArm JumpArm = True
+same-arm? TrueArm TrueArm = True
+same-arm? FalseArm FalseArm = True
+same-arm? _ _ = False
+
+
+same-occurrence-shape? : TransferOccurrence → TransferOccurrence → Bool
+same-occurrence-shape? a b =
+  nat-equal? (occurrence-source a) (occurrence-source b) and
+  same-arm? (occurrence-arm a) (occurrence-arm b) and
+  nat-equal? (occurrence-destination a) (occurrence-destination b)
+
+
+same-occurrence-incidence? : TransferOccurrence → TransferOccurrence → Bool
+same-occurrence-incidence? a b =
+  same-occurrence-shape? a b and
+  same-runtime-target? (occurrence-target a) (occurrence-target b)
+
+
+same-shapes? : List TransferOccurrence → List TransferOccurrence → Bool
+same-shapes? [] [] = True
+same-shapes? (a ∷ as) (b ∷ bs) =
+  same-occurrence-shape? a b and same-shapes? as bs
+same-shapes? _ _ = False
+
+
+same-incidences? : List TransferOccurrence → List TransferOccurrence → Bool
+same-incidences? [] [] = True
+same-incidences? (a ∷ as) (b ∷ bs) =
+  same-occurrence-incidence? a b and same-incidences? as bs
+same-incidences? _ _ = False
+
+
+same-block-shape? : List RuntimeBlock → List RuntimeBlock → Bool
+same-block-shape? [] [] = True
+same-block-shape? (a ∷ as) (b ∷ bs) =
+  nat-equal? (runtime-block-name a) (runtime-block-name b) and
+  same-shapes? (block-occurrences a) (block-occurrences b) and
+  same-block-shape? as bs
+same-block-shape? _ _ = False
+
+
+same-block-incidence? : List RuntimeBlock → List RuntimeBlock → Bool
+same-block-incidence? [] [] = True
+same-block-incidence? (a ∷ as) (b ∷ bs) =
+  nat-equal? (runtime-block-name a) (runtime-block-name b) and
+  same-incidences? (block-occurrences a) (block-occurrences b) and
+  same-block-incidence? as bs
+same-block-incidence? _ _ = False
+
+
+same-control-shape? : RuntimeFunction → RuntimeFunction → Bool
+same-control-shape? a b =
+  nat-equal? (runtime-entry a) (runtime-entry b) and
+  same-block-shape? (runtime-blocks a) (runtime-blocks b)
+
+
+same-control-incidence? : RuntimeFunction → RuntimeFunction → Bool
+same-control-incidence? a b =
+  nat-equal? (runtime-entry a) (runtime-entry b) and
+  same-block-incidence? (runtime-blocks a) (runtime-blocks b)
+
+
+;;; II. Definition equality is separate from control equality
+
+same-definition-layout? : List RuntimeBlock → List RuntimeBlock → Bool
+same-definition-layout? [] [] = True
+same-definition-layout? (a ∷ as) (b ∷ bs) =
+  nat-equal? (runtime-block-name a) (runtime-block-name b) and
+  same-runtime-binders? (runtime-block-parameters a) (runtime-block-parameters b) and
+  same-runtime-instructions? (runtime-block-instructions a) (runtime-block-instructions b) and
+  same-definition-layout? as bs
+same-definition-layout? _ _ = False
+
+
+data RevisionDelta :: Set
+  RevisionChange : Bool → Bool → Bool → Bool → RevisionDelta
+
+
+| Flags describe preservation, not invalidation. Full source equality
+| implies all the weaker observations, but the converse need not hold.
+revision-delta : RuntimeFunction → RuntimeFunction → RevisionDelta
+revision-delta before after =
+  RevisionChange
+    (runtime-source-identical? before after)
+    (same-control-shape? before after)
+    (same-control-incidence? before after)
+    (same-definition-layout? (runtime-blocks before) (runtime-blocks after))
+
+
+preserves-source? : RevisionDelta → Bool
+preserves-source? (RevisionChange same _ _ _) = same
+
+
+preserves-shape? : RevisionDelta → Bool
+preserves-shape? (RevisionChange _ same _ _) = same
+
+
+preserves-incidence? : RevisionDelta → Bool
+preserves-incidence? (RevisionChange _ _ same _) = same
+
+
+preserves-definitions? : RevisionDelta → Bool
+preserves-definitions? (RevisionChange _ _ _ same) = same
+
+
+;;; III. A snapshot is anchored to actual source syntax
+
+| Construction is transparent in Monad, so a public snapshot can be
+| forged. Refresh never trusts its cached rows: it checks them against the
+| anchor before considering the incidence preservation relation. Internal
+| producers may retain a freshly built index within one lexical search.
+data IndexSnapshot :: Set
+  SnapshotIndex : RuntimeFunction → ControlIndex → IndexSnapshot
+
+
+snapshot-source : IndexSnapshot → RuntimeFunction
+snapshot-source (SnapshotIndex source _) = source
+
+
+snapshot-index : IndexSnapshot → ControlIndex
+snapshot-index (SnapshotIndex _ index) = index
+
+
+capture-index : RuntimeFunction → IndexSnapshot
+capture-index source = SnapshotIndex source (build-control-index source)
+
+
+refresh-index : RuntimeFunction → IndexSnapshot → IndexSnapshot
+refresh-index source (SnapshotIndex old index) =
+  same-control-incidence? old source and index-agrees? old index
+    | True = SnapshotIndex source index
+    | False = capture-index source

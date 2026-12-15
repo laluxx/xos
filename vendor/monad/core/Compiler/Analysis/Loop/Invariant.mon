@@ -1,0 +1,154 @@
+;;; Invariant.mon --- Backward obligations for loop-carried value invariance
+
+:author   Laluxx
+:version  0.29.0
+:keywords compiler LICM induction block arguments finite closure
+
+;;; Commentary:
+
+ A block argument is not invariant merely because its initial value is
+ known. Every recurrence path must return the same value. In lexical SSA
+ the proof cannot be expressed as a direct reference to a dominating
+ definition: the value must be transported through the argument slots.
+
+ Fix a header parameter x and its initial actual a at the preheader.
+ A transport certificate S is a set of loop parameters containing x.
+ Its only header parameter is x. For each internal edge p -> q and each
+ parameter y in S at q, the actual for y must be a local in S at p.
+ At entry x = eval(a); induction on internal transfers establishes that
+ every selected parameter has this same value throughout the activation.
+
+ The producer discovers the least backward closure of these obligations.
+ Cyclic transport is legal, but an instruction result, a literal on a
+ backedge, or a different header parameter terminates this conservative
+ analysis unsuccessfully. The checker validates the induction directly
+ against source terminals; it does not need this closure to be least.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Control.Index
+import Compiler.Analysis.Control.Edge
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.InvariantContract
+
+module Compiler.Analysis.Loop.Invariant where
+
+
+;;; I. Locate argument slots, not arbitrary definitions
+
+parameter-owner : LocalId → List RuntimeBlock → Maybe RuntimeBlock
+parameter-owner _ [] = Nothing
+parameter-owner name (block ∷ rest) =
+  _∈?_ name (parameter-names (runtime-block-parameters block))
+    | True = Just block
+    | False = parameter-owner name rest
+
+
+;;; II. Pull a single required slot through every internal edge
+
+pull-slot : LocalId → List RuntimeBinder → List RuntimeAtom → Maybe LocalId
+pull-slot name (binder ∷ binders) (actual ∷ actuals) =
+  nat-equal? name (binder-identity binder)
+    | True = local-origin actual
+    | False = pull-slot name binders actuals
+pull-slot _ _ _ = Nothing
+
+
+local-origin : RuntimeAtom → Maybe LocalId
+local-origin (LocalAtom name) = Just name
+local-origin _ = Nothing
+
+
+internal-obligations : List BlockId → LocalId → List RuntimeBinder →
+                       List TransferOccurrence → Maybe (List LocalId)
+internal-obligations _ _ _ [] = Just []
+internal-obligations members name formals (edge ∷ rest) =
+  internal-obligations members name formals rest
+    | Nothing = Nothing
+    | Just tail =
+        _∈?_ (occurrence-source edge) members
+          | False = Just tail
+          | True = add-obligation tail
+              (pull-slot name formals (runtime-target-arguments (occurrence-target edge)))
+
+
+add-obligation : List LocalId → Maybe LocalId → Maybe (List LocalId)
+add-obligation _ Nothing = Nothing
+add-obligation rest (Just name) = Just (name ∷ rest)
+
+
+;;; III. A finite backward search, processing each obligation at most once
+
+close-transport : Nat → ControlIndex → List RuntimeBlock → NaturalLoop →
+                  LocalId → List LocalId → List LocalId → Maybe (List LocalId)
+close-transport _ _ _ _ _ seen [] = Just seen
+close-transport Z _ _ _ _ _ (_ ∷ _) = Nothing
+close-transport (S fuel) index blocks row seed seen (name ∷ pending) =
+  _∈?_ name seen
+    | True = close-transport fuel index blocks row seed seen pending
+    | False =
+        parameter-owner name blocks
+          | Nothing = Nothing
+          | Just block = close-owner fuel index blocks row seed seen pending name block
+
+
+close-owner : Nat → ControlIndex → List RuntimeBlock → NaturalLoop → LocalId →
+              List LocalId → List LocalId → LocalId → RuntimeBlock → Maybe (List LocalId)
+close-owner fuel index blocks row seed seen pending name block =
+  _∈?_ (runtime-block-name block) (loop-members row) and
+  (not (nat-equal? (runtime-block-name block) (loop-header row)) or nat-equal? seed name)
+    | False = Nothing
+    | True =
+        internal-obligations (loop-members row) name (runtime-block-parameters block)
+          (indexed-incoming (runtime-block-name block) index)
+          | Nothing = Nothing
+          | Just needs = close-transport fuel index blocks row seed (insertⁿ name seen)
+              (_++_ needs pending)
+
+
+| The pending list can contain duplicates. At most P distinct parameters
+| expand, each adding at most E obligations, plus the initial seed.
+transport-budget : RuntimeFunction → Nat
+transport-budget source =
+  S (nat-mul (length (runtime-all-binders (runtime-blocks source)))
+    (control-edge-count source))
+
+
+prove-transport : RuntimeFunction → NaturalLoop → LocalId → Maybe (List LocalId)
+prove-transport source row seed =
+  close-transport (transport-budget source) (build-control-index source)
+    (runtime-blocks source) row seed [] [seed]
+
+
+;;; IV. A header operand has an available preheader representative
+
+classify-operand : RuntimeFunction → NaturalLoop → List EdgeBinding →
+                   RuntimeAtom → Maybe OperandOrigin
+classify-operand source row bindings (LocalAtom name) =
+  lookup-edge name bindings
+    | Nothing = Nothing
+    | Just actual =
+        prove-transport source row name
+          | Nothing = Nothing
+          | Just support = Just (Origin actual support)
+classify-operand _ _ _ atom = Just (Origin atom [])
+
+
+classify-operands : RuntimeFunction → NaturalLoop → List EdgeBinding →
+                    List RuntimeAtom → Maybe (List OperandOrigin)
+classify-operands _ _ _ [] = Just []
+classify-operands source row bindings (atom ∷ rest) =
+  classify-operand source row bindings atom
+    | Nothing = Nothing
+    | Just origin =
+        classify-operands source row bindings rest
+          | Nothing = Nothing
+          | Just origins = Just (origin ∷ origins)

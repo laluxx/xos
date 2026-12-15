@@ -1,0 +1,271 @@
+;;; AdderInduction.mon --- Proof terms for the actual 64-wire circuit
+
+:author Laluxx
+:version 0.19.0
+:keywords ripple carry induction binary finite words machine arithmetic theorem
+
+;;; Commentary:
+
+| This module never reimplements the circuit or the Word64 operations.
+| `full-adder`, `wire-sum`, `wire-majority`, and `add-wires-with-carry`
+| remain owned by Compiler.Semantics.Word.Circuit.
+|
+| The full-adder invariant is
+|
+|       a + b + c = sum(a,b,c) + 2 · carry(a,b,c)
+|
+| for binary a,b,c. Since the wire domain is exactly {0,1}, there are
+| eight closed cases. They are given by reflexivity after normalizing the
+| existing circuit's gates; no success flag is lifted into an equality.
+|
+| For a little-endian bit vector b and carry-in c, the mathematically
+| correct global invariant is
+|
+|   val(x)+val(y)+c = val(sum)+2^n · carry-out.
+|
+| Its proof is by induction on the ORIGINAL carry recursion, not by a
+| second emulator. The inductive hypothesis is a proper indexed proof
+| value. A separate radix-two arithmetic lemma is needed to discharge
+| the inductive algebra over arbitrary Nat values; the checker below
+| names that hypothesis rather than fabricating it.
+|
+| The distinction is important: eight exhaustive one-bit proofs do not
+| themselves imply correctness of a 64-wire adder. The induction and
+| scaling lemma are both explicit, with the latter remaining an obligation
+| pending native kernel checking and completion.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Equality
+import Data.Either
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.AdderInduction where
+
+;;; I. No second wire model: use Circuit.Wire, Circuit.Carry
+
+data BinaryWire (wire : Wire) :: Set
+  BinaryZero : wire ≡ 0 → BinaryWire wire
+  BinaryOne : wire ≡ 1 → BinaryWire wire
+
+binary-zero : BinaryWire 0
+binary-zero = BinaryZero refl
+
+binary-one : BinaryWire 1
+binary-one = BinaryOne refl
+
+binary-wire? : Wire → Bool
+binary-wire? wire = wire-valid? wire
+
+data BinaryVector :: Wires → Set
+  BinaryEmpty : BinaryVector []
+  BinaryCons : {head : Wire} {tail : Wires} →
+               BinaryWire head → BinaryVector tail →
+               BinaryVector (head ∷ tail)
+
+binary-vector-zero : (n : Nat) → BinaryVector (zero-wires n)
+binary-vector-zero Z = BinaryEmpty
+binary-vector-zero (S n) = BinaryCons binary-zero (binary-vector-zero n)
+
+;;; II. The complete full-adder truth table, as eight closed proof terms
+
+local-full-adder-equation : (a b c : Wire) → Set
+local-full-adder-equation a b c =
+  wire-sum a b c + 2 * wire-majority a b c ≡ (a + b) + c
+
+adder-000 : local-full-adder-equation 0 0 0
+adder-000 = refl
+adder-001 : local-full-adder-equation 0 0 1
+adder-001 = refl
+adder-010 : local-full-adder-equation 0 1 0
+adder-010 = refl
+adder-011 : local-full-adder-equation 0 1 1
+adder-011 = refl
+adder-100 : local-full-adder-equation 1 0 0
+adder-100 = refl
+adder-101 : local-full-adder-equation 1 0 1
+adder-101 = refl
+adder-110 : local-full-adder-equation 1 1 0
+adder-110 = refl
+adder-111 : local-full-adder-equation 1 1 1
+adder-111 = refl
+
+full-adder-universal-one-bit :
+  (a b c : Wire) → BinaryWire a → BinaryWire b → BinaryWire c →
+  local-full-adder-equation a b c
+full-adder-universal-one-bit _ _ _
+  (BinaryZero refl) (BinaryZero refl) (BinaryZero refl) = adder-000
+full-adder-universal-one-bit _ _ _
+  (BinaryZero refl) (BinaryZero refl) (BinaryOne refl) = adder-001
+full-adder-universal-one-bit _ _ _
+  (BinaryZero refl) (BinaryOne refl) (BinaryZero refl) = adder-010
+full-adder-universal-one-bit _ _ _
+  (BinaryZero refl) (BinaryOne refl) (BinaryOne refl) = adder-011
+full-adder-universal-one-bit _ _ _
+  (BinaryOne refl) (BinaryZero refl) (BinaryZero refl) = adder-100
+full-adder-universal-one-bit _ _ _
+  (BinaryOne refl) (BinaryZero refl) (BinaryOne refl) = adder-101
+full-adder-universal-one-bit _ _ _
+  (BinaryOne refl) (BinaryOne refl) (BinaryZero refl) = adder-110
+full-adder-universal-one-bit _ _ _
+  (BinaryOne refl) (BinaryOne refl) (BinaryOne refl) = adder-111
+
+;;; III. Binary vector weight, from canonical little-endian encoding
+
+value-little : Wires → Nat
+value-little [] = 0
+value-little (bit ∷ rest) = bit + 2 * value-little rest
+
+radix-two : Nat → Nat
+radix-two Z = 1
+radix-two (S n) = 2 * radix-two n
+
+weight-of-zero : (n : Nat) → value-little (zero-wires n) ≡ 0
+weight-of-zero Z = refl
+weight-of-zero (S n)
+  rewrite weight-of-zero n = refl
+
+bit-count : Wires → Nat
+bit-count = length
+
+;;; IV. Verified-shaped tail evidence, not a Boolean approximation
+
+data AdderSpine (carry : Wire) :: Wires → Wires → Set
+  AdderEmpty : AdderSpine carry [] []
+  AdderNext : {a b : Wire} {as bs : Wires} →
+    BinaryWire a → BinaryWire b → BinaryWire carry →
+    AdderSpine (wire-majority a b carry) as bs →
+    AdderSpine carry (a ∷ as) (b ∷ bs)
+
+adder-input-lengths : (carry : Wire) →
+  (xs ys : Wires) → AdderSpine carry xs ys →
+  length xs ≡ length ys
+adder-input-lengths carry [] [] AdderEmpty = refl
+adder-input-lengths carry (a ∷ as) (b ∷ bs)
+                    (AdderNext _ _ _ suffix) =
+  cong S (adder-input-lengths (wire-majority a b carry) as bs suffix)
+
+adder-vector-output-length : (carry : Wire) →
+  (xs ys : Wires) → AdderSpine carry xs ys →
+  length (added-bits (add-wires-with-carry carry xs ys)) ≡ length xs
+adder-vector-output-length carry [] [] AdderEmpty = refl
+adder-vector-output-length carry (a ∷ as) (b ∷ bs)
+                           (AdderNext _ _ _ suffix) =
+  cong S (adder-vector-output-length
+            (wire-majority a b carry) as bs suffix)
+
+;;; V. The induction's semantic equation; no widening beyond 64 bits
+
+total-adder-equation : (carry : Wire) → (xs ys : Wires) → Set
+total-adder-equation carry xs ys =
+  value-little xs + value-little ys + carry ≡
+  value-little (added-bits (add-wires-with-carry carry xs ys)) +
+    radix-two (length xs) * final-carry (add-wires-with-carry carry xs ys)
+
+;;; This is the exact algebraic lemma for one radix-two inductive step.
+;;; Its caller must supply a real Nat equality rather than a sampling claim.
+
+data RadixStep (a b carry : Wire) (as bs : Wires) :: Set
+  RadixAlgebra :
+    total-adder-equation (wire-majority a b carry) as bs →
+    local-full-adder-equation a b carry →
+    total-adder-equation carry (a ∷ as) (b ∷ bs) →
+    RadixStep a b carry as bs
+
+radix-step-consequence :
+  {a b carry : Wire} {as bs : Wires} →
+  RadixStep a b carry as bs →
+  total-adder-equation carry (a ∷ as) (b ∷ bs)
+radix-step-consequence (RadixAlgebra _ _ result) = result
+
+;;; VI. Exact finite-word arithmetic inspection for every circuit prefix
+
+data AdderFault :: Set
+  NonBinaryInput : AdderFault
+  WidthMismatch : Nat → Nat → AdderFault
+  InconsistentCarry : AdderFault
+  FailedAdderEquation : Nat → Nat → AdderFault
+  WrongCircuitOutput : AdderFault
+
+data AdditionInspection :: Set
+  InspectedAdder : Wires → Wires → Wire → Wires → Wire →
+                   AdditionInspection
+
+inspection-sum : AdditionInspection → Wires
+inspection-sum (InspectedAdder _ _ _ sum _) = sum
+
+inspection-carry : AdditionInspection → Wire
+inspection-carry (InspectedAdder _ _ _ _ carry) = carry
+
+||| Validate the invariant with mathematical natural arithmetic. This
+||| interpreter is not a proof constructor; in particular Nat arithmetic
+||| may not be lifted into an indexed equality without induction.
+check-adder-invariant : Wire → Wires → Wires →
+                        Either AdderFault AdditionInspection
+check-adder-invariant carry xs ys
+  | not (wire-valid? carry and wires-valid? xs and wires-valid? ys) =
+      Left NonBinaryInput
+  | length xs /= length ys = Left (WidthMismatch (length xs) (length ys))
+  | otherwise =
+      add-wires-with-carry carry xs ys
+        | Added sum last
+          | length sum /= length xs =
+              Left (WidthMismatch (length xs) (length sum))
+          | not (wires-valid? sum and wire-valid? last) =
+              Left InconsistentCarry
+          | not (value-little xs + value-little ys + carry ==
+                 value-little sum + radix-two (length xs) * last) =
+              Left (FailedAdderEquation (length xs) (value-little sum))
+          | otherwise = Right (InspectedAdder xs ys carry sum last)
+
+;;; VII. Prefix tracing for hostile carry/invariant mutations
+
+data AdderPrefix :: Set
+  DonePrefix : Wire → AdderPrefix
+  BitPrefix : Wire → Wire → Wire → Wire → Wire → AdderPrefix → AdderPrefix
+
+trace-adder : Wire → Wires → Wires → Either AdderFault AdderPrefix
+trace-adder carry [] [] = Right (DonePrefix carry)
+trace-adder carry (a ∷ as) (b ∷ bs)
+  | not (wire-valid? a and wire-valid? b and wire-valid? carry) =
+      Left NonBinaryInput
+  | otherwise =
+      full-adder a b carry
+        | Carried sum next =
+            trace-adder next as bs
+              | Left err = Left err
+              | Right trace = Right (BitPrefix a b carry sum next trace)
+trace-adder _ xs ys = Left (WidthMismatch (length xs) (length ys))
+
+prefix-final-carry : AdderPrefix → Wire
+prefix-final-carry (DonePrefix final) = final
+prefix-final-carry (BitPrefix _ _ _ _ _ rest) = prefix-final-carry rest
+
+prefix-length : AdderPrefix → Nat
+prefix-length (DonePrefix _) = 0
+prefix-length (BitPrefix _ _ _ _ _ rest) = S (prefix-length rest)
+
+trace-adder-readback : Wire → Wires → Wires → AdderPrefix → Bool
+trace-adder-readback carry [] [] (DonePrefix observed) = observed == carry
+trace-adder-readback carry (a ∷ as) (b ∷ bs)
+                     (BitPrefix a1 b1 c1 sum next rest) =
+  a == a1 and b == b1 and carry == c1 and
+  sum == wire-sum a b carry and next == wire-majority a b carry and
+  trace-adder-readback next as bs rest
+trace-adder-readback _ _ _ _ = False
+
+;;; VIII. Scope of the theorem
+
+| All eight full-adder cases above are actual closed identity proofs.
+| The proof of global length preservation follows structurally from the
+| existing `Added` recursion. `RadixStep` deliberately does not provide an
+| unchecked algebra witness. The remaining step is to prove its Nat
+| rearrangement from plus/multiply associativity and distributivity, then
+| recurse to `total-adder-equation` for all binary vectors.
+|
+| A bounded checker exercises this exact equation for arbitrary lengths.
+| Even exhaustive 8-bit experiments do NOT establish the 64-bit theorem.

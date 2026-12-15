@@ -1,0 +1,679 @@
+;;; ELF.mon --- Deterministic ELF64 ET_REL writer with RELA support
+
+:author   Laluxx
+:version  0.4.0
+:keywords compiler elf64 object-file relocations symtab strtab shstrtab
+
+;;; Commentary:
+
+ This module writes a real, relocatable ELF object for the x86-64 LP64
+ ABI. All multi-byte quantities are little endian. ELF header and section
+ header fields have checked widths. The first symbol and section are
+ null; the section symbol is local; the defined function and imports are
+ global. The symbol table's sh_info points to index 2, the first
+ nonlocal symbol. SHT_RELA sh_link points at .symtab and sh_info points
+ at .text. Every relocation carries its addend explicitly (ELF64_Rela).
+
+ The fixed layout has six sections:
+   0: NULL       (mandatory)
+   1: .text      (AX, 16-byte alignment)
+   2: .rela.text (sh_link=3, sh_info=1, 24-byte records)
+   3: .symtab    (sh_link=4, sh_info=2, 24-byte records)
+   4: .strtab    (null-prefixed symbol names)
+   5: .shstrtab  (null-prefixed section names)
+
+ Empty .rela.text is legal. The existing Cycle 3 native IR cannot yet
+ express an external call or symbol address, therefore ordinary verified
+ functions generate *no external relocations*. A separate, checked writer
+ accepts explicit imported symbol references for future call/data lowering
+ and for binary-format canaries. We never append unverified call opcodes
+ to `VerifiedNative` and misrepresent them as source-checked execution.
+
+ R_X86_64_PC32 and PLT32 evaluate S+A-P or L+A-P, respectively;
+ call/jmp rel32 fields use explicit -4 addends when placed immediately
+ after their opcodes. R_X86_64_64 evaluates S+A. All symbols are named
+ ASCII atoms; ambiguous duplicate symbol definitions are rejected.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.SSA.Graph
+import Compiler.X64.ABI
+import Compiler.X64.ISA
+import Compiler.X64.Emit
+import Compiler.X64.Object.Bytes
+import Compiler.X64.Object.Layout
+
+module Compiler.X64.Object.ELF where
+
+
+;;; I. Architectural ELF64 constants; no platform-host structs
+
+elf-header-size : Nat
+elf-header-size = 64
+
+elf-section-header-size : Nat
+elf-section-header-size = 64
+
+elf-symbol-size : Nat
+elf-symbol-size = 24
+
+elf-rela-size : Nat
+elf-rela-size = 24
+
+elf-section-count : Nat
+elf-section-count = 6
+
+elf-text-index : Nat
+elf-text-index = 1
+
+elf-rela-index : Nat
+elf-rela-index = 2
+
+elf-symtab-index : Nat
+elf-symtab-index = 3
+
+elf-strtab-index : Nat
+elf-strtab-index = 4
+
+elf-shstrtab-index : Nat
+elf-shstrtab-index = 5
+
+elf-first-global : Nat
+elf-first-global = 2
+
+elf-r-x86-64-64 : Nat
+elf-r-x86-64-64 = 1
+
+elf-r-x86-64-pc32 : Nat
+elf-r-x86-64-pc32 = 2
+
+elf-r-x86-64-plt32 : Nat
+elf-r-x86-64-plt32 = 4
+
+elf-ident : ByteVector
+elf-ident = [127 , 69 , 76 , 70 , 2 , 1 , 1 , 0 ,
+             0 , 0 , 0 , 0 , 0 , 0 , 0 , 0]
+
+
+;;; II. Object-level symbol and relocation descriptions
+
+data RelocationKind :: Set
+  Absolute64 : RelocationKind
+  PCRelative32 : RelocationKind
+  PLTRelative32 : RelocationKind
+
+data ExternalRelocation :: Set
+  ReferenceAt : Nat → String → RelocationKind → Int → ExternalRelocation
+
+data SymbolAddress :: Set
+  ExternAt : String → Nat → Nat → SymbolAddress
+
+data SymbolTables :: Set
+  TablesOf : ByteVector → ByteVector → List SymbolAddress → SymbolTables
+
+data SectionNames :: Set
+  NamedSections : ByteVector → Nat → Nat → Nat → Nat → Nat → SectionNames
+
+data ELFOffsets :: Set
+  ELFPositions : Nat → Nat → Nat → Nat → Nat → Nat → ELFOffsets
+
+data ELFObject :: Set
+  RelocatableELF : ByteVector → ByteVector → List ExternalRelocation →
+                   String → ELFObject
+
+elf-file-bytes : ELFObject → ByteVector
+elf-file-bytes (RelocatableELF file _ _ _) = file
+
+elf-text-bytes : ELFObject → ByteVector
+elf-text-bytes (RelocatableELF _ code _ _) = code
+
+elf-relocations : ELFObject → List ExternalRelocation
+elf-relocations (RelocatableELF _ _ relocations _) = relocations
+
+elf-function-symbol : ELFObject → String
+elf-function-symbol (RelocatableELF _ _ _ function) = function
+
+
+;;; III. Reject invalid inputs rather than emit a plausible ELF
+
+data ELFError :: Set
+  ELFByteError : ByteError → ELFError
+  DuplicateExternalName : String → ELFError
+  ShadowedDefinedFunction : String → ELFError
+  MissingExternalName : String → ELFError
+  BadFunctionName : String → ELFError
+  BadExternalName : String → ELFError
+  BadRelocationSite : Nat → ELFError
+  BadRelocationHole : Nat → ELFError
+  OverlappingRelocations : Nat → ELFError
+  IncompatibleRelocationAddend : Nat → ELFError
+  ELFFieldOverflow : Nat → ELFError
+  HeaderLengthIncorrect : Nat → ELFError
+  SectionHeaderLengthIncorrect : Nat → ELFError
+  TextNotOctets : ELFError
+
+name-equal? : String → String → Bool
+name-equal? = primStringEquality
+
+string-member? : String → List String → Bool
+string-member? _ [] = False
+string-member? wanted (head ∷ rest) =
+  name-equal? wanted head or string-member? wanted rest
+
+first-duplicate-string : List String → Maybe String
+first-duplicate-string [] = Nothing
+first-duplicate-string (head ∷ rest)
+  | string-member? head rest -> Just head
+first-duplicate-string (_ ∷ rest) = first-duplicate-string rest
+
+validate-name : String → Either ELFError ByteVector
+validate-name name =
+  encode-linker-name name
+    | Left _ = Left (BadExternalName name)
+    | Right bytes = Right bytes
+
+validate-external-names : String → List String → Either ELFError (List String)
+validate-external-names function imports =
+  first-duplicate-string imports
+    | Just duplicate = Left (DuplicateExternalName duplicate)
+    | Nothing =
+        string-member? function imports
+          | True = Left (ShadowedDefinedFunction function)
+          | False = validate-each-name imports
+
+validate-each-name : List String → Either ELFError (List String)
+validate-each-name [] = Right []
+validate-each-name (name ∷ rest) =
+  validate-name name
+    | Left err = Left err
+    | Right _ =
+        validate-each-name rest
+          | Left err = Left err
+          | Right tail = Right (name ∷ tail)
+
+
+;;; IV. Section-name strings, with names kept distinct from data strings
+
+section-name-entry : String → Either ELFError ByteVector
+section-name-entry name =
+  nul-terminated-name name
+    | Left err = Left (ELFByteError err)
+    | Right bytes = Right bytes
+
+build-section-names : Either ELFError SectionNames
+build-section-names =
+  section-name-entry ".text"
+    | Left err = Left err
+    | Right text =
+        section-name-entry ".rela.text"
+          | Left err = Left err
+          | Right rela =
+              section-name-entry ".symtab"
+                | Left err = Left err
+                | Right sym =
+                    section-name-entry ".strtab"
+                      | Left err = Left err
+                      | Right str =
+                          section-name-entry ".shstrtab"
+                            | Left err = Left err
+                            | Right names =
+                                Right (NamedSections
+                                  ([0] ++ text ++ rela ++ sym ++ str ++ names)
+                                  1
+                                  (nat-add 1 (length text))
+                                  (nat-add (nat-add 1 (length text)) (length rela))
+                                  (nat-add (nat-add (nat-add 1 (length text)) (length rela)) (length sym))
+                                  (nat-add (nat-add (nat-add (nat-add 1 (length text)) (length rela)) (length sym)) (length str))
+
+
+;;; V. Symbol records: ELF64_Sym owns 24 exact bytes
+
+| st_name:u32, st_info:u8, st_other:u8, st_shndx:u16,
+| st_value:u64, st_size:u64.
+encode-symbol : Nat → Nat → Nat → Nat → Nat → Nat →
+                Either ELFError ByteVector
+encode-symbol name info other section value size =
+  u32 name
+    | Left err = Left (ELFByteError err)
+    | Right n =
+        u16 section
+          | Left err = Left (ELFByteError err)
+          | Right s =
+              u64 value
+                | Left err = Left (ELFByteError err)
+                | Right v =
+                    u64 size
+                      | Left err = Left (ELFByteError err)
+                      | Right z
+                        | info >= 256 -> Left (ELFFieldOverflow info)
+                        | other >= 256 -> Left (ELFFieldOverflow other)
+                        | otherwise -> Right (n ++ [info , other] ++ s ++ v ++ z)
+
+| The local section symbol has STB_LOCAL / STT_SECTION = 3.
+section-symbol : Either ELFError ByteVector
+section-symbol = encode-symbol 0 3 0 elf-text-index 0 0
+
+| Defined leaf function: STB_GLOBAL / STT_FUNC = 0x12.
+function-symbol : Nat → Nat → Either ELFError ByteVector
+function-symbol nameOffset size =
+  encode-symbol nameOffset 18 0 elf-text-index 0 size
+
+| Undefined references: STB_GLOBAL / STT_NOTYPE = 0x10.
+undefined-symbol : Nat → Either ELFError ByteVector
+undefined-symbol nameOffset = encode-symbol nameOffset 16 0 0 0 0
+
+build-external-symbols : Nat → Nat → List String →
+                         Either ELFError SymbolTables
+build-external-symbols _ _ [] = Right (TablesOf [] [] [])
+build-external-symbols index offset (name ∷ rest) =
+  nul-terminated-name name
+    | Left err = Left (ELFByteError err)
+    | Right nameBytes =
+        undefined-symbol offset
+          | Left err = Left err
+          | Right symbolBytes =
+              build-external-symbols (nat-add index 1)
+                  (nat-add offset (length nameBytes)) rest
+                | Left err = Left err
+                | Right tables =
+                    prepend-external-symbol symbolBytes nameBytes (ExternAt name index offset) tables
+
+prepend-external-symbol : ByteVector → ByteVector → SymbolAddress →
+                          SymbolTables → Either ELFError SymbolTables
+prepend-external-symbol symbolBytes nameBytes address (TablesOf symbols strings addresses) =
+  Right (TablesOf (symbolBytes ++ symbols) (nameBytes ++ strings) (address ∷ addresses))
+
+build-symbol-tables : String → Nat → List String →
+                      Either ELFError SymbolTables
+build-symbol-tables function textLength imports =
+  nul-terminated-name function
+    | Left err = Left (ELFByteError err)
+    | Right functionName =
+        section-symbol
+          | Left err = Left err
+          | Right sectionRecord =
+              function-symbol 1 textLength
+                | Left err = Left err
+                | Right functionRecord =
+                    build-external-symbols 3 (nat-add 1 (length functionName)) imports
+                      | Left err = Left err
+                      | Right (TablesOf externRecords externNames externAddresses) =
+                          Right (TablesOf
+                            (zero-bytes elf-symbol-size ++ sectionRecord ++
+                             functionRecord ++ externRecords)
+                            ([0] ++ functionName ++ externNames)
+                            externAddresses)
+
+find-extern-index : String → List SymbolAddress → Maybe Nat
+find-extern-index _ [] = Nothing
+find-extern-index wanted (ExternAt name index _ ∷ rest)
+  | name-equal? wanted name -> Just index
+find-extern-index wanted (_ ∷ rest) = find-extern-index wanted rest
+
+
+;;; VI. RELA records and relocation overlap checking
+
+relocation-site : ExternalRelocation → Nat
+relocation-site (ReferenceAt at _ _ _) = at
+
+relocation-name : ExternalRelocation → String
+relocation-name (ReferenceAt _ name _ _) = name
+
+relocation-width : RelocationKind → Nat
+relocation-width Absolute64 = 8
+relocation-width PCRelative32 = 4
+relocation-width PLTRelative32 = 4
+
+relocation-code : RelocationKind → Nat
+relocation-code Absolute64 = elf-r-x86-64-64
+relocation-code PCRelative32 = elf-r-x86-64-pc32
+relocation-code PLTRelative32 = elf-r-x86-64-plt32
+
+relocation-holes-overlap? : ExternalRelocation → ExternalRelocation → Bool
+relocation-holes-overlap? (ReferenceAt a _ kindA _) (ReferenceAt b _ kindB _) =
+  (a < nat-add b (relocation-width kindB)) and
+  (b < nat-add a (relocation-width kindA))
+
+first-overlapping-reference : ExternalRelocation → List ExternalRelocation → Maybe Nat
+first-overlapping-reference _ [] = Nothing
+first-overlapping-reference head (next ∷ rest)
+  | relocation-holes-overlap? head next -> Just (relocation-site head)
+first-overlapping-reference head (_ ∷ rest) =
+  first-overlapping-reference head rest
+
+find-relocation-overlap : List ExternalRelocation → Maybe Nat
+find-relocation-overlap [] = Nothing
+find-relocation-overlap (head ∷ rest) =
+  first-overlapping-reference head rest
+    | Just offset = Just offset
+    | Nothing = find-relocation-overlap rest
+
+validate-relocation : ByteVector → List SymbolAddress → ExternalRelocation →
+                      Either ELFError ExternalRelocation
+validate-relocation text symbols (ReferenceAt offset name kind addend) =
+  find-extern-index name symbols
+    | Nothing = Left (MissingExternalName name)
+    | Just _
+      | nat-add offset (relocation-width kind) > length text ->
+          Left (BadRelocationSite offset)
+      | not (slice-zero? offset (relocation-width kind) text) ->
+          Left (BadRelocationHole offset)
+      | not (fits-signed-width? 8 addend) ->
+          Left (IncompatibleRelocationAddend offset)
+      | otherwise -> Right (ReferenceAt offset name kind addend)
+
+validate-relocations : ByteVector → List SymbolAddress →
+                       List ExternalRelocation →
+                       Either ELFError (List ExternalRelocation)
+validate-relocations _ _ [] = Right []
+validate-relocations text symbols (head ∷ rest) =
+  validate-relocation text symbols head
+    | Left err = Left err
+    | Right checked =
+        validate-relocations text symbols rest
+          | Left err = Left err
+          | Right tail = Right (checked ∷ tail)
+
+encode-rela : List SymbolAddress → ExternalRelocation →
+              Either ELFError ByteVector
+encode-rela symbols (ReferenceAt offset name kind addend) =
+  find-extern-index name symbols
+    | Nothing = Left (MissingExternalName name)
+    | Just index =
+        u64 offset
+          | Left err = Left (ELFByteError err)
+          | Right at =
+              u32 (relocation-code kind)
+                | Left err = Left (ELFByteError err)
+                | Right relocation =
+                    u32 index
+                      | Left err = Left (ELFByteError err)
+                      | Right symbol =
+                          i64 addend
+                            | Left err = Left (ELFByteError err)
+                            | Right extra =
+                                Right (at ++ relocation ++ symbol ++ extra)
+
+encode-relocations : List SymbolAddress → List ExternalRelocation →
+                     Either ELFError ByteVector
+encode-relocations _ [] = Right []
+encode-relocations symbols (head ∷ rest) =
+  encode-rela symbols head
+    | Left err = Left err
+    | Right bytes =
+        encode-relocations symbols rest
+          | Left err = Left err
+          | Right tail = Right (bytes ++ tail)
+
+
+;;; VII. Fixed-layout ELF positions, with actual padding
+
+elf-offset-text : ELFOffsets → Nat
+elf-offset-text (ELFPositions at _ _ _ _ _) = at
+
+elf-offset-rela : ELFOffsets → Nat
+elf-offset-rela (ELFPositions _ at _ _ _ _) = at
+
+elf-offset-symtab : ELFOffsets → Nat
+elf-offset-symtab (ELFPositions _ _ at _ _ _) = at
+
+elf-offset-strtab : ELFOffsets → Nat
+elf-offset-strtab (ELFPositions _ _ _ at _ _) = at
+
+elf-offset-shstrtab : ELFOffsets → Nat
+elf-offset-shstrtab (ELFPositions _ _ _ _ at _) = at
+
+elf-offset-headers : ELFOffsets → Nat
+elf-offset-headers (ELFPositions _ _ _ _ _ at) = at
+
+| Align all 64-bit tables to eight; executable bytes to 16.
+compute-elf-offsets : Nat → Nat → Nat → Nat → Nat →
+                      Either ELFError ELFOffsets
+compute-elf-offsets textSize relaSize symbolsSize stringsSize sectionsSize =
+  align-offset 64 16
+    | Left err = Left (ELFByteError err)
+    | Right textAt =
+        align-offset (nat-add textAt textSize) 8
+          | Left err = Left (ELFByteError err)
+          | Right relaAt =
+              align-offset (nat-add relaAt relaSize) 8
+                | Left err = Left (ELFByteError err)
+                | Right symAt =
+                    align-offset (nat-add symAt symbolsSize) 1
+                      | Left err = Left (ELFByteError err)
+                      | Right strAt =
+                          align-offset (nat-add strAt stringsSize) 1
+                            | Left err = Left (ELFByteError err)
+                            | Right shstrAt =
+                                align-offset (nat-add shstrAt sectionsSize) 8
+                                  | Left err = Left (ELFByteError err)
+                                  | Right headersAt =
+                                      Right (ELFPositions textAt relaAt symAt
+                                                          strAt shstrAt headersAt)
+
+
+;;; VIII. ELF header and six section-header records
+
+append-byte-vectors : List ByteVector → ByteVector
+append-byte-vectors [] = []
+append-byte-vectors (bytes ∷ rest) =
+  _++_ bytes (append-byte-vectors rest)
+
+| Header: e_ident, e_type=ET_REL(1), e_machine=EM_X86_64(62),
+| version=1, entry=0, phoff=0, shoff, flags=0, sizes and section indexes.
+elf-header-prefix : ByteVector
+elf-header-prefix =
+  _++_ elf-ident
+    (_++_ (constant-u16 1)
+      (_++_ (constant-u16 62)
+        (constant-u32 1)))
+
+elf-header-middle : Nat → ByteVector
+elf-header-middle sectionHeaderAt =
+  _++_ (constant-u64 0)
+    (_++_ (constant-u64 0) (constant-u64 sectionHeaderAt))
+
+elf-header-suffix-prefix : ByteVector
+elf-header-suffix-prefix =
+  _++_ (constant-u32 0)
+    (_++_ (constant-u16 64)
+      (constant-u16 0))
+
+elf-header-suffix-indexes : ByteVector
+elf-header-suffix-indexes =
+  _++_ (constant-u16 0)
+    (_++_ (constant-u16 64)
+      (_++_ (constant-u16 6) (constant-u16 5)))
+
+elf-header-suffix : ByteVector
+elf-header-suffix =
+  _++_ elf-header-suffix-prefix elf-header-suffix-indexes
+
+encode-elf-header : Nat → ByteVector
+encode-elf-header sectionHeaderAt =
+  _++_ elf-header-prefix
+    (_++_ (elf-header-middle sectionHeaderAt) elf-header-suffix)
+
+| Elf64_Shdr: sh_name:u32, sh_type:u32, sh_flags:u64, sh_addr:u64,
+| sh_offset:u64, sh_size:u64, sh_link:u32, sh_info:u32,
+| sh_addralign:u64, sh_entsize:u64.
+encode-section-header : Nat → Nat → Nat → Nat → Nat → Nat →
+                        Nat → Nat → Nat → Nat → ByteVector
+encode-section-header name kind flags address at size link info alignment entrySize =
+  _++_ (constant-u32 name)
+    (_++_ (constant-u32 kind)
+      (_++_ (constant-u64 flags)
+        (_++_ (constant-u64 address)
+          (_++_ (constant-u64 at)
+            (_++_ (constant-u64 size)
+              (_++_ (constant-u32 link)
+                (_++_ (constant-u32 info)
+                  (_++_ (constant-u64 alignment)
+                    (constant-u64 entrySize)))))))))
+
+encode-section-headers : ELFOffsets → SectionNames →
+                         Nat → Nat → Nat → Nat → Nat → ByteVector
+encode-section-headers positions names textSize relaSize symbolsSize stringsSize sectionsSize =
+  names
+    | NamedSections _ textName relaName symName strName shstrName =
+        append-byte-vectors [ zero-bytes elf-section-header-size
+                            , (encode-section-header textName 1 6 0 (elf-offset-text positions) textSize 0 0 16 0)
+                            , (encode-section-header relaName 4 0 0 (elf-offset-rela positions) relaSize 3 1 8 24)
+                            , (encode-section-header symName 2 0 0 (elf-offset-symtab positions) symbolsSize 4 2 8 24)
+                            , (encode-section-header strName 3 0 0 (elf-offset-strtab positions) stringsSize 0 0 1 0)
+                            , (encode-section-header shstrName 3 0 0 (elf-offset-shstrtab positions) sectionsSize 0 0 1 0) ]
+
+
+;;; IX. Assemble sections at independently computed absolute offsets
+
+pad-through : Nat → ByteVector → Either ELFError ByteVector
+pad-through destination current
+  | length current > destination -> Left (ELFFieldOverflow destination)
+pad-through destination current =
+  Right (current ++ zero-bytes (nat-sub destination (length current)))
+
+place-section : Nat → ByteVector → ByteVector → Either ELFError ByteVector
+place-section destination payload current =
+  pad-through destination current
+    | Left err = Left err
+    | Right prefix = Right (prefix ++ payload)
+
+serialize-elf : ELFOffsets → SectionNames →
+                ByteVector → ByteVector → ByteVector → ByteVector →
+                Either ELFError ByteVector
+serialize-elf positions names text rela symbols strings =
+  names
+    | NamedSections shnames _ _ _ _ _ =
+        serialize-after-header positions names text rela symbols strings shnames
+          (encode-elf-header (elf-offset-headers positions))
+
+serialize-after-header : ELFOffsets → SectionNames → ByteVector → ByteVector →
+                         ByteVector → ByteVector → ByteVector → ByteVector →
+                         Either ELFError ByteVector
+serialize-after-header positions names text rela symbols strings shnames header =
+  (if (nat-equal? (length header) 64)
+      (serialize-after-valid-header positions names text rela symbols strings shnames header)
+      (Left (HeaderLengthIncorrect (length header))))
+
+serialize-after-valid-header : ELFOffsets → SectionNames → ByteVector →
+                               ByteVector → ByteVector → ByteVector →
+                               ByteVector → ByteVector →
+                               Either ELFError ByteVector
+serialize-after-valid-header positions names text rela symbols strings shnames header =
+  place-section (elf-offset-text positions) text header
+    | Left err = Left err
+    | Right p1 =
+        place-section (elf-offset-rela positions) rela p1
+          | Left err = Left err
+          | Right p2 =
+              place-section (elf-offset-symtab positions) symbols p2
+                | Left err = Left err
+                | Right p3 =
+                    place-section (elf-offset-strtab positions) strings p3
+                      | Left err = Left err
+                      | Right p4 =
+                          place-section (elf-offset-shstrtab positions) shnames p4
+                            | Left err = Left err
+                            | Right p5 =
+                                finish-section-header-table positions names text rela symbols strings p5
+
+finish-section-header-table : ELFOffsets → SectionNames → ByteVector →
+                              ByteVector → ByteVector → ByteVector →
+                              ByteVector → Either ELFError ByteVector
+finish-section-header-table positions names text rela symbols strings p5 =
+  finish-section-header-table-bytes positions p5
+    (encode-section-headers positions names (length text) (length rela)
+      (length symbols) (length strings) (length (section-names-bytes names)))
+
+section-names-bytes : SectionNames → ByteVector
+section-names-bytes (NamedSections bytes _ _ _ _ _) = bytes
+
+finish-section-header-table-bytes : ELFOffsets → ByteVector → ByteVector →
+                                    Either ELFError ByteVector
+finish-section-header-table-bytes positions p5 sectionHeaders =
+  (if (nat-equal? (length sectionHeaders) 384)
+      (place-section (elf-offset-headers positions) sectionHeaders p5)
+      (Left (SectionHeaderLengthIncorrect (length sectionHeaders))))
+
+
+;;; X. Public ELF writer (bytecode only, no fabricated proof of execution)
+
+write-elf64-relocatable : String → ByteVector → List String →
+                          List ExternalRelocation → Either ELFError ELFObject
+write-elf64-relocatable function text imports relocations
+  | not (valid-octets? text) -> Left TextNotOctets
+write-elf64-relocatable function text imports relocations =
+  encode-linker-name function
+    | Left _ = Left (BadFunctionName function)
+    | Right _ =
+        validate-external-names function imports
+          | Left err = Left err
+          | Right checkedImports =
+              build-symbol-tables function (length text) checkedImports
+                | Left err = Left err
+                | Right (TablesOf symtab strtab addresses) =
+                    validate-relocations text addresses relocations
+                      | Left err = Left err
+                      | Right checkedRelocations =
+                          find-relocation-overlap checkedRelocations
+                            | Just at = Left (OverlappingRelocations at)
+                            | Nothing =
+                                encode-relocations addresses checkedRelocations
+                                  | Left err = Left err
+                                  | Right relaBytes =
+                                      build-section-names
+                                        | Left err = Left err
+                                        | Right names =
+                                            names
+                                              | NamedSections shnames _ _ _ _ _ =
+                                                  compute-elf-offsets
+                                                    (length text) (length relaBytes)
+                                                    (length symtab) (length strtab)
+                                                    (length shnames)
+                                                    | Left err = Left err
+                                                    | Right positions =
+                                                        serialize-elf positions names
+                                                          text relaBytes symtab strtab
+                                                          | Left err = Left err
+                                                          | Right file =
+                                                              Right (RelocatableELF file text
+                                                                       checkedRelocations
+                                                                       function)
+
+
+;;; XI. Object-level facts suitable for native acceptance and canaries
+
+elf-is-magic? : ByteVector → Bool
+elf-is-magic? bytes =
+  byte-vector=? (take-octets 8 bytes) [127 , 69 , 76 , 70 , 2 , 1 , 1 , 0]
+
+elf-section-header-offset : ByteVector → Maybe Nat
+elf-section-header-offset bytes =
+  read-range 40 8 bytes
+    | Left _ = Nothing
+    | Right value = Just (read-unsigned value)
+
+elf-is-relocatable-x64? : ByteVector → Bool
+elf-is-relocatable-x64? bytes =
+  elf-is-magic? bytes and
+  byte-vector=? (take-octets 4 (drop-octets 16 bytes)) [1 , 0 , 62 , 0] and
+  byte-vector=? (take-octets 2 (drop-octets 58 bytes)) [64 , 0] and
+  byte-vector=? (take-octets 2 (drop-octets 60 bytes)) [6 , 0] and
+  byte-vector=? (take-octets 2 (drop-octets 62 bytes)) [5 , 0]
+
+elf-total-file-size? : ByteVector → Bool
+elf-total-file-size? bytes =
+  elf-section-header-offset bytes
+    | Nothing = False
+    | Just at =
+        nat-equal? (nat-add at (nat-mul elf-section-count elf-section-header-size))
+                   (length bytes)

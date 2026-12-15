@@ -1,0 +1,267 @@
+;;; Flags.mon --- Exact Intel-64 condition-code semantics over canonical Word64
+
+:author Laluxx
+:version 0.13.0
+:keywords x86-64 mathematical semantics signed comparison flags proof obligations
+
+;;; Commentary:
+
+| Intel CMP r, s performs r-s without storing the result. The condition
+| predicates are functions of flags, not functions of source opcode names.
+| This module owns the *observed* subset ZF/SF/OF/CF of EFLAGS, and no
+| new compiler Operation, GPR, Word64 or Instruction is introduced.
+|
+| Let B = 2^64, H = 2^63, a,b in [0,B), d=(a-b) mod B.
+|
+|   ZF := (d = 0)
+|   SF := (d >= H)
+|   CF := (a < b)                 [unsigned borrow]
+|   OF := (sign(a) xor sign(b)) and (sign(d) xor sign(a))
+|
+| Intel SETL/JL tests SF xor OF; SETE tests ZF. These are the actual
+| conditions needed by the selector and by the ELF instruction encoder.
+|
+| Proof of signed-less correctness, conditional on the standard modulo
+| identity d=(a-b) mod B:
+|
+| Case sign(a)=sign(b): signed order equals unsigned order on that half
+|   of [0,B); subtraction has no signed overflow, hence OF=0. Its sign
+|   equals the comparison result, so SF xor OF is signed(a)<signed(b).
+| Case sign(a)!=sign(b): signed(a)<signed(b) iff sign(a)=1. If overflow
+|   occurs the subtraction-sign SF is inverted relative to sign(a),
+|   exactly when OF=1. Thus SF xor OF=sign(a), as required.
+|
+| ZF follows from d=0 iff a=b, since -B < a-b < B.
+| These case analyses are the mathematical proof obligations used by the
+| later simulation theorem. The executable checker below tests instances;
+| *it is not itself a machine-checked universal proof*. No property is
+| justified solely because two functions have the same spelling.
+|
+| TEST r,r computes AND(r,r) for flags: ZF=(r=0), SF=sign(r),
+| CF=OF=0. Other flags such as AF/PF are outside the instruction subset
+| considered here; no permitted condition is allowed to depend on them.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Data.Nat
+import Compiler.Semantics.Word.Canonical
+import Compiler.Target.X64.ISA
+
+module Compiler.Semantics.Word.X64.Flags where
+
+
+;;; I. Canonical predicates, never host-Int overflow
+
+word-sign? : Word64 → Bool
+word-sign? word = word-unsigned word >= word-sign-bit
+
+word-negative? : Word64 → Bool
+word-negative? = word-sign?
+
+word-zero? : Word64 → Bool
+word-zero? word = nat-equal? (word-unsigned word) 0
+
+word-unsigned-less? : Word64 → Word64 → Bool
+word-unsigned-less? a b = word-unsigned a < word-unsigned b
+
+bool-xor : Bool → Bool → Bool
+bool-xor True True = False
+bool-xor True False = True
+bool-xor False True = True
+bool-xor False False = False
+
+bool-and : Bool → Bool → Bool
+bool-and True True = True
+bool-and _ _ = False
+
+bool-equal : Bool → Bool → Bool
+bool-equal True True = True
+bool-equal False False = True
+bool-equal _ _ = False
+
+
+;;; II. Architecturally relevant flags and provenance
+
+data ArithmeticFlags :: Set
+  WordFlags : Bool → Bool → Bool → Bool → ArithmeticFlags
+
+flag-zero : ArithmeticFlags → Bool
+flag-zero (WordFlags z _ _ _) = z
+
+flag-sign : ArithmeticFlags → Bool
+flag-sign (WordFlags _ s _ _) = s
+
+flag-overflow : ArithmeticFlags → Bool
+flag-overflow (WordFlags _ _ o _) = o
+
+flag-carry : ArithmeticFlags → Bool
+flag-carry (WordFlags _ _ _ c) = c
+
+flags-equal? : ArithmeticFlags → ArithmeticFlags → Bool
+flags-equal? (WordFlags za sa oa ca) (WordFlags zb sb ob cb) =
+  bool-equal za zb and bool-equal sa sb and
+  bool-equal oa ob and bool-equal ca cb
+
+| The provenance is semantically relevant: after an ALU instruction
+| flags may physically exist, but our symbolic abstraction forgets them.
+| A following SETcc is rejected until a fresh CMP/TEST defines flags.
+
+data FlagKnowledge :: Set
+  UntrackedFlags : FlagKnowledge
+  ComparisonFlags : ArithmeticFlags → FlagKnowledge
+  TestFlags : ArithmeticFlags → FlagKnowledge
+
+flag-knowledge-equal? : FlagKnowledge → FlagKnowledge → Bool
+flag-knowledge-equal? UntrackedFlags UntrackedFlags = True
+flag-knowledge-equal? (ComparisonFlags a) (ComparisonFlags b) =
+  flags-equal? a b
+flag-knowledge-equal? (TestFlags a) (TestFlags b) =
+  flags-equal? a b
+flag-knowledge-equal? _ _ = False
+
+
+;;; III. Exact CMP and TEST transfers
+
+subtraction-overflows? : Word64 → Word64 → Word64 → Bool
+subtraction-overflows? a b difference =
+  bool-and
+    (bool-xor (word-sign? a) (word-sign? b))
+    (bool-xor (word-sign? difference) (word-sign? a))
+
+cmp-flags : Word64 → Word64 → ArithmeticFlags
+cmp-flags a b =
+  subtract-word a b
+    | difference =
+        WordFlags
+          (word-zero? difference)
+          (word-sign? difference)
+          (subtraction-overflows? a b difference)
+          (word-unsigned-less? a b)
+
+test-self-flags : Word64 → ArithmeticFlags
+test-self-flags word =
+  WordFlags (word-zero? word) (word-sign? word) False False
+
+comparison-flags : Word64 → Word64 → FlagKnowledge
+comparison-flags a b = ComparisonFlags (cmp-flags a b)
+
+test-register-flags : Word64 → FlagKnowledge
+test-register-flags value = TestFlags (test-self-flags value)
+
+
+;;; IV. The only legal uses of those flags
+
+data FlagError :: Set
+  MissingComparison : FlagError
+  MissingTest : FlagError
+  ConditionNotRepresented : Condition → FlagError
+
+| A proof-producing condition decoder distinguishes source instruction
+| history: a saved CMP condition cannot be forged from an earlier TEST.
+
+decode-condition : Condition → FlagKnowledge → Either FlagError Bool
+decode-condition IfEqual (ComparisonFlags flags) =
+  Right (flag-zero flags)
+decode-condition IfSignedLess (ComparisonFlags flags) =
+  Right (bool-xor (flag-sign flags) (flag-overflow flags))
+decode-condition IfNonzero (TestFlags flags) =
+  Right (not (flag-zero flags))
+decode-condition IfEqual _ = Left MissingComparison
+decode-condition IfSignedLess _ = Left MissingComparison
+decode-condition IfNonzero _ = Left MissingTest
+
+cmp-equal? : Word64 → Word64 → Bool
+cmp-equal? a b =
+  decode-condition IfEqual (comparison-flags a b)
+    | Right answer = answer
+    | Left _ = False
+
+cmp-signed-less? : Word64 → Word64 → Bool
+cmp-signed-less? a b =
+  decode-condition IfSignedLess (comparison-flags a b)
+    | Right answer = answer
+    | Left _ = False
+
+branch-test-nonzero? : Word64 → Bool
+branch-test-nonzero? word =
+  decode-condition IfNonzero (test-register-flags word)
+    | Right answer = answer
+    | Left _ = False
+
+
+;;; V. A second signed-order presentation used by the independent checker
+
+| This is derived from the ordering of the two halves [0,H), [H,B).
+| It does not inspect subtraction flags and shares no instruction decoder.
+
+signed-order-by-halves : Word64 → Word64 → Bool
+signed-order-by-halves a b
+  | bool-equal (word-sign? a) (word-sign? b) ->
+      word-unsigned-less? a b
+  | otherwise -> word-sign? a
+
+cmp-flag-law? : Word64 → Word64 → Bool
+cmp-flag-law? a b =
+  bool-equal (cmp-equal? a b) (word-equal? a b) and
+  bool-equal (cmp-signed-less? a b) (signed-order-by-halves a b) and
+  bool-equal (cmp-signed-less? a b) (word-signed a < word-signed b)
+
+cmp-subtraction-law? : Word64 → Word64 → Bool
+cmp-subtraction-law? a b =
+  cmp-flags a b
+    | flags =
+        bool-equal (flag-zero flags) (word-equal? a b) and
+        bool-equal (flag-carry flags) (word-unsigned-less? a b)
+
+test-flag-law? : Word64 → Bool
+test-flag-law? word =
+  test-self-flags word
+    | WordFlags z s o c =
+        bool-equal (branch-test-nonzero? word) (word-nonzero? word) and
+        not o and not c and
+        bool-equal z (word-is-zero? word) and
+        bool-equal s (word-sign? word)
+
+
+;;; VI. Proof obligations are explicitly named and executable
+
+| The following is a per-input certificate. It cannot be promoted to
+| ∀ a b : Word64 without a checked inductive/modular arithmetic proof.
+
+data CheckedComparison :: Set
+  AcceptedComparison : Word64 → Word64 → ArithmeticFlags → CheckedComparison
+
+data ComparisonFault :: Set
+  NoncanonicalLeft : Nat → ComparisonFault
+  NoncanonicalRight : Nat → ComparisonFault
+  IncorrectSignedCondition : ComparisonFault
+  IncorrectEqualityCondition : ComparisonFault
+  IncorrectBorrowCondition : ComparisonFault
+
+check-comparison : Word64 → Word64 → Either ComparisonFault CheckedComparison
+check-comparison a b
+  | not (word-in-range? a) -> Left (NoncanonicalLeft (word-magnitude a))
+  | not (word-in-range? b) -> Left (NoncanonicalRight (word-magnitude b))
+  | not (cmp-flag-law? a b) -> Left IncorrectSignedCondition
+  | not (cmp-subtraction-law? a b) -> Left IncorrectBorrowCondition
+  | otherwise -> Right (AcceptedComparison a b (cmp-flags a b))
+
+verify-comparison : CheckedComparison → Either ComparisonFault CheckedComparison
+verify-comparison (AcceptedComparison a b original) =
+  check-comparison a b
+    | Left err = Left err
+    | Right (AcceptedComparison _ _ checked)
+      | flags-equal? original checked ->
+          Right (AcceptedComparison a b checked)
+      | otherwise -> Left IncorrectEqualityCondition
+
+comparison-accepted? : Word64 → Word64 → Bool
+comparison-accepted? a b =
+  check-comparison a b
+    | Left _ = False
+    | Right _ = True

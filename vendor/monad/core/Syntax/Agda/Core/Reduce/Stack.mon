@@ -1,0 +1,130 @@
+;;; Stack.mon --- Elimination frames in the native Monad evaluation machine
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core frames application projections identity-elimination
+
+;;; Commentary:
+
+ A stack is a list of elimination frames, all in the same full machine
+ scope. It is NOT a list of untyped application arguments: a projection
+ and the J eliminator have distinct continuation shapes.
+
+ This is the shared SCExpr presentation of Agda.Core.Reduce.Frame and Stack,
+ specialized to Monad's existing λΠΣ𝒰Id fragment. The upstream data and
+ record projection/case frames become necessary in Cycle 69; they must extend
+ Frame here, not replace it with another evaluation AST.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Reduce.ConstructorCase
+import Logic.Derivation.ScopedKernel
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Weakening
+
+module Syntax.Agda.Core.Reduce.Stack where
+
+
+;;; I. Typed-by-scope elimination contexts
+
+data Frame :: Nat → Set
+  ApplyArgument : SCExpr n → Frame n
+  ProjectFirst  : Frame n
+  ProjectSecond : Frame n
+  ProjectNamed  : Nat → Frame n
+  EliminateCase : SCExpr (S n) → List (Nat, SCExpr n) → Frame n
+  EliminateJ    : SCExpr n → SCExpr n → SCExpr (S (S n)) →
+                  SCExpr n → SCExpr n → Frame n
+
+type Stack n = List (Frame n)
+
+empty-stack : Stack n
+empty-stack = []
+
+push : Frame n → Stack n → Stack n
+push frame stack = frame ∷ stack
+
+
+;;; II. Reconstruct the precise source term of a pending elimination
+
+plug-frame : Frame n → Term n → Term n
+plug-frame (ApplyArgument arg) function = App function arg
+plug-frame ProjectFirst pair = First pair
+plug-frame ProjectSecond pair = Second pair
+plug-frame (ProjectNamed field) record = Proj field record
+plug-frame (EliminateCase motive branches) scrutinee = Case scrutinee motive branches
+plug-frame (EliminateJ carrier a motive base y) path =
+  ElimJ carrier a motive base y path
+
+plug-stack : List (Frame n) → Term n → Term n
+plug-stack [] focus = focus
+plug-stack (frame ∷ rest) focus =
+  plug-stack rest (plug-frame frame focus)
+
+
+;;; III. Transport continuations when a new local binder is introduced
+
+| The J motive has TWO internal binders. Weakening its ambient context by
+| one binder must lift the ambient renaming twice, rather than shifting
+| the two newly bound indices themselves.
+weaken-j-frame : (n : Nat) → SCExpr n → SCExpr n →
+                 SCExpr (S (S n)) → SCExpr n → SCExpr n →
+                 Frame (S n)
+weaken-j-frame n carrier a motive base y =
+  let ρ = inclusion n
+  in (EliminateJ
+      (rename ρ carrier)
+      (rename ρ a)
+      (rename (under-two-binders ρ) motive)
+      (rename ρ base)
+      (rename ρ y))
+
+weaken-frame : (n : Nat) → Frame n → Frame (S n)
+weaken-frame n (ApplyArgument arg) =
+  ApplyArgument (weaken n arg)
+weaken-frame _ ProjectFirst = ProjectFirst
+weaken-frame _ ProjectSecond = ProjectSecond
+weaken-frame _ (ProjectNamed field) = ProjectNamed field
+weaken-frame n (EliminateCase motive branches) =
+  let ρ = inclusion n
+  in (EliminateCase
+      (weaken-motive n motive)
+      (reindex-case-arms (renaming-as-substitution ρ) branches))
+weaken-frame n (EliminateJ carrier a motive base y) =
+  weaken-j-frame n carrier a motive base y
+
+weaken-stack : (n : Nat) → List (Frame n) → Stack (S n)
+weaken-stack _ [] = []
+weaken-stack n (frame ∷ rest) =
+  weaken-frame n frame ∷ weaken-stack n rest
+
+
+;;; IV. Functorial action of a simultaneous substitution on frames
+
+reindex-frame : Sub n m → Frame n → Frame m
+reindex-frame σ (ApplyArgument arg) = ApplyArgument (reindex σ arg)
+reindex-frame _ ProjectFirst = ProjectFirst
+reindex-frame _ ProjectSecond = ProjectSecond
+reindex-frame _ (ProjectNamed field) = ProjectNamed field
+reindex-frame σ (EliminateCase motive branches) =
+  (EliminateCase
+    (reindex (lift σ) motive)
+    (reindex-case-arms σ branches))
+reindex-frame σ (EliminateJ carrier a motive base y) =
+  (EliminateJ
+    (reindex σ carrier)
+    (reindex σ a)
+    (reindex (lift-twice σ) motive)
+    (reindex σ base)
+    (reindex σ y))
+
+reindex-stack : Sub n m → List (Frame n) → Stack m
+reindex-stack _ [] = []
+reindex-stack σ (frame ∷ rest) =
+  reindex-frame σ frame ∷ reindex-stack σ rest
+
+| This is a structural frame operation, not evidence of type conversion.
+| Definitional-equality evidence must still come from Rules.Conversion.

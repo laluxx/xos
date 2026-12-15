@@ -1,0 +1,144 @@
+;;; KernelFusionMapsChecking.mon --- Decidable equality of finite substitutions
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core substitution extensionality dependent-binders j
+
+;;; Commentary:
+
+ Abstract. Equality of images is checked once for an entire finite map.
+ The result is not a Boolean. It is EqualImages, from which
+ KernelFusionMaps derives equality of the entire substitution and its
+ action on EVERY well-scoped term. The checker performs no normalization,
+ no type-level unification and no equality reflection.
+
+        σ(i) ≡ τ(i) for every i : Fin n
+        --------------------------------
+             σ ≡ τ : Sub n m
+
+ This is also the correct way to inspect the lift/compose disagreement
+ which a recursive term induction encounters under Π, Σ, λ, let, case,
+ and J. One binder and two binders are checked at the substitution level;
+ no particular motive or body is needed to obtain their action equations.
+
+ A successful check is a pointwise equality for the concrete supplied maps,
+ not a universal proof that every raw map obeys all substitution laws.
+ For that theorem a structural proof of renaming/substitution fusion is
+ still required; this module refuses to install an unchecked axiom.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Maybe
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Rules.KernelFusionMaps
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelFusionMapsChecking where
+
+
+;;; I. Errors identify the EXACT image, rather than a computed term
+
+data FusionMapError :: Set
+  DifferentImage : Nat → FusionMapError
+  OneBinderFusionFailure : FusionMapError
+  TwoBinderFusionFailure : FusionMapError
+  UnexpectedMapShape : FusionMapError
+
+| The counter starts at zero for the newest image. An error in a later
+| dependent field therefore points to the correct de Bruijn position.
+check-pointwise-at : (position : Nat) →
+  (σ τ : Sub n m) → Either FusionMapError (EqualImages σ τ)
+check-pointwise-at _ CMEmptySubstitution CMEmptySubstitution =
+  Right ImagesEmpty
+check-pointwise-at position (CMConsSubstitution x σ)
+  (CMConsSubstitution y τ) =
+  same-scoped x y
+    | Nothing → Left (DifferentImage position)
+    | Just refl →
+        check-pointwise-at (S position) σ τ
+          | Left err → Left err
+          | Right rest → Right (ImagesCons refl rest)
+
+check-pointwise : (σ τ : Sub n m) →
+  Either FusionMapError (EqualImages σ τ)
+check-pointwise = check-pointwise-at Z
+
+
+;;; II. Structural equality gives a universally reusable action witness
+
+| Unlike comparing reindex σ body with reindex τ body, this function
+| checks σ and τ only; the returned equality works for any body in Γ.
+data CertifiedSubstitutionExtensionality :: Sub n m → Sub n m → Set
+  MapExtensional : EqualImages σ τ → CertifiedSubstitutionExtensionality σ τ
+
+certify-map-extensionality : (σ τ : Sub n m) →
+  Either FusionMapError (CertifiedSubstitutionExtensionality σ τ)
+certify-map-extensionality σ τ =
+  check-pointwise σ τ
+    | Left err → Left err
+    | Right proof → Right (MapExtensional proof)
+
+extensional-action : CertifiedSubstitutionExtensionality σ τ →
+  (body : Term n) → reindex σ body ≡ reindex τ body
+extensional-action (MapExtensional images) body =
+  substitution-action-extensionality images body
+
+extensional-under-one : CertifiedSubstitutionExtensionality σ τ →
+  (body : Term (S n)) →
+  reindex (lift σ) body ≡ reindex (lift τ) body
+extensional-under-one (MapExtensional images) body =
+  substitution-action-extensionality (lift-image-equality images) body
+
+extensional-under-two : CertifiedSubstitutionExtensionality σ τ →
+  (motive : Term (S (S n))) →
+  reindex (lift² σ) motive ≡ reindex (lift² τ) motive
+extensional-under-two (MapExtensional images) motive =
+  substitution-action-extensionality (lift²-image-equality images) motive
+
+
+;;; III. Composition squares at one and two binder depths
+
+check-one-binder-square : (σ : Sub n m) → (τ : Sub m k) →
+  Either FusionMapError (OneBinderSquare σ τ)
+check-one-binder-square σ τ =
+  check-pointwise (compose (lift σ) (lift τ)) (lift (compose σ τ))
+    | Left _ → Left OneBinderFusionFailure
+    | Right images → Right (OneBinderCommutes images)
+
+check-two-binder-square : (σ : Sub n m) → (τ : Sub m k) →
+  Either FusionMapError (TwoBinderSquare σ τ)
+check-two-binder-square σ τ =
+  check-pointwise (compose (lift² σ) (lift² τ)) (lift² (compose σ τ))
+    | Left _ → Left TwoBinderFusionFailure
+    | Right images → Right (TwoBinderCommutes images)
+
+
+;;; IV. Check the composite certificate without inspecting a term
+
+| The two lift squares must both hold before any compiler facility uses
+| the map to transport a dependent J motive. These certificates cannot be
+| forged by supplying an untyped equality flag.
+data CertifiedBinderFusion :: Sub n m → Sub m k → Set
+  BinderFusion : OneBinderSquare σ τ → TwoBinderSquare σ τ →
+    CertifiedBinderFusion σ τ
+
+check-binder-fusion : (σ : Sub n m) → (τ : Sub m k) →
+  Either FusionMapError (CertifiedBinderFusion σ τ)
+check-binder-fusion σ τ =
+  check-one-binder-square σ τ
+    | Left err → Left err
+    | Right one →
+        check-two-binder-square σ τ
+          | Left err → Left err
+          | Right two → Right (BinderFusion one two)
+
+binder-fusion-one : CertifiedBinderFusion σ τ →
+  compose (lift σ) (lift τ) ≡ lift (compose σ τ)
+binder-fusion-one (BinderFusion one _) = one-binder-square-equality one
+
+binder-fusion-two : CertifiedBinderFusion σ τ →
+  compose (lift² σ) (lift² τ) ≡ lift² (compose σ τ)
+binder-fusion-two (BinderFusion _ two) = two-binder-square-equality two

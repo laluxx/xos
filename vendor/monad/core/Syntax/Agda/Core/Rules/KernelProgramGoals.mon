@@ -1,0 +1,419 @@
+;;; KernelProgramGoals.mon --- Proof-relevant checked goals in one kernel
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core mutaform dependent-types kernel-judgments compiler-bootstrap
+
+;;; Commentary:
+
+ A goal is an untrusted request using the one SCExpr grammar. It carries
+ the expected endpoints of an operation, not a derivation or a source flag.
+ A CheckedGoal is indexed by the SAME kernel, local context, and requested
+ goal. The only way the executable checker constructs it is by recovering
+ the genuine formation/typing/equality proof from the existing Monad core.
+
+ Unlike the older general-purpose KernelBootstrap dispatcher, this is the
+ AUTHORITATIVE compiler admission subset. We do not export untyped
+ reflexive conversion as a proof of a typing judgment. In particular,
+ arbitrary malformed terms cannot become well typed through ConvRefl.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelConversion
+import Syntax.Agda.Core.Rules.ClosedCaseElimination
+import Syntax.Agda.Core.Checkers.CanonicalValues
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelConversionReplay
+import Syntax.Agda.Core.Rules.TypedConversionRequests
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelNativeIotaReplay
+import Syntax.Agda.Core.Checkers.KernelLinkedCaseReplay
+import Syntax.Agda.Core.Checkers.KernelLinkedIotaReplay
+import Syntax.Agda.Core.Rules.KernelHeadTrace
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Rules.KernelSubstitutionJudgments
+import Syntax.Agda.Core.Rules.KernelDerivationAction
+import Syntax.Agda.Core.Checkers.KernelHeadReplay
+import Syntax.Agda.Core.Rules.KernelInductiveAction
+import Syntax.Agda.Core.Checkers.KernelInductiveTraceAction
+import Syntax.Agda.Core.Checkers.KernelCaseInterchangeReplay
+import Syntax.Agda.Core.Checkers.KernelTypedFusionReplay
+import Syntax.Agda.Core.Checkers.KernelSigmaJReplay
+import Syntax.Agda.Core.Checkers.KernelSigmaJSubstitution
+import Syntax.Agda.Core.Rules.KernelUnifiedReduction
+import Syntax.Agda.Core.Checkers.KernelUnifiedReplay
+import Syntax.Agda.Core.Checkers.KernelWeakHeadNormalization
+import Syntax.Agda.Core.Checkers.KernelBootstrapCaseNormalization
+
+import Syntax.Agda.Core.Rules.KernelDefinitionalEquality
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+import Syntax.Agda.Core.Rules.KernelDependentElimination
+import Syntax.Agda.Core.Rules.KernelRecordConversion
+import Syntax.Agda.Core.Syntax.ScopedUniverseClosing
+import Syntax.Agda.Core.Rules.KernelScopedUniverseAdmission
+import Logic.Derivation.Universe.Constraints
+import Logic.Derivation.Universe.Elaboration
+import Syntax.Agda.Core.Checkers.KernelRecursorPublication
+import Syntax.Agda.Core.Checkers.KernelDefinitionAdmission
+import Syntax.Agda.Core.Rules.KernelRecursorFormation
+import Syntax.Agda.Core.Syntax.IndexRefinements
+import Syntax.Agda.Core.Syntax.DependentEquationTelescopes
+import Syntax.Agda.Core.Rules.KernelIndexSolutions
+import Syntax.Agda.Core.Checkers.KernelIndexedUnification
+import Syntax.Agda.Core.Rules.KernelSingletonContraction
+import Syntax.Agda.Core.Rules.KernelSingletonReplay
+module Syntax.Agda.Core.Rules.KernelProgramGoals where
+
+
+;;; I. Goals do not introduce another syntax for expressions
+
+| The explicit goal type is part of the requested judgment. For ι, the
+| source, reduct, and common motive instance are all checked separately.
+| No operation is permitted to choose a new family from a printed name.
+data KernelGoal :: Nat → Set
+  GoalIndexSolution : Nat → IndexRefinementPlan n m →
+    DependentEquationRequests n count → KernelGoal n
+  | Eliminating x:A,p:Id x t requires more than a checked solution
+  | instance. C is a source goal in Γ,x,p and base lives in Γ at C[t,refl].
+  GoalSingletonContraction : (A t : Term n) →
+    (C : Term (S (S n))) → (base : Term n) → KernelGoal n
+  | Cycle 127: original raw program supplies all claimed concrete terms;
+  | the independent kernel replay reconstructs each proof from scratch.
+  GoalSingletonReplay : (A t : Term n) →
+    (C : Term (S (S n))) → (base : Term n) →
+    Context (S (S n)) → Sub (S (S n)) n → Sub n (S (S n)) →
+    (law J transport : Term (S (S n))) → KernelGoal n
+  | A closed, explicitly seeded finite unfolding, never an implicit fixpoint.
+  GoalRecursorApproximation : (unfoldBudget headBudget depth family : Nat) →
+    Term 1 → List (Nat, Term 0) → (seed input target A : Term 0) → KernelGoal 0
+
+  GoalGuardedDefinitionDelta : Nat → Term n → Term n → KernelGoal n
+  GoalDefinitionDelta : Nat → Term n → KernelGoal n
+  GoalSort : (A : Term n) → Level → KernelGoal n
+
+  | Arbitrary supported SCExpr, including nested kernel-owned applications.
+  | There is no family/constructor provenance recipe supplied by the caller.
+  GoalTerm : (term A : Term n) → KernelGoal n
+
+  GoalConstructor : (family constructor : Nat) → List (Term n) →
+                    (result A : Term n) → KernelGoal n
+
+  GoalCase : Nat → Term n → Term (S n) → List (Nat, Term n) →
+             (result A : Term n) → KernelGoal n
+
+  GoalIota : Nat → Term n → Term (S n) → List (Nat, Term n) →
+             (source target A : Term n) → KernelGoal n
+
+  | Native recursive constructor fields and native case branches cannot
+  | be checked by the old HasType-only iota rule. Their rechecker produces
+  | KCIotaNative after independently checking BOTH endpoints.
+  GoalNativeIota : Nat → Term n → Term (S n) → List (Nat, Term n) →
+                   (source target A : Term n) → KernelGoal n
+
+  | Linked goals are independently checked against the original ordered
+  | family. Unlike GoalCase, they do not invoke the old HasType eliminator.
+  GoalLinkedCase : Nat → Term n → Term (S n) → List (Nat, Term n) →
+                   (result A : Term n) → KernelGoal n
+
+  GoalLinkedIota : Nat → Term n → Term (S n) → List (Nat, Term n) →
+                   (source target A : Term n) → KernelGoal n
+
+  | A uniform kernel-native trace of β and ι head reductions.
+  | No caller can provide intermediate redexes or an unchecked type.
+  GoalHeadTrace : List HeadInstruction →
+                  (source target A : Term n) → KernelGoal n
+
+  | A cross-context typing request: Γ ⊢ t:A and Δ ⊢ σ:Γ entail
+  | an independently checked Δ ⊢ t[σ]:A[σ]. Both external endpoints
+  | are syntactic claims, refined by structural equality after checking.
+  GoalSubstitution : (m : Nat) → (Δ : Context m) → (σ : Sub n m) →
+                     (t A : Term n) → (target B : Term m) → KernelGoal n
+
+  | Historical action entrypoint: concrete replay reconstructs BOTH
+  | endpoint derivations. It does not assert the universal substitution
+  | theorem or a structural transformation of every KernelHasType rule.
+  GoalDerivationTransport : (m : Nat) → (Δ : Context m) →
+                            (σ : Sub n m) →
+                            (t A : Term n) → (target B : Term m) → KernelGoal n
+
+  | Cycle 92: the compiler asks to transport an actual inductive
+  | introduction or elimination derivation. The source term and both
+  | requested destination endpoints are raw SCExpr, never proof objects.
+  GoalInductiveTransport : (m : Nat) → (Δ : Context m) → (σ : Sub n m) →
+                           (t A : Term n) → (target B : Term m) → KernelGoal n
+
+  | Finite β/ι naturality keeps the source case derivation and both
+  | independently replayed traces. A mere instruction list grants no proof.
+  GoalInductiveTrace : (m : Nat) → (Δ : Context m) → (σ : Sub n m) →
+                       List HeadInstruction → (source target A : Term n) →
+                       (expected B : Term m) → KernelGoal n
+
+  | Cycle 93: complete dependent case/substitution coherence.
+  | The exact target and type are untrusted claims; kernel-owned replay
+  | checks both typings, branch inventory, and motive interchange.
+  GoalCaseInterchange : (m : Nat) → (Δ : Context m) → (σ : Sub n m) →
+                        (s : Term n) → (P : Term (S n)) →
+                        List (Nat, Term n) → (A : Term n) →
+                        (expected B : Term m) → KernelGoal n
+
+  | Cycle 94: two typed substitutions and a full derivation of their
+  | structural fusion. The source and both destinations are contexts in
+  | the original immutable KernelSignature; claimed endpoints are raw.
+  GoalTypedFusion : (m k : Nat) →
+                    (Δ : Context m) → (Θ : Context k) →
+                    (σ : Sub n m) → (τ : Sub m k) →
+                    (t A : Term n) → (result B : Term k) → KernelGoal n
+
+  | Cycle 95: the raw source itself determines fst/snd/J computation.
+  | Neither the reduct nor its type can authorize a proof by being named.
+  GoalPrimitiveReduction : (source target A : Term n) → KernelGoal n
+
+  | A general J under a typed context morphism. The resulting type is
+  | checked using lift², not the ordinary motive lift under one binder.
+  GoalDependentJTransport : (m : Nat) → (Δ : Context m) →
+    (σ : Sub n m) → (A x : Term n) → (P : Term (S (S n))) →
+    (base y path : Term n) → (result expected : Term m) → KernelGoal n
+
+  | Cycle 97: arbitrary finite, exact β/ι/fst/snd/J transcript.
+  | The raw instruction labels carry no typing or equality authority.
+  GoalUnifiedTrace : List UnifiedInstruction →
+                     (source target A : Term n) → KernelGoal n
+
+  | Head normalization is bounded and MUST reach a neutral supported head.
+  | A prefix interrupted by fuel exhaustion never counts as normal.
+  GoalWeakHeadNormalization : Nat →
+                              (source target A : Term n) → KernelGoal n
+
+  | Cycle 105: typed mixed β/ζ/π/J/ι normalization through the actual
+  | admitted linked family. The requested result is an untrusted endpoint.
+  GoalMixedHeadNormalization : Nat →
+    (source target A : Term n) → KernelGoal n
+
+  | Cycle 98: one kernel-owned definitionally equal judgment, with the
+  | two sides checked and independently normalized at the SAME type.
+  | Raw requested views and exact final endpoints; no prefix proof supplied.
+  | Raw source context may contain level holes; the current goal context is
+  | the independently reconstructed, exact closed context.
+  GoalScopedUniverseTyping : (solveBudget closeBudget : Nat) →
+    List RigidUniverseArgument → List ScopedUniverseMeta → LevelPolicy →
+    List SourcedConstraint → Context n →
+    (source sourceType expected expectedType : Term n) → KernelGoal n
+
+  GoalRecordEta : (expansionFuel : Nat) →
+    (receiver expected expectedType : Term n) → KernelGoal n
+
+  GoalRecordProjectionBeta : (id field : Nat) → List (Nat, Term n) →
+    (expected expectedType : Term n) → KernelGoal n
+
+  GoalDependentSpine : (comparisonBudget headBudget : Nat) →
+    (prefix Tin : Term n) → List (ApplicationView n) →
+    (result resultType : Term n) → KernelGoal n
+
+  GoalSigmaProjectionTransport : (comparisonBudget headBudget : Nat) →
+    (pair A : Term n) → (B : Term (S n)) →
+    (D : Term n) → (C : Term (S n)) → (ℓ k : Level) → KernelGoal n
+
+  GoalDefinitionalEquality : (comparisonBudget headBudget : Nat) →
+    (left right A : Term n) → KernelGoal n
+
+  GoalTypedTrace : KernelTermRecipe n →
+                   List (TypedConversionInstruction n) →
+                   (source target A : Term n) → KernelGoal n
+
+
+;;; II. A successful goal contains the exact kernel-typed derivation
+
+data CheckedKernelGoal :: KernelSignature Σ keys → Context n →
+                          KernelGoal n → Set
+  GoalHasIndexSolution : CheckedIndexSolution kernel Γ plan requests →
+    CheckedKernelGoal kernel Γ (GoalIndexSolution budget plan requests)
+
+  GoalHasSingletonContraction :
+    KernelSingletonContraction kernel Γ A t C base →
+    CheckedKernelGoal kernel Γ (GoalSingletonContraction A t C base)
+
+  GoalHasSingletonReplay :
+    KernelSingletonReplay kernel Γ A t C base
+      source collapse expand law J transport →
+    CheckedKernelGoal kernel Γ
+      (GoalSingletonReplay A t C base source collapse expand law J transport)
+
+  GoalHasRecursorApproximation :
+    CheckedRecursorApproximation kernel family motive methods seed input depth target A →
+    CheckedKernelGoal kernel Empty
+      (GoalRecursorApproximation unfoldBudget headBudget depth family
+        motive methods seed input target A)
+
+  GoalHasGuardedDefinitionDelta : ExactGuardedDefinitionDelta kernel Γ id input target →
+    CheckedKernelGoal kernel Γ (GoalGuardedDefinitionDelta id input target)
+
+  GoalHasDefinitionDelta : ExactDefinitionDelta kernel Γ id target →
+    CheckedKernelGoal kernel Γ (GoalDefinitionDelta id target)
+
+  GoalHasDependentJTransport :
+    ExactTransportedJ kernel Γ Δ σ A x P base y path result expected →
+    CheckedKernelGoal kernel Γ
+      (GoalDependentJTransport m Δ σ A x P base y path result expected)
+
+  GoalHasUnifiedTrace :
+    CheckedUnifiedTrace kernel Γ instructions source target A →
+    CheckedKernelGoal kernel Γ
+      (GoalUnifiedTrace instructions source target A)
+
+  GoalHasMixedHeadNormalization :
+    ExactKernelMixedNormal kernel Γ source target A →
+    CheckedKernelGoal kernel Γ
+      (GoalMixedHeadNormalization fuel source target A)
+
+  GoalHasWeakHeadNormalization :
+    ExactWeakHead kernel Γ source target A →
+    CheckedKernelGoal kernel Γ
+      (GoalWeakHeadNormalization fuel source target A)
+
+  GoalHasScopedUniverseTyping :
+    CheckedScopedUniverseTyping kernel rigids metas policy input sourceΓ Γ
+      source sourceType expected expectedType →
+    CheckedKernelGoal kernel Γ
+      (GoalScopedUniverseTyping solveBudget closeBudget rigids metas policy input
+        sourceΓ source sourceType expected expectedType)
+
+  GoalHasRecordEta :
+    CheckedRecordConversion kernel Γ receiver expected expectedType →
+    CheckedKernelGoal kernel Γ (GoalRecordEta limit receiver expected expectedType)
+
+  GoalHasRecordProjectionBeta :
+    CheckedRecordConversion kernel Γ (Proj field (Record id values)) expected expectedType →
+    CheckedKernelGoal kernel Γ (GoalRecordProjectionBeta id field values expected expectedType)
+
+  GoalHasDependentSpine :
+    CheckedDependentSpine kernel Γ prefix Tin views result resultType →
+    CheckedKernelGoal kernel Γ
+      (GoalDependentSpine budget headBudget prefix Tin views result resultType)
+
+  GoalHasSigmaProjectionTransport :
+    CheckedSigmaProjectionTransport kernel Γ pair A B D C ℓ k →
+    CheckedKernelGoal kernel Γ
+      (GoalSigmaProjectionTransport budget headBudget pair A B D C ℓ k)
+
+  GoalHasDefinitionalEquality :
+    CheckedKernelDefinition kernel Γ left right A →
+    CheckedKernelGoal kernel Γ
+      (GoalDefinitionalEquality budget headBudget left right A)
+
+  GoalHasPrimitiveReduction :
+    ExactPrimitive kernel Γ source target A →
+    CheckedKernelGoal kernel Γ (GoalPrimitiveReduction source target A)
+
+  GoalHasTerm : KernelHasType kernel Γ term A →
+                CheckedKernelGoal kernel Γ (GoalTerm term A)
+
+  GoalHasSort :
+    (proof : KernelSort kernel Γ A) →
+    kernel-sort-level proof ≡ ℓ →
+    CheckedKernelGoal kernel Γ (GoalSort A ℓ)
+
+  GoalHasConstructor :
+    CanonicalValue kernel Γ (Con constructor args) (Global family) →
+    result ≡ Con constructor args →
+    A ≡ Global family →
+    CheckedKernelGoal kernel Γ
+      (GoalConstructor family constructor args result A)
+
+  GoalHasCase :
+    (case : ClosedEliminator kernel Γ) →
+    closed-case-family case ≡ family →
+    closed-case-term case ≡ Case scrutinee motive arms →
+    closed-case-term case ≡ result →
+    closed-case-type case ≡ A →
+    CheckedKernelGoal kernel Γ
+      (GoalCase family scrutinee motive arms result A)
+
+  GoalHasLinkedCase :
+    LinkedCaseCertificate kernel Γ family scrutinee motive arms result A →
+    CheckedKernelGoal kernel Γ
+      (GoalLinkedCase family scrutinee motive arms result A)
+
+  GoalHasLinkedIota :
+    LinkedIotaCertificate kernel Γ family scrutinee motive arms source target A →
+    CheckedKernelGoal kernel Γ
+      (GoalLinkedIota family scrutinee motive arms source target A)
+
+  GoalHasHeadTrace :
+    CheckedHeadTrace kernel Γ instructions source target A →
+    CheckedKernelGoal kernel Γ
+      (GoalHeadTrace instructions source target A)
+
+  GoalHasSubstitution :
+    ExactKernelSubstitution kernel Γ Δ σ t A target B →
+    CheckedKernelGoal kernel Γ
+      (GoalSubstitution m Δ σ t A target B)
+
+  GoalHasDerivedTransport :
+    KernelExactDerivedTyping kernel Γ Δ σ t A target B →
+    CheckedKernelGoal kernel Γ
+      (GoalDerivationTransport m Δ σ t A target B)
+
+  GoalHasInductiveTransport :
+    ExactKernelInductiveAction kernel Γ Δ σ t A target B →
+    CheckedKernelGoal kernel Γ
+      (GoalInductiveTransport m Δ σ t A target B)
+
+  GoalHasInductiveTrace :
+    ExactInductiveNaturalTrace kernel Γ Δ σ instructions source target A expected B →
+    CheckedKernelGoal kernel Γ
+      (GoalInductiveTrace m Δ σ instructions source target A expected B)
+
+  GoalHasCaseInterchange :
+    ExactKernelCaseInterchange kernel Γ Δ σ s P branches A expected B →
+    CheckedKernelGoal kernel Γ
+      (GoalCaseInterchange m Δ σ s P branches A expected B)
+
+  GoalHasTypedFusion :
+    ExactKernelTypedFusion kernel Γ Δ Θ σ τ t A result B →
+    CheckedKernelGoal kernel Γ
+      (GoalTypedFusion m k Δ Θ σ τ t A result B)
+
+  GoalHasTypedTrace :
+    CheckedTypedTranscript kernel Γ initial instructions source target A →
+    CheckedKernelGoal kernel Γ
+      (GoalTypedTrace initial instructions source target A)
+
+  GoalHasNativeIota :
+    ExactNativeIota kernel Γ family scrutinee motive arms source target A →
+    CheckedKernelGoal kernel Γ
+      (GoalNativeIota family scrutinee motive arms source target A)
+
+  GoalHasIota :
+    (proof : ReplayedKernelIota kernel Γ source target A) →
+    closed-case-family (replayed-case proof) ≡ family →
+    closed-case-term (replayed-case proof) ≡ Case scrutinee motive arms →
+    closed-case-term (replayed-case proof) ≡ source →
+    CheckedKernelGoal kernel Γ
+      (GoalIota family scrutinee motive arms source target A)
+
+
+;;; III. Checked goals are compositional in the same immutable kernel
+
+| A result batch cannot mix certificates derived from different signatures,
+| contexts, or inductive inventories. Neither list length nor a Boolean
+| source flag can cast one checked batch to another declaration prefix.
+data CheckedGoalBatch :: KernelSignature Σ keys → Context n →
+                         List (KernelGoal n) → Set
+  GoalsNil : CheckedGoalBatch kernel Γ []
+  GoalsCons : CheckedKernelGoal kernel Γ goal →
+              CheckedGoalBatch kernel Γ rest →
+              CheckedGoalBatch kernel Γ (goal ∷ rest)
+
+checked-goal-count : CheckedGoalBatch kernel Γ goals → Nat
+checked-goal-count GoalsNil = Z
+checked-goal-count (GoalsCons _ rest) = S (checked-goal-count rest)
+
+| These logical projections cannot be used as a proof constructor. The
+| original derivations are preserved inside the indexed CheckedGoalBatch.
+| Only an independently replayed or newly checked batch may be published.

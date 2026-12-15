@@ -1,0 +1,107 @@
+;;; IndexTyping.mon --- Dependent index telescopes and checked instantiation
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core index-typing subject-substitution telescope
+
+;;; Commentary:
+
+ The telescope is ordered. Checking i₁ against A₁ substitutes i₁ before
+ checking i₂ against A₂[i₁], and so on. No flat list of unrelated types
+ can reproduce this judgment. Successful checks construct HasType evidence
+ against the EXISTING certified ordinary signature.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.InductiveFormation
+import Syntax.Agda.Core.Checkers.Derivations
+
+module Syntax.Agda.Core.Rules.IndexTyping where
+
+
+;;; I. Formation of a dependent index telescope
+
+data FormedIndices :: (Σ : Signature k) → (Γ : Context n) →
+                      IndexTelescope n → Set
+  IndexEnd  : FormedIndices Σ Γ IndicesEnd
+  IndexBind : HasType Σ Γ (parameter-type p) (U ℓ) →
+              FormedIndices Σ (Extend Γ (parameter-type p)) rest →
+              FormedIndices Σ Γ (IndicesBind p rest)
+
+data IndexTypeError :: Set
+  InvalidIndexType : DerivationError → IndexTypeError
+  InvalidIndexTerm : DerivationError → IndexTypeError
+  TooFewIndices    : IndexTypeError
+  TooManyIndices   : IndexTypeError
+  UncheckedIndex   : IndexTypeError
+
+check-index-telescope : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                        (Γ : Context n) → (Δ : IndexTelescope n) →
+                        Either IndexTypeError (FormedIndices Σ Γ Δ)
+check-index-telescope fuel valid Γ IndicesEnd = Right IndexEnd
+check-index-telescope fuel valid Γ (IndicesBind p rest) =
+  sort-proof fuel valid Γ (parameter-type p)
+    | Left error → Left (InvalidIndexType error)
+    | Right (SortDone level premise) →
+        check-index-telescope fuel valid
+          (Extend Γ (parameter-type p)) rest
+          | Left error → Left error
+          | Right tail → Right (IndexBind premise tail)
+
+
+;;; II. Dependent application carries a derivation for EVERY argument
+
+| The source index list is preserved in the result index of this GADT.
+| The tail telescope is instantiated using the actual head argument.
+data CheckedIndices :: (Σ : Signature k) → (Γ : Context n) →
+                       IndexTelescope n → List (Term n) → Set
+  IndicesNil  : CheckedIndices Σ Γ IndicesEnd []
+  IndicesCons : (index : Term n) →
+                (tailIndices : List (Term n)) →
+                HasType Σ Γ index (parameter-type p) →
+                CheckedIndices Σ Γ
+                  (substitute-indices (single n index) rest) tailIndices →
+                CheckedIndices Σ Γ (IndicesBind p rest)
+                  (index ∷ tailIndices)
+
+check-index-arguments : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                        (Γ : Context n) → (Δ : IndexTelescope n) →
+                        (indices : List (Term n)) →
+                        Either IndexTypeError (CheckedIndices Σ Γ Δ indices)
+check-index-arguments _ _ _ IndicesEnd [] = Right IndicesNil
+check-index-arguments _ _ _ IndicesEnd (_ ∷ _) = Left TooManyIndices
+check-index-arguments _ _ _ (IndicesBind _ _) [] = Left TooFewIndices
+check-index-arguments fuel valid Γ (IndicesBind p rest) (x ∷ xs) =
+  check-proof fuel valid Γ x (parameter-type p)
+    | Left err → Left (InvalidIndexTerm err)
+    | Right (Done premise) →
+        check-index-arguments fuel valid Γ
+          (substitute-indices (single (context-length Γ) x) rest) xs
+          | Left err → Left err
+          | Right tail → Right (IndicesCons x xs premise tail)
+
+;;; III. The checked spine is stable under a dependent environment
+
+| This is the semantic preservation obligation for first-class modules:
+| a checked substitution of ambient parameters must transport the entire
+| index telescope, not merely change the printed family name.
+data IndexedReindexing :: IndexTelescope n → IndexTelescope m → Set
+  Reindexed : (σ : Sub n m) → (source : IndexTelescope n) →
+              IndexedReindexing source (substitute-indices σ source)
+
+reindex-indices : (σ : Sub n m) → (Δ : IndexTelescope n) →
+                  IndexedReindexing Δ (substitute-indices σ Δ)
+reindex-indices σ Δ = Reindexed σ Δ
+
+| Reindexing is NOT itself a typing derivation: transport of CheckedIndices
+| requires the typed-substitution lemma for HasType. The compiler must not
+| infer this evidence from the mere existence of a CMSubstitution value.

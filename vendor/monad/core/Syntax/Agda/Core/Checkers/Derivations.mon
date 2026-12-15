@@ -1,0 +1,489 @@
+;;; Derivations.mon --- A proof-producing syntax-directed typechecker
+
+:author Laluxx
+:version 0.2.0
+:keywords agda-core correct-by-construction dependent derivation checking
+
+;;; Commentary:
+
+ The core now indexes HasType by a certified global signature. Direct
+ global synthesis uses an Entry proof, while nontrivial coercion requires a
+ Converts witness made by Checkers.Converter. Neither a Boolean result nor
+ a raw signature is a typing derivation. The checker remains incomplete for
+ higher congruence, eta, constructors and universes with metas.
+
+ This is substantive executable Monad: mutually recursive structural search,
+ dependent Π/Σ formation, λ checking, variable rules, identity introduction,
+ J's two-binder motive and annotated checking. There is no opaque primitive,
+ unchecked cast, 'axiom', postulate or admission from a bool.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Fin
+import Data.Either
+import Data.Maybe
+import Logic.Derivation.DependentCore
+import Logic.Derivation.ScopedKernel
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.SignatureMembership
+import Syntax.Agda.Core.Checkers.Converter
+
+module Syntax.Agda.Core.Checkers.Derivations where
+
+
+;;; I. Proof-relevant successful results
+
+data DerivationError :: Set
+  OutOfFuel              : DerivationError
+  CannotSynthesize       : DerivationError
+  ExpectedFunction       : DerivationError
+  ExpectedProduct        : DerivationError
+  ExpectedUniverse       : DerivationError
+  UnsolvedLevel          : DerivationError
+  DifferentTypes         : DerivationError
+  OutsideSignature       : DerivationError
+  UncertifiedConstructor : DerivationError
+
+| The HasType witness is indexed by the term actually provided to the
+| checker. A fabricated result type alone cannot construct Synthesized.
+data Synthesized :: (Σ : Signature k) → (Γ : Context n) → (t : Term n) → Set
+  Synth : (A : Term n) → HasType Σ Γ t A → Synthesized Σ Γ t
+
+data Checked :: (Σ : Signature k) → (Γ : Context n) → (t A : Term n) → Set
+  Done : HasType Σ Γ t A → Checked Σ Γ t A
+
+data SortChecked :: (Σ : Signature k) → (Γ : Context n) → (A : Term n) → Set
+  SortDone : (ℓ : Level) → HasType Σ Γ A (U ℓ) → SortChecked Σ Γ A
+
+
+;;; II. Decidable CLOSED universe witnesses, not Boolean proof reflection
+
+closed-evidence : (ℓ : Level) → Maybe (ClosedLevel ℓ)
+closed-evidence DCZero = Just ClosedZero
+closed-evidence (DCSuccessor ℓ) =
+  closed-evidence ℓ
+    | Just witness → Just (ClosedSuc witness)
+    | Nothing      → Nothing
+closed-evidence (DCMaximum ℓ k) =
+  closed-evidence ℓ
+    | Just left → closed-evidence k
+        | Just right → Just (ClosedMax left right)
+        | _          → Nothing
+    | Nothing → Nothing
+closed-evidence (DCParameter _) = Nothing
+closed-evidence (DCMeta _)      = Nothing
+
+
+;;; III. Conversion errors cannot masquerade as proof success
+
+convert-for-typing : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                     (Γ : Context n) → (left-term : Term n) →
+                     (right-term : Term n) →
+                     Either DerivationError (Converts Σ Γ left-term right-term)
+convert-for-typing fuel valid Γ left-term right-term =
+  convert-evidence fuel valid Γ left-term right-term
+    | Right witness → Right witness
+    | Left ConversionFuel → Left OutOfFuel
+    | Left DifferentHeads → Left DifferentTypes
+
+
+;;; IV. Derivation-producing bidirectional checking
+
+mutual
+  sort-proof : (fuel : Nat) → (valid : CheckedSignature Σ) →
+               (Γ : Context n) → (candidate : Term n) →
+               Either DerivationError (SortChecked Σ Γ candidate)
+  sort-proof Z _ _ _ = Left OutOfFuel
+  sort-proof (S fuel) valid Γ candidate =
+    synth-proof fuel valid Γ candidate
+      | Left err → Left err
+      | Right (Synth (U ℓ) witness) → Right (SortDone ℓ witness)
+      | Right (Synth actual witness) →
+          expose-head fuel valid Γ actual
+            | Right (HeadUniverse ℓ conversion) →
+                closed-evidence ℓ
+                  | Just universe →
+                      Right (SortDone ℓ
+                        (TyConvert witness (TyUniverse universe) conversion))
+                  | Nothing → Left UnsolvedLevel
+            | _ → Left ExpectedUniverse
+
+  | This checker accepts expected type conversion only through an actual
+  | Converts derivation (constructive identity or bounded βδζJ reduction).
+  | Unsupported congruences and exhausted fuel result in rejection.
+  check-proof : (fuel : Nat) → (valid : CheckedSignature Σ) → (Γ : Context n) →
+                (t : Term n) → (expected-type : Term n) →
+                Either DerivationError (Checked Σ Γ t expected-type)
+  check-proof Z _ _ _ _ = Left OutOfFuel
+  check-proof (S fuel) valid Γ (Lam annotation body) expected-type =
+    expose-head fuel valid Γ expected-type
+      | Left ConversionFuel → Left OutOfFuel
+      | Left DifferentHeads → Left ExpectedFunction
+      | Right (HeadPi domain codomain head-conversion) →
+          convert-for-typing fuel valid Γ annotation domain
+            | Left err → Left err
+            | Right domain-conversion →
+                sort-proof fuel valid Γ annotation
+                  | Left err → Left err
+                  | Right (SortDone _ domain-proof) →
+                      check-proof fuel valid (Extend Γ annotation) body codomain
+                        | Left err → Left err
+                        | Right (Done body-proof) →
+                            sort-proof fuel valid Γ expected-type
+                              | Left err → Left err
+                              | Right (SortDone _ expected-proof) →
+                                  Right (Done (TyConvert (TyLam domain-proof body-proof) expected-proof (ConvTrans (ConvPi domain-conversion ConvRefl) (ConvSym head-conversion))))
+      | Right _ → Left ExpectedFunction
+  check-proof (S fuel) valid Γ
+      (Pair x y (Sigma domain codomain)) (Sigma domain codomain) =
+    check-proof fuel valid Γ x domain
+      | Left err → Left err
+      | Right (Done left-proof) →
+          check-proof fuel valid Γ y (instantiate (context-length Γ) codomain x)
+            | Left err → Left err
+            | Right (Done right-proof) →
+                sort-proof fuel valid Γ domain
+                  | Left err → Left err
+                  | Right (SortDone ℓ domain-proof) →
+                      sort-proof fuel valid (Extend Γ domain) codomain
+                        | Left err → Left err
+                        | Right (SortDone k codomain-proof) →
+                            Right (Done
+                              (TyPair left-proof right-proof
+                                (TySigma domain-proof codomain-proof)))
+  check-proof (S fuel) valid Γ term expected-type =
+    synth-proof fuel valid Γ term
+      | Right (Synth actual proof) →
+          convert-for-typing fuel valid Γ actual expected-type
+            | Left err → Left err
+            | Right conversion →
+                sort-proof fuel valid Γ expected-type
+                  | Left err → Left err
+                  | Right (SortDone _ type-valid) →
+                      Right (Done (TyConvert proof type-valid conversion))
+      | Left err              → Left err
+
+  synth-proof : (fuel : Nat) → (valid : CheckedSignature Σ) → (Γ : Context n) → (t : Term n) →
+                Either DerivationError (Synthesized Σ Γ t)
+  synth-proof Z _ _ _ = Left OutOfFuel
+  synth-proof (S fuel) valid Γ (V i) =
+    Right (Synth (lookup-type (context-length Γ) Γ i) (TyVar i))
+  synth-proof (S fuel) valid Γ (Global id) =
+    lookup-checked valid id
+      | Just (Located d membership) →
+          Right (Synth (embed-closed (context-length Γ) (declared-type d))
+                       (TyGlobal valid d membership))
+      | Nothing → Left OutsideSignature
+  synth-proof (S fuel) valid Γ (U ℓ) =
+    closed-evidence ℓ
+      | Just level → Right (Synth (U (DCSuccessor ℓ)) (TyUniverse level))
+      | Nothing    → Left UnsolvedLevel
+  synth-proof (S fuel) valid Γ Unit = Right (Synth (U DCZero) TyUnit)
+  synth-proof (S fuel) valid Γ Trivial = Right (Synth Unit TyStar)
+  synth-proof (S fuel) valid Γ (Pi domain codomain) =
+    sort-proof fuel valid Γ domain
+      | Left err → Left err
+      | Right (SortDone ℓ domain-proof) →
+          sort-proof fuel valid (Extend Γ domain) codomain
+            | Left err → Left err
+            | Right (SortDone k codomain-proof) →
+                Right (Synth (U (DCMaximum ℓ k))
+                  (TyPi domain-proof codomain-proof))
+  synth-proof (S fuel) valid Γ (Sigma domain codomain) =
+    sort-proof fuel valid Γ domain
+      | Left err → Left err
+      | Right (SortDone ℓ domain-proof) →
+          sort-proof fuel valid (Extend Γ domain) codomain
+            | Left err → Left err
+            | Right (SortDone k codomain-proof) →
+                Right (Synth (U (DCMaximum ℓ k))
+                  (TySigma domain-proof codomain-proof))
+  synth-proof (S fuel) valid Γ (Lam _ _) = Left CannotSynthesize
+  synth-proof (S fuel) valid Γ (App f x) =
+    synth-proof fuel valid Γ f
+      | Left err → Left err
+      | Right (Synth (Pi domain codomain) function) →
+          check-proof fuel valid Γ x domain
+            | Left err → Left err
+            | Right (Done argument) →
+                Right (Synth (instantiate (context-length Γ) codomain x)
+                  (TyApp function argument))
+      | Right (Synth actual function) →
+          expose-head fuel valid Γ actual
+            | Right (HeadPi domain codomain conversion) →
+                sort-proof fuel valid Γ (Pi domain codomain)
+                  | Left err → Left err
+                  | Right (SortDone _ formed) →
+                      check-proof fuel valid Γ x domain
+                        | Left err → Left err
+                        | Right (Done argument) →
+                            Right
+                              (Synth
+                                (instantiate (context-length Γ) codomain x)
+                                (TyApp
+                                  (TyConvert function formed conversion)
+                                  argument))
+            | _ → Left ExpectedFunction
+  synth-proof (S fuel) valid Γ (Pair x y (Sigma domain codomain)) =
+    check-proof fuel valid Γ x domain
+      | Left err → Left err
+      | Right (Done left-proof) →
+          check-proof fuel valid Γ y
+            (instantiate (context-length Γ) codomain x)
+            | Left err → Left err
+            | Right (Done right-proof) →
+                sort-proof fuel valid Γ domain
+                  | Left err → Left err
+                  | Right (SortDone _ domain-proof) →
+                      sort-proof fuel valid (Extend Γ domain) codomain
+                        | Left err → Left err
+                        | Right (SortDone _ codomain-proof) →
+                            Right (Synth (Sigma domain codomain)
+                              (TyPair left-proof right-proof
+                                (TySigma domain-proof codomain-proof)))
+  synth-proof (S fuel) valid Γ (Pair _ _ _) = Left ExpectedProduct
+  synth-proof (S fuel) valid Γ (First p) =
+    synth-proof fuel valid Γ p
+      | Left err → Left err
+      | Right (Synth (Sigma domain codomain) witness) →
+          Right (Synth domain (TyFirst witness))
+      | Right (Synth actual witness) →
+          expose-head fuel valid Γ actual
+            | Right (HeadSigma domain codomain conversion) →
+                sort-proof fuel valid Γ (Sigma domain codomain)
+                  | Left err → Left err
+                  | Right (SortDone _ formed) →
+                      Right
+                        (Synth domain
+                          (TyFirst (TyConvert witness formed conversion)))
+            | _ → Left ExpectedProduct
+  synth-proof (S fuel) valid Γ (Second p) =
+    synth-proof fuel valid Γ p
+      | Left err → Left err
+      | Right (Synth (Sigma domain codomain) witness) →
+          Right (Synth
+            (instantiate (context-length Γ) codomain (First p))
+            (TySecond witness))
+      | Right (Synth actual witness) →
+          expose-head fuel valid Γ actual
+            | Right (HeadSigma domain codomain conversion) →
+                sort-proof fuel valid Γ (Sigma domain codomain)
+                  | Left err → Left err
+                  | Right (SortDone _ formed) →
+                      Right (Synth
+                        (instantiate (context-length Γ) codomain (First p))
+                        (TySecond (TyConvert witness formed conversion)))
+            | _ → Left ExpectedProduct
+  synth-proof (S fuel) valid Γ (Equal domain left right) =
+    sort-proof fuel valid Γ domain
+      | Left err → Left err
+      | Right (SortDone ℓ domain-proof) →
+          check-proof fuel valid Γ left domain
+            | Left err → Left err
+            | Right (Done left-proof) →
+                check-proof fuel valid Γ right domain
+                  | Left err → Left err
+                  | Right (Done right-proof) →
+                      Right
+                        (Synth (U ℓ)
+                          (TyIdentity domain-proof left-proof right-proof))
+  synth-proof (S fuel) valid Γ (Refl domain term) =
+    sort-proof fuel valid Γ domain
+      | Left err → Left err
+      | Right (SortDone _ domain-proof) →
+          check-proof fuel valid Γ term domain
+            | Left err → Left err
+            | Right (Done witness) →
+                Right
+                  (Synth (Equal domain term term)
+                    (TyRefl domain-proof witness))
+  synth-proof (S fuel) valid Γ
+      (ElimJ domain anchor-term motive-term base-term target-term path-term) =
+    sort-proof fuel valid Γ domain
+      | Left err → Left err
+      | Right (SortDone _ domain-proof) →
+          check-proof fuel valid Γ anchor-term domain
+            | Left err → Left err
+            | Right (Done anchor) →
+                check-proof fuel valid Γ target-term domain
+                  | Left err → Left err
+                  | Right (Done target) →
+                      check-proof fuel valid Γ path-term
+                        (Equal domain anchor-term target-term)
+                        | Left err → Left err
+                        | Right (Done path) →
+                            sort-proof fuel valid
+                              (Extend (Extend Γ domain)
+                                (Equal
+                                  (weaken (context-length Γ) domain)
+                                  (weaken (context-length Γ) anchor-term)
+                                  (V FZ)))
+                              motive-term
+                              | Left err → Left err
+                              | Right (SortDone _ motive-proof) →
+                                  check-proof fuel valid Γ base-term
+                                    (instantiate-twice
+                                      (context-length Γ) motive-term
+                                      anchor-term
+                                      (Refl domain anchor-term))
+                                    | Left err → Left err
+                                    | Right (Done base) →
+                                        Right
+                                          (Synth
+                                            (instantiate-twice
+                                              (context-length Γ) motive-term
+                                              target-term path-term)
+                                            (TyJ domain-proof anchor motive-proof
+                                              base target path))
+  synth-proof (S fuel) valid Γ (Let annotation value body) =
+    sort-proof fuel valid Γ annotation
+      | Left err → Left err
+      | Right (SortDone _ domain-proof) →
+          check-proof fuel valid Γ value annotation
+            | Left err → Left err
+            | Right (Done witness) →
+                synth-proof fuel valid (Extend Γ annotation) body
+                  | Left err → Left err
+                  | Right (Synth result-type result) →
+                      Right (Synth
+                        (instantiate (context-length Γ) result-type value)
+                        (TyLet domain-proof witness result))
+  synth-proof (S fuel) valid Γ (Con _ _) = Left UncertifiedConstructor
+  synth-proof (S fuel) valid Γ (Record _ _) = Left UncertifiedConstructor
+  synth-proof (S fuel) valid Γ (Proj _ _) = Left UncertifiedConstructor
+  synth-proof (S fuel) valid Γ (Case _ _ _) = Left UncertifiedConstructor
+  synth-proof (S fuel) valid Γ (Ascribe term annotation) =
+    sort-proof fuel valid Γ annotation
+      | Left err → Left err
+      | Right (SortDone _ domain-proof) →
+          check-proof fuel valid Γ term annotation
+            | Left err → Left err
+            | Right (Done witness) →
+                Right (Synth annotation (TyAscribe domain-proof witness))
+
+
+;;; IV. A closed proof is a computational object, not an assertion
+
+prove-closed : (fuel : Nat) → (t : Term 0) →
+               (expected-type : Term 0) →
+               Either DerivationError (Checked SigNil Empty t expected-type)
+prove-closed fuel t expected-type =
+  check-proof fuel CheckedNil Empty t expected-type
+
+| General proof-producing entrypoint. The signature is supplied as evidence,
+| and only the *type* of this result determines its associated signature.
+prove-in : (fuel : Nat) → (checked : CheckedSignature Σ) →
+           (Γ : Context n) → (t : Term n) → (expected-type : Term n) →
+           Either DerivationError (Checked Σ Γ t expected-type)
+prove-in fuel checked Γ t expected-type =
+  check-proof fuel checked Γ t expected-type
+
+tests
+  :cycle85-pi-sigma-identity-j-typing:
+  assert-eq (match (check-proof 96 CheckedNil Empty
+    (Lam Unit Trivial) (Ascribe (Pi Unit Unit) (U DCZero))) with
+      | Right (Done (TyConvert (TyLam _ _) _ _)) → True
+      | _ → False) True
+    "Lambda checking exposes a reducible expected Pi type"
+  assert-eq (match (check-proof 128 CheckedNil Empty
+    (Lam (Ascribe Unit (U DCZero)) Trivial) (Pi Unit Unit)) with
+      | Right (Done
+          (TyConvert (TyLam _ _) _
+            (ConvTrans (ConvPi _ _) (ConvSym _)))) → True
+      | _ → False) True
+    "Lambda checking accepts a convertible binder annotation with evidence"
+  assert-eq (match (check-proof 256 CheckedNil Empty
+    (Lam (Ascribe (U DCZero) (U (DCSuccessor DCZero)))
+      (Lam (V FZ) (V FZ)))
+    (Pi (U DCZero) (Pi (V FZ) (V (FS FZ))))) with
+      | Right (Done (TyConvert (TyLam _ _) _ _)) → True
+      | _ → False) True
+    "Lambda checking preserves a dependent codomain across convertible domains"
+  assert-eq (match (check-proof 1 CheckedNil Empty
+    (Lam Unit Trivial) (Ascribe (Pi Unit Unit) (U DCZero))) with
+      | Left OutOfFuel → True
+      | _ → False) True
+    "Lambda checking preserves expected-head fuel exhaustion"
+  assert-eq (match (check-proof 96 CheckedNil Empty
+    (Lam Trivial Trivial) (Pi Unit Unit)) with
+      | Left DifferentTypes → True
+      | _ → False) True
+    "Lambda checking rejects a binder annotation unlike the expected domain"
+  assert-eq (match (check-proof 32 CheckedNil
+    (Extend Empty (Pi Unit Unit))
+    (Lam Trivial (App (V (FS FZ)) (V FZ))) (Pi Unit Unit)) with
+      | Left DifferentTypes → True
+      | _ → False) True
+    "Typing rejects eta lambda with a non-convertible binder annotation"
+  assert-eq (match (check-proof 96 CheckedNil Empty
+    (Pair Unit Trivial (Sigma (U DCZero) (V FZ)))
+    (Sigma (U DCZero) (V FZ))) with
+      | Right (Done (TyPair _ _ (TySigma _ _))) → True
+      | _ → False) True
+    "Sigma pair checking instantiates a dependent second component"
+  assert-eq (match (check-proof 128 CheckedNil Empty
+    (Pair Unit Trivial (Sigma (U DCZero) (V FZ)))
+    (Ascribe (Sigma (U DCZero) (V FZ))
+      (U (DCMaximum (DCSuccessor DCZero) DCZero)))) with
+      | Right (Done (TyConvert (TyPair _ _ _) _ _)) → True
+      | _ → False) True
+    "Sigma pair checking converts to a reducible expected Sigma type"
+  assert-eq (match (synth-proof 96 CheckedNil Empty
+    (Second (Pair Unit Trivial (Sigma (U DCZero) (V FZ))))) with
+      | Right (Synth
+          (First (Pair Unit Trivial (Sigma (U DCZero) (V FZ))))
+          (TySecond _)) → True
+      | _ → False) True
+    "Sigma second projection retains its dependent result type"
+  assert-eq (match (synth-proof 128 CheckedNil Empty
+    (App (Ascribe (Lam Unit Trivial) (Pi Unit Unit)) Trivial)) with
+      | Right (Synth Unit (TyApp _ _)) → True
+      | _ → False) True
+    "Pi application checks its argument and instantiates the codomain"
+  assert-eq (match (synth-proof 96 CheckedNil Empty
+    (Equal Unit Trivial Trivial)) with
+      | Right (Synth (U DCZero) (TyIdentity _ _ _)) → True
+      | _ → False) True
+    "Identity formation checks its carrier and both endpoints"
+  assert-eq (match (synth-proof 96 CheckedNil Empty
+    (Refl Unit Trivial)) with
+      | Right (Synth (Equal Unit Trivial Trivial) (TyRefl _ _)) → True
+      | _ → False) True
+    "Reflexivity synthesizes the corresponding identity type"
+  assert-eq (match (synth-proof 128 CheckedNil Empty
+    (ElimJ Unit Trivial (Equal Unit Trivial (V (FS FZ)))
+      (Refl Unit Trivial) Trivial (Refl Unit Trivial))) with
+      | Right (Synth (Equal Unit Trivial Trivial) (TyJ _ _ _ _ _ _)) → True
+      | _ → False) True
+    "J typing substitutes both endpoint and equality proof into its motive"
+  assert-eq (match (synth-proof 128 CheckedNil Empty
+    (ElimJ Unit Trivial Unit Trivial Trivial
+      (Refl Unit (Ascribe Trivial Unit)))) with
+      | Right (Synth Unit (TyJ _ _ _ _ _ _)) → True
+      | _ → False) True
+    "J typing accepts reflexivity at definitionally convertible endpoints"
+  assert-eq (match (synth-proof 128 CheckedNil Empty
+    (ElimJ (Ascribe Unit (U DCZero)) Trivial Unit Trivial Trivial
+      (Refl Unit Trivial))) with
+      | Right (Synth Unit (TyJ _ _ _ _ _ _)) → True
+      | _ → False) True
+    "J typing accepts a reflexive path at a convertible carrier"
+  assert-eq (match (synth-proof 128 CheckedNil Empty
+    (ElimJ Unit Trivial Unit Trivial Trivial
+      (Refl (Ascribe Unit (U DCZero)) Trivial))) with
+      | Right (Synth Unit (TyJ _ _ _ _ _ _)) → True
+      | _ → False) True
+    "J typing converts the carrier of its reflexivity proof"
+  assert-eq (match (synth-proof 128 CheckedNil Empty
+    (ElimJ Unit Trivial Unit Trivial Trivial
+      (Ascribe (Refl Unit Trivial)
+        (Equal Unit Trivial Trivial)))) with
+      | Right (Synth Unit (TyJ _ _ _ _ _ _)) → True
+      | _ → False) True
+    "J typing admits an ascribed reflexivity proof that reduces to refl"
+  :cycle85-pi-sigma-identity-j-typing:

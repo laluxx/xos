@@ -1,0 +1,148 @@
+;;; IndexedUniverseBounds.mon --- Predicative bounds over original indexed proofs
+
+:author Laluxx
+:version 0.1.0
+:keywords indexed-family original-telescope predicativity constructor-bounds
+
+;;; Commentary:
+
+  A well-sorted field need not fit inside its datatype's declared universe.
+  In particular =A : U ℓ= has field sort =U (suc ℓ)=, even when the return
+  index determines A. Forcedness is not a license for impredicative storage.
+
+  Bounds follow the ORIGINAL IndexedConstructorFormation derivation.
+  Ordinary fields retain their actual sort derivation. A direct recursive
+  application D indices has the declared family level, not the level of the
+  entire index-function signature. Typed indices remain in its formation
+  proof; no cumulativity or unproved reclassification is introduced here.
+
+  Only stored constructor fields are bounded. Parameters are instantiated
+  separately and are not silently turned into stored fields; index telescope
+  formation likewise remains separate. Higher recursive fields and erased or
+  linear constructor quantities are outside the current indexed fragment.
+
+  Research: Agda's constructor universe check, including its restriction on
+  large forced arguments. This module implements no --large-indices exemption.
+  https://agda.readthedocs.io/en/latest/tools/command-line-options.html#cmdoption-large-indices
+  https://agda.readthedocs.io/en/latest/language/data-types.html
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Equality
+import Data.Maybe
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.LevelSemantics
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Rules.IndexTyping
+import Syntax.Agda.Core.Rules.IndexedConstructorFormation
+
+module Syntax.Agda.Core.Rules.IndexedUniverseBounds where
+
+
+;;; I. Field sort reconstruction retains the original typing proof
+
+data IndexedFieldLevel :: IndexedFieldFormation Σ family Γ Δ A → Level → Level → Set
+  OrdinaryIndexedLevel : (fieldLevel : Level) →
+    (absent : NoSelf family A) →
+    (typed : HasType Σ Γ A (U fieldLevel)) →
+    IndexedFieldLevel
+      (OrdinaryIndexedField fieldLevel absent typed) level fieldLevel
+  RecursiveIndexedLevel : (head : FamilyHead family A) →
+    (indices : CheckedIndices Σ Γ Δ xs) →
+    (equation : A ≡ apply-spine (Global family) xs) →
+    IndexedFieldLevel (DirectIndexedField head indices equation) level level
+
+
+data SomeIndexedFieldLevel :: IndexedFieldFormation Σ family Γ Δ A → Level → Set
+  IndexedFieldSorted : (actual : Level) →
+    IndexedFieldLevel proof level actual → SomeIndexedFieldLevel proof level
+
+
+indexed-field-level : (level : Level) → (fieldType : Term n) →
+  (proof : IndexedFieldFormation Σ family Γ Δ fieldType) →
+  SomeIndexedFieldLevel proof level
+indexed-field-level level _ (OrdinaryIndexedField fieldLevel absent typed) =
+  IndexedFieldSorted fieldLevel
+    (OrdinaryIndexedLevel fieldLevel absent typed)
+indexed-field-level level _ (DirectIndexedField head indices equation) =
+  IndexedFieldSorted level (RecursiveIndexedLevel head indices equation)
+
+
+;;; II. Every original constructor field carries a closed universe comparison
+
+data BoundedIndexedField :: IndexedFieldFormation Σ family Γ Δ A → Level → Set
+  IndexedFieldBound : (actual : Level) → IndexedFieldLevel proof level actual →
+    ClosedLevelBelow actual level → BoundedIndexedField proof level
+
+
+data BoundedIndexedConstructor :: IndexedConstructorFormation Σ family Γ Δ c → Level → Set
+  IndexedReturnBound : BoundedIndexedConstructor (IndexedReturns returned) level
+  IndexedTakeBound : (parameter : Parameter n) →
+    parameter-quantity parameter ≡ Many →
+    BoundedIndexedField first level → BoundedIndexedConstructor rest level →
+    BoundedIndexedConstructor (IndexedTakes parameter first rest) level
+
+
+data BoundedIndexedInventory :: IndexedConstructorInventory Σ family Γ Δ cs → Level → Set
+  IndexedBoundsNil : BoundedIndexedInventory InventoryEnd level
+  IndexedBoundsCons : (constructor : Constructor n) →
+    BoundedIndexedConstructor first level →
+    BoundedIndexedInventory rest level →
+    BoundedIndexedInventory (InventoryCons constructor first rest) level
+
+
+data IndexedBoundError :: Set
+  IndexedFieldAboveUniverse : Level → Level → IndexedBoundError
+  IndexedBoundQuantity : IndexedBoundError
+  IndexedBoundAtConstructor : Nat → IndexedBoundError → IndexedBoundError
+
+
+bound-indexed-field : (level : Level) → (fieldType : Term n) →
+  (fieldProof : IndexedFieldFormation Σ family Γ Δ fieldType) →
+  Either IndexedBoundError (BoundedIndexedField fieldProof level)
+bound-indexed-field level fieldType fieldProof =
+  indexed-field-level level fieldType fieldProof
+    | IndexedFieldSorted actual proof →
+        closed-level-below actual level
+          | Nothing → Left (IndexedFieldAboveUniverse actual level)
+          | Just bound → Right (IndexedFieldBound actual proof bound)
+
+
+bound-indexed-constructor : (level : Level) →
+  (proof : IndexedConstructorFormation Σ family Γ Δ c) →
+  Either IndexedBoundError (BoundedIndexedConstructor proof level)
+bound-indexed-constructor level (IndexedReturns returned) = Right IndexedReturnBound
+bound-indexed-constructor level (IndexedTakes parameter first rest) =
+  parameter-quantity parameter
+    | Many →
+        bound-indexed-field level (parameter-type parameter) first
+          | Left err → Left err
+          | Right field →
+              bound-indexed-constructor level rest
+                | Left err → Left err
+                | Right tail →
+                    Right (IndexedTakeBound parameter refl field tail)
+    | _ → Left IndexedBoundQuantity
+
+
+bound-indexed-inventory : (level : Level) →
+  (proof : IndexedConstructorInventory Σ family Γ Δ cs) →
+  Either IndexedBoundError (BoundedIndexedInventory proof level)
+bound-indexed-inventory level InventoryEnd = Right IndexedBoundsNil
+bound-indexed-inventory level (InventoryCons constructor first rest) =
+  bound-indexed-constructor level first
+    | Left err →
+        Left (IndexedBoundAtConstructor (constructor-id constructor) err)
+    | Right bounded →
+        bound-indexed-inventory level rest
+          | Left err → Left err
+          | Right tail →
+              Right (IndexedBoundsCons constructor bounded tail)
+
+;;; IndexedUniverseBounds.mon ends here

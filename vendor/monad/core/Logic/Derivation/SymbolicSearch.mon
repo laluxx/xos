@@ -1,0 +1,361 @@
+;;; SymbolicSearch.mon --- Constructive search over source-located inference rules
+
+:author   Laluxx
+:version  0.2.0
+:keywords derivation proof-search rule-schema admissibility Unicode GADT metavariables
+
+;;; Commentary:
+
+ Abstract
+
+ A written inference rule is not automatically admissible. This module
+ searches for an explicit *symbolic proof plan* of its conclusion from its
+ ordered premises, using only the primitive introduction and elimination
+ rules of =Logic.Derivation.Judgment=. The name and the decorative rule
+ label carried by =RuleDiagram= have no authority whatsoever.
+
+ In contrast with the two special-case recognizers in =Notation.mon=, the
+ search is recursive. A single rule may combine any finite number of Plus,
+ Lambda, Integer, Variable and Application steps; it may reuse a premise,
+ discharge a lambda binder, or have no premises at all. Each leaf cites a
+ numbered premise or a primitive rule; no node may introduce an arbitrary
+ claim. Premises are compared by their complete judgment (context, term and
+ type), not merely their displayed identifier.
+
+                    Γ ⊢ e₁ : Int      Γ ⊢ e₂ : Int
+            ────────────────────────────────────────  Plus
+                        Γ ⊢ e₁ + e₂ : Int
+
+ A proof plan is *not* a sealed =Proof= and is not yet the dependently
+ indexed =RulePlan=. Its independent verifier recursively checks its
+ schematic premise/conclusion relation. This supplies a sound uniform
+ front-end fragment under well-scoped substitutions; lowering a checked
+ symbolic plan into a concrete =RulePlan= requires elaborating all
+ metavariables and refining its indices. No unchecked cast is permitted.
+
+ Termination and uncertainty
+
+ =search-symbolic= accepts a decreasing structural fuel. The application
+ branch tries a finite list of candidate argument types extracted from the
+ diagram, the context and the function expression. =SearchUnknown= records
+ exhaustion; it is not a proof of non-derivability. =SearchImpossible= means
+ only that this finite, explicitly supported rule calculus did not find a
+ plan. A later extension may add new primitive constructors without
+ changing the meaning of existing evidence.
+
+ Source ownership
+
+ All values and checking functions are written in Monad. The preserved
+ =SourceSpan= values are validated by =Notation.mon=. This does NOT install
+ the graphical =schema= reader in a production Wisp compiler: that native
+ connection remains a separate acceptance gate.
+
+;;; Navigation:
+
+  SymbolicSearch · proof-producing elaboration of inference diagrams
+  ├─ First-class symbolic proof plans
+  ├─ Exact premise references and local-variable scoping
+  ├─ Independent structural validation
+  ├─ Type candidate discovery for application
+  ├─ Fuel-bounded proof search and failure classification
+  └─ Unicode derivation-tree presentation
+
+;;; Code:
+
+import Data.Bool
+import Data.Eq
+import Data.Tuple
+import Text.Show
+import Text.Format
+import Syntax.Reader
+import Logic.Derivation.Notation
+
+module Logic.Derivation.SymbolicSearch where
+  :types
+    SProofPlan PlanAttempt SymbolicOutcome
+  :constructors
+    SUse SVariable SInteger SPlus SLambda SApplication
+    SearchAdmitted SearchImpossible SearchUnknown
+    DiagramAdmitted DiagramRejected DiagramUnknown DiagramUnprovable
+  :checking
+    same-judgment? verify-symbolic-plan
+  :search
+    search-symbolic admit-diagram
+  :presentation
+    render-symbolic-plan render-symbolic-outcome
+  :unexported
+    premise-at find-matching-premise context-types term-types
+    components-of candidates-of search-derived search-domains
+    render-plan-branch render-plan-children plan-label plan-detail
+
+
+;;; A source rule plan is *untrusted data* until structurally verified
+
+| Premise slots are zero-based and are scoped to one exact ordered list.
+| Constructor names describe existing admissible rules, not new axioms.
+;;; I. Mathematical declarations and constructors
+
+data SProofPlan :: Set
+  SUse         : Int → SProofPlan
+  SVariable    : Int → SProofPlan
+  SInteger     : Int → SProofPlan
+  SPlus        : SProofPlan → SProofPlan → SProofPlan
+  SLambda      : SType → SProofPlan → SProofPlan
+  SApplication : SType → SProofPlan → SProofPlan → SProofPlan
+
+
+data PlanAttempt :: Set
+  SearchAdmitted   : SProofPlan → PlanAttempt
+  SearchImpossible : PlanAttempt
+  SearchUnknown    : PlanAttempt
+
+
+data SymbolicOutcome :: Set
+  DiagramAdmitted   : String → SProofPlan → SymbolicOutcome
+  DiagramRejected   : NotationError → SymbolicOutcome
+  DiagramUnknown    : SymbolicOutcome
+  DiagramUnprovable : SymbolicOutcome
+
+
+;;; Exact source-judgment matching
+
+| The span identifies a syntactic occurrence, but does NOT affect the
+| mathematical identity of a judgment. These three coordinates do.
+same-judgment? : SJudgment → SJudgment → Bool
+same-judgment? = (LocatedJudgment gamma expression ty _)
+same-judgment? (LocatedJudgment delta candidate other _) =
+    same-context? gamma delta and
+      same-term? expression candidate and
+      same-type? ty other
+
+
+premise-at : [SJudgment] → Int → SJudgment?
+premise-at _ index | index < 0 = nil
+premise-at [] _ = nil
+premise-at [first|_] 0 = first
+premise-at [_|remaining] index = premise-at remaining (index - 1)
+
+
+find-matching-premise : [SJudgment] → SJudgment → Int → Int?
+find-matching-premise [] _ _ = nil
+find-matching-premise [first|remaining] goal position =
+    if (same-judgment? first goal)
+      position
+      (find-matching-premise remaining goal (position + 1))
+
+
+;;; Independent verifier: checking a plan is simpler than searching for one
+
+verify-symbolic-plan : [SJudgment] → SJudgment → SProofPlan → Bool
+verify-symbolic-plan premises goal (SUse slot) =
+    premise-at premises slot
+      | nil -> False
+      | exact -> same-judgment? exact goal
+verify-symbolic-plan _ (LocatedJudgment gamma (SLocalTerm depth) ty _) (SVariable selected) =
+    (if (= depth selected)
+        (match (local-type gamma depth) with
+          nil -> False
+          actual -> same-type? actual ty)
+        False)
+verify-symbolic-plan _ (LocatedJudgment _ (SIntegerTerm value) IntegerType _) (SInteger n) =
+    value = n
+verify-symbolic-plan premises (LocatedJudgment gamma (AddedTerm left right) IntegerType span) (SPlus lp rp) =
+    (verify-symbolic-plan premises
+      (LocatedJudgment gamma left IntegerType span) lp and
+     verify-symbolic-plan premises
+      (LocatedJudgment gamma right IntegerType span) rp)
+verify-symbolic-plan premises (LocatedJudgment gamma (LambdaTerm _ domain body) (FunctionType declared codomain) span) (SLambda chosen inner) =
+    (same-type? domain declared and same-type? domain chosen and
+      verify-symbolic-plan premises
+        (LocatedJudgment (ExtendedContext gamma domain) body codomain span) inner)
+verify-symbolic-plan premises (LocatedJudgment gamma (SCallTerm function argument) result span) (SApplication domain function-proof argument-proof) =
+    (verify-symbolic-plan premises
+      (LocatedJudgment gamma function (FunctionType domain result) span)
+      function-proof and
+     verify-symbolic-plan premises
+      (LocatedJudgment gamma argument domain span) argument-proof)
+verify-symbolic-plan _ _ _ = False
+
+
+;;; Finite type candidates for checking function application
+
+| Only finite shapes appearing in the current request are considered.
+| Missing a candidate is search incompleteness, never a soundness failure.
+components-of : SType → [SType]
+components-of IntegerType = [IntegerType]
+components-of (TypeName name) = [TypeName name]
+components-of (FunctionType domain codomain) =
+    [FunctionType domain codomain] ++ components-of domain ++
+      components-of codomain
+
+
+context-types : SContext → [SType]
+context-types (ContextName _) = []
+context-types (ExtendedContext gamma ty) = components-of ty ++ context-types gamma
+
+
+term-types : STerm → [SType]
+term-types (ExpressionName _) = []
+term-types (SIntegerTerm _) = [IntegerType]
+term-types (SLocalTerm _) = []
+term-types (AddedTerm left right) = term-types left ++ term-types right
+term-types (LambdaTerm _ domain body) = components-of domain ++ term-types body
+term-types (SCallTerm function argument) = term-types function ++ term-types argument
+
+
+candidates-of : [SJudgment] → SContext → STerm → SType → [SType]
+candidates-of [] gamma function codomain =
+    components-of codomain ++ context-types gamma ++ term-types function
+candidates-of [LocatedJudgment ctx term ty _|rest] gamma function codomain =
+    components-of ty ++ context-types ctx ++ term-types term ++
+      candidates-of rest gamma function codomain
+
+
+;;; Fuel-bounded, constructor-directed search
+
+| Precedence: exact premise evidence first; then a primitive typing rule.
+| A failure to find a plan never constructs evidence or inserts a new rule.
+search-symbolic : [SJudgment] → Int → SJudgment → PlanAttempt
+search-symbolic _ fuel _ | fuel <= 0 = SearchUnknown
+search-symbolic premises fuel goal =
+    find-matching-premise premises goal 0
+      | nil -> search-derived premises fuel goal
+      | slot -> SearchAdmitted (SUse slot)
+
+
+| The expression and expected type are matched in the equation itself.
+| There is no =case goal of= / =case expression of= dispatch tree.
+| Exact premise evidence is considered before entering this calculus.
+search-derived : [SJudgment] → Int → SJudgment → PlanAttempt
+search-derived _ _ (LocatedJudgment gamma (SLocalTerm depth) expected _) =
+    local-type gamma depth
+      | nil -> SearchImpossible
+      | actual ->
+        if same-type? actual expected
+        then SearchAdmitted (SVariable depth)
+        else SearchImpossible
+search-derived _ _ (LocatedJudgment _ (SIntegerTerm value) IntegerType _) =
+    SearchAdmitted (SInteger value)
+search-derived premises fuel (LocatedJudgment gamma (AddedTerm lhs rhs) IntegerType span) =
+    search-symbolic premises (fuel - 1)
+      (LocatedJudgment gamma lhs IntegerType span)
+      | SearchAdmitted left ->
+        search-symbolic premises (fuel - 1)
+          (LocatedJudgment gamma rhs IntegerType span)
+          | SearchAdmitted right -> SearchAdmitted (SPlus left right)
+          | SearchImpossible -> SearchImpossible
+          | SearchUnknown -> SearchUnknown
+      | SearchImpossible -> SearchImpossible
+      | SearchUnknown -> SearchUnknown
+search-derived premises fuel (LocatedJudgment gamma (LambdaTerm _ domain body) (FunctionType declared codomain) span) | same-type? domain declared =
+    search-symbolic premises (fuel - 1)
+      (LocatedJudgment (ExtendedContext gamma domain) body codomain span)
+      | SearchAdmitted proof -> SearchAdmitted (SLambda domain proof)
+      | SearchImpossible -> SearchImpossible
+      | SearchUnknown -> SearchUnknown
+search-derived premises fuel (LocatedJudgment gamma (SCallTerm function argument) expected span) =
+    search-domains premises (fuel - 1) gamma function argument expected
+      span (candidates-of premises gamma function expected)
+search-derived _ _ _ = SearchImpossible
+
+
+| Try every candidate type; an exhausted branch leaves the entire search
+| inconclusive unless another candidate constructs a verified plan.
+search-domains : [SJudgment] → Int → SContext → STerm → STerm →
+                         SType → SourceSpan → [SType] → PlanAttempt
+search-domains _ fuel _ _ _ _ _ _ | fuel <= 0 = SearchUnknown
+search-domains _ _ _ _ _ _ _ [] = SearchImpossible
+search-domains premises fuel gamma function argument result span [domain|remaining] =
+    search-symbolic premises fuel
+      (LocatedJudgment gamma function (FunctionType domain result) span)
+      | SearchAdmitted f ->
+        search-symbolic premises fuel
+          (LocatedJudgment gamma argument domain span)
+          | SearchAdmitted x -> SearchAdmitted (SApplication domain f x)
+          | SearchImpossible ->
+            search-domains premises fuel gamma function argument result span remaining
+          | SearchUnknown ->
+            search-domains premises fuel gamma function argument result span remaining
+              | SearchAdmitted plan -> SearchAdmitted plan
+              | _ -> SearchUnknown
+      | SearchImpossible ->
+        search-domains premises fuel gamma function argument result span remaining
+      | SearchUnknown ->
+        search-domains premises fuel gamma function argument result span remaining
+          | SearchAdmitted plan -> SearchAdmitted plan
+          | _ -> SearchUnknown
+
+
+| Geometry, telescope and scope validation ALWAYS precede search.
+| Even after search, the independently defined verifier must accept the
+| exact premise/goal relation before exporting a plan.
+define (admit-diagram [fuel : Int] [diagram : RuleDiagram] -> SymbolicOutcome)
+  (match diagram with
+    (Diagram name _ _ premises _ _ conclusion) ->
+      (match (validate-diagram-shape diagram) with
+        nil ->
+          (match (search-symbolic premises fuel conclusion) with
+            (SearchAdmitted candidate) ->
+              (if (verify-symbolic-plan premises conclusion candidate)
+                  (DiagramAdmitted name candidate)
+                  DiagramUnprovable)
+            SearchImpossible -> DiagramUnprovable
+            SearchUnknown -> DiagramUnknown)
+        error -> DiagramRejected error))
+
+
+;;; Unicode tree printer: no implementation in a foreign language
+
+plan-label : SProofPlan → String
+plan-label (SUse _) = "Premise"
+plan-label (SVariable _) = "Variable"
+plan-label (SInteger _) = "IntegerLiteral"
+plan-label (SPlus _ _) = "Plus"
+plan-label (SLambda _ _) = "Lambda"
+plan-label (SApplication _ _ _) = "Application"
+
+
+plan-detail : SProofPlan → String
+plan-detail (SUse slot) = "premise #" ++ int->text slot
+plan-detail (SVariable depth) = "local #" ++ int->text depth
+plan-detail (SInteger n) = int->text n ++ " : Int"
+plan-detail _ = ""
+
+
+render-plan-children : SProofPlan → String → String
+render-plan-children (SPlus lhs rhs) prefix =
+    render-plan-branch lhs prefix False ++ render-plan-branch rhs prefix True
+render-plan-children (SLambda _ body) prefix = render-plan-branch body prefix True
+render-plan-children (SApplication _ function argument) prefix =
+    render-plan-branch function prefix False ++ render-plan-branch argument prefix True
+render-plan-children leaf prefix = prefix ++ "└── " ++ plan-detail leaf ++ "\n"
+
+
+render-plan-branch : SProofPlan → String → Bool → String
+render-plan-branch plan prefix final =
+    def connector (if final then "└── " else "├── ")
+        continuation (if final then "    " else "│   ")
+    prefix ++ connector ++ plan-label plan ++ "\n" ++
+      render-plan-children plan (prefix ++ continuation)
+
+
+render-symbolic-plan : SProofPlan → String
+render-symbolic-plan plan = "Derivation\n" ++ render-plan-branch plan "" True
+
+
+render-symbolic-outcome : SymbolicOutcome → String
+render-symbolic-outcome (DiagramAdmitted _ plan) = render-symbolic-plan plan
+render-symbolic-outcome (DiagramRejected _) = "Rejected: malformed inference rule"
+render-symbolic-outcome DiagramUnknown = "Unknown: search fuel exhausted"
+render-symbolic-outcome DiagramUnprovable = "No plan in the supported rule calculus"
+
+
+instance Show SymbolicOutcome
+  render outcome -> render-symbolic-outcome outcome
+
+
+tests
+  :symbolic-search:
+  assert-eq (render-symbolic-outcome (admit-diagram 32 example-plus-diagram)) "Derivation\n└── Plus\n    ├── Premise\n    │   └── premise #0\n    └── Premise\n        └── premise #1\n"
+    "Composed inference schemas are admitted by proof construction, not label"
+  :symbolic-search:

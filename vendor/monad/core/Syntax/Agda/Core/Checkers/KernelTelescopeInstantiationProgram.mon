@@ -1,0 +1,213 @@
+;;; KernelTelescopeInstantiationProgram.mon --- Atomic dependent module application
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core typed-application independent-environments atomic
+
+;;; Commentary:
+
+ A compiler-facing transaction starts with original signature and raw
+ declaration requests, builds a verified dependent telescope, accepts two
+ separately typed argument environments, and checks instantiated terminal
+ comparison goals. The only substitution implementation is
+ Syntax.Agda.Core.Syntax.Substitute. Each goal is rechecked at the original
+ context Γ; agreement between two raw argument vectors is never assumed.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelTelescopeAlignment
+import Syntax.Agda.Core.Rules.KernelTelescopeInstantiation
+import Syntax.Agda.Core.Checkers.CertifiedSignature
+import Syntax.Agda.Core.Checkers.KernelAdmission
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTelescopeAlignmentChecking
+import Syntax.Agda.Core.Checkers.KernelTelescopeInstantiationChecking
+
+module Syntax.Agda.Core.Checkers.KernelTelescopeInstantiationProgram where
+
+
+;;; I. Scope-indexed raw goals
+
+data KernelInstanceGoal :: Nat → Set
+  InstanceFamilyGoal : (B C : Term m) → KernelInstanceGoal m
+  InstanceTermGoal : (T t u : Term m) → KernelInstanceGoal m
+
+data CheckedInstanceGoal ::
+  KernelSignature Σ keys → Context n →
+  (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) → KernelInstanceGoal m → Set
+  HasInstanceFamily :
+    KernelInstantiatedFamily kernel Γ raw values B C →
+    CheckedInstanceGoal kernel Γ raw values (InstanceFamilyGoal B C)
+  HasInstanceTerm :
+    KernelInstantiatedTerm kernel Γ raw values T t u →
+    CheckedInstanceGoal kernel Γ raw values (InstanceTermGoal T t u)
+
+
+;;; II. All goals consume the SAME certified environment
+
+data CheckedInstanceGoals ::
+  KernelSignature Σ keys → Context n →
+  KernelRawTelescope n m → KernelRawEnvironment n m →
+  List (KernelInstanceGoal m) → Set
+  InstanceGoalsDone : CheckedInstanceGoals kernel Γ raw values []
+  InstanceGoalsCons :
+    CheckedInstanceGoal kernel Γ raw values goal →
+    CheckedInstanceGoals kernel Γ raw values tail →
+    CheckedInstanceGoals kernel Γ raw values (goal ∷ tail)
+
+instance-goal-count : CheckedInstanceGoals kernel Γ raw values goals → Nat
+instance-goal-count InstanceGoalsDone = Z
+instance-goal-count (InstanceGoalsCons _ tail) = S (instance-goal-count tail)
+
+
+data InstanceGoalError :: Set
+  InstanceFamilyRejected : InstantiationError → InstanceGoalError
+  InstanceTermRejected : InstantiationError → InstanceGoalError
+  InstanceGoalRejectedAt : Nat → InstanceGoalError → InstanceGoalError
+
+check-instance-goal :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  KernelTelescopeEnvironment kernel Γ raw values →
+  (goal : KernelInstanceGoal m) →
+  Either InstanceGoalError (CheckedInstanceGoal kernel Γ raw values goal)
+check-instance-goal comparisonFuel headBudget checkFuel kernel Γ raw values
+    env (InstanceFamilyGoal B C) =
+  check-instantiated-family-with comparisonFuel headBudget checkFuel
+    kernel Γ raw values env B C
+    | Left err → Left (InstanceFamilyRejected err)
+    | Right checked → Right (HasInstanceFamily checked)
+check-instance-goal comparisonFuel headBudget checkFuel kernel Γ raw values
+    env (InstanceTermGoal T t u) =
+  check-instantiated-term-with comparisonFuel headBudget checkFuel
+    kernel Γ raw values env T t u
+    | Left err → Left (InstanceTermRejected err)
+    | Right checked → Right (HasInstanceTerm checked)
+
+check-instance-goals-from :
+  (position comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  KernelTelescopeEnvironment kernel Γ raw values →
+  (goals : List (KernelInstanceGoal m)) →
+  Either InstanceGoalError (CheckedInstanceGoals kernel Γ raw values goals)
+check-instance-goals-from _ _ _ _ _ _ _ _ [] = Right InstanceGoalsDone
+check-instance-goals-from position comparisonFuel headBudget checkFuel
+    kernel Γ raw values env (goal ∷ goals) =
+  check-instance-goal comparisonFuel headBudget checkFuel
+    kernel Γ raw values env goal
+    | Left err → Left (InstanceGoalRejectedAt position err)
+    | Right head →
+        check-instance-goals-from (S position) comparisonFuel headBudget
+          checkFuel kernel Γ raw values env goals
+          | Left err → Left err
+          | Right tail → Right (InstanceGoalsCons head tail)
+
+
+;;; III. A fully raw, indexed, self-hosted compiler input
+
+data KernelInstanceProgram :: Nat → Nat → Set
+  InstanceProgram :
+    List KernelRequest → KernelRawTelescope n m →
+    KernelRawEnvironment n m → List (KernelInstanceGoal m) →
+    KernelInstanceProgram n m
+
+data VerifiedInstanceProgram ::
+  Signature k → Context n → KernelInstanceProgram n m → Set
+  InstanceProgramCommitted :
+    (keys : List Nat) → (kernel : KernelSignature Σ keys) →
+    KernelValidContext kernel Γ →
+    KernelTelescopeEnvironment kernel Γ raw values →
+    CheckedInstanceGoals kernel Γ raw values goals →
+    VerifiedInstanceProgram Σ Γ (InstanceProgram requests raw values goals)
+
+committed-instance-binders :
+  VerifiedInstanceProgram Σ Γ (InstanceProgram requests raw values goals) → Nat
+committed-instance-binders (InstanceProgramCommitted _ _ _ environment _) =
+  accepted-environment-depth environment
+
+committed-instance-goals :
+  VerifiedInstanceProgram Σ Γ (InstanceProgram requests raw values goals) → Nat
+committed-instance-goals (InstanceProgramCommitted _ _ _ _ goals) =
+  instance-goal-count goals
+
+
+;;; IV. Fail-closed global signature, telescopes, arguments and terminal goals
+
+data InstanceProgramError :: Set
+  InstanceGlobalRejected : CertificationError → InstanceProgramError
+  InstanceAdmissionRejected : KernelAdmissionError → InstanceProgramError
+  InstanceContextRejected : NativeCheckError → InstanceProgramError
+  InstanceAlignmentRejected : TelescopeAlignmentError → InstanceProgramError
+  InstanceEnvironmentRejected : EnvironmentError → InstanceProgramError
+  InstanceGoalsRejected : InstanceGoalError → InstanceProgramError
+
+replay-instance-program :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (Σ : Signature k) → (Γ : Context n) →
+  (program : KernelInstanceProgram n m) →
+  Either InstanceProgramError (VerifiedInstanceProgram Σ Γ program)
+replay-instance-program comparisonFuel headBudget checkFuel Σ Γ
+    (InstanceProgram requests raw values goals) =
+  certify checkFuel Σ
+    | Left err → Left (InstanceGlobalRejected err)
+    | Right certified →
+        admit-kernel-batch checkFuel (start-kernel certified) requests
+          | Left err → Left (InstanceAdmissionRejected err)
+          | Right (Transaction keys kernel) →
+              check-native-context checkFuel kernel Γ
+                | Left err → Left (InstanceContextRejected err)
+                | Right validΓ →
+                    check-telescope-alignment comparisonFuel headBudget
+                      checkFuel kernel Γ raw
+                      | Left err → Left (InstanceAlignmentRejected err)
+                      | Right aligned →
+                          check-environment-with checkFuel kernel Γ validΓ
+                            raw values aligned
+                            | Left err → Left (InstanceEnvironmentRejected err)
+                            | Right environment →
+                                check-instance-goals-from Z comparisonFuel
+                                  headBudget checkFuel kernel Γ raw values
+                                  environment goals
+                                  | Left err → Left (InstanceGoalsRejected err)
+                                  | Right result →
+                                      Right (InstanceProgramCommitted keys
+                                        kernel validΓ environment result)
+
+
+;;; V. A report is not evidence of a checked module application
+
+data InstanceProgramReport :: Set
+  InstanceProgramAccepted : Nat → Nat → InstanceProgramReport
+  InstanceProgramRejected : InstanceProgramError → InstanceProgramReport
+
+inspect-instance-program :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (Σ : Signature k) → (Γ : Context n) →
+  KernelInstanceProgram n m → InstanceProgramReport
+inspect-instance-program comparisonFuel headBudget checkFuel Σ Γ program =
+  replay-instance-program comparisonFuel headBudget checkFuel Σ Γ program
+    | Left err → InstanceProgramRejected err
+    | Right verified → InstanceProgramAccepted
+        (committed-instance-binders verified)
+        (committed-instance-goals verified)
+
+
+;;; VI. Pending generality
+
+| This checker does NOT certify that any raw environment makes every term
+| well typed. It proves only the supplied instances and goals. The full
+| fundamental theorem for simultaneous substitution and signature-stable
+| well-typedness is still required before producing general elaborator
+| transport rules or self-hosted module parameter reduction.

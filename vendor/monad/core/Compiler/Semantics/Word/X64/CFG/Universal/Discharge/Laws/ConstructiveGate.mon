@@ -1,0 +1,249 @@
+;;; ConstructiveGate.mon --- Identity-typed map laws meet existing word gate
+
+:author Laluxx
+:version 0.19.0
+:keywords proof-carrying maps compilation certificate replay noninterference
+
+;;; Commentary:
+
+| Previous cycles exposed RegisterMapLaw with four independent premises but
+| could not construct its observation premise from an arbitrary owned map.
+| This cycle gives a constructive first-hit theorem for the actual register
+| list and a general read-over-write-other theorem. We package those proof
+| terms without manufacturing a fake `RegisterMapLaw`: its premise speaks
+| about a *whole ConcreteState*, whose admission must still establish exact
+| update semantics and the unaffected memory/flag projections.
+|
+| This is a proof-level library, not a fresh compiler IR. At the executable
+| boundary, the existing `check-word-step`, `readback-word-step`, and
+| frame checker are rerun; the extra certificate establishes key/ownership
+| invariants independently. Unsupported instructions are still rejected.
+|
+| A critical negative test changes the alleged post-state while leaving
+| the claimed written value identical. Verifying merely the result word
+| would accept that: reconstructing the actual entire ConcreteState will
+| not. No check returns a proof term simply because a Bool was true.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Local.Footprint
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.FiniteMap
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Word
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Frame
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.KeyReflection
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.RegisterInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.RegisterFrameInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.MemoryInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.AdderInduction
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.ConstructiveGate where
+
+;;; I. A closed register proof kit indexed by the *original* entries
+
+data ConstructiveRegisterLaw
+  (written : GPR) (value : Word64) (entries : List (GPR, Word64)) :: Set
+  CompleteRegisterLaw :
+    lookup-concrete-register written
+      (replace-concrete-register written value entries) ≡ Just value →
+    register-keys (replace-concrete-register written value entries) ≡
+      register-keys entries →
+    ((observer : GPR) → register=? written observer ≡ False →
+       lookup-concrete-register observer
+         (replace-concrete-register written value entries) ≡
+       lookup-concrete-register observer entries) →
+    ConstructiveRegisterLaw written value entries
+
+construct-register-law :
+  (written : GPR) → (value : Word64) →
+  (entries : List (GPR, Word64)) →
+  RegisterOccurrence written entries →
+  ConstructiveRegisterLaw written value entries
+construct-register-law written value entries occurrence =
+  CompleteRegisterLaw
+    (register-read-after-write written value entries occurrence)
+    (register-domain-induction written value entries)
+    (λ observer distinct →
+      register-read-other written observer value entries distinct)
+
+register-law-same :
+  {written : GPR} {value : Word64} {entries : List (GPR, Word64)} →
+  ConstructiveRegisterLaw written value entries →
+  lookup-concrete-register written
+    (replace-concrete-register written value entries) ≡ Just value
+register-law-same (CompleteRegisterLaw observation _ _) = observation
+
+register-law-other :
+  {written : GPR} {value : Word64} {entries : List (GPR, Word64)} →
+  ConstructiveRegisterLaw written value entries →
+  (observer : GPR) → register=? written observer ≡ False →
+  lookup-concrete-register observer
+    (replace-concrete-register written value entries) ≡
+  lookup-concrete-register observer entries
+register-law-other (CompleteRegisterLaw _ _ law) observer distinct =
+  law observer distinct
+
+register-law-domain :
+  {written : GPR} {value : Word64} {entries : List (GPR, Word64)} →
+  ConstructiveRegisterLaw written value entries →
+  register-keys (replace-concrete-register written value entries) ≡
+    register-keys entries
+register-law-domain (CompleteRegisterLaw _ domain _) = domain
+
+;;; II. Memory law requires explicit first-hit evidence, not host reflection
+
+data ConstructiveMemoryLaw
+  (written : Memory) (value : Word64) (entries : List (Memory, Word64)) :: Set
+  CompleteMemoryLaw :
+    lookup-concrete-memory written
+      (replace-concrete-memory written value entries) ≡ Just value →
+    memory-keys (replace-concrete-memory written value entries) ≡
+      memory-keys entries →
+    ConstructiveMemoryLaw written value entries
+
+construct-memory-law :
+  (written : Memory) → (value : Word64) →
+  (entries : List (Memory, Word64)) →
+  MemoryOccurrence written entries →
+  ConstructiveMemoryLaw written value entries
+construct-memory-law written value entries occurrence =
+  CompleteMemoryLaw
+    (memory-read-after-write written value entries occurrence)
+    (memory-domain-induction written value entries)
+
+memory-law-same :
+  {written : Memory} {value : Word64} {entries : List (Memory, Word64)} →
+  ConstructiveMemoryLaw written value entries →
+  lookup-concrete-memory written
+    (replace-concrete-memory written value entries) ≡ Just value
+memory-law-same (CompleteMemoryLaw observation _) = observation
+
+;;; III. Real state admission, invoking the previous independent gate
+
+data ConstructiveFault :: Set
+  PriorWordRejected : WordStepFault → ConstructiveFault
+  PriorFrameRejected : FrameFault → ConstructiveFault
+  RegisterLawRejected : MapLawFault → ConstructiveFault
+  MemoryLawRejected : MapLawFault → ConstructiveFault
+  CircuitLawRejected : AdderFault → ConstructiveFault
+  ForgedPoststate : ConstructiveFault
+  ChangedWordOperation : ConstructiveFault
+  WrongSourceRegisters : ConstructiveFault
+  InvalidFrameFootprint : ConstructiveFault
+
+data ConstructiveWordTicket :: Set
+  LocalConstructed : Instruction → CheckedWordStep → ConstructiveWordTicket
+
+construct-word-ticket : Instruction → ConcreteState →
+                        Either ConstructiveFault ConstructiveWordTicket
+construct-word-ticket instruction before =
+  check-word-step instruction before
+    | Left err = Left (PriorWordRejected err)
+    | Right checked =
+        readback-word-step checked
+          | Left err = Left (PriorWordRejected err)
+          | Right accepted = Right (LocalConstructed instruction accepted)
+
+readback-word-ticket : ConstructiveWordTicket →
+                       Either ConstructiveFault ConstructiveWordTicket
+readback-word-ticket (LocalConstructed instruction saved) =
+  readback-word-step saved
+    | Left err = Left (PriorWordRejected err)
+    | Right replay
+      | not (instruction=? instruction (word-step-instruction replay)) =
+          Left ChangedWordOperation
+      | otherwise = Right (LocalConstructed instruction replay)
+
+;;; IV. Explicit register/memory state update readback
+
+data ConstructiveStateTicket :: Set
+  RegisterStateTicket : RegisterUpdateLaw → ConstructiveStateTicket
+  MemoryStateTicket : MemoryUpdateLaw → ConstructiveStateTicket
+
+construct-register-state : GPR → Word64 → ConcreteState →
+                           Either ConstructiveFault ConstructiveStateTicket
+construct-register-state key value before =
+  check-register-law key value before
+    | Left err = Left (RegisterLawRejected err)
+    | Right witness =
+        readback-register-law witness
+          | Left err = Left (RegisterLawRejected err)
+          | Right accepted = Right (RegisterStateTicket accepted)
+
+construct-memory-state : Memory → Word64 → ConcreteState →
+                         Either ConstructiveFault ConstructiveStateTicket
+construct-memory-state key value before =
+  check-memory-law key value before
+    | Left err = Left (MemoryLawRejected err)
+    | Right witness =
+        readback-memory-law witness
+          | Left err = Left (MemoryLawRejected err)
+          | Right accepted = Right (MemoryStateTicket accepted)
+
+readback-state-ticket : ConstructiveStateTicket →
+                        Either ConstructiveFault ConstructiveStateTicket
+readback-state-ticket (RegisterStateTicket witness) =
+  readback-register-law witness
+    | Left err = Left (RegisterLawRejected err)
+    | Right checked = Right (RegisterStateTicket checked)
+readback-state-ticket (MemoryStateTicket witness) =
+  readback-memory-law witness
+    | Left err = Left (MemoryLawRejected err)
+    | Right checked = Right (MemoryStateTicket checked)
+
+;;; V. Circuit refinement never manufactures a dependent equality
+
+data ConstructiveAdderTicket :: Set
+  CircuitChecked : Wires → Wires → Wire → AdditionInspection →
+                   ConstructiveAdderTicket
+
+construct-adder-ticket : Wire → Wires → Wires →
+                         Either ConstructiveFault ConstructiveAdderTicket
+construct-adder-ticket carry first second =
+  check-adder-invariant carry first second
+    | Left err = Left (CircuitLawRejected err)
+    | Right evidence = Right (CircuitChecked first second carry evidence)
+
+readback-adder-ticket : ConstructiveAdderTicket →
+                        Either ConstructiveFault ConstructiveAdderTicket
+readback-adder-ticket (CircuitChecked first second carry saved) =
+  check-adder-invariant carry first second
+    | Left err = Left (CircuitLawRejected err)
+    | Right verified
+      | wires-equal? (inspection-sum verified) (inspection-sum saved) and
+        inspection-carry verified == inspection-carry saved =
+          Right (CircuitChecked first second carry verified)
+      | otherwise = Left (CircuitLawRejected WrongCircuitOutput)
+
+;;; VI. Observable consequences without trusting a source assertion
+
+state-ticket-register-value : ConstructiveStateTicket → Maybe Word64
+state-ticket-register-value (RegisterStateTicket witness) =
+  lookup-concrete-register (register-written witness)
+    (concrete-registers (register-new-state witness))
+state-ticket-register-value (MemoryStateTicket _) = Nothing
+
+state-ticket-memory-value : ConstructiveStateTicket → Maybe Word64
+state-ticket-memory-value (MemoryStateTicket witness) =
+  lookup-concrete-memory (memory-written witness)
+    (concrete-memory (memory-new-state witness))
+state-ticket-memory-value (RegisterStateTicket _) = Nothing
+
+;;; VII. Boundary and compositional obligation
+
+| ConstructiveRegisterLaw has universal indexed premises obtained via
+| structural induction. ConstructiveWordTicket is a checked *instance*.
+| This module contains no function from a ConstructiveWordTicket to
+| UniversalCFGStep, UniversalWordStep or MachineLawKit. A machine-code
+| correctness theorem additionally needs selector refinement, verified
+| physical frame layout, ABI semantics and an accepted kernel check.

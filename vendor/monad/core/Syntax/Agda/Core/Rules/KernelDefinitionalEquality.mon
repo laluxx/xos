@@ -1,0 +1,404 @@
+;;; KernelDefinitionalEquality.mon --- Certified joinability and dependent congruence
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core proof-relevant conversion weak-head neutrals congruence
+
+;;; Commentary:
+
+ A proof of definitional equality is not a Boolean observation that two
+ evaluated objects print alike. Its endpoints and their common type are
+ indices of a judgment in the ORIGINAL KernelSignature and SCExpr grammar.
+
+                    K;Γ ⊢ t ⇓ h : A       K;Γ ⊢ u ⇓ h : A
+                    --------------------------------------
+                              K;Γ ⊢ t ≡ u : A
+
+ Conversion is closed under typed application and annotated lambda/Pi
+ binders with independently compared domains. Changed binders retain
+ explicit checked context maps and codomain/body replay.
+ No rule identifies arbitrary contexts or assumes equality reflection.
+
+ The compiler may construct this evidence only through the replay checker.
+ A caller never supplies a normalization witness or a congruence proof.
+
+ This judgment covers precisely the finite five-rule head calculus of Cycle
+ 97 plus supported typed neutral congruences. It does not assert strong
+ normalization, eta equality, or decidability of all Agda conversion.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelPiContextTransport
+import Syntax.Agda.Core.Checkers.KernelWeakHeadNormalization
+
+module Syntax.Agda.Core.Rules.KernelDefinitionalEquality where
+
+
+;;; I. The certificate for a dependent fibre change
+
+| Given x ≡ y : A, the original B : (x : A) → U gives B[x] ≡ B[y].
+| The second target field initially inhabits B[y], but a typed conversion
+| allows its reuse at B[x]. This is judgmental congruence, NOT equality
+| reflection or transport along an arbitrary propositional identity.
+|
+| Both original field typings are retained, as is the retyped target.
+| Their source pair typings remain independent premises of the final rule.
+data KernelFibreBridge :: KernelSignature Σ keys → Context n →
+                          Term n → Term (S n) →
+                          Term n → Term n → Term n → Term n → Set
+  KernelFibreCertified :
+    (ℓ : Level) →
+    KernelHasType kernel (Extend Γ A) B (U ℓ) →
+    KernelHasType kernel Γ x A →
+    KernelHasType kernel Γ y A →
+    KernelConverts kernel Γ x y →
+    KernelConverts kernel Γ (instantiate n B x) (instantiate n B y) →
+    KernelHasType kernel Γ b (instantiate n B x) →
+    KernelHasType kernel Γ c (instantiate n B y) →
+    KernelHasType kernel Γ c (instantiate n B x) →
+    KernelFibreBridge kernel Γ A B x y b c
+
+fibre-bridge-left : KernelFibreBridge kernel Γ A B x y b c →
+                    KernelHasType kernel Γ b (instantiate n B x)
+fibre-bridge-left (KernelFibreCertified _ _ _ _ _ _ left _ _) = left
+
+fibre-bridge-right-in-left : KernelFibreBridge kernel Γ A B x y b c →
+                             KernelHasType kernel Γ c (instantiate n B x)
+fibre-bridge-right-in-left (KernelFibreCertified _ _ _ _ _ _ _ _ moved) = moved
+
+fibre-bridge-first-conversion : KernelFibreBridge kernel Γ A B x y b c →
+                                KernelConverts kernel Γ x y
+fibre-bridge-first-conversion (KernelFibreCertified _ _ _ _ first _ _ _ _) = first
+
+fibre-bridge-type-conversion : KernelFibreBridge kernel Γ A B x y b c →
+  KernelConverts kernel Γ (instantiate n B x) (instantiate n B y)
+fibre-bridge-type-conversion (KernelFibreCertified _ _ _ _ _ converted _ _ _) = converted
+
+
+;;; II. Typed equality with proof-carrying endpoints
+
+mutual
+  data KernelDefinitionalEquality :: KernelSignature Σ keys → Context n →
+                                     Term n → Term n → Term n → Set
+    | Two independently checked computations end at EXACTLY the same
+    | scoped term. No untyped term equality is promoted to conversion.
+    KDCommonHead :
+      (left : CheckedWeakHead kernel Γ t A) →
+      (right : CheckedWeakHead kernel Γ u A) →
+      weak-head-target left ≡ weak-head-target right →
+      KernelDefinitionalEquality kernel Γ t u A
+
+    | A head normalizer can expose a congruence which was not visible at
+    | the original surface. The middle comparison is again kernel typed.
+    KDThroughHeads :
+      (left : CheckedWeakHead kernel Γ t A) →
+      (right : CheckedWeakHead kernel Γ u A) →
+      KernelDefinitionalEquality kernel Γ
+        (weak-head-target left) (weak-head-target right) A →
+      KernelDefinitionalEquality kernel Γ t u A
+
+    | Congruence under application is justified by TWO smaller typed
+    | comparisons, with the same dependent domain and function type.
+    | Both result instances are also checked at the requested A.
+    KDNeutralApplication :
+      (domain : Term n) → (codomain : Term (S n)) →
+      KernelDefinitionalEquality kernel Γ f g (Pi domain codomain) →
+      KernelDefinitionalEquality kernel Γ x y domain →
+      KernelHasType kernel Γ (App f x) A →
+      KernelHasType kernel Γ (App g y) A →
+      KernelDefinitionalEquality kernel Γ (App f x) (App g y) A
+
+    | Stronger than a bare eta guess: both bodies have the identical
+    | expected codomain UNDER the identical checked domain binder.
+    KDAnnotatedLambda :
+      (domain : Term n) → (codomain : Term (S n)) →
+      KernelDefinitionalEquality kernel (Extend Γ domain) body other codomain →
+      KernelHasType kernel Γ (Lam domain body) (Pi domain codomain) →
+      KernelHasType kernel Γ (Lam domain other) (Pi domain codomain) →
+      KernelDefinitionalEquality kernel Γ
+        (Lam domain body) (Lam domain other) (Pi domain codomain)
+
+    | Annotated domains may differ only after both compare to the common
+    | expected domain, with original and common-context body replays.
+    KDConvertedLambda : (D E A : Term n) → (body other B : Term (S n)) →
+      (ℓ k : Level) →
+      KernelDefinitionalEquality kernel Γ D A (U ℓ) →
+      KernelDefinitionalEquality kernel Γ E A (U ℓ) →
+      KernelLambdaBodyTransport kernel Γ D A body B k →
+      KernelLambdaBodyTransport kernel Γ E A other B k →
+      KernelDefinitionalEquality kernel (Extend Γ A) body other B →
+      KernelHasType kernel Γ (Lam D body) (Pi A B) →
+      KernelHasType kernel Γ (Lam E other) (Pi A B) →
+      KernelDefinitionalEquality kernel Γ (Lam D body) (Lam E other) (Pi A B)
+
+    | Fixed-domain fast-path evidence. Distinct domains use KDConvertedPi
+    | below, which retains the explicit binder-context replay.
+    KDFixedPiCodomain :
+      (domain : Term n) → (B C : Term (S n)) →
+      KernelDefinitionalEquality kernel (Extend Γ domain) B C (U ℓ) →
+      KernelHasType kernel Γ (Pi domain B) A →
+      KernelHasType kernel Γ (Pi domain C) A →
+      KernelDefinitionalEquality kernel Γ (Pi domain B) (Pi domain C) A
+
+    | Upstream CPi with explicit typed-context replay. The two complete
+    | products retain their independently checked common external type.
+    KDConvertedPi : (A D : Term n) → (B C : Term (S n)) →
+      (ℓ k : Level) →
+      KernelDefinitionalEquality kernel Γ A D (U ℓ) →
+      KernelPiContextTransport kernel Γ A D C k →
+      KernelDefinitionalEquality kernel (Extend Γ A) B C (U k) →
+      KernelHasType kernel Γ (Pi A B) T →
+      KernelHasType kernel Γ (Pi D C) T →
+      KernelDefinitionalEquality kernel Γ (Pi A B) (Pi D C) T
+
+    | Dependent sums are a Monad extension, using the same checked binder
+    | transport as products; no upstream Σ constructor is claimed.
+    KDConvertedSigma : (A D : Term n) → (B C : Term (S n)) →
+      (ℓ k : Level) →
+      KernelDefinitionalEquality kernel Γ A D (U ℓ) →
+      KernelPiContextTransport kernel Γ A D C k →
+      KernelDefinitionalEquality kernel (Extend Γ A) B C (U k) →
+      KernelHasType kernel Γ (Sigma A B) T →
+      KernelHasType kernel Γ (Sigma D C) T →
+      KernelDefinitionalEquality kernel Γ (Sigma A B) (Sigma D C) T
+
+    | Original named projections share one field identity and common type.
+    KDNamedProjection : (field : Nat) →
+      KernelDefinitionalEquality kernel Γ receiver target R →
+      KernelHasType kernel Γ (Proj field receiver) A →
+      KernelHasType kernel Γ (Proj field target) A →
+      KernelDefinitionalEquality kernel Γ (Proj field receiver) (Proj field target) A
+
+    | Neutral projections are congruent when their pair arguments are
+    | compared at an identical, well-formed dependent Σ-family.
+    KDNeutralFirst :
+      (domain : Term n) → (codomain : Term (S n)) →
+      KernelDefinitionalEquality kernel Γ p q (Sigma domain codomain) →
+      KernelHasType kernel Γ (First p) A →
+      KernelHasType kernel Γ (First q) A →
+      KernelDefinitionalEquality kernel Γ (First p) (First q) A
+
+    KDNeutralSecond :
+      (domain : Term n) → (codomain : Term (S n)) →
+      KernelDefinitionalEquality kernel Γ p q (Sigma domain codomain) →
+      KernelHasType kernel Γ (Second p) A →
+      KernelHasType kernel Γ (Second q) A →
+      KernelDefinitionalEquality kernel Γ (Second p) (Second q) A
+
+
+    ;;; III. Type-directed dependent constructors
+
+    | Formation of a dependent sum is congruent in its codomain only
+    | when the domain is exactly the SAME A on the two sides. Hence the
+    | recursive premise uses literally the same extended context.
+    KDFixedSigmaCodomain :
+      (domain : Term n) → (B C : Term (S n)) →
+      KernelDefinitionalEquality kernel (Extend Γ domain) B C (U k) →
+      KernelHasType kernel Γ (Sigma domain B) (U ℓ) →
+      KernelHasType kernel Γ (Sigma domain C) (U ℓ) →
+      KernelDefinitionalEquality kernel Γ
+        (Sigma domain B) (Sigma domain C) (U ℓ)
+
+    | No unproved dependent fibre transport is hidden here: the first
+    | field and original Σ annotation are literally identical.
+    KDPairFixedFirst :
+      (domain : Term n) → (codomain : Term (S n)) →
+      (first : Term n) →
+      KernelDefinitionalEquality kernel Γ second other
+        (instantiate n codomain first) →
+      KernelHasType kernel Γ
+        (Pair first second (Sigma domain codomain)) (Sigma domain codomain) →
+      KernelHasType kernel Γ
+        (Pair first other (Sigma domain codomain)) (Sigma domain codomain) →
+      KernelDefinitionalEquality kernel Γ
+        (Pair first second (Sigma domain codomain))
+        (Pair first other (Sigma domain codomain))
+        (Sigma domain codomain)
+
+    | Unlike KDPairFixedFirst this rule allows distinct but convertible
+    | first fields. The fibre bridge contains an actual type-conversion
+    | derivation and two typings for the second target field. Recursive
+    | comparison occurs at B[x], never at an invented common type.
+    KDPairTransportedFirst :
+      (A : Term n) → (B : Term (S n)) → (x y : Term n) →
+      (bridge : KernelFibreBridge kernel Γ A B x y b c) →
+      KernelDefinitionalEquality kernel Γ b c (instantiate n B x) →
+      KernelHasType kernel Γ
+        (Pair x b (Sigma A B)) (Sigma A B) →
+      KernelHasType kernel Γ
+        (Pair y c (Sigma A B)) (Sigma A B) →
+      KernelDefinitionalEquality kernel Γ
+        (Pair x b (Sigma A B)) (Pair y c (Sigma A B))
+        (Sigma A B)
+
+    | The carrier is identical, but *both* endpoint proofs are compared.
+    | This is not proof irrelevance: the result is equality of types.
+    KDIdentityFixedCarrier :
+      (carrier : Term n) →
+      KernelDefinitionalEquality kernel Γ x u carrier →
+      KernelDefinitionalEquality kernel Γ y v carrier →
+      KernelHasType kernel Γ (Equal carrier x y) (U ℓ) →
+      KernelHasType kernel Γ (Equal carrier u v) (U ℓ) →
+      KernelDefinitionalEquality kernel Γ
+        (Equal carrier x y) (Equal carrier u v) (U ℓ)
+
+    KDReflFixedCarrier :
+      (carrier : Term n) →
+      KernelDefinitionalEquality kernel Γ x y carrier →
+      KernelHasType kernel Γ (Refl carrier x) T →
+      KernelHasType kernel Γ (Refl carrier y) T →
+      KernelDefinitionalEquality kernel Γ
+        (Refl carrier x) (Refl carrier y) T
+
+
+    KDAscription :
+      (annotation : Term n) →
+      KernelDefinitionalEquality kernel Γ x y annotation →
+      KernelHasType kernel Γ (Ascribe x annotation) annotation →
+      KernelHasType kernel Γ (Ascribe y annotation) annotation →
+      KernelDefinitionalEquality kernel Γ
+        (Ascribe x annotation) (Ascribe y annotation) annotation
+
+
+  ;;; II. A projection of the derivation into the existing kernel calculus
+
+  | This function is total on *all* certificate constructors. There is no
+  | untyped fallback and no additional conversion relation to trust.
+  definitional-converts :
+    KernelDefinitionalEquality kernel Γ t u A →
+    KernelConverts kernel Γ t u
+  definitional-converts (KDCommonHead left right refl) =
+    KCTransitive (weak-head-converts left)
+      (KCSymmetric (weak-head-converts right))
+  definitional-converts (KDThroughHeads left right middle) =
+    KCTransitive (weak-head-converts left)
+      (KCTransitive (definitional-converts middle)
+        (KCSymmetric (weak-head-converts right)))
+  definitional-converts (KDNeutralApplication _ _ f x _ _) =
+    KCApplication (definitional-converts f) (definitional-converts x)
+  definitional-converts (KDAnnotatedLambda _ _ bodies _ _) =
+    KCLambdaBody (definitional-converts bodies)
+  definitional-converts (KDConvertedLambda D E A body other B _ _
+      leftDomain rightDomain leftBody rightBody bodies left right) =
+    KCLambdaDomains A D E B body other
+      (definitional-target leftDomain) (definitional-source leftDomain)
+      (definitional-source rightDomain)
+      (definitional-converts leftDomain) (definitional-converts rightDomain)
+      (pi-context-common (lambda-body-family leftBody))
+      (lambda-body-original leftBody) (lambda-body-original rightBody)
+      (definitional-source bodies) (definitional-target bodies)
+      (definitional-converts bodies) left right
+  definitional-converts (KDFixedPiCodomain _ _ _ bodies _ _) =
+    KCPiCodomain (definitional-converts bodies)
+  definitional-converts (KDConvertedPi _ _ _ _ _ _ domains transport codomains _ _) =
+    KCPiDomains (definitional-source domains) (definitional-target domains)
+      (definitional-converts domains) (definitional-source codomains)
+      (pi-context-original transport) (pi-context-common transport)
+      (definitional-converts codomains)
+  definitional-converts (KDConvertedSigma _ _ _ _ _ _ domains transport codomains _ _) =
+    KCSigmaDomains (definitional-source domains) (definitional-target domains)
+      (definitional-converts domains) (definitional-source codomains)
+      (pi-context-original transport) (pi-context-common transport)
+      (definitional-converts codomains)
+  definitional-converts (KDNamedProjection field receivers left right) =
+    KCRecordProjectionCongruence field (definitional-converts receivers) left right
+  definitional-converts (KDNeutralFirst _ _ pair _ _) =
+    KCFirstCongruence (definitional-converts pair)
+  definitional-converts (KDNeutralSecond _ _ pair _ _) =
+    KCSecondCongruence (definitional-converts pair)
+  definitional-converts (KDFixedSigmaCodomain _ _ _ bodies source target) =
+    KCSigmaCodomain (definitional-converts bodies) source target
+  definitional-converts (KDPairFixedFirst A B first second source target) =
+    KCPairFixedFirst A B first (definitional-converts second) source target
+  definitional-converts (KDPairTransportedFirst A B x y bridge inner source target) =
+    KCPairTransportedFirst A B x y
+      (fibre-bridge-first-conversion bridge)
+      (fibre-bridge-type-conversion bridge)
+      (definitional-converts inner) source target
+  definitional-converts (KDIdentityFixedCarrier A x y source target) =
+    KCIdentityEndpoints A (definitional-converts x)
+      (definitional-converts y) source target
+  definitional-converts (KDReflFixedCarrier A x source target) =
+    KCReflexivityArgument A (definitional-converts x) source target
+  definitional-converts (KDAscription A inner source target) =
+    KCAscriptionCongruence A (definitional-converts inner) source target
+
+
+  ;;; III. Source and target typing are part of a successful comparison
+
+  | The neutral constructors retain original endpoint proofs. The head
+  | constructors obtain them from the ORIGINAL normalization trace.
+  definitional-source :
+    KernelDefinitionalEquality kernel Γ t u A → KernelHasType kernel Γ t A
+  definitional-source (KDCommonHead (WeakHeadFound _ _ trace _) _ _) =
+    weak-steps-source trace
+  definitional-source (KDThroughHeads (WeakHeadFound _ _ trace _) _ _) =
+    weak-steps-source trace
+  definitional-source (KDNeutralApplication _ _ _ _ source _) = source
+  definitional-source (KDAnnotatedLambda _ _ _ source _) = source
+  definitional-source (KDConvertedLambda _ _ _ _ _ _ _ _ _ _ _ _ _ source _) = source
+  definitional-source (KDFixedPiCodomain _ _ _ _ source _) = source
+  definitional-source (KDConvertedPi _ _ _ _ _ _ _ _ _ source _) = source
+  definitional-source (KDConvertedSigma _ _ _ _ _ _ _ _ _ source _) = source
+  definitional-source (KDNamedProjection _ _ source _) = source
+  definitional-source (KDNeutralFirst _ _ _ source _) = source
+  definitional-source (KDNeutralSecond _ _ _ source _) = source
+  definitional-source (KDFixedSigmaCodomain _ _ _ _ source _) = source
+  definitional-source (KDPairFixedFirst _ _ _ _ source _) = source
+  definitional-source (KDPairTransportedFirst _ _ _ _ _ _ source _) = source
+  definitional-source (KDIdentityFixedCarrier _ _ _ source _) = source
+  definitional-source (KDReflFixedCarrier _ _ source _) = source
+  definitional-source (KDAscription _ _ source _) = source
+
+  definitional-target :
+    KernelDefinitionalEquality kernel Γ t u A → KernelHasType kernel Γ u A
+  definitional-target (KDCommonHead _ (WeakHeadFound _ _ trace _) _) =
+    weak-steps-source trace
+  definitional-target (KDThroughHeads _ (WeakHeadFound _ _ trace _) _) =
+    weak-steps-source trace
+  definitional-target (KDNeutralApplication _ _ _ _ _ target) = target
+  definitional-target (KDAnnotatedLambda _ _ _ _ target) = target
+  definitional-target (KDConvertedLambda _ _ _ _ _ _ _ _ _ _ _ _ _ _ target) = target
+  definitional-target (KDFixedPiCodomain _ _ _ _ _ target) = target
+  definitional-target (KDConvertedPi _ _ _ _ _ _ _ _ _ _ target) = target
+  definitional-target (KDConvertedSigma _ _ _ _ _ _ _ _ _ _ target) = target
+  definitional-target (KDNamedProjection _ _ _ target) = target
+  definitional-target (KDNeutralFirst _ _ _ _ target) = target
+  definitional-target (KDNeutralSecond _ _ _ _ target) = target
+  definitional-target (KDFixedSigmaCodomain _ _ _ _ _ target) = target
+  definitional-target (KDPairFixedFirst _ _ _ _ _ target) = target
+  definitional-target (KDPairTransportedFirst _ _ _ _ _ _ _ target) = target
+  definitional-target (KDIdentityFixedCarrier _ _ _ _ target) = target
+  definitional-target (KDReflFixedCarrier _ _ _ target) = target
+  definitional-target (KDAscription _ _ _ target) = target
+
+;;; IV. The normalized and original certificates have the same authority
+
+| Use source proofs from the original term rather than accepting a claimed
+| target normalization result. The original and target are indexed.
+data CheckedKernelDefinition :: KernelSignature Σ keys → Context n →
+                                Term n → Term n → Term n → Set
+  DefinitionAccepted :
+    KernelDefinitionalEquality kernel Γ source target A →
+    CheckedKernelDefinition kernel Γ source target A
+
+checked-definition-source :
+  CheckedKernelDefinition kernel Γ source target A →
+  KernelHasType kernel Γ source A
+checked-definition-source (DefinitionAccepted proof) = definitional-source proof
+
+checked-definition-target :
+  CheckedKernelDefinition kernel Γ source target A →
+  KernelHasType kernel Γ target A
+checked-definition-target (DefinitionAccepted proof) = definitional-target proof
+
+checked-definition-conversion :
+  CheckedKernelDefinition kernel Γ source target A →
+  KernelConverts kernel Γ source target
+checked-definition-conversion (DefinitionAccepted proof) = definitional-converts proof

@@ -1,0 +1,140 @@
+;;; Canonical.mon --- Independent recognition of canonical natural-loop boundaries
+
+:author   Laluxx
+:version  0.28.0
+:keywords compiler loop normal form recognition structural certificate
+
+;;; Commentary:
+
+ Construction and recognition have different contracts. The planner
+ selects an edit by inspecting indexed incidence. This recognizer instead
+ scans original terminals and counts occurrences, not predecessor sets.
+ Its result is independent of the proposal algorithm and allocation policy.
+
+ For a loop with header h and body B, the conditions are:
+
+   entry(h) = exactly one edge p -> h with p outside B;
+   outdegree(p) = 1;
+   back(h) = exactly one edge q -> h with q inside B;
+   for each edge u -> v leaving B, all predecessors of v belong to B.
+
+ The implicit entry is excluded. The forest itself must be anchored and
+ audited by the caller. For a reachable reducible CFG, these conditions
+ express the conventional preheader, single-latch and dedicated-exit
+ properties. They do not assert LCSSA, a single exiting block, a unique
+ exit destination, a known trip count, or that speculation is safe.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Snapshot
+
+module Compiler.Analysis.Loop.Canonical where
+
+
+;;; I. Occurrence counting directly from source terminals
+
+
+canonical-target-count : BlockId → RuntimeTarget → Nat
+canonical-target-count wanted (HTarget name _) =
+  nat-equal? wanted name
+    | True = 1
+    | False = 0
+
+
+canonical-in-count : BlockId → RuntimeTerminator → Nat
+canonical-in-count wanted (HJump target) = canonical-target-count wanted target
+canonical-in-count wanted (HBranch _ yes no) =
+  nat-add (canonical-target-count wanted yes) (canonical-target-count wanted no)
+canonical-in-count _ _ = 0
+
+
+canonical-out-count : RuntimeTerminator → Nat
+canonical-out-count (HJump _) = 1
+canonical-out-count (HBranch _ _ _) = 2
+canonical-out-count _ = 0
+
+
+count-from-side : Bool → List BlockId → BlockId → List RuntimeBlock → Nat
+count-from-side _ _ _ [] = 0
+count-from-side inside members target (block ∷ rest) =
+  selected-side? inside (_∈?_ (runtime-block-name block) members)
+    | True = nat-add (canonical-in-count target (runtime-block-terminator block))
+        (count-from-side inside members target rest)
+    | False = count-from-side inside members target rest
+
+
+selected-side? : Bool → Bool → Bool
+selected-side? True member = member
+selected-side? False member = not member
+
+
+;;; II. The external incoming occurrence must have a dedicated owner
+
+
+all-entry-owners-dedicated? : List BlockId → BlockId → List RuntimeBlock → Bool
+all-entry-owners-dedicated? _ _ [] = True
+all-entry-owners-dedicated? members header (block ∷ rest) =
+  not (_∈?_ (runtime-block-name block) members) and
+    not (nat-equal? 0 (canonical-in-count header (runtime-block-terminator block)))
+    | True = nat-equal? 1 (canonical-out-count (runtime-block-terminator block)) and
+        all-entry-owners-dedicated? members header rest
+    | False = all-entry-owners-dedicated? members header rest
+
+
+;;; III. A boundary target outside the body may have no outside predecessor
+
+
+canonical-exit-target? : List BlockId → List RuntimeBlock → RuntimeTarget → Bool
+canonical-exit-target? members blocks (HTarget target _) =
+  _∈?_ target members or nat-equal? 0 (count-from-side False members target blocks)
+
+
+canonical-exit-term? : List BlockId → List RuntimeBlock → RuntimeTerminator → Bool
+canonical-exit-term? members blocks (HJump target) = canonical-exit-target? members blocks target
+canonical-exit-term? members blocks (HBranch _ yes no) =
+  canonical-exit-target? members blocks yes and canonical-exit-target? members blocks no
+canonical-exit-term? _ _ _ = True
+
+
+canonical-exits? : List BlockId → List RuntimeBlock → List RuntimeBlock → Bool
+canonical-exits? _ _ [] = True
+canonical-exits? members blocks (block ∷ rest) =
+  _∈?_ (runtime-block-name block) members
+    | True = canonical-exit-term? members blocks (runtime-block-terminator block) and
+        canonical-exits? members blocks rest
+    | False = canonical-exits? members blocks rest
+
+
+;;; IV. Readiness is a statement about all current natural regions
+
+
+canonical-region? : RuntimeFunction → NaturalLoop → Bool
+canonical-region? source row =
+  not (nat-equal? (runtime-entry source) (loop-header row)) and
+  nat-equal? 1 (count-from-side False (loop-members row) (loop-header row) (runtime-blocks source)) and
+  all-entry-owners-dedicated? (loop-members row) (loop-header row) (runtime-blocks source) and
+  nat-equal? 1 (count-from-side True (loop-members row) (loop-header row) (runtime-blocks source)) and
+  canonical-exits? (loop-members row) (runtime-blocks source) (runtime-blocks source)
+
+
+canonical-regions? : RuntimeFunction → List NaturalLoop → Bool
+canonical-regions? _ [] = True
+canonical-regions? source (row ∷ rest) =
+  canonical-region? source row and canonical-regions? source rest
+
+
+| The caller supplies a snapshot already admitted by capture-loops.
+
+
+canonical-forest? : LoopSnapshot → Bool
+canonical-forest? (SnapshotLoops source _ forest) =
+  reducible-forest? forest and canonical-regions? source (forest-loops forest)

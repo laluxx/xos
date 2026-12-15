@@ -1,0 +1,242 @@
+;;; Closure.mon --- A-normally ordered, nonescaping functional code in Monad
+
+:author Laluxx
+:version 0.3.0
+:keywords CakeML ClosLang functional IR closure conversion capture lexical scope
+
+;;; Commentary:
+
+| This is the first executable ClosLang-to-RuntimeHIR boundary. The input
+| models lexical capture and first-order calls to locally constructed code.
+| Closures have an identity distinct from a word-valued LocalId; their
+| identities cannot be used as RuntimeAtoms, returned, or given to the FFI.
+|
+| A captured operand is evaluated at the SClosure step, NOT when the closure
+| is invoked. This is observable in the presence of shadowing and effects.
+| The current source grammar rejects shadowing of word binders, so capture
+| values can be replayed as immutable RuntimeAtoms. That is a deliberately
+| small region in which an allocation-free, direct-call lowering is sound.
+|
+| Code bodies contain typed word primitives and foreign calls, no recursive
+| or indirect calls. General escaping closures, cyclic environments and a
+| managed heap require separate verified representations and will follow.
+| See CakeML's ClosLang->BVL boundary; this is not a port of its HOL4 proof.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Builtin.String
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+
+module Compiler.IR.Closure where
+
+
+;;; I. Distinct naming intentions; Nat is not currently a nominal newtype
+
+type ClosureId = Nat
+type CodeId = Nat
+
+| Formal names are scoped to one code declaration. Capture and argument
+| formals use the same namespace, and therefore cannot overlap.
+data ClosureCode :: Set
+  CCode : CodeId → List RuntimeParameter → List RuntimeParameter →
+          RuntimeType → List RuntimeInstruction → RuntimeAtom → ClosureCode
+
+code-id : ClosureCode → CodeId
+code-id (CCode id _ _ _ _ _) = id
+
+code-captures : ClosureCode → List RuntimeParameter
+code-captures (CCode _ captures _ _ _ _) = captures
+
+code-arguments : ClosureCode → List RuntimeParameter
+code-arguments (CCode _ _ arguments _ _ _) = arguments
+
+code-result : ClosureCode → RuntimeType
+code-result (CCode _ _ _ result _ _) = result
+
+code-instructions : ClosureCode → List RuntimeInstruction
+code-instructions (CCode _ _ _ _ instructions _) = instructions
+
+code-return : ClosureCode → RuntimeAtom
+code-return (CCode _ _ _ _ _ returned) = returned
+
+
+;;; II. Deliberately ANF-ordered main computation
+
+| SClosure constructs a closure with its environment captured now.
+| SInvoke is a statically known call; it binds a word-valued result.
+| Primitive and FFI results are immutable SSA-style locals.
+data ClosureStep :: Set
+  SClosure : ClosureId → CodeId → List RuntimeAtom → ClosureStep
+  SPrimitive : RuntimeBinder → Operation → List RuntimeAtom → ClosureStep
+  SForeign : RuntimeBinder → String → List RuntimeAtom → ClosureStep
+  SInvoke : RuntimeBinder → ClosureId → List RuntimeAtom → ClosureStep
+
+step-word-binder : ClosureStep → Maybe RuntimeBinder
+step-word-binder (SClosure _ _ _) = Nothing
+step-word-binder (SPrimitive binder _ _) = Just binder
+step-word-binder (SForeign binder _ _) = Just binder
+step-word-binder (SInvoke binder _ _) = Just binder
+
+step-closure-id : ClosureStep → Maybe ClosureId
+step-closure-id (SClosure owner _ _) = Just owner
+step-closure-id _ = Nothing
+
+step-word-arguments : ClosureStep → List RuntimeAtom
+step-word-arguments (SClosure _ _ captures) = captures
+step-word-arguments (SPrimitive _ _ arguments) = arguments
+step-word-arguments (SForeign _ _ arguments) = arguments
+step-word-arguments (SInvoke _ _ arguments) = arguments
+
+
+;;; III. Explicit declaration inventory and executable entry
+
+data ClosureProgram :: Set
+  CProgram : String → List RuntimeParameter → List RuntimeForeign →
+             RuntimeType → List ClosureCode → List ClosureStep →
+             RuntimeAtom → ClosureProgram
+
+closure-owner : ClosureProgram → String
+closure-owner (CProgram owner _ _ _ _ _ _) = owner
+
+closure-parameters : ClosureProgram → List RuntimeParameter
+closure-parameters (CProgram _ parameters _ _ _ _ _) = parameters
+
+closure-foreigns : ClosureProgram → List RuntimeForeign
+closure-foreigns (CProgram _ _ foreigns _ _ _ _) = foreigns
+
+closure-result : ClosureProgram → RuntimeType
+closure-result (CProgram _ _ _ result _ _ _) = result
+
+closure-definitions : ClosureProgram → List ClosureCode
+closure-definitions (CProgram _ _ _ _ definitions _ _) = definitions
+
+closure-steps : ClosureProgram → List ClosureStep
+closure-steps (CProgram _ _ _ _ _ steps _) = steps
+
+closure-return : ClosureProgram → RuntimeAtom
+closure-return (CProgram _ _ _ _ _ _ result) = result
+
+
+;;; IV. All lookups explicitly discriminate code and closure ownership
+
+find-code : CodeId → List ClosureCode → Maybe ClosureCode
+find-code _ [] = Nothing
+find-code wanted (definition ∷ remaining) =
+  (if (nat-equal? wanted (code-id definition))
+      (Just definition)
+      (find-code wanted remaining))
+
+code-present? : CodeId → List ClosureCode → Bool
+code-present? wanted definitions =
+  find-code wanted definitions
+    | Just _ = True
+    | Nothing = False
+
+code-identities : List ClosureCode → List CodeId
+code-identities [] = []
+code-identities (definition ∷ remaining) =
+  code-id definition ∷ code-identities remaining
+
+step-identities : List ClosureStep → List ClosureId
+step-identities [] = []
+step-identities (step ∷ remaining) =
+  step-closure-id step
+    | Nothing = step-identities remaining
+    | Just owner = owner ∷ step-identities remaining
+
+step-local-binders : List ClosureStep → List RuntimeBinder
+step-local-binders [] = []
+step-local-binders (step ∷ remaining) =
+  step-word-binder step
+    | Nothing = step-local-binders remaining
+    | Just binder = binder ∷ step-local-binders remaining
+
+code-local-binders : ClosureCode → List RuntimeBinder
+code-local-binders definition =
+  runtime-instruction-binders (code-instructions definition)
+
+
+;;; V. Captured lexical environments are materialized as immutable atoms
+
+data BoundClosure :: Set
+  CapturedClosure : ClosureId → CodeId → List RuntimeAtom → BoundClosure
+
+bound-identity : BoundClosure → ClosureId
+bound-identity (CapturedClosure identity _ _) = identity
+
+bound-code : BoundClosure → CodeId
+bound-code (CapturedClosure _ code _) = code
+
+bound-environment : BoundClosure → List RuntimeAtom
+bound-environment (CapturedClosure _ _ environment) = environment
+
+find-bound : ClosureId → List BoundClosure → Maybe BoundClosure
+find-bound _ [] = Nothing
+find-bound wanted (binding ∷ remaining) =
+  (if (nat-equal? wanted (bound-identity binding))
+      (Just binding)
+      (find-bound wanted remaining))
+
+
+;;; VI. Source-size and locality witnesses for diagnostic clients
+
+closure-code-count : ClosureProgram → Nat
+closure-code-count source = length (closure-definitions source)
+
+closure-step-count : ClosureProgram → Nat
+closure-step-count source = length (closure-steps source)
+
+closure-call-count : List ClosureStep → Nat
+closure-call-count [] = 0
+closure-call-count (step ∷ remaining) =
+  closure-call-count-step step remaining
+
+closure-call-count-step : ClosureStep → List ClosureStep → Nat
+closure-call-count-step (SInvoke _ _ _) remaining =
+  S (closure-call-count remaining)
+closure-call-count-step _ remaining = closure-call-count remaining
+
+closure-all-call-count : ClosureProgram → Nat
+closure-all-call-count source = closure-call-count (closure-steps source)
+
+| This estimates the exact number of emitted instructions for a VALID source.
+| A closure construction emits none; an invocation emits each code-body
+| instruction plus one return Copy; all other source steps emit one.
+| The budget is useful for pass-resource accounting and memory planning.
+closure-budget-steps : List ClosureCode → List BoundClosure →
+                       List ClosureStep → Nat
+closure-budget-steps _ _ [] = 0
+closure-budget-steps definitions known (step ∷ remaining) =
+  closure-budget-step definitions known step remaining
+
+closure-budget-step : List ClosureCode → List BoundClosure → ClosureStep →
+                      List ClosureStep → Nat
+closure-budget-step definitions known (SClosure id code values) remaining =
+  closure-budget-steps definitions
+    (CapturedClosure id code values ∷ known) remaining
+closure-budget-step definitions known (SInvoke _ id _) remaining =
+  find-bound id known
+    | Nothing = closure-budget-steps definitions known remaining
+    | Just closure =
+        find-code (bound-code closure) definitions
+          | Nothing = closure-budget-steps definitions known remaining
+          | Just definition =
+              nat-add
+                (S (length (code-instructions definition)))
+                (closure-budget-steps definitions known remaining)
+closure-budget-step definitions known _ remaining =
+  S (closure-budget-steps definitions known remaining)
+
+closure-expanded-instruction-budget : ClosureProgram → Nat
+closure-expanded-instruction-budget source =
+  closure-budget-steps (closure-definitions source) []
+    (closure-steps source)

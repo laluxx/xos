@@ -1,0 +1,164 @@
+;;; KernelTypedFusionReplay.mon --- Typed composition with structural evidence
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core typed-substitution context-composition structural-proof
+
+;;; Commentary:
+
+ Abstract. The raw substitution fusion tree is NOT a typing certificate.
+ This module joins it to three independent KernelCheckedSubstitution
+ derivations along Γ --σ--> Δ --τ--> Θ. In particular, the intermediate
+ term has type A[σ]; the final term has both its sequentially substituted
+ type (A[σ])[τ] and its directly substituted type A[σ;τ]. Those exact
+ expressions are equated by an independently constructed fusion proof.
+
+       K;Γ ⊢ t:A       K;Δ ⊢ σ:Γ       K;Θ ⊢ τ:Δ
+       ------------------------------------------------
+       K;Δ ⊢ t[σ]:A[σ]    K;Θ ⊢ t[σ][τ]:A[σ][τ]
+                          K;Θ ⊢ t[σ;τ]:A[σ;τ]
+
+ The endpoints are a single original SCExpr and its computed substitutions.
+ A source-level compiler request can provide an expected term and type, but
+ neither a typing derivation nor a substitution-fusion proof. A failure in
+ any stage rejects the entire request.
+
+ The general substitution lemma for every KernelHasType rule is still open;
+ this cycle uses the existing independent checker for its typing premises.
+ It does not silently promote a syntax equation to a kernel typing rule.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelSubstitutionJudgments
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelStructuralFusion
+import Syntax.Agda.Core.Checkers.KernelSubstitutionChecking
+import Syntax.Agda.Core.Checkers.KernelStructuralFusionChecking
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelTypedFusionReplay where
+
+
+;;; I. Exact premise preservation, with NO new typing introduction rule
+
+data KernelTypedFusion :: KernelSignature Σ keys →
+  Context n → Context m → Context k →
+  Sub n m → Sub m k → Term n → Term n → Set
+  TypedFusion :
+    KernelCheckedSubstitution kernel Γ Δ σ t A →
+    KernelCheckedSubstitution kernel Δ Θ τ (reindex σ t) (reindex σ A) →
+    KernelCheckedSubstitution kernel Γ Θ (compose σ τ) t A →
+    FusionDerivation σ τ t →
+    FusionDerivation σ τ A →
+    KernelTypedFusion kernel Γ Δ Θ σ τ t A
+
+fusion-source-typing : KernelTypedFusion kernel Γ Δ Θ σ τ t A →
+  KernelHasType kernel Γ t A
+fusion-source-typing (TypedFusion first _ _ _ _) =
+  source-substitution-typing first
+
+fusion-intermediate-typing : KernelTypedFusion kernel Γ Δ Θ σ τ t A →
+  KernelHasType kernel Δ (reindex σ t) (reindex σ A)
+fusion-intermediate-typing (TypedFusion first _ _ _ _) =
+  target-substitution-typing first
+
+fusion-sequential-typing : KernelTypedFusion kernel Γ Δ Θ σ τ t A →
+  KernelHasType kernel Θ (reindex τ (reindex σ t))
+    (reindex τ (reindex σ A))
+fusion-sequential-typing (TypedFusion _ second _ _ _) =
+  target-substitution-typing second
+
+fusion-direct-typing : KernelTypedFusion kernel Γ Δ Θ σ τ t A →
+  KernelHasType kernel Θ (reindex (compose σ τ) t)
+    (reindex (compose σ τ) A)
+fusion-direct-typing (TypedFusion _ _ direct _ _) =
+  target-substitution-typing direct
+
+fusion-term-equality : KernelTypedFusion kernel Γ Δ Θ σ τ t A →
+  reindex τ (reindex σ t) ≡ reindex (compose σ τ) t
+fusion-term-equality (TypedFusion _ _ _ expression _) =
+  fusion-identity expression
+
+fusion-type-equality : KernelTypedFusion kernel Γ Δ Θ σ τ t A →
+  reindex τ (reindex σ A) ≡ reindex (compose σ τ) A
+fusion-type-equality (TypedFusion _ _ _ _ type-proof) =
+  fusion-identity type-proof
+
+
+;;; II. Failure distinguishes typing from binder algebra
+
+data TypedFusionError :: Set
+  FusionFirstTyping : KernelSubstitutionError → TypedFusionError
+  FusionSecondTyping : KernelSubstitutionError → TypedFusionError
+  FusionCompositeTyping : KernelSubstitutionError → TypedFusionError
+  FusionTermStructure : StructuralFusionError → TypedFusionError
+  FusionTypeStructure : StructuralFusionError → TypedFusionError
+  FusionWrongTerm : TypedFusionError
+  FusionWrongType : TypedFusionError
+  FusionNoFuel : TypedFusionError
+
+recheck-typed-fusion : Nat → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (Θ : Context k) →
+  (σ : Sub n m) → (τ : Sub m k) → (t A : Term n) →
+  Either TypedFusionError (KernelTypedFusion kernel Γ Δ Θ σ τ t A)
+recheck-typed-fusion Z _ _ _ _ _ _ _ _ = Left FusionNoFuel
+recheck-typed-fusion (S fuel) kernel Γ Δ Θ σ τ t A =
+  recheck-kernel-substitution fuel kernel Γ Δ σ t A
+    | Left err → Left (FusionFirstTyping err)
+    | Right first →
+        recheck-kernel-substitution fuel kernel Δ Θ τ
+          (reindex σ t) (reindex σ A)
+          | Left err → Left (FusionSecondTyping err)
+          | Right second →
+              recheck-kernel-substitution fuel kernel Γ Θ
+                (compose σ τ) t A
+                | Left err → Left (FusionCompositeTyping err)
+                | Right direct →
+                    derive-fusion fuel σ τ t
+                      | Left err → Left (FusionTermStructure err)
+                      | Right term-proof →
+                          derive-fusion fuel σ τ A
+                            | Left err → Left (FusionTypeStructure err)
+                            | Right type-proof →
+                                Right (TypedFusion first second direct
+                                  term-proof type-proof)
+
+
+;;; III. Exact source requests, checked at the ORIGINAL signature
+
+data ExactKernelTypedFusion :: KernelSignature Σ keys →
+  Context n → Context m → Context k →
+  Sub n m → Sub m k → Term n → Term n → Term k → Term k → Set
+  ExactTypedFusion :
+    KernelTypedFusion kernel Γ Δ Θ σ τ t A →
+    reindex (compose σ τ) t ≡ result →
+    reindex (compose σ τ) A ≡ B →
+    ExactKernelTypedFusion kernel Γ Δ Θ σ τ t A result B
+
+replay-exact-typed-fusion : Nat → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (Θ : Context k) →
+  (σ : Sub n m) → (τ : Sub m k) → (t A : Term n) →
+  (result B : Term k) →
+  Either TypedFusionError
+    (ExactKernelTypedFusion kernel Γ Δ Θ σ τ t A result B)
+replay-exact-typed-fusion fuel kernel Γ Δ Θ σ τ t A result B =
+  recheck-typed-fusion fuel kernel Γ Δ Θ σ τ t A
+    | Left err → Left err
+    | Right proof →
+        same-scoped (reindex (compose σ τ) t) result
+          | Nothing → Left FusionWrongTerm
+          | Just refl →
+              same-scoped (reindex (compose σ τ) A) B
+                | Nothing → Left FusionWrongType
+                | Just refl → Right (ExactTypedFusion proof refl refl)
+
+exact-fusion-result :
+  ExactKernelTypedFusion kernel Γ Δ Θ σ τ t A result B →
+  KernelHasType kernel Θ result B
+exact-fusion-result (ExactTypedFusion proof refl refl) =
+  fusion-direct-typing proof

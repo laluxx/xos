@@ -1,0 +1,266 @@
+;;; KernelInterchangeChecking.mon --- Total, proof-producing fusion checks
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-identity substitution-fusion proof-producing
+
+;;; Commentary:
+
+ This module decides concrete commuting diagrams of well-scoped SCExpr.
+ For every success, the result is an identity witness produced by the
+ existing constructive structural equality procedure. It never treats
+ the success of an evaluator or a Bool as an equality constructor.
+
+     Γ,x:D ⊢ P : U               Δ ⊢ σ : Γ
+     Γ ⊢ s : D
+     ------------------------------------------------
+     (P[s])[σ] = (P[lift σ])[s[σ]] : Term Δ
+
+ The computation is independent of typing; the kernel-owned boundary
+ that requires a typed σ and checked dependent case lives separately in
+ KernelCaseInterchangeReplay. Source equality is not a typing judgment.
+
+ The composition audit below recurses over EVERY SCExpr constructor,
+ including one-binder dependent products, two-binder J motives, records,
+ constructor fields and case branches. Each leaf and enclosing node is
+ checked, so the error identifies the first failed local obligation.
+ This algorithm does not claim a universal mechanically checked theorem.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Checkers.DependentBranches
+import Syntax.Agda.Core.Rules.KernelInterchangeLaws
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelStructuralFusionChecking
+
+module Syntax.Agda.Core.Checkers.KernelInterchangeChecking where
+
+
+;;; I. No implicit equality reflection
+
+data InterchangeError :: Set
+  InterchangeOutOfFuel       : InterchangeError
+  InterchangeMotiveMismatch  : InterchangeError
+  InterchangeJMotiveMismatch : InterchangeError
+  InterchangeCaseMismatch    : InterchangeError
+  InterchangeConstructorMismatch : InterchangeError
+  InterchangeBranchGoalMismatch : InterchangeError
+  InterchangeComposeMismatch : InterchangeError
+  InterchangeUnderBinder     : InterchangeError
+  InterchangeUnderField      : Nat → InterchangeError
+  InterchangeUnderBranch     : Nat → InterchangeError
+  InterchangeSubterm         : InterchangeError
+
+check-motive-interchange :
+  (σ : Sub n m) → (P : Term (S n)) → (s : Term n) →
+  Either InterchangeError (MotiveInterchange σ P s)
+check-motive-interchange σ P s =
+  same-scoped (reindex σ (instantiate n P s))
+    (instantiate m (reindex (lift σ) P) (reindex σ s))
+    | Nothing → Left InterchangeMotiveMismatch
+    | Just refl → Right (MotiveCommutes refl)
+
+check-J-interchange :
+  (σ : Sub n m) → (Q : Term (S (S n))) → (y p : Term n) →
+  Either InterchangeError (DoubleMotiveInterchange σ Q y p)
+check-J-interchange σ Q y p =
+  same-scoped (reindex σ (instantiate² n Q y p))
+    (instantiate² m (reindex (lift² σ) Q) (reindex σ y) (reindex σ p))
+    | Nothing → Left InterchangeJMotiveMismatch
+    | Just refl → Right (DoubleMotiveCommutes refl)
+
+check-case-interchange :
+  (σ : Sub n m) → (s : Term n) → (P : Term (S n)) →
+  (branches : List (Nat, Term n)) →
+  Either InterchangeError (CaseInterchange σ s P branches)
+check-case-interchange σ s P branches =
+  same-scoped (reindex σ (Case s P branches))
+    (Case (reindex σ s) (reindex (lift σ) P)
+      (reindex-case-arms σ branches))
+    | Nothing → Left InterchangeCaseMismatch
+    | Just refl → Right (CaseCommutes refl)
+
+check-constructor-interchange :
+  (σ : Sub n m) → (id : Nat) → (args : List (Term n)) →
+  Either InterchangeError (ConstructorInterchange σ id args)
+check-constructor-interchange σ id args =
+  same-scoped (reindex σ (Con id args))
+    (Con id (reindex-constructor-fields σ args))
+    | Nothing → Left InterchangeConstructorMismatch
+    | Just refl → Right (ConstructorCommutes refl)
+
+
+| The dependent branch goal is recomputed from the ORIGINAL declaration.
+| Its telescope may have arbitrarily many binders, so checking only the
+| final motive instance would not establish equality of the whole Pi type.
+check-branch-goal-interchange :
+  (σ : Sub n m) → (c : Constructor 0) → (P : Term (S n)) →
+  Either InterchangeError (BranchGoalInterchange σ c P)
+check-branch-goal-interchange σ c P =
+  same-scoped
+    (reindex σ (branch-goal n
+      (rename-constructor (empty-renaming n) c) P))
+    (branch-goal m (rename-constructor (empty-renaming m) c)
+      (reindex (lift σ) P))
+    | Nothing → Left InterchangeBranchGoalMismatch
+    | Just refl → Right (BranchGoalCommutes refl)
+
+
+;;; II. Structural composition, descending under EVERY binder
+
+| The recursive audit is intentionally stronger than a one-shot endpoint
+| comparison. Its fuel counts syntactic nodes, not reduction steps, and
+| failure cannot be hidden by agreement of two outer normal forms.
+mutual
+  audit-compose : (fuel : Nat) → (σ : Sub n m) → (τ : Sub m k) →
+    (term : Term n) →
+    Either InterchangeError (TermCompositionInterchange σ τ term)
+  audit-compose Z _ _ _ = Left InterchangeOutOfFuel
+  audit-compose (S fuel) σ τ term =
+    audit-compose-premises fuel σ τ term
+      | Left err → Left err
+      | Right _ →
+          same-scoped (reindex τ (reindex σ term))
+            (reindex (compose σ τ) term)
+            | Nothing → Left InterchangeComposeMismatch
+            | Just refl → Right (TermCompositionCommutes refl)
+
+  | This structural descent is the executable skeleton of induction on
+  | SCExpr. A separate proof must establish coherence of lift with
+  | substitution composition uniformly, rather than merely at each term.
+  audit-compose-premises : (fuel : Nat) → (σ : Sub n m) →
+    (τ : Sub m k) → Term n → Either InterchangeError Bool
+  audit-compose-premises fuel σ τ (V _) = Right True
+  audit-compose-premises fuel σ τ (Global _) = Right True
+  audit-compose-premises fuel σ τ (U _) = Right True
+  audit-compose-premises fuel σ τ Unit = Right True
+  audit-compose-premises fuel σ τ Trivial = Right True
+  audit-compose-premises fuel σ τ (Pi A B) =
+    audit-binder fuel σ τ A B
+  audit-compose-premises fuel σ τ (Sigma A B) =
+    audit-binder fuel σ τ A B
+  audit-compose-premises fuel σ τ (Lam A B) =
+    audit-binder fuel σ τ A B
+  audit-compose-premises fuel σ τ (App f x) = audit-pair fuel σ τ f x
+  audit-compose-premises fuel σ τ (Pair a b T) =
+    audit-compose fuel σ τ a
+      | Left err → Left err
+      | Right _ → audit-compose fuel σ τ b
+          | Left err → Left err
+          | Right _ → audit-compose fuel σ τ T
+              | Left err → Left err
+              | Right _ → Right True
+  audit-compose-premises fuel σ τ (First p) = audit-one fuel σ τ p
+  audit-compose-premises fuel σ τ (Second p) = audit-one fuel σ τ p
+  audit-compose-premises fuel σ τ (Equal A x y) =
+    audit-compose fuel σ τ A
+      | Left err → Left err
+      | Right _ → audit-compose fuel σ τ x
+          | Left err → Left err
+          | Right _ → audit-compose fuel σ τ y
+              | Left err → Left err
+              | Right _ → Right True
+  audit-compose-premises fuel σ τ (Refl A x) = audit-pair fuel σ τ A x
+  audit-compose-premises fuel σ τ (ElimJ A a Q d y p) =
+    audit-compose fuel σ τ A
+      | Left err → Left err
+      | Right _ → audit-compose fuel σ τ a
+          | Left err → Left err
+          | Right _ → audit-compose fuel (lift² σ) (lift² τ) Q
+              | Left err → Left err
+              | Right _ → audit-compose fuel σ τ d
+                  | Left err → Left err
+                  | Right _ → audit-compose fuel σ τ y
+                      | Left err → Left err
+                      | Right _ → audit-compose fuel σ τ p
+                          | Left err → Left err
+                          | Right _ → Right True
+  audit-compose-premises fuel σ τ (Let A x body) =
+    audit-compose fuel σ τ A
+      | Left err → Left err
+      | Right _ → audit-compose fuel σ τ x
+          | Left err → Left err
+          | Right _ → audit-compose fuel (lift σ) (lift τ) body
+              | Left err → Left err
+              | Right _ → Right True
+  audit-compose-premises fuel σ τ (Ascribe term A) =
+    audit-pair fuel σ τ term A
+  audit-compose-premises fuel σ τ (Con id args) =
+    audit-list fuel σ τ args
+  audit-compose-premises fuel σ τ (Record id fields) =
+    audit-fields fuel σ τ fields
+  audit-compose-premises fuel σ τ (Proj _ term) = audit-one fuel σ τ term
+  audit-compose-premises fuel σ τ (Case s P arms) =
+    audit-compose fuel σ τ s
+      | Left err → Left err
+      | Right _ → audit-compose fuel (lift σ) (lift τ) P
+          | Left err → Left err
+          | Right _ → audit-arms fuel σ τ arms
+
+  audit-one : Nat → Sub n m → Sub m k → Term n → Either InterchangeError Bool
+  audit-one fuel σ τ x =
+    audit-compose fuel σ τ x
+      | Left err → Left err
+      | Right _ → Right True
+
+  audit-pair : Nat → Sub n m → Sub m k → Term n → Term n →
+    Either InterchangeError Bool
+  audit-pair fuel σ τ a b =
+    audit-one fuel σ τ a
+      | Left err → Left err
+      | Right _ → audit-one fuel σ τ b
+
+  audit-binder : Nat → Sub n m → Sub m k → Term n → Term (S n) →
+    Either InterchangeError Bool
+  audit-binder fuel σ τ A body =
+    audit-one fuel σ τ A
+      | Left err → Left err
+      | Right _ → audit-one fuel (lift σ) (lift τ) body
+
+  audit-list : Nat → Sub n m → Sub m k → List (Term n) →
+    Either InterchangeError Bool
+  audit-list _ _ _ [] = Right True
+  audit-list fuel σ τ (x ∷ xs) =
+    audit-one fuel σ τ x
+      | Left err → Left err
+      | Right _ → audit-list fuel σ τ xs
+
+  audit-fields : Nat → Sub n m → Sub m k → List (Nat, Term n) →
+    Either InterchangeError Bool
+  audit-fields _ _ _ [] = Right True
+  audit-fields fuel σ τ ((id, x) ∷ xs) =
+    audit-one fuel σ τ x
+      | Left err → Left (InterchangeUnderField id)
+      | Right _ → audit-fields fuel σ τ xs
+
+  audit-arms : Nat → Sub n m → Sub m k → List (Nat, Term n) →
+    Either InterchangeError Bool
+  audit-arms _ _ _ [] = Right True
+  audit-arms fuel σ τ ((id, body) ∷ rest) =
+    audit-one fuel σ τ body
+      | Left err → Left (InterchangeUnderBranch id)
+      | Right _ → audit-arms fuel σ τ rest
+
+
+;;; III. Exact user claims never become proof constructors
+
+check-exact-composition : (fuel : Nat) → (σ : Sub n m) →
+  (τ : Sub m k) → (t : Term n) → (expected : Term k) →
+  Either InterchangeError
+    (TermCompositionInterchange σ τ t)
+| Compatibility entrypoint: Cycle 93 callers keep the same result type,
+| but their proof now comes from Cycle 94's retained inductive premises.
+check-exact-composition fuel σ τ t expected =
+  derive-fusion fuel σ τ t
+    | Left _ → Left InterchangeComposeMismatch
+    | Right derivation →
+        same-scoped (reindex (compose σ τ) t) expected
+          | Nothing → Left InterchangeComposeMismatch
+          | Just refl →
+              Right (TermCompositionCommutes (fusion-identity derivation))

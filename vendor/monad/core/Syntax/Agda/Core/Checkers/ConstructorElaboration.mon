@@ -1,0 +1,207 @@
+;;; ConstructorElaboration.mon --- Typed telescope application requests
+
+:author Laluxx
+:version 0.2.0
+:keywords agda-core constructor-application dependent-telescope field-checking
+
+;;; Commentary:
+
+ Constructor types are not flat arrow lists: their argument telescopes
+ can depend on every preceding argument. This is a total elaborator for
+ constructor APPLICATION CANDIDATES over the existing signature checker.
+ The family itself must be independently admitted before the resulting
+ request may be promoted to a typing derivation. No unchecked constructor
+ creates a HasType or global authority.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Checkers.GlobalTypeCheck
+import Syntax.Agda.Core.Checkers.TypeCheck
+import Syntax.Agda.Core.Checkers.InductiveCoverage
+import Syntax.Agda.Core.Syntax.IndexConstraints
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Rules.InductiveFormation
+import Syntax.Agda.Core.Rules.IndexedConstructorFormation
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Checkers.Derivations
+
+module Syntax.Agda.Core.Checkers.ConstructorElaboration where
+
+
+data ConstructorError :: Set
+  TooManyArguments : ConstructorError
+  TooFewArguments  : ConstructorError
+  InvalidField     : TypeError → ConstructorError
+  InvalidReturn    : TypeError → ConstructorError
+
+| Result type is in the source context. The constructor's dependent
+| telescope is eliminated argument by argument through real substitution.
+| A missing argument is distinct from an over-application.
+check-constructor-arguments : (fuel : Nat) → Signature k →
+    (n : Nat) → Context n → Constructor n → List (Term n) →
+    Either ConstructorError (Term n)
+check-constructor-arguments fuel Σ n Γ (Returns _ _ target) [] = Right target
+check-constructor-arguments fuel Σ n Γ (Returns _ _ _) (_ ∷ _) =
+  Left TooManyArguments
+check-constructor-arguments fuel Σ n Γ (Takes p body) [] =
+  Left TooFewArguments
+check-constructor-arguments fuel Σ n Γ (Takes p body) (x ∷ xs) = do
+  check-in fuel Σ n Γ x (parameter-type p)
+    | Left err → Left (InvalidField err)
+    | Right _  →
+        check-constructor-arguments fuel Σ n Γ
+          (substitute-constructor (single n x) body) xs
+
+constructor-request : (fuel : Nat) → Signature k → (n : Nat) →
+  Context n → Constructor n → List (Term n) →
+  Either ConstructorError (Term n, Term n)
+constructor-request fuel Σ n Γ constructor arguments = do
+  target ← check-constructor-arguments fuel Σ n Γ constructor arguments
+  Right (Con (constructor-id constructor) arguments, target)
+
+| The returned pair is a typed REQUEST after diagnostic field checking,
+| not a proof that the constructor's return family is admitted in Σ.
+
+
+;;; III. Index-preserving applications of known constructor declarations
+
+| These requests are constructed using the SAME telescope checker and
+| checked family inventory as the rest of the core. The indexes are not
+| approximated by constructor arities or return-name strings.
+data GADTRequestError :: Set
+  ConstructorUnknown : Nat → GADTRequestError
+  ConstructorUnsafe  : Nat → GADTRequestError
+  IncorrectArguments : ConstructorError → GADTRequestError
+  IncorrectReturn    : ReturnError → GADTRequestError
+
+| A witness tying the computed index spine to the actual instantiated
+| constructor result. This is an elaboration candidate, NOT a HasType.
+data IndexedConstructorRequest :: Nat → Set
+  IndexedRequest : (id : Nat) → (args : List (Term n)) →
+                   (result : Term n) → FamilyApplication n →
+                   IndexedConstructorRequest n
+
+prepare-indexed-constructor : (fuel : Nat) → Signature k →
+                              (n : Nat) → Context n →
+                              (inventory : FamilyInventory n) →
+                              (id : Nat) → List (Term n) →
+                              Either GADTRequestError (IndexedConstructorRequest n)
+prepare-indexed-constructor fuel Σ n Γ (Inventory family cs) id arguments =
+  find-constructor id cs
+    | Nothing → Left (ConstructorUnknown id)
+    | Just constructor →
+        prove-safe-constructor family constructor
+          | Nothing → Left (ConstructorUnsafe id)
+          | Just _ →
+              check-constructor-arguments fuel Σ n Γ constructor arguments
+                | Left err → Left (IncorrectArguments err)
+                | Right target →
+                    family-application family target
+                      | Nothing → Left (IncorrectReturn (WrongReturnHead id))
+                      | Just applied → Right (IndexedRequest id arguments target applied)
+
+| A malformed source-supplied result cannot be substituted for `target`:
+| it is computed after every preceding dependent field has been checked.
+
+
+;;; IV. Proof-indexed constructor arguments and return types
+
+| This constructor is stronger than `check-constructor-arguments`: every
+| successive field has a HasType witness and the result type is determined
+| by actually substituting those fields into the original telescope.
+data CheckedConstructorArguments :: (Σ : Signature k) → (Γ : Context n) →
+                                    Constructor n → List (Term n) →
+                                    Term n → Set
+  ArgumentsEnd  : CheckedConstructorArguments Σ Γ (Returns id name result) [] result
+  ArgumentsTake : HasType Σ Γ x (parameter-type p) →
+                  CheckedConstructorArguments Σ Γ
+                    (substitute-constructor (single n x) rest) xs result →
+                  CheckedConstructorArguments Σ Γ (Takes p rest) (x ∷ xs) result
+
+data CheckedArgumentsError :: Set
+  MissingField  : CheckedArgumentsError
+  ExtraField    : CheckedArgumentsError
+  IllTypedField : DerivationError → CheckedArgumentsError
+
+check-arguments-proof : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                        (Γ : Context n) → (ctor : Constructor n) →
+                        (args : List (Term n)) →
+                        Either CheckedArgumentsError
+                          (SomeCheckedArguments Σ Γ ctor args)
+
+| The computed result type is existential because it depends on the
+| checked values of the preceding constructor fields.
+data SomeCheckedArguments :: (Σ : Signature k) → (Γ : Context n) →
+                            Constructor n → List (Term n) → Set
+  FullyApplied : (result : Term n) →
+                 CheckedConstructorArguments Σ Γ ctor args result →
+                 SomeCheckedArguments Σ Γ ctor args
+
+check-arguments-proof fuel valid Γ (Returns id name result) [] =
+  Right (FullyApplied result ArgumentsEnd)
+check-arguments-proof fuel valid Γ (Returns _ _ _) (_ ∷ _) = Left ExtraField
+check-arguments-proof fuel valid Γ (Takes _ _) [] = Left MissingField
+check-arguments-proof fuel valid Γ (Takes p tail) (x ∷ xs) =
+  check-proof fuel valid Γ x (parameter-type p)
+    | Left err → Left (IllTypedField err)
+    | Right (Done witness) →
+        check-arguments-proof fuel valid Γ
+          (substitute-constructor (single n x) tail) xs
+          | Left err → Left err
+          | Right (FullyApplied result remaining) →
+              Right (FullyApplied result (ArgumentsTake witness remaining))
+
+
+;;; V. Formed indexed requests preserve the computed dependent return
+
+| The input constructor must first pass indexed formation. Its typed
+| application witness proves that the return comes from that constructor,
+| not from a source-supplied `target` or an independently edited JSON field.
+data FormedConstructorRequest :: Signature k → Context n → Nat →
+                                 IndexTelescope n → Constructor n →
+                                 List (Term n) → Term n → Set
+  FormedRequest : IndexedConstructorFormation Σ family Γ Δ ctor →
+                  CheckedConstructorArguments Σ Γ ctor xs target →
+                  FormedConstructorRequest Σ Γ family Δ ctor xs target
+
+data SomeFormedConstructorRequest :: Signature k → Context n → Nat →
+                                     IndexTelescope n → Constructor n →
+                                     List (Term n) → Set
+  PreparedConstructor : (target : Term n) →
+                        FormedConstructorRequest Σ Γ family Δ ctor xs target →
+                        SomeFormedConstructorRequest Σ Γ family Δ ctor xs
+
+data FormedRequestError :: Set
+  FormationFailed   : IndexedFormationError → FormedRequestError
+  ApplicationFailed : CheckedArgumentsError → FormedRequestError
+  ResultWrongFamily : FormedRequestError
+
+prepare-formed-request : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                         (Γ : Context n) → (family : Nat) →
+                         (Δ : IndexTelescope n) → (ctor : Constructor n) →
+                         (arguments : List (Term n)) →
+                         Either FormedRequestError
+                           (SomeFormedConstructorRequest Σ Γ family Δ ctor arguments)
+prepare-formed-request fuel valid Γ family Δ ctor arguments =
+  check-indexed-constructor fuel valid family Γ Δ ctor
+    | Left err → Left (FormationFailed err)
+    | Right formation →
+        check-arguments-proof fuel valid Γ ctor arguments
+          | Left err → Left (ApplicationFailed err)
+          | Right (FullyApplied result argument-proof) →
+              family-application family result
+                | Nothing → Left ResultWrongFamily
+                | Just _ → Right (PreparedConstructor result
+                                   (FormedRequest formation argument-proof))
+
+| This is still a formation request, not a `TyConstructor` derivation.
+| Cycle 75 must provide the certified family membership and convert the
+| request into a kernel-authorized constructor introduction judgment.

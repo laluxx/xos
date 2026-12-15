@@ -1,0 +1,346 @@
+;;; Layout.mon --- Mixed native instructions, CALL rel32 and ELF relocations
+
+:author   Laluxx
+:version  0.5.0
+:keywords compiler elf plt32 relocations labels x86-64 object
+
+;;; Commentary:
+
+ Two independent address spaces coexist here.  Local block labels are
+ resolved by the compiler once complete function layout is known.  External
+ function symbols are *not* resolved by the compiler.  Their displacement
+ holes remain zero until a static or dynamic linker applies R_X86_64_PLT32.
+
+ CALL rel32 has encoding E8 followed by a signed little-endian displacement.
+ The ELF relocation field starts one byte after E8.  Its relocation value
+ is L + A - P, where P points to the displacement field, and the CPU adds
+ that displacement to the address *after* the field.  Therefore A = -4.
+ Using A=0 produces a four-byte overshoot.  P is the field location, not
+ the CALL opcode.  A relocation for the opcode itself is equally invalid.
+
+ This implementation reuses the prior cycle's checked instruction encoder
+ and fixed-size local-branch patcher, but separately accounts for inserted
+ call instruction sizes.  The original block labels remain nominal and
+ invariant under call expansion.  Local branch fixes and external relocation
+ holes occupy disjoint intervals, checked again by the readback verifier.
+
+ Byte vectors are returned, never written to a host file as a side effect.
+ File IO is a separate host interface and must not become an implicit proof
+ of the validity of bytes placed on disk.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.CFG
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Support.Bytes
+import Compiler.Target.X64.Encode
+import Compiler.Target.X64.Layout
+import Compiler.Format.ELF64.Write
+import Compiler.IR.CallPlan
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Target.X64.Calls.Layout where
+
+
+;;; I. Emission fragments are decorated with relocations, not trusted lengths
+
+data CallBytes :: Set
+  EmittedAtoms : ByteVector → List ExternalRelocation → CallBytes
+
+call-byte-content : CallBytes → ByteVector
+call-byte-content (EmittedAtoms bytes _) = bytes
+
+call-byte-relocations : CallBytes → List ExternalRelocation
+call-byte-relocations (EmittedAtoms _ relocations) = relocations
+
+call-bytes-width : CallBytes → Nat
+call-bytes-width body = length (call-byte-content body)
+
+call-empty-bytes : CallBytes
+call-empty-bytes = EmittedAtoms [] []
+
+call-shift-relocation : Nat → ExternalRelocation → ExternalRelocation
+call-shift-relocation delta (ReferenceAt at symbol kind addend) =
+  ReferenceAt (nat-add at delta) symbol kind addend
+
+call-shift-relocations : Nat → List ExternalRelocation →
+                         List ExternalRelocation
+call-shift-relocations _ [] = []
+call-shift-relocations delta (head ∷ rest) =
+  call-shift-relocation delta head ∷ call-shift-relocations delta rest
+
+call-append-bytes : CallBytes → CallBytes → CallBytes
+call-append-bytes (EmittedAtoms left refs)
+                  (EmittedAtoms right more) =
+  EmittedAtoms (left ++ right)
+    (refs ++ call-shift-relocations (length left) more)
+
+
+;;; II. Each call emitted is one five-byte architectural operation
+
+call-relocation-addend : Int
+call-relocation-addend = negsuc 3
+
+call-opcode : Nat
+call-opcode = 232
+
+call-placeholder : ByteVector
+call-placeholder = [232 , 0 , 0 , 0 , 0]
+
+call-field-offset : Nat
+call-field-offset = 1
+
+encode-call-atom : FramePlan → CallAtom → Either CallError CallBytes
+encode-call-atom frame (ExistingInstruction instruction) =
+  encode-instruction frame instruction
+    | Left _ = Left CallInstructionEncodingRejected
+    | Right bytes = Right (EmittedAtoms bytes [])
+encode-call-atom _ (ExternalJumpAndLink symbol) =
+  encode-linker-name symbol
+    | Left _ = Left (CallSymbolNotValid symbol)
+    | Right _ =
+        Right (EmittedAtoms call-placeholder
+          (ReferenceAt call-field-offset symbol
+                       PLTRelative32 call-relocation-addend ∷ []))
+
+encode-call-atoms : FramePlan → List CallAtom → Either CallError CallBytes
+encode-call-atoms _ [] = Right call-empty-bytes
+encode-call-atoms frame (head ∷ rest) =
+  encode-call-atom frame head
+    | Left err = Left err
+    | Right first =
+        encode-call-atoms frame rest
+          | Left err = Left err
+          | Right tail = Right (call-append-bytes first tail)
+
+encode-call-fragments : FramePlan → List (List CallAtom) →
+                        Either CallError CallBytes
+encode-call-fragments _ [] = Right call-empty-bytes
+encode-call-fragments frame (head ∷ rest) =
+  encode-call-atoms frame head
+    | Left err = Left err
+    | Right first =
+        encode-call-fragments frame rest
+          | Left err = Left err
+          | Right tail = Right (call-append-bytes first tail)
+
+
+;;; III. Keep local branch displacements separate from external references
+
+data CallBlockBytes :: Set
+  EmittedCallBlock : CallBytes → List BranchPatch → CallBlockBytes
+
+data CallPassOne :: Set
+  UnresolvedCalls : ByteVector → List LabelAddress →
+                    List BranchPatch → List BlockExtent →
+                    List ExternalRelocation → CallPassOne
+
+data LaidOutCalls :: Set
+  CallText : ByteVector → List LabelAddress →
+             List BranchPatch → List BlockExtent →
+             List ExternalRelocation → Nat → LaidOutCalls
+
+call-text-bytes : LaidOutCalls → ByteVector
+call-text-bytes (CallText bytes _ _ _ _ _) = bytes
+
+call-text-labels : LaidOutCalls → List LabelAddress
+call-text-labels (CallText _ labels _ _ _ _) = labels
+
+call-text-branches : LaidOutCalls → List BranchPatch
+call-text-branches (CallText _ _ branches _ _ _) = branches
+
+call-text-extents : LaidOutCalls → List BlockExtent
+call-text-extents (CallText _ _ _ extents _ _) = extents
+
+call-text-relocations : LaidOutCalls → List ExternalRelocation
+call-text-relocations (CallText _ _ _ _ refs _) = refs
+
+call-text-entry : LaidOutCalls → Nat
+call-text-entry (CallText _ _ _ _ _ entry) = entry
+
+
+;;; IV. Block emission with explicit terminal branch holes
+
+emit-call-block : FramePlan → CallBlock → Either CallError CallBlockBytes
+emit-call-block frame (CallBasicBlock id fragments preparation terminal) =
+  encode-call-fragments frame fragments
+    | Left err = Left err
+    | Right body =
+        encode-call-atoms frame preparation
+          | Left err = Left err
+          | Right prepared =
+              encode-terminal terminal
+                | TerminalBytes terminalBytes holes =
+                    call-append-bytes body prepared
+                      | combined =
+                          Right (EmittedCallBlock
+                            (call-append-bytes combined
+                              (EmittedAtoms terminalBytes []))
+                            (shift-patches (call-bytes-width combined) holes))
+
+call-layout-blocks : FramePlan → Nat → List CallBlock →
+                     Either CallError CallPassOne
+call-layout-blocks _ _ [] = Right (UnresolvedCalls [] [] [] [] [])
+call-layout-blocks frame origin (block ∷ rest) =
+  emit-call-block frame block
+    | Left err = Left err
+    | Right (EmittedCallBlock emission holes) =
+        call-layout-blocks frame
+          (nat-add origin (call-bytes-width emission)) rest
+          | Left err = Left err
+          | Right (UnresolvedCalls following labels patches extents refs) =
+              Right (UnresolvedCalls
+                (call-byte-content emission ++ following)
+                (LabelAt (call-block-name block) origin ∷ labels)
+                (shift-patches origin holes ++ patches)
+                (ExtentOf (call-block-name block) origin
+                          (nat-add origin (call-bytes-width emission)) ∷ extents)
+                (call-shift-relocations origin
+                  (call-byte-relocations emission) ++ refs))
+
+
+;;; V. Entry trampoline maintains nominal CFG entry independently of order
+
+call-layout-unresolved : CallProgram → Either CallError CallPassOne
+call-layout-unresolved proposed =
+  encode-instructions (call-frame proposed) (call-prologue proposed)
+    | Left _ = Left CallInstructionEncodingRejected
+    | Right header =
+        nat-add (length header) 5
+          | origin =
+              call-layout-blocks (call-frame proposed) origin
+                (call-blocks proposed)
+                | Left err = Left err
+                | Right (UnresolvedCalls body labels holes extents refs) =
+                    Right (UnresolvedCalls
+                      (header ++ [233 , 0 , 0 , 0 , 0] ++ body)
+                      labels
+                      (PatchPC32 (nat-add (length header) 1)
+                        (call-entry proposed)
+                        ∷ holes)
+                      extents refs)
+
+
+;;; VI. Reject overlap and undefined labels before resolving local branches
+
+call-patch-over-relocation? : BranchPatch → ExternalRelocation → Bool
+call-patch-over-relocation? (PatchPC32 branch _) (ReferenceAt external _ kind _) =
+  (nat-less? branch (nat-add external (relocation-width kind))) and
+  (nat-less? external (nat-add branch 4))
+
+call-patch-over-list? : BranchPatch → List ExternalRelocation → Bool
+call-patch-over-list? _ [] = False
+call-patch-over-list? patch (head ∷ tail) =
+  call-patch-over-relocation? patch head or
+  call-patch-over-list? patch tail
+
+call-patch-ref-disjoint? : List BranchPatch → List ExternalRelocation → Bool
+call-patch-ref-disjoint? [] _ = True
+call-patch-ref-disjoint? (head ∷ rest) refs =
+  not (call-patch-over-list? head refs) and
+  call-patch-ref-disjoint? rest refs
+
+call-layout : CallProgram → Either CallError LaidOutCalls
+call-layout proposed =
+  call-layout-unresolved proposed
+    | Left err = Left err
+    | Right (UnresolvedCalls bytes labels branches extents references) =
+        find-duplicate-label labels
+          | Just duplicate = Left (WrongCallProgramStructure duplicate)
+          | Nothing =
+              find-label (call-entry proposed) labels
+                | Nothing = Left (UnknownInsertionBlock (call-entry proposed))
+                | Just entry
+                  | not (call-patch-ref-disjoint? branches references) ->
+                      Left (CallInvariantViolation entry)
+                  | otherwise ->
+                      find-overlapping-patch branches
+                        | Just at = Left (CallInvariantViolation at)
+                        | Nothing =
+                            find-relocation-overlap references
+                              | Just at = Left (CallRelocationMalformed at)
+                              | Nothing =
+                                  resolve-patches labels branches bytes
+                                    | Left _ = Left CallInstructionEncodingRejected
+                                    | Right final =
+                                        Right (CallText final labels branches
+                                                  extents references entry)
+
+
+;;; VII. The first actual byte-producing foreign-call pipeline
+
+data LinkedCallObject :: Set
+  LinkedCalls : LaidOutCalls → ELFObject → LinkedCallObject
+
+linked-call-text : LinkedCallObject → LaidOutCalls
+linked-call-text (LinkedCalls laid _) = laid
+
+linked-call-elf : LinkedCallObject → ELFObject
+linked-call-elf (LinkedCalls _ object) = object
+
+linked-call-object-bytes : LinkedCallObject → ByteVector
+linked-call-object-bytes (LinkedCalls _ object) = elf-file-bytes object
+
+call-write-object : String → CallProgram →
+                    Either CallError LinkedCallObject
+call-write-object owner proposed =
+  call-layout proposed
+    | Left err = Left err
+    | Right laid =
+        write-elf64-relocatable owner
+          (call-text-bytes laid)
+          (call-imports (call-manifest proposed))
+          (call-text-relocations laid)
+          | Left err = Left (CallELFRejected err)
+          | Right elf = Right (LinkedCalls laid elf)
+
+
+;;; VIII. Useful independent invariants about the byte-level call protocol
+
+call-field-is-zero? : ByteVector → ExternalRelocation → Bool
+call-field-is-zero? bytes (ReferenceAt at _ kind _) =
+  slice-zero? at (relocation-width kind) bytes
+
+call-relocation-opcode? : ByteVector → ExternalRelocation → Bool
+call-relocation-opcode? bytes (ReferenceAt Z _ _ _) = False
+call-relocation-opcode? bytes (ReferenceAt at _ PLTRelative32 (negsuc (S (S (S Z))))) =
+  read-at (nat-sub at 1) bytes
+    | Just opcode =
+        nat-equal? opcode call-opcode
+    | _ = False
+call-relocation-opcode? _ _ = False
+
+call-relocation-valid? : ByteVector → ExternalRelocation → Bool
+call-relocation-valid? bytes reference =
+  call-relocation-opcode? bytes reference and
+  call-field-is-zero? bytes reference
+
+call-relocation-invariants? : ByteVector → List ExternalRelocation → Bool
+call-relocation-invariants? _ [] = True
+call-relocation-invariants? bytes (head ∷ rest) =
+  call-relocation-valid? bytes head and
+  call-relocation-invariants? bytes rest
+
+call-layout-invariants? : LaidOutCalls → Bool
+call-layout-invariants? laid =
+  call-relocation-invariants? (call-text-bytes laid)
+                              (call-text-relocations laid) and
+  nat-leq? (length (call-text-relocations laid))
+           (length (call-text-bytes laid)) and
+  call-patch-ref-disjoint? (call-text-branches laid)
+                           (call-text-relocations laid)

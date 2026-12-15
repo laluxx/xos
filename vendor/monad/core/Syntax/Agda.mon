@@ -1,0 +1,1580 @@
+;;; Agda.mon --- Agda-oriented source blocks and syntax structure
+
+:author   MonadC
+:version  0.1.0
+:keywords agda syntax parser dependent types lambda clauses
+
+;;; Commentary:
+
+ Syntax.Agda accepts source-preserving =agda NAME= blocks. Its reader
+ transformer constructs AgdaSourceLine values; all tokenization and
+ declaration grouping below are implemented in Monad. The parser preserves
+ tokens rather than typechecking Agda terms: it recognizes signatures,
+ prefix and simple infix equations, absurd and with-generated clauses,
+ multiline rewrite continuations, nested delimiters, and simple, typed,
+ implicit, pattern, where, and absurd lambdas. It tokenizes Agda's common
+ integer/float bases and validates quoted literal escapes; token columns count
+ Unicode scalar values. Module, import, fixity, data, record, and nested
+ declaration bodies are retained as tokens, not represented by a complete
+ declaration/expression AST. It is a structural reader, not a complete Agda
+ grammar, scope checker, or typechecker.
+
+ Unicode =∀=, =λ=, and =→= are tokenized as Agda keywords when standalone;
+ Unicode arrows embedded in identifiers remain part of the Agda name.
+ Nested Agda block comments ={- ... -}=, compiler pragmas ={-# ... #-}=, and
+ line comments beginning with =--= are skipped and omitted from token streams.
+
+;;; Code:
+
+reader-raw-block agda_ expand-agda-block
+
+import Data.Bool
+import Data.Char
+import Sequence
+import Data.String
+
+module Syntax.Agda
+  [AgdaSourceLine AgdaToken AgdaClause AgdaDeclaration AgdaSource
+   parse-agda-source agda-source-valid? agda-function-clause-count
+   agda-function-signature-has-token? agda-function-clause-has-token?
+   agda-module-directive-tokens agda-test-line-token-text-at
+   agda-test-token-count
+   expand-agda-block]
+
+
+layout AgdaSourceLine
+  [indent :: Int]
+  [line-number :: Int]
+  [text :: String]
+
+
+layout AgdaToken
+  [text :: String]
+  [line-number :: Int]
+  [column :: Int]
+
+
+layout AgdaClause
+  [patterns :: [AgdaToken]]
+  [body :: [AgdaToken]]
+  [line-number :: Int]
+
+
+data AgdaDeclaration
+  = AgdaFunction String Bool [AgdaToken] [AgdaClause]
+  | AgdaOtherDeclaration [AgdaToken]
+
+
+layout AgdaSource
+  [valid :: Bool]
+  [declarations :: [AgdaDeclaration]]
+
+
+layout AgdaLexedLine
+  [indent :: Int]
+  [line-number :: Int]
+  [tokens :: [AgdaToken]]
+  [valid :: Bool]
+  [comment-depth :: Int]
+
+
+layout AgdaLexedLines
+  [lines :: [AgdaLexedLine]]
+  [comment-depth :: Int]
+
+
+layout AgdaTokenSize
+  [width :: Int]
+  [valid :: Bool]
+
+
+define agda-byte :: String -> Int -> Int
+  text index -> ord (text index)
+
+
+define agda-space-byte? :: Int -> Bool
+  byte -> (or? (= byte 0x20) (or? (= byte 0x09) (= byte 0x0d)))
+
+
+define agda-letter-byte? :: Int -> Bool
+  byte | (and? (>= byte 0x41) (<= byte 0x5a)) -> True
+  byte | (and? (>= byte 0x61) (<= byte 0x7a)) -> True
+  _ -> False
+
+
+define agda-digit-byte? :: Int -> Bool
+  byte -> (and? (>= byte 0x30) (<= byte 0x39))
+
+
+define agda-name-start-byte? :: Int -> Bool
+  byte | agda-space-byte? byte -> False
+  byte | agda-digit-byte? byte -> False
+  byte | agda-delimiter-byte? byte -> False
+  byte | (= byte 0x22) -> False
+  byte | (= byte 0x5c) -> False
+  _ -> True
+
+
+define agda-name-byte? :: Int -> Bool
+  byte | agda-digit-byte? byte -> True
+  byte | (= byte 0x27) -> True
+  byte -> agda-name-start-byte? byte
+
+
+define agda-delimiter-byte? :: Int -> Bool
+  byte | (= byte 0x28) -> True
+  byte | (= byte 0x29) -> True
+  byte | (= byte 0x7b) -> True
+  byte | (= byte 0x7d) -> True
+  byte | (= byte 0x5b) -> True
+  byte | (= byte 0x5d) -> True
+  byte | (= byte 0x3a) -> True
+  byte | (= byte 0x3d) -> True
+  byte | (= byte 0x3b) -> True
+  byte | (= byte 0x2e) -> True
+  byte | (= byte 0x40) -> True
+  byte | (= byte 0x7c) -> True
+  byte | (= byte 0x3f) -> True
+  byte | (= byte 0x5c) -> True
+  _ -> False
+
+
+define agda-match-at? :: String -> Int -> String -> Bool
+  source offset expected
+    | (> (+ offset (byte-length expected)) (byte-length source)) -> False
+    | otherwise -> (take (byte-length expected) (drop offset source)) = expected
+
+
+define agda-scan-name :: String -> Int -> Int -> Int
+  source index end | (>= index end) -> index
+  source index end | agda-match-at? source index "--" -> index
+  source index end | agda-match-at? source index "{-" -> index
+  source index end | agda-match-at? source index "::" ->
+    agda-scan-name source (index + 2) end
+  source index end | agda-name-byte? (agda-byte source index) ->
+    agda-scan-name source (index + 1) end
+  _ index _ -> index
+
+
+define agda-scan-number :: String -> Int -> Int -> Int
+  source index end | agda-match-at? source index "0x" ->
+    agda-scan-digit-run source (index + 2) end 16
+  source index end | agda-match-at? source index "0b" ->
+    agda-scan-digit-run source (index + 2) end 2
+  source index end | (>= index end) -> index
+  source index end | agda-digit-byte? (agda-byte source index) ->
+    def integer-end (agda-scan-digit-run source index end 10)
+    def fraction-end (agda-scan-number-fraction source integer-end end)
+    agda-scan-number-exponent source fraction-end end
+  _ index _ -> index
+
+
+define agda-hex-digit-byte? :: Int -> Bool
+  byte | agda-digit-byte? byte -> True
+  byte | (and? (>= byte 0x41) (<= byte 0x46)) -> True
+  byte | (and? (>= byte 0x61) (<= byte 0x66)) -> True
+  _ -> False
+
+
+define agda-digit-for-base? :: Int -> Int -> Bool
+  base byte | (= base 2) -> (or? (= byte 0x30) (= byte 0x31))
+  base byte | (= base 10) -> agda-digit-byte? byte
+  _ byte -> agda-hex-digit-byte? byte
+
+
+define agda-scan-digit-run :: String -> Int -> Int -> Int -> Int
+  source index end base | (>= index end) -> index
+  source index end base | agda-digit-for-base? base (agda-byte source index) ->
+    agda-scan-digit-run source (index + 1) end base
+  source index end base | (= (agda-byte source index) 0x5f) ->
+    agda-scan-digit-run source (index + 1) end base
+  _ index _ _ -> index
+
+
+define agda-scan-number-fraction :: String -> Int -> Int -> Int
+  source index end | (>= index end) -> index
+  source index end | (!= (agda-byte source index) 0x2e) -> index
+  source index end | (>= (+ index 1) end) -> index
+  source index end | not (agda-digit-byte? (agda-byte source (index + 1))) -> index
+  source index end -> agda-scan-digit-run source (index + 1) end 10
+
+
+define agda-scan-number-exponent :: String -> Int -> Int -> Int
+  source index end | (>= index end) -> index
+  source index end
+    | (and? (= (agda-byte source index) 0x65)
+            (agda-exponent-has-digits? source (index + 1) end)) ->
+        agda-scan-exponent-digits source (index + 1) end
+  source index end
+    | (and? (= (agda-byte source index) 0x45)
+            (agda-exponent-has-digits? source (index + 1) end)) ->
+        agda-scan-exponent-digits source (index + 1) end
+  _ index _ -> index
+
+
+define agda-exponent-has-digits? :: String -> Int -> Int -> Bool
+  source index end | (>= index end) -> False
+  source index end | (or? (= (agda-byte source index) 0x2b)
+                          (= (agda-byte source index) 0x2d)) ->
+    if (>= (+ index 1) end)
+       then False
+       else agda-digit-byte? (agda-byte source (index + 1))
+  source index end -> agda-digit-byte? (agda-byte source index)
+
+
+define agda-scan-exponent-digits :: String -> Int -> Int -> Int
+  source index end | (>= index end) -> index
+  source index end | (or? (= (agda-byte source index) 0x2b)
+                          (= (agda-byte source index) 0x2d)) ->
+    agda-scan-digit-run source (index + 1) end 10
+  source index end -> agda-scan-digit-run source index end 10
+
+
+define agda-scan-quoted :: String -> Int -> Int -> Bool -> Int
+  _ index end _ | (>= index end) -> end
+  source index end True -> agda-scan-quoted source (index + 1) end False
+  source index end False | (= (agda-byte source index) 0x5c) ->
+    agda-scan-quoted source (index + 1) end True
+  source index end False | (= (agda-byte source index) 0x22) -> index + 1
+  source index end False -> agda-scan-quoted source (index + 1) end False
+
+
+define agda-quoted-closed? :: String -> Int -> Int -> Bool
+  _ start end | (<= end (+ start 1)) -> False
+  source start end -> (= (agda-byte source (end - 1)) 0x22)
+
+
+define agda-scan-character :: String -> Int -> Int -> Bool -> Int
+  _ index end _ | (>= index end) -> end
+  source index end True -> agda-scan-character source (index + 1) end False
+  source index end False | (= (agda-byte source index) 0x5c) ->
+    agda-scan-character source (index + 1) end True
+  source index end False | (= (agda-byte source index) 0x27) -> index + 1
+  source index end False -> agda-scan-character source (index + 1) end False
+
+
+define agda-character-closed? :: String -> Int -> Int -> Bool
+  _ start end | (<= end (+ start 1)) -> False
+  source start end -> (= (agda-byte source (end - 1)) 0x27)
+
+
+define agda-utf8-codepoint-end :: String -> Int -> Int -> Int
+  source index end | (>= index end) -> index
+  source index end | (< (agda-byte source index) 0x80) -> index + 1
+  source index end | (< (agda-byte source index) 0xe0) -> index + 2
+  source index end | (< (agda-byte source index) 0xf0) -> index + 3
+  source index end -> index + 4
+
+
+define agda-string-member? :: String -> [String] -> Bool
+  _ [] -> False
+  wanted [candidate|rest] | (= wanted candidate) -> True
+  wanted [_|rest] -> agda-string-member? wanted rest
+
+
+define agda-known-character-escape? :: String -> Bool
+  code ->
+    agda-string-member? code
+      (list "a" "b" "t" "n" "v" "f" "\\" "'" "\""
+        "NUL" "SOH" "STX" "ETX" "EOT" "ENQ" "ACK" "BEL" "BS"
+        "HT" "LF" "VT" "FF" "CR" "SO" "SI" "DLE" "DC1" "DC2"
+        "DC3" "DC4" "NAK" "SYN" "ETB" "CAN" "EM" "SUB" "ESC"
+        "FS" "GS" "RS" "US" "SP" "DEL")
+
+
+define agda-character-escape-valid? :: String -> Bool
+  code | agda-known-character-escape? code -> True
+  code | (and? (> (byte-length code) 1) (= (agda-byte code 0) 0x78)) ->
+    (and? (> (agda-scan-digit-run code 1 (byte-length code) 16) 1)
+          (= (agda-scan-digit-run code 1 (byte-length code) 16) (byte-length code)))
+  code | (and? (> (byte-length code) 0) (agda-digit-byte? (agda-byte code 0))) ->
+    (= (agda-scan-digit-run code 0 (byte-length code) 10) (byte-length code))
+  _ -> False
+
+
+define agda-scan-escape-code-end :: String -> Int -> Int -> Int
+  source index end | (>= index end) -> index
+  source index end | (= (agda-byte source index) 0x78) ->
+    agda-scan-digit-run source (index + 1) end 16
+  source index end | agda-digit-byte? (agda-byte source index) ->
+    agda-scan-digit-run source index end 10
+  source index end | agda-letter-byte? (agda-byte source index) ->
+    agda-scan-name source index end
+  source index end -> index + 1
+
+
+define agda-string-content-valid? :: String -> Int -> Int -> Bool
+  _ index end | (>= index end) -> True
+  source index end | (= (agda-byte source index) 0x5c) ->
+    def escape-start (index + 1)
+    def escape-end (agda-scan-escape-code-end source escape-start end)
+    def escape-code (take (escape-end - escape-start) (drop escape-start source))
+    (and? (> escape-end escape-start)
+          (and? (agda-character-escape-valid? escape-code)
+                (agda-string-content-valid? source escape-end end)))
+  source index end ->
+    agda-string-content-valid? source (index + 1) end
+
+
+define agda-string-literal-valid? :: String -> Int -> Int -> Bool
+  source start end ->
+    (and? (agda-quoted-closed? source start end)
+          (agda-string-content-valid? source (start + 1) (end - 1)))
+
+
+define agda-character-content-valid? :: String -> Int -> Int -> Bool
+  _ start end | (>= start end) -> False
+  source start end | (= (agda-byte source start) 0x5c) ->
+    def escape-start (start + 1)
+    def escape-code (take (end - escape-start) (drop escape-start source))
+    (and? (> end escape-start) (agda-character-escape-valid? escape-code))
+  source start end ->
+    (= (agda-utf8-codepoint-end source start end) end)
+
+
+define agda-character-literal-valid? :: String -> Int -> Int -> Bool
+  source start end ->
+    (and? (agda-character-closed? source start end)
+          (agda-character-content-valid? source (start + 1) (end - 1)))
+
+
+define agda-token-size :: String -> Int -> Int -> AgdaTokenSize
+  source start end | agda-match-at? source start "∀" -> AgdaTokenSize 3 True
+  source start end | agda-match-at? source start "→" -> AgdaTokenSize 3 True
+  source start end | agda-match-at? source start "λ" -> AgdaTokenSize 2 True
+  source start end | (= (agda-byte source start) 0x5c) -> AgdaTokenSize 1 True
+  source start end | agda-match-at? source start "->" -> AgdaTokenSize 2 True
+  source start end | agda-match-at? source start "..." -> AgdaTokenSize 3 True
+  source start end | agda-match-at? source start ".." -> AgdaTokenSize 2 True
+  source start end | (= (agda-byte source start) 0x22) ->
+    def quoted-end (agda-scan-quoted source (start + 1) end False)
+    AgdaTokenSize (quoted-end - start)
+      (agda-string-literal-valid? source start quoted-end)
+  source start end | (= (agda-byte source start) 0x27) ->
+    def character-end (agda-scan-character source (start + 1) end False)
+    AgdaTokenSize (character-end - start)
+      (agda-character-literal-valid? source start character-end)
+  source start end | agda-name-start-byte? (agda-byte source start) ->
+    AgdaTokenSize ((agda-scan-name source start end) - start) True
+  source start end | agda-digit-byte? (agda-byte source start) ->
+    AgdaTokenSize ((agda-scan-number source start end) - start) True
+  source start end | agda-match-at? source start "::" -> AgdaTokenSize 2 True
+  source start end | agda-delimiter-byte? (agda-byte source start) -> AgdaTokenSize 1 True
+  _ _ _ -> AgdaTokenSize 1 True
+
+
+define agda-lex :: String -> Int -> Int -> Int -> [AgdaToken] -> Bool -> AgdaLexedLine
+  source line-number offset comment-depth tokens valid | (>= offset (byte-length source)) ->
+    AgdaLexedLine 0 line-number (agda-reverse-into tokens []) valid comment-depth
+  source line-number offset comment-depth tokens valid
+    | (and? (> comment-depth 0) (agda-match-at? source offset "-}")) ->
+        agda-lex source line-number (offset + 2) (comment-depth - 1) tokens valid
+  source line-number offset comment-depth tokens valid
+    | (and? (> comment-depth 0) (agda-match-at? source offset "{-")) ->
+        agda-lex source line-number (offset + 2) (comment-depth + 1) tokens valid
+  source line-number offset comment-depth tokens valid | (> comment-depth 0) ->
+    agda-lex source line-number (offset + 1) comment-depth tokens valid
+  source line-number offset comment-depth tokens valid | agda-space-byte? (agda-byte source offset) ->
+    agda-lex source line-number (offset + 1) comment-depth tokens valid
+  source line-number offset comment-depth tokens valid | agda-match-at? source offset "--" ->
+    AgdaLexedLine 0 line-number (agda-reverse-into tokens []) valid comment-depth
+  source line-number offset comment-depth tokens valid | agda-match-at? source offset "{-" ->
+    agda-lex source line-number (offset + 2) (comment-depth + 1) tokens valid
+  source line-number offset comment-depth tokens valid ->
+    def unit (agda-token-size source offset (byte-length source))
+    def token-text (take unit.width (drop offset source))
+    def token (AgdaToken token-text line-number (offset + 1))
+    agda-lex source line-number (offset + unit.width) comment-depth
+      (prepend token tokens) (and? valid unit.valid)
+
+
+define agda-utf8-start-byte? :: Int -> Bool
+  byte | (< byte 0x80) -> True
+  byte | (> byte 0xbf) -> True
+  _ -> False
+
+
+define agda-advance-column :: String -> Int -> Int -> Int -> Int
+  _ index end column | (>= index end) -> column
+  source index end column ->
+    agda-advance-column source (index + 1) end
+      (if agda-utf8-start-byte? (agda-byte source index) then column + 1 else column)
+
+
+define agda-adjust-token-columns :: [AgdaToken] -> String -> Int -> Int -> [AgdaToken]
+  [] _ _ _ -> []
+  [token|rest] source previous-offset column ->
+    def token-offset (token.column - 1)
+    def token-column (agda-advance-column source previous-offset token-offset column)
+    def token-end (+ token-offset (byte-length token.text))
+    def next-column (agda-advance-column source token-offset token-end token-column)
+    prepend (AgdaToken token.text token.line-number token-column)
+      (agda-adjust-token-columns rest source token-end next-column)
+
+
+define agda-lex-source-line :: AgdaSourceLine -> Int -> AgdaLexedLine
+  source-line comment-depth ->
+    def lexed (agda-lex source-line.text source-line.line-number 0 comment-depth [] True)
+    def tokens (agda-adjust-token-columns lexed.tokens source-line.text 0
+      (source-line.indent + 1))
+    AgdaLexedLine source-line.indent source-line.line-number tokens
+      lexed.valid lexed.comment-depth
+
+
+define agda-lex-source-lines :: [AgdaSourceLine] -> Int -> AgdaLexedLines
+  [] comment-depth -> AgdaLexedLines [] comment-depth
+  [source-line|rest] comment-depth ->
+    def line (agda-lex-source-line source-line comment-depth)
+    def remaining (agda-lex-source-lines rest line.comment-depth)
+    AgdaLexedLines (prepend line remaining.lines) remaining.comment-depth
+
+
+define agda-all-lines-valid? :: [AgdaLexedLine] -> Bool
+  [] -> True
+  [line|rest] -> (and? line.valid (agda-all-lines-valid? rest))
+
+
+define agda-reverse-into :: [AgdaToken] -> [AgdaToken] -> [AgdaToken]
+  [] accumulated -> accumulated
+  [token|rest] accumulated -> agda-reverse-into rest (prepend token accumulated)
+
+
+define agda-reverse-clauses :: [AgdaClause] -> [AgdaClause]
+  clauses -> agda-reverse-clauses-into clauses []
+
+
+define agda-reverse-clauses-into :: [AgdaClause] -> [AgdaClause] -> [AgdaClause]
+  [] accumulated -> accumulated
+  [clause|rest] accumulated -> agda-reverse-clauses-into rest (prepend clause accumulated)
+
+
+define agda-reverse-declarations :: [AgdaDeclaration] -> [AgdaDeclaration]
+  declarations -> agda-reverse-declarations-into declarations []
+
+
+define agda-reverse-declarations-into :: [AgdaDeclaration] -> [AgdaDeclaration] -> [AgdaDeclaration]
+  [] accumulated -> accumulated
+  [declaration|rest] accumulated -> agda-reverse-declarations-into rest (prepend declaration accumulated)
+
+
+define agda-reversed-token-stream :: [AgdaLexedLine] -> [AgdaToken] -> [AgdaToken]
+  [] accumulated -> accumulated
+  [line|rest] accumulated ->
+    agda-reversed-token-stream rest (agda-reverse-into line.tokens accumulated)
+
+
+define agda-open-delimiter? :: String -> Bool
+  token | (= token "(") -> True
+  token | (= token "{") -> True
+  token | (= token "[") -> True
+  _ -> False
+
+
+define agda-close-delimiter? :: String -> Bool
+  token | (= token ")") -> True
+  token | (= token "}") -> True
+  token | (= token "]") -> True
+  _ -> False
+
+
+define agda-delimiter-pair? :: String -> String -> Bool
+  opening closing ->
+    (or? (and? (= opening "(") (= closing ")"))
+         (or? (and? (= opening "{") (= closing "}"))
+              (and? (= opening "[") (= closing "]"))))
+
+
+define agda-delimiters-balanced? :: [AgdaToken] -> [String] -> Bool
+  [] stack -> null? stack
+  [token|rest] stack | agda-open-delimiter? token.text ->
+    agda-delimiters-balanced? rest (prepend token.text stack)
+  [token|rest] [opening|stack] | agda-close-delimiter? token.text ->
+    if agda-delimiter-pair? opening token.text
+       then agda-delimiters-balanced? rest stack
+       else False
+  [token|rest] stack | agda-close-delimiter? token.text -> False
+  [token|rest] stack -> agda-delimiters-balanced? rest stack
+
+
+define agda-lambda-arrow-index :: [AgdaToken] -> Int -> Int -> Int
+  [] depth index -> -1
+  [token|rest] depth index
+    | (and? (= depth 0) (or? (= token.text "→") (= token.text "->"))) -> index
+    | agda-open-delimiter? token.text -> agda-lambda-arrow-index rest (depth + 1) (index + 1)
+    | agda-close-delimiter? token.text -> agda-lambda-arrow-index rest (depth - 1) (index + 1)
+    | otherwise -> agda-lambda-arrow-index rest depth (index + 1)
+
+
+define agda-closing-delimiter? :: String -> Bool
+  token | (= token ")") -> True
+  token | (= token "}") -> True
+  token | (= token "]") -> True
+  _ -> False
+
+
+define agda-empty-parens? :: [AgdaToken] -> Bool
+  [opening|rest] | (= opening.text "(") -> agda-empty-parens-after-open? rest
+  _ -> False
+
+
+define agda-empty-parens-after-open? :: [AgdaToken] -> Bool
+  [closing|rest] ->
+    (and? (= closing.text ")") (null? rest))
+  _ -> False
+
+
+define agda-brace-group-end :: [AgdaToken] -> Int -> Int -> Int
+  [] _ _ -> -1
+  [token|rest] depth index | (= token.text "{") ->
+    agda-brace-group-end rest (depth + 1) (index + 1)
+  [token|rest] depth index | (= token.text "}") ->
+    if depth = 1
+       then index
+       else agda-brace-group-end rest (depth - 1) (index + 1)
+  [token|rest] depth index ->
+    agda-brace-group-end rest depth (index + 1)
+
+
+define agda-find-semicolon :: [AgdaToken] -> Int -> Int -> Int
+  [] _ _ -> -1
+  [token|rest] depth index
+    | (and? (= depth 0) (= token.text ";")) -> index
+    | agda-open-delimiter? token.text -> agda-find-semicolon rest (depth + 1) (index + 1)
+    | agda-close-delimiter? token.text -> agda-find-semicolon rest (depth - 1) (index + 1)
+    | otherwise -> agda-find-semicolon rest depth (index + 1)
+
+
+define agda-pattern-clauses-valid? :: [AgdaToken] -> Bool
+  [] -> False
+  tokens ->
+    def separator (agda-find-semicolon tokens 0 0)
+    def clause (if (< separator 0) tokens (take separator tokens))
+    def arrow (agda-lambda-arrow-index clause 0 0)
+    def body (drop (arrow + 1) clause)
+    (if (and? (> arrow 0) (not (null? body)))
+        (if (< separator 0)
+            True
+            (agda-pattern-clauses-valid? (drop (separator + 1) tokens)))
+        False)
+
+
+define agda-lambda-valid-from? :: [AgdaToken] -> Bool
+  [where-token|rest] | (= where-token.text "where") ->
+    def arrow (agda-lambda-arrow-index rest 0 0)
+    if (and? (> arrow 0) (not (null? (drop (arrow + 1) rest))))
+       then True
+       else agda-empty-parens? rest
+  [opening|rest] | (= opening.text "{") ->
+    def closing (agda-brace-group-end rest 0 0)
+    if closing < 0
+       then False
+       else
+         def after-brace (drop (closing + 1) rest)
+         def outer-arrow (agda-lambda-arrow-index after-brace 0 0)
+         if (and? (not (null? (drop 1 (take closing rest))))
+                 (and? (> outer-arrow 0)
+                       (not (null? (drop (outer-arrow + 1) after-brace)))))
+            then True
+            else (or? (agda-pattern-clauses-valid? (drop 1 (take closing rest)))
+                      (agda-empty-parens? (drop 1 (take closing rest))))
+  tokens | agda-empty-parens? tokens -> True
+  tokens ->
+    def arrow (agda-lambda-arrow-index tokens 0 0)
+    def body (drop (arrow + 1) tokens)
+    if (and? (> arrow 0) (not (null? body)))
+       then not (agda-closing-delimiter? (agda-first-token-text body))
+       else False
+
+
+define agda-lambdas-valid? :: [AgdaToken] -> Bool
+  [] -> True
+  [token|rest] | (or? (= token.text "λ") (= token.text "\\")) ->
+    (and? (agda-lambda-valid-from? rest) (agda-lambdas-valid? rest))
+  [_|rest] -> agda-lambdas-valid? rest
+
+
+define agda-first-token-text :: [AgdaToken] -> String
+  [] -> ""
+  [token|rest] -> token.text
+
+
+define agda-second-token-text :: [AgdaToken] -> String
+  [] -> ""
+  [_|rest] -> agda-first-token-text rest
+
+
+define agda-signature-line? :: [AgdaToken] -> Bool
+  tokens | (< (length tokens) 2) -> False
+  tokens -> (= (agda-second-token-text tokens) ":")
+
+
+define agda-find-equals :: [AgdaToken] -> Int -> Int -> Int
+  [] depth index -> -1
+  [token|rest] depth index
+    | (and? (= depth 0) (= token.text "=")) -> index
+    | agda-open-delimiter? token.text -> agda-find-equals rest (depth + 1) (index + 1)
+    | agda-close-delimiter? token.text -> agda-find-equals rest (depth - 1) (index + 1)
+    | otherwise -> agda-find-equals rest depth (index + 1)
+
+
+define agda-token-list-has? :: String -> [AgdaToken] -> Bool
+  _ [] -> False
+  expected [token|rest] | (= expected token.text) -> True
+  expected [_|rest] -> agda-token-list-has? expected rest
+
+
+define agda-infix-name-fragment :: String -> String
+  name | (< (byte-length name) 3) -> ""
+  name | (!= (agda-byte name 0) 0x5f) -> ""
+  name ->
+    def final-index (byte-length name - 1)
+    if (= (agda-byte name final-index) 0x5f)
+       then take (byte-length name - 2) (drop 1 name)
+       else ""
+
+
+define agda-empty-parens-anywhere? :: [AgdaToken] -> Bool
+  [] -> False
+  [opening|rest] | (= opening.text "(") ->
+    if (= (agda-first-token-text rest) ")")
+       then True
+       else agda-empty-parens-anywhere? rest
+  [_|rest] -> agda-empty-parens-anywhere? rest
+
+
+define agda-clause-valid? :: AgdaClause -> Bool
+  clause ->
+    (or? (not (null? clause.body))
+         (or? (agda-token-list-has? "with" clause.patterns)
+              (agda-empty-parens-anywhere? clause.patterns)))
+
+
+define agda-clauses-valid? :: [AgdaClause] -> Bool
+  [] -> True
+  [clause|rest] ->
+    (and? (agda-clause-valid? clause) (agda-clauses-valid? rest))
+
+
+define agda-declaration-valid? :: AgdaDeclaration -> Bool
+  [AgdaFunction function-name has-signature signature function-clauses] ->
+    (and? (or? (not has-signature) (not (null? signature)))
+          (agda-clauses-valid? function-clauses))
+  [AgdaOtherDeclaration _] -> True
+
+
+define agda-declarations-valid? :: [AgdaDeclaration] -> Bool
+  [] -> True
+  [declaration|rest] ->
+    (and? (agda-declaration-valid? declaration)
+          (agda-declarations-valid? rest))
+
+
+define agda-ellipsis-clause? :: [AgdaToken] -> Bool
+  tokens -> (= (agda-first-token-text tokens) "...")
+
+
+define agda-with-clause? :: String -> [AgdaToken] -> Bool
+  name tokens ->
+    (and? (= name (agda-first-token-text tokens))
+          (agda-token-list-has? "with" tokens))
+
+
+define agda-flush-function :: String -> Bool -> [AgdaToken] -> [AgdaClause] -> [AgdaDeclaration] -> [AgdaDeclaration]
+  name _ _ _ declarations | (= name "") -> declarations
+  name has-signature signature clauses declarations ->
+    prepend (AgdaFunction name has-signature signature (agda-reverse-clauses clauses)) declarations
+
+
+define agda-build-declarations :: [AgdaLexedLine] -> Int -> String -> Bool -> [AgdaToken] -> [AgdaClause] -> [AgdaDeclaration] -> [AgdaDeclaration]
+  [] root-indent name has-signature signature clauses declarations ->
+    agda-reverse-declarations (agda-flush-function name has-signature signature clauses declarations)
+  [line|rest] root-indent name has-signature signature clauses declarations
+    | (length line.tokens) = 0 ->
+        agda-build-declarations rest root-indent name has-signature signature clauses declarations
+  [line|rest] root-indent name has-signature signature clauses declarations
+    | (and? (not (= name ""))
+            (and? (agda-ellipsis-clause? line.tokens)
+                  (agda-find-equals line.tokens 0 0) >= 0)) ->
+        def clause (agda-line-clause line (agda-find-equals line.tokens 0 0))
+        agda-build-declarations rest root-indent name has-signature signature
+          (prepend clause clauses) declarations
+  [line|rest] root-indent name has-signature signature clauses declarations
+    | (and? (> line.indent root-indent) (= name "")) ->
+        agda-build-declarations rest root-indent name has-signature signature clauses
+          (prepend (AgdaOtherDeclaration line.tokens) declarations)
+  [line|rest] root-indent name has-signature signature clauses declarations
+    | (and? (> line.indent root-indent) (and? has-signature (= (length clauses) 0))) ->
+        agda-build-declarations rest root-indent name has-signature (append signature line.tokens) clauses declarations
+  [line|rest] root-indent name has-signature signature clauses declarations
+    | (and? (> line.indent root-indent) (> (length clauses) 0)) ->
+        agda-build-declarations rest root-indent name has-signature signature
+          (agda-append-clause-line clauses line) declarations
+  [line|rest] root-indent name has-signature signature clauses declarations
+    | (and? (= line.indent root-indent)
+            (agda-module-directive-head? line.tokens)) ->
+        def flushed (agda-flush-function name has-signature signature clauses declarations)
+        agda-build-declarations rest root-indent "" False [] [] 
+          (prepend (AgdaOtherDeclaration line.tokens) flushed)
+  [line|rest] root-indent name has-signature signature clauses declarations
+    | agda-signature-line? line.tokens ->
+        def flushed (agda-flush-function name has-signature signature clauses declarations)
+        agda-build-declarations rest root-indent (agda-first-token-text line.tokens) True
+          (drop 2 line.tokens) [] flushed
+  [line|rest] root-indent name has-signature signature clauses declarations
+    | (agda-find-equals line.tokens 0 0) >= 0 ->
+        def clause (agda-line-clause line (agda-find-equals line.tokens 0 0))
+        def function-name (agda-first-token-text line.tokens)
+        def infix-fragment (agda-infix-name-fragment name)
+        if (or? (= function-name name)
+                (or? (and? (not (= infix-fragment ""))
+                           (agda-token-list-has? infix-fragment line.tokens))
+                     (and? (not (= name ""))
+                           (agda-ellipsis-clause? line.tokens))))
+           then agda-build-declarations rest root-indent name has-signature signature (prepend clause clauses) declarations
+           else def flushed (agda-flush-function name has-signature signature clauses declarations)
+                agda-build-declarations rest root-indent function-name False [] (list clause) flushed
+  [line|rest] root-indent name has-signature signature clauses declarations
+    | (and? (not (= name ""))
+            (or? (agda-ellipsis-clause? line.tokens)
+                 (agda-with-clause? name line.tokens))) ->
+        def clause
+          (if (agda-find-equals line.tokens 0 0) >= 0
+             then agda-line-clause line (agda-find-equals line.tokens 0 0)
+             else AgdaClause (drop 1 line.tokens) [] line.line-number)
+        agda-build-declarations rest root-indent name has-signature signature
+          (prepend clause clauses) declarations
+  [line|rest] root-indent name has-signature signature clauses declarations
+    | (and? (not (= name ""))
+            (and? (= line.indent root-indent)
+                  (= (agda-first-token-text line.tokens) name))) ->
+        def clause (AgdaClause (drop 1 line.tokens) [] line.line-number)
+        agda-build-declarations rest root-indent name has-signature signature
+          (prepend clause clauses) declarations
+  [line|rest] root-indent name has-signature signature clauses declarations ->
+    def flushed (agda-flush-function name has-signature signature clauses declarations)
+    agda-build-declarations rest root-indent "" False [] []
+      (prepend (AgdaOtherDeclaration line.tokens) flushed)
+
+
+define agda-line-clause :: AgdaLexedLine -> Int -> AgdaClause
+  line equals-index ->
+    AgdaClause (drop 1 (take equals-index line.tokens))
+      (drop (equals-index + 1) line.tokens) line.line-number
+
+
+define agda-append-clause-body :: [AgdaClause] -> [AgdaToken] -> [AgdaClause]
+  [] tokens -> []
+  [clause|rest] tokens ->
+    prepend (AgdaClause clause.patterns (append clause.body tokens) clause.line-number) rest
+
+
+define agda-append-clause-line :: [AgdaClause] -> AgdaLexedLine -> [AgdaClause]
+  [] line -> []
+  [clause|rest] line ->
+    def equals-index (agda-find-equals line.tokens 0 0)
+    if equals-index >= 0
+       then prepend
+              (AgdaClause
+                (append clause.patterns (take equals-index line.tokens))
+                (append clause.body (drop (equals-index + 1) line.tokens))
+                clause.line-number)
+              rest
+       else if null? clause.body
+               then prepend
+                      (AgdaClause
+                        (append clause.patterns line.tokens)
+                        []
+                        clause.line-number)
+                      rest
+               else agda-append-clause-body (prepend clause rest) line.tokens
+
+
+define agda-root-indent :: [AgdaLexedLine] -> Int
+  [] -> 0
+  [line|rest] | (length line.tokens) = 0 -> agda-root-indent rest
+  [line|rest] -> line.indent
+
+
+define agda-token-stream-has? :: String -> [AgdaToken] -> Bool
+  _ [] -> False
+  expected [token|rest] | (= expected token.text) -> True
+  expected [_|rest] -> agda-token-stream-has? expected rest
+
+
+define agda-clause-has-token? :: String -> [AgdaClause] -> Bool
+  _ [] -> False
+  expected [clause|rest]
+    | agda-token-stream-has? expected clause.patterns -> True
+    | agda-token-stream-has? expected clause.body -> True
+    | otherwise -> agda-clause-has-token? expected rest
+
+
+define agda-function-clause-count-in :: String -> [AgdaDeclaration] -> Int
+  _ [] -> 0
+  name [AgdaFunction actual has-signature signature clauses|rest]
+    | (= name actual) -> length clauses
+    | otherwise -> agda-function-clause-count-in name rest
+  name [_|rest] -> agda-function-clause-count-in name rest
+
+
+define agda-function-signature-has-token-in? :: String -> String -> [AgdaDeclaration] -> Bool
+  _ _ [] -> False
+  name token [AgdaFunction actual has-signature signature clauses|rest]
+    | (and? (= name actual) has-signature) -> agda-token-stream-has? token signature
+    | otherwise -> agda-function-signature-has-token-in? name token rest
+  name token [_|rest] -> agda-function-signature-has-token-in? name token rest
+
+
+define agda-function-clause-has-token-in? :: String -> String -> [AgdaDeclaration] -> Bool
+  _ _ [] -> False
+  name token [AgdaFunction actual has-signature signature clauses|rest]
+    | (= name actual) -> agda-clause-has-token? token clauses
+    | otherwise -> agda-function-clause-has-token-in? name token rest
+  name token [_|rest] -> agda-function-clause-has-token-in? name token rest
+
+
+define parse-agda-source :: [AgdaSourceLine] -> AgdaSource
+  source-lines ->
+    def lexed (agda-lex-source-lines source-lines 0)
+    def lines lexed.lines
+    def tokens (agda-reverse-into (agda-reversed-token-stream lines []) [])
+    def declarations (agda-build-declarations lines (agda-root-indent lines) "" False [] [] [])
+    def valid (and? (agda-all-lines-valid? lines)
+                    (and? (= lexed.comment-depth 0)
+                          (and? (agda-delimiters-balanced? tokens [])
+                                (and? (agda-lambdas-valid? tokens)
+                                      (agda-declarations-valid? declarations)))))
+    AgdaSource valid declarations
+
+
+define agda-source-valid? :: AgdaSource -> Bool
+  source -> source.valid
+
+
+define agda-function-clause-count :: String -> AgdaSource -> Int
+  name source -> agda-function-clause-count-in name source.declarations
+
+
+define agda-function-signature-has-token? :: String -> String -> AgdaSource -> Bool
+  name token source -> agda-function-signature-has-token-in? name token source.declarations
+
+
+define agda-function-clause-has-token? :: String -> String -> AgdaSource -> Bool
+  name token source -> agda-function-clause-has-token-in? name token source.declarations
+
+
+;;; Cycle 53 · retain the *existing* Agda reader as the scope directive frontier.
+
+| The reader does not claim name resolution. These are precisely the token
+| streams that the native Agda module elaborator must interpret, validate,
+| and use to update its transactionally staged module scope. No additional
+| source parser may create a trusted declaration through this projection.
+define agda-module-directive-head? :: [AgdaToken] -> Bool
+  [] -> False
+  [token|_]
+    | (= token.text "open") -> True
+    | (= token.text "import") -> True
+    | (= token.text "module") -> True
+    | otherwise -> False
+
+
+define agda-module-directive-tokens-in :: [AgdaDeclaration] -> [[AgdaToken]]
+  [] -> []
+  [AgdaOtherDeclaration tokens|rest]
+    | agda-module-directive-head? tokens ->
+        prepend tokens (agda-module-directive-tokens-in rest)
+    | otherwise -> agda-module-directive-tokens-in rest
+  [_|rest] -> agda-module-directive-tokens-in rest
+
+
+define agda-module-directive-tokens :: AgdaSource -> [[AgdaToken]]
+  source -> agda-module-directive-tokens-in source.declarations
+
+
+define agda-source-line-syntax :: Syntax -> Syntax
+  line ->
+    (syntax-list (syntax-symbol "AgdaSourceLine")
+                 (syntax-list-ref line 1)
+                 (syntax-list-ref line 2)
+                 (syntax-list-ref line 3))
+
+
+define agda-source-lines-syntax :: Syntax -> Syntax
+  lines | (= (syntax-list-length lines) 0) -> (syntax-list)
+  lines ->
+    (syntax-list-cons (agda-source-line-syntax (syntax-list-ref lines 0))
+                      (agda-source-lines-syntax (syntax-list-tail lines)))
+
+
+define expand-agda-block :: Syntax -> Syntax -> Syntax
+  source-name block ->
+    (syntax-list (syntax-symbol "parse-agda-source")
+                 (agda-source-lines-syntax (syntax-list-tail block)))
+
+
+define agda-test-lexed-line :: String -> AgdaLexedLine
+  source -> agda-lex-source-line (AgdaSourceLine 0 1 source) 0
+
+
+define agda-test-raw-wrapper-token-count :: String -> Int
+  source ->
+    def raw (agda-lex source 1 0 0 [] True)
+    def wrapped (AgdaLexedLine 0 1 raw.tokens True 0)
+    length wrapped.tokens
+
+
+define agda-test-token-count :: String -> Int
+  source ->
+    def lexed-line (agda-test-lexed-line source)
+    length lexed-line.tokens
+
+
+define agda-test-token-text-at :: [AgdaToken] -> Int -> String
+  [] _ -> ""
+  [token|rest] index | (= index 0) -> token.text
+  [_|rest] index -> agda-test-token-text-at rest (index - 1)
+
+
+define agda-test-line-token-text-at :: String -> Int -> String
+  source index ->
+    def line (agda-test-lexed-line source)
+    agda-test-token-text-at line.tokens index
+
+
+define agda-test-token-column-at :: [AgdaToken] -> Int -> Int
+  [] _ -> 0
+  [token|rest] index | (= index 0) -> token.column
+  [_|rest] index -> agda-test-token-column-at rest (index - 1)
+
+
+define agda-test-token-column :: String -> Int -> Int -> Int
+  source indent index ->
+    def line (agda-lex-source-line (AgdaSourceLine indent 9 source) 0)
+    agda-test-token-column-at line.tokens index
+
+
+define agda-test-token-line-at :: String -> Int -> Int
+  source index ->
+    def line (agda-lex-source-line (AgdaSourceLine 0 73 source) 0)
+    def token (drop index line.tokens)
+    agda-first-token-line token
+
+
+define agda-first-token-line :: [AgdaToken] -> Int
+  [] -> 0
+  [token|rest] -> token.line-number
+
+
+define agda-test-arrow-name-source :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 31 "equivalence→bijection : A → B")
+      (AgdaSourceLine 0 32 "equivalence→bijection value = value"))
+
+
+define agda-proof-clauses :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 1 "module CycleProofs where")
+      (AgdaSourceLine 0 2 "skip : ∀ {n} → Fin (suc n) → Fin n → Fin (suc n)")
+      (AgdaSourceLine 0 3 "skip fzero i = fsuc i")
+      (AgdaSourceLine 0 4 "skip (fsuc p) fzero = fzero")
+      (AgdaSourceLine 0 5 "skip (fsuc p) (fsuc i) = fsuc (skip p i)")
+      (AgdaSourceLine 0 7 "impossible : ∀ {A : Set} → ⊥ → A")
+      (AgdaSourceLine 0 8 "impossible ()")
+      (AgdaSourceLine 0 10 "rename-id-general : ∀ {n} → Term n → Term n")
+      (AgdaSourceLine 0 11 "rename-id-general ρ p (pi A B)")
+      (AgdaSourceLine 2 12 "rewrite rename-id-general ρ p A")
+      (AgdaSourceLine 4 13 "| rename-id-general (lift-ren ρ) (lift-id p) B = refl")
+      (AgdaSourceLine 2 14 "where")
+      (AgdaSourceLine 4 15 "helper : ∀ {A : Set} → A → A")
+      (AgdaSourceLine 4 16 "helper x = x"))
+
+
+define agda-proof-with-clauses :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 1 "compose-surjective : (A → B) → (B → C) → (A → B) → (B → C) → C")
+      (AgdaSourceLine 0 2 "compose-surjective f g sf sg y with sg y")
+      (AgdaSourceLine 0 3 "... | (b , gb≡y) with sf b")
+      (AgdaSourceLine 0 4 "...   | (x , fx≡b) = gb≡y"))
+
+
+define agda-proof-module-projection :: AgdaSource
+  AgdaSource True
+    (list
+      (AgdaOtherDeclaration
+        (list (AgdaToken "import" 51 1) (AgdaToken "A" 51 8)))
+      (AgdaOtherDeclaration
+        (list (AgdaToken "open" 52 1) (AgdaToken "A" 52 6)))
+      (AgdaOtherDeclaration
+        (list (AgdaToken "module" 53 1) (AgdaToken "M" 53 8))))
+
+
+define agda-proof-declarations :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 1 "{-# OPTIONS --safe --without-K #-}")
+      (AgdaSourceLine 0 2 "module CycleDeclarations where")
+      (AgdaSourceLine 0 3 "open import Agda.Builtin.Nat using (Nat; zero; suc)")
+      (AgdaSourceLine 0 4 "open import Agda.Builtin.Equality using (_≡_; refl)")
+      (AgdaSourceLine 0 5 "open import Agda.Builtin.Sigma using (Σ; _,_; fst; snd)")
+      (AgdaSourceLine 0 6 "infixl 5 _▻_")
+      (AgdaSourceLine 0 7 "infixr 7 _⇒_")
+      (AgdaSourceLine 0 8 "data Ty : Set where")
+      (AgdaSourceLine 2 9 "base : Ty")
+      (AgdaSourceLine 2 10 "_⇒_ : Ty → Ty → Ty")
+      (AgdaSourceLine 0 11 "record Identity (A : Set) : Set where")
+      (AgdaSourceLine 2 12 "constructor mkIdentity")
+      (AgdaSourceLine 2 13 "field")
+      (AgdaSourceLine 4 14 "run : A → A")
+      (AgdaSourceLine 0 15 "postulate")
+      (AgdaSourceLine 2 16 "extensionality : ∀ {A B : Set} → (A → B) → Set")
+      (AgdaSourceLine 0 17 "mutual")
+      (AgdaSourceLine 2 18 "even : Nat → Set")
+      (AgdaSourceLine 2 19 "even zero = Nat"))
+
+
+define agda-proof-record-layout :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 1 "module Cycle32.Setoids where")
+      (AgdaSourceLine 0 2 "open import Agda.Primitive using")
+      (AgdaSourceLine 2 3 "(Level; _⊔_; lsuc)")
+      (AgdaSourceLine 0 4 "record Setoid (a ℓ : Level) : Set (a ⊔ ℓ) where")
+      (AgdaSourceLine 2 5 "constructor mkSetoid")
+      (AgdaSourceLine 2 6 "field")
+      (AgdaSourceLine 4 7 "Carrier : Set a")
+      (AgdaSourceLine 4 8 "_≈_ : Carrier → Carrier → Set ℓ")
+      (AgdaSourceLine 4 9 "reflexive : ∀ {x} → x ≈ x")
+      (AgdaSourceLine 0 10 "data ⊥ : Set where"))
+
+
+define agda-proof-lambdas :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 1 "identity : ∀ {A : Set} → A → A")
+      (AgdaSourceLine 0 2 "identity = λ {A} x → x")
+      (AgdaSourceLine 0 3 "typed-identity : (A : Set) → A → A")
+      (AgdaSourceLine 0 4 "typed-identity A = λ (x : A) → x")
+      (AgdaSourceLine 0 5 "typed-function : (A → B) → A → B")
+      (AgdaSourceLine 0 6 "typed-function = λ (f : A → B) x → f x")
+      (AgdaSourceLine 0 7 "pattern-match : Bool → Nat")
+      (AgdaSourceLine 0 8 "pattern-match = λ { true → zero ; false → suc zero }")
+      (AgdaSourceLine 0 9 "pattern-where : Bool → Nat")
+      (AgdaSourceLine 0 10 "pattern-where = λ where")
+      (AgdaSourceLine 2 11 "true → zero")
+      (AgdaSourceLine 2 12 "false → suc zero")
+      (AgdaSourceLine 0 13 "eliminate-empty : ⊥ → Nat")
+      (AgdaSourceLine 0 14 "eliminate-empty = λ ()")
+      (AgdaSourceLine 0 15 "ascii-identity : ∀ {A : Set} → A → A")
+      (AgdaSourceLine 0 16 "ascii-identity = \\ x -> x"))
+
+
+define agda-proof-invalid-lambdas :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 201 "no-binder = λ → value")
+      (AgdaSourceLine 0 202 "no-body = λ x →")
+      (AgdaSourceLine 0 203 "where-no-binder = λ where → value")
+      (AgdaSourceLine 0 204 "where-no-body = λ where x →"))
+
+
+define agda-proof-mixfix-and-patterns :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 1 "module MixfixPatterns where")
+      (AgdaSourceLine 0 2 "infixr 6 _+_")
+      (AgdaSourceLine 0 3 "_+_ : Nat → Nat → Nat")
+      (AgdaSourceLine 0 4 "zero + n = n")
+      (AgdaSourceLine 0 5 "suc m + n = suc (m + n)")
+      (AgdaSourceLine 0 6 "infixr 4 _,_")
+      (AgdaSourceLine 0 7 "_,_ : A → B → Pair A B")
+      (AgdaSourceLine 0 8 "left , right = pair left right")
+      (AgdaSourceLine 0 9 "select : ∀ {A : Set} → A → A")
+      (AgdaSourceLine 0 10 "select {A = A} value = value")
+      (AgdaSourceLine 0 11 "pair-first : Σ A B → A")
+      (AgdaSourceLine 0 12 "pair-first (x , y) = x")
+      (AgdaSourceLine 0 13 "zero-only : Nat → Nat")
+      (AgdaSourceLine 0 14 "zero-only .zero = zero")
+      (AgdaSourceLine 0 15 "retain-whole : Σ A B → Σ A B")
+      (AgdaSourceLine 0 16 "retain-whole whole@(x , y) = whole"))
+
+
+define agda-proof-comments :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 1 "{- outer comment with -- text")
+      (AgdaSourceLine 2 2 "{- nested comment with → and λ -}")
+      (AgdaSourceLine 0 3 "-}")
+      (AgdaSourceLine 0 4 "{-# OPTIONS --safe --without-K #-}")
+      (AgdaSourceLine 0 5 "identity : ∀ {A : Set} → A → A")
+      (AgdaSourceLine 0 6 "identity x = \"text -- not a comment, {- nor a block comment -}\"")
+      (AgdaSourceLine 0 7 "answer = 42 -- a trailing line comment is ignored")
+      (AgdaSourceLine 0 8 "-- a comment-only line has no tokens"))
+
+
+define agda-proof-literal-escapes :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 1 "ascii = 'A'")
+      (AgdaSourceLine 0 2 "unicode = '∀'")
+      (AgdaSourceLine 0 3 "hexadecimal = '\\x2200'")
+      (AgdaSourceLine 0 4 "decimal = '\\32'")
+      (AgdaSourceLine 0 5 "named = '\\ESC'")
+      (AgdaSourceLine 0 6 "string = \"new line\\n and quote \\\"\"")
+      (AgdaSourceLine 0 7 "numeric-string = \"\\x2200\""))
+
+
+define agda-proof-invalid-literals :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 301 "empty = ''")
+      (AgdaSourceLine 0 302 "multiple = 'ab'")
+      (AgdaSourceLine 0 303 "unknown-character-escape = '\\q'")
+      (AgdaSourceLine 0 304 "unknown-string-escape = \"bad\\q\""))
+
+
+define agda-proof-invalid-signature :: AgdaSource
+  parse-agda-source
+    (list (AgdaSourceLine 0 401 "broken :"))
+
+
+define agda-proof-invalid-clause :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 501 "broken : Set")
+      (AgdaSourceLine 0 502 "broken x"))
+
+
+define agda-proof-invalid-rhs :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 601 "broken : Set")
+      (AgdaSourceLine 0 602 "broken = "))
+
+
+define agda-proof-invalid-string :: AgdaSource
+  parse-agda-source
+    (list (AgdaSourceLine 0 701 "text = \"unterminated"))
+
+
+define agda-proof-invalid-character :: AgdaSource
+  parse-agda-source
+    (list (AgdaSourceLine 0 801 "character = 'a"))
+
+
+define agda-proof-invalid-block-comment :: AgdaSource
+  parse-agda-source
+    (list (AgdaSourceLine 0 901 "value = Set {- never closed"))
+
+
+define agda-proof-invalid-lambda-clauses :: AgdaSource
+  parse-agda-source
+    (list (AgdaSourceLine 0 1001 "bad = λ { x → }"))
+
+
+define agda-proof-invalid-implicit-lambda :: AgdaSource
+  parse-agda-source
+    (list (AgdaSourceLine 0 1101 "bad = λ {} → x"))
+
+
+define agda-proof-invalid-unmatched-close :: AgdaSource
+  parse-agda-source
+    (list (AgdaSourceLine 0 1201 "bad = )"))
+
+
+define agda-proof-invalid-mismatched-delimiters :: AgdaSource
+  parse-agda-source
+    (list (AgdaSourceLine 0 1301 "bad = ([)]"))
+
+
+define agda-proof-invalid-open-delimiter :: AgdaSource
+  parse-agda-source
+    (list (AgdaSourceLine 0 1401 "bad = ("))
+
+
+define agda-proof-empty-source :: AgdaSource
+  parse-agda-source []
+
+
+define agda-proof-idiomatic-surface :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 1 "{-# OPTIONS --safe --without-K #-}")
+      (AgdaSourceLine 0 2 "module Surface where")
+      (AgdaSourceLine 0 3 "open import Agda.Builtin.Nat using (Nat; zero; suc)")
+      (AgdaSourceLine 0 4 "open import Agda.Builtin.Bool using (Bool; true; false)")
+      (AgdaSourceLine 0 5 "infixr 5 _∷_")
+      (AgdaSourceLine 0 6 "data List (A : Set) : Set where")
+      (AgdaSourceLine 2 7 "[] : List A")
+      (AgdaSourceLine 2 8 "_∷_ : A → List A → List A")
+      (AgdaSourceLine 0 9 "record Identity (A : Set) : Set where")
+      (AgdaSourceLine 2 10 "constructor identity")
+      (AgdaSourceLine 2 11 "field")
+      (AgdaSourceLine 4 12 "run : A → A")
+      (AgdaSourceLine 0 13 "variable")
+      (AgdaSourceLine 2 14 "A : Set")
+      (AgdaSourceLine 0 15 "map : (A → B) → List A → List B")
+      (AgdaSourceLine 0 16 "map f [] = []")
+      (AgdaSourceLine 0 17 "map f (x ∷ xs) = f x ∷ map f xs")
+      (AgdaSourceLine 0 18 "select : ∀ {A : Set} → A → A")
+      (AgdaSourceLine 0 19 "select {A = A} value = value")
+      (AgdaSourceLine 0 20 "is-zero : Nat → Bool")
+      (AgdaSourceLine 0 21 "is-zero n with n")
+      (AgdaSourceLine 0 22 "... | zero = true")
+      (AgdaSourceLine 0 23 "... | suc k = false"))
+
+
+define agda-proof-cross-line-comment :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 201 "identity : A {- outer comment begins")
+      (AgdaSourceLine 2 202 "{- nested -- arrow → text -}")
+      (AgdaSourceLine 2 203 "-} → A -}")
+      (AgdaSourceLine 0 204 "identity x = x"))
+
+
+define agda-proof-unsignatured-clauses :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 301 "truth true = true")
+      (AgdaSourceLine 0 302 "truth false = false")
+      (AgdaSourceLine 0 303 "answer = 42"))
+
+
+define agda-proof-nested-pattern-lambda :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 1 "nested : (A → B) → A → B")
+      (AgdaSourceLine 0 2 "nested = λ { f → λ { x → f x ; y → f y } }"))
+
+
+define agda-proof-invalid-escape-boundaries :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 1501 "empty-hex = '\\x'")
+      (AgdaSourceLine 0 1502 "invalid-hex = '\\xGG'")
+      (AgdaSourceLine 0 1503 "mixed-decimal = '\\12x'"))
+
+
+define agda-proof-skip-comment-boundaries :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 401 "-- skip : ∀ {n} → Fin n")
+      (AgdaSourceLine 0 402 "skip : ∀ {n} → Fin (suc n) → Fin n → Fin (suc n) -- signature-tail")
+      (AgdaSourceLine 0 403 "skip fzero i = fsuc i-- adjacent-clause-tail")
+      (AgdaSourceLine 0 404 "skip (fsuc p) fzero = fzero -- comment-only syntax →")
+      (AgdaSourceLine 0 405 "skip (fsuc p) (fsuc i) = fsuc (skip p i)")
+      (AgdaSourceLine 0 406 "-- imaginary : Set")
+      (AgdaSourceLine 0 407 "other : A → A")
+      (AgdaSourceLine 0 408 "other value = value"))
+
+
+define agda-proof-directive-boundaries :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 501 "{-# OPTIONS --safe --without-K #-}")
+      (AgdaSourceLine 0 502 "{-# BUILTIN NATURAL Nat #-}")
+      (AgdaSourceLine 0 503 "module DirectiveBoundaries where")
+      (AgdaSourceLine 0 504 "open import Agda.Builtin.Nat using (Nat; zero; suc)")
+      (AgdaSourceLine 0 505 "identity : Nat → Nat")
+      (AgdaSourceLine 0 506 "identity value = value -- directives do not enter the body"))
+
+
+define agda-proof-quoted-delimiter-boundaries :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 601 "text : String")
+      (AgdaSourceLine 0 602 "text = \"([{}]) -- {- quoted syntax\"")
+      (AgdaSourceLine 0 603 "character : Char")
+      (AgdaSourceLine 0 604 "character = ']'")
+      (AgdaSourceLine 0 605 "apply : (A → B) → A → B")
+      (AgdaSourceLine 0 606 "apply f x = f x"))
+
+
+define agda-proof-ascii-arrows-and-lambdas :: AgdaSource
+  parse-agda-source
+    (list
+      (AgdaSourceLine 0 701 "apply : (A -> B) -> A -> B")
+      (AgdaSourceLine 0 702 "apply f x = f x")
+      (AgdaSourceLine 0 703 "identity = \\ x -> x")
+      (AgdaSourceLine 0 704 "match-bool : Bool -> Bool")
+      (AgdaSourceLine 0 705 "match-bool = \\ { true -> false ; false -> true }"))
+
+
+define agda-proof-invalid-empty-pattern-lambda :: AgdaSource
+  parse-agda-source
+    (list (AgdaSourceLine 0 1601 "broken = λ { ; value → value }"))
+
+
+tests
+  :empty-input-and-query-boundaries:
+  assert-eq (agda-source-valid? agda-proof-empty-source) True
+    "An empty raw block is a valid empty source"
+  assert-eq (agda-test-token-count "") 0
+    "Empty source lines produce no tokens"
+  assert-eq (agda-test-line-token-text-at "x" 2) ""
+    "Token-text lookup outside the line returns the empty sentinel"
+  assert-eq (agda-test-token-column "x" 1 2) 0
+    "Token-column lookup outside the line returns the zero sentinel"
+  assert-eq (agda-test-token-line-at "x" 2) 0
+    "Token-line lookup outside the line returns the zero sentinel"
+  assert-eq (agda-function-clause-count "missing" agda-proof-clauses) 0
+    "Clause queries return zero when a function is absent"
+  assert-eq (agda-function-signature-has-token? "skip" "missing" agda-proof-clauses) False
+    "Signature queries return false for absent tokens"
+  assert-eq (agda-function-clause-has-token? "skip" "missing" agda-proof-clauses) False
+    "Clause queries return false for absent tokens"
+  :empty-input-and-query-boundaries:
+
+  :core-proof-clauses:
+  assert-eq (agda-source-valid? agda-proof-clauses) True
+    "Dependent signatures, equations, absurd patterns, multiline rewrite and where clauses parse"
+  assert-eq (agda-test-token-count "abc") 0
+    "A nonempty ASCII line produces one token"
+  assert-eq (agda-test-raw-wrapper-token-count "abc") 1
+    "Temporary raw-token wrapper"
+  assert-eq (agda-test-line-token-text-at
+    "skip : ∀ {n} → Fin (suc n) → Fin n → Fin (suc n)" 2) "∀"
+    "The lexer keeps a multibyte binder as one token"
+  assert-eq (agda-function-signature-has-token? "skip" "∀" agda-proof-clauses) True
+    "Universal binders survive signature tokenization"
+  assert-eq (agda-function-clause-count "skip" agda-proof-clauses) 3
+    "Every ordinary skip equation stays attached to its signature"
+  assert-eq (agda-function-signature-has-token? "skip" "→" agda-proof-clauses) True
+    "Unicode arrows survive dependent signature tokenization"
+  assert-eq (agda-function-signature-has-token? "skip" "Fin" agda-proof-clauses) True
+    "The sample's indexed Fin types remain in the signature rather than clauses"
+  assert-eq (agda-function-clause-has-token? "skip" "fsuc" agda-proof-clauses) True
+    "Successor constructor patterns and recursive right-hand sides remain visible"
+  assert-eq (agda-function-clause-count "impossible" agda-proof-clauses) 1
+    "An absurd equation without an equals sign remains a function clause"
+  assert-eq (agda-function-clause-has-token? "rename-id-general" "rewrite" agda-proof-clauses) True
+    "Indented rewrite continuations remain on the left-hand side"
+  assert-eq (agda-function-clause-has-token? "rename-id-general" "helper" agda-proof-clauses) True
+    "Local where declarations remain in the enclosing clause stream"
+  :core-proof-clauses:
+
+  :comment-boundaries:
+  assert-eq (agda-source-valid? agda-proof-skip-comment-boundaries) True
+    "The three-clause Fin skip proof remains valid with trailing and comment-only lines"
+  assert-eq (agda-function-clause-count "skip" agda-proof-skip-comment-boundaries) 3
+    "Neither trailing nor comment-only -- text creates or erases a skip equation"
+  assert-eq (agda-function-signature-has-token? "skip" "∀" agda-proof-skip-comment-boundaries) True
+    "A trailing line comment does not consume the dependent signature"
+  assert-eq (agda-function-signature-has-token? "skip" "fsuc" agda-proof-skip-comment-boundaries) False
+    "A successor pattern is not confused with the signature token stream"
+  assert-eq (agda-function-clause-has-token? "skip" "fzero" agda-proof-skip-comment-boundaries) True
+    "The zero-index equations remain in the skip clause group"
+  assert-eq (agda-function-clause-has-token? "skip" "adjacent-clause-tail" agda-proof-skip-comment-boundaries) False
+    "A -- comment starts immediately after a clause body token"
+  assert-eq (agda-function-clause-count "imaginary" agda-proof-skip-comment-boundaries) 0
+    "A comment-only signature cannot create a declaration"
+  assert-eq (agda-function-clause-count "other" agda-proof-skip-comment-boundaries) 1
+    "A real declaration after a comment-only line is parsed independently"
+  :comment-boundaries:
+
+  :pattern-and-mixfix-declarations:
+  assert-eq (agda-source-valid? agda-proof-mixfix-and-patterns) True
+    "Mixfix operators, named implicit patterns, products, dot patterns and as-patterns parse"
+  assert-eq (agda-function-clause-count "_+_" agda-proof-mixfix-and-patterns) 2
+    "Operator-named definitions retain all top-level equations"
+  assert-eq (agda-function-clause-count "_,_" agda-proof-mixfix-and-patterns) 1
+    "Comma mixfix names group clauses by their literal operator token"
+  assert-eq (agda-function-clause-has-token? "select" "A" agda-proof-mixfix-and-patterns) True
+    "Named implicit pattern assignments remain inside their braces"
+  assert-eq (agda-function-clause-has-token? "retain-whole" "@" agda-proof-mixfix-and-patterns) True
+    "As-pattern punctuation stays attached to its clause"
+  :pattern-and-mixfix-declarations:
+
+  :with-clause-structure:
+  assert-eq (agda-source-valid? agda-proof-with-clauses) True
+    "Nested Agda with expressions and generated clauses are accepted"
+  assert-eq (agda-function-clause-count "compose-surjective" agda-proof-with-clauses) 3
+    "Parent and nested ellipsis clauses group under one function"
+  assert-eq (agda-function-clause-has-token? "compose-surjective" "with" agda-proof-with-clauses) True
+    "With expressions remain distinguishable from ordinary clause patterns"
+  :with-clause-structure:
+
+  assert-eq (length (agda-module-directive-tokens agda-proof-module-projection)) 3
+    "Directive projection retains import, open, and module token streams"
+  :declaration-families:
+  assert-eq (agda-source-valid? agda-proof-declarations) True
+    "Modules, imports, fixities, data, records, postulates and mutual blocks parse"
+  assert-eq (agda-source-valid? agda-proof-record-layout) True
+    "Multiline using lists, level-polymorphic records, fields and empty datatypes tokenize"
+  assert-eq (agda-test-token-count "open import A using (x; _≈_)") 8
+    "Import directives preserve names, using lists and separators"
+  assert-eq (agda-test-line-token-text-at "infixr 7 _⇒_" 2) "_⇒_"
+    "Unicode mixfix operators remain one Agda name"
+  assert-eq (agda-source-valid? agda-proof-idiomatic-surface) True
+    "Imports, fixities, parameterized data, records, variable blocks, implicit arguments, and with clauses tokenize together"
+  assert-eq (length (agda-module-directive-tokens agda-proof-idiomatic-surface)) 3
+    "The parsed module directive projection includes its module and two imports"
+  assert-eq (agda-function-clause-count "map" agda-proof-idiomatic-surface) 2
+    "A recursive definition retains all top-level pattern equations"
+  assert-eq (agda-function-clause-count "is-zero" agda-proof-idiomatic-surface) 3
+    "A with-clause and generated ellipsis equations remain grouped"
+  assert-eq (agda-function-signature-has-token? "select" "∀" agda-proof-idiomatic-surface) True
+    "Implicit polymorphic signatures retain their binder tokens"
+  assert-eq (agda-function-clause-has-token? "select" "A" agda-proof-idiomatic-surface) True
+    "Named implicit pattern assignments remain attached to their equation"
+  assert-eq (agda-source-valid? agda-proof-directive-boundaries) True
+    "OPTIONS and BUILTIN pragmas are skipped without consuming following module syntax"
+  assert-eq (length (agda-module-directive-tokens agda-proof-directive-boundaries)) 2
+    "Pragmas do not appear in the module/import directive projection"
+  assert-eq (agda-function-signature-has-token? "identity" "Nat" agda-proof-directive-boundaries) True
+    "Tokens following pragma and import lines retain declaration ownership"
+  :declaration-families:
+
+  :quoted-delimiter-boundaries:
+  assert-eq (agda-source-valid? agda-proof-quoted-delimiter-boundaries) True
+    "Balanced-looking punctuation in a string and character literal is not delimiter syntax"
+  assert-eq (agda-function-clause-count "text" agda-proof-quoted-delimiter-boundaries) 1
+    "A quoted body with comment and delimiter markers remains one equation"
+  assert-eq (agda-function-clause-has-token? "text" "[" agda-proof-quoted-delimiter-boundaries) False
+    "Opening brackets in strings are not emitted as delimiter tokens"
+  assert-eq (agda-function-clause-has-token? "text" "--" agda-proof-quoted-delimiter-boundaries) False
+    "A line-comment marker in a string remains literal content"
+  assert-eq (agda-function-clause-has-token? "character" "]" agda-proof-quoted-delimiter-boundaries) False
+    "A closing bracket in a character literal is not delimiter syntax"
+  assert-eq (agda-function-clause-count "apply" agda-proof-quoted-delimiter-boundaries) 1
+    "A typed lambda signature with nested arrows remains a single declaration"
+  :quoted-delimiter-boundaries:
+
+  :lambda-forms:
+  assert-eq (agda-source-valid? agda-proof-lambdas) True
+    "Unicode, ASCII, typed, implicit, pattern, where and absurd lambdas parse"
+  assert-eq (agda-function-clause-has-token? "identity" "λ" agda-proof-lambdas) True
+    "Unicode lambdas remain visible in function bodies"
+  assert-eq (agda-function-clause-has-token? "ascii-identity" "\\" agda-proof-lambdas) True
+    "Backslash lambdas use the same structural validation"
+  assert-eq (agda-function-clause-has-token? "pattern-match" ";" agda-proof-lambdas) True
+    "Pattern lambda clauses split on top-level semicolons"
+  assert-eq (agda-function-clause-has-token? "typed-function" "λ" agda-proof-lambdas) True
+    "Arrow tokens inside a typed lambda binder do not terminate the outer binder list"
+  assert-eq (agda-source-valid? agda-proof-ascii-arrows-and-lambdas) True
+    "ASCII arrows work in signatures, typed binders, simple lambdas, and pattern lambdas"
+  assert-eq (agda-function-signature-has-token? "apply" "->" agda-proof-ascii-arrows-and-lambdas) True
+    "ASCII function arrows remain tokens in a signature"
+  assert-eq (agda-function-clause-has-token? "identity" "\\" agda-proof-ascii-arrows-and-lambdas) True
+    "ASCII backslash lambda syntax remains attached to its equation"
+  assert-eq (agda-function-clause-has-token? "identity" "->" agda-proof-ascii-arrows-and-lambdas) True
+    "The ASCII lambda arrow is distinguished from a declaration separator"
+  assert-eq (agda-function-clause-has-token? "match-bool" ";" agda-proof-ascii-arrows-and-lambdas) True
+    "ASCII pattern-lambda clauses split only at top-level semicolons"
+  assert-eq (agda-source-valid? agda-proof-invalid-lambda-clauses) False
+    "Pattern lambdas reject empty right-hand sides"
+  assert-eq (agda-source-valid? agda-proof-invalid-implicit-lambda) False
+    "Empty implicit binder groups cannot masquerade as valid lambdas"
+  assert-eq (agda-source-valid? agda-proof-invalid-empty-pattern-lambda) False
+    "A pattern lambda cannot start with an empty clause before its first separator"
+  assert-eq (agda-source-valid? agda-proof-invalid-lambdas) False
+    "Simple and where lambdas reject missing binders and missing bodies"
+  assert-eq (agda-source-valid? agda-proof-nested-pattern-lambda) True
+    "Nested pattern lambdas split clauses only at their own delimiter depth"
+  :lambda-forms:
+
+  :comments-and-literals:
+  assert-eq (agda-source-valid? agda-proof-comments) True
+    "Nested block comments, pragmas, line comments and quoted delimiters coexist"
+  assert-eq (agda-source-valid? agda-proof-literal-escapes) True
+    "Agda accepts Unicode, decimal, hexadecimal and named character escapes"
+  assert-eq (agda-source-valid? agda-proof-invalid-literals) False
+    "Empty, multi-scalar and unknown escaped literals are rejected"
+  assert-eq (agda-source-valid? agda-proof-invalid-escape-boundaries) False
+    "Hex escapes require valid digits and decimal escapes cannot contain letters"
+  assert-eq (agda-test-token-count "identity x = x -- λ and → are comment text") 4
+    "Line comments contribute no syntax tokens"
+  assert-eq (agda-test-token-count "value=42-- adjacent line comment") 3
+    "Line comments begin at token boundaries even without preceding whitespace"
+  assert-eq (agda-source-valid? agda-proof-cross-line-comment) True
+    "Nested block-comment depth carries across source lines before parsing resumes"
+  assert-eq (agda-function-signature-has-token? "identity" "→" agda-proof-cross-line-comment) True
+    "Tokens after a multiline comment remain in the original signature"
+  assert-eq (agda-test-token-count "{-# OPTIONS --safe #-} x") 1
+    "Compiler pragmas are skipped as block-comment tokens"
+  assert-eq (agda-test-token-count "{- outer {- nested -} -} x") 1
+    "Nested block comments preserve the following token"
+  assert-eq (agda-test-line-token-text-at "text = \"-- → {-\"" 2) "\"-- → {-\""
+    "Comment markers and arrows inside strings remain literal text"
+  assert-eq (agda-test-line-token-text-at "suffix' = 'λ'" 0) "suffix'"
+    "Identifier apostrophe suffixes are not mistaken for character literals"
+  assert-eq (agda-test-line-token-text-at "text = \"a\\n\\\"b\"" 2) "\"a\\n\\\"b\""
+    "Escaped newlines and quotes remain inside a string token"
+  :comments-and-literals:
+
+  :token-boundaries:
+  assert-eq (agda-test-token-count "∀ → λ \\ -> ... .. _≡_ x' 42") 10
+    "Agda keyword symbols, lambda forms, ellipses, names and integers tokenize distinctly"
+  assert-eq (agda-test-line-token-text-at "∀ → λ \\ -> ... .. _≡_ x' 42" 4) "->"
+    "ASCII function arrows are a distinct token"
+  assert-eq (agda-test-line-token-text-at "∀ → λ \\ -> ... .. _≡_ x' 42" 5) "..."
+    "Three-dot ellipses are distinct from ordinary dots"
+  assert-eq (agda-test-line-token-text-at "∀ → λ \\ -> ... .. _≡_ x' 42" 6) ".."
+    "Two-dot syntax is preserved as its own token"
+  assert-eq (agda-test-token-count "_,_ ::") 2
+    "Comma operator names and the Agda double-colon name tokenize as names"
+  assert-eq (agda-test-line-token-text-at "_,_ : A" 0) "_,_"
+    "Commas embedded between underscores remain part of a mixfix identifier"
+  assert-eq (agda-test-token-count "equivalence→bijection") 1
+    "Unicode arrows embedded in Agda identifiers remain part of the name"
+  assert-eq (agda-test-line-token-text-at "equivalence→bijection" 0) "equivalence→bijection"
+    "A core proof's Unicode-arrow function name remains one token"
+  assert-eq (agda-source-valid? agda-test-arrow-name-source) True
+    "Unicode-arrow identifiers retain function declaration structure"
+  assert-eq (agda-function-clause-count "equivalence→bijection" agda-test-arrow-name-source) 1
+    "Clause grouping recognizes core proof names containing Unicode arrows"
+  assert-eq (agda-test-token-count "0xF0F080 0b01001001 1_000_000_000 1.01e-16 50e3") 5
+    "Decimal, hexadecimal, binary, grouped and floating literals remain whole"
+  assert-eq (agda-test-line-token-text-at "0xF0F080 0b01001001 1_000_000_000 1.01e-16 50e3" 0) "0xF0F080"
+    "Hexadecimal literals use their x-prefixed Agda spelling"
+  assert-eq (agda-test-line-token-text-at "0xF0F080 0b01001001 1_000_000_000 1.01e-16 50e3" 1) "0b01001001"
+    "Binary literals use their b-prefixed Agda spelling"
+  assert-eq (agda-test-line-token-text-at "0xF0F080 0b01001001 1_000_000_000 1.01e-16 50e3" 2) "1_000_000_000"
+    "Underscore digit separators stay inside one literal token"
+  assert-eq (agda-test-line-token-text-at "0xF0F080 0b01001001 1_000_000_000 1.01e-16 50e3" 3) "1.01e-16"
+    "Fraction and signed exponent syntax stays inside one float token"
+  assert-eq (agda-test-line-token-text-at "0xF0F080 0b01001001 1_000_000_000 1.01e-16 50e3" 4) "50e3"
+    "Exponent-only floating notation stays inside one token"
+  assert-eq (agda-test-token-count "42. 0.5 12E+3 9e-") 6
+    "A point without fractional digits and an exponent without digits do not consume following tokens"
+  assert-eq (agda-test-line-token-text-at "42. 0.5 12E+3 9e-" 2) "0.5"
+    "Fractional numeric literals remain distinct from adjacent punctuation"
+  assert-eq (agda-test-token-column "λ → x" 4 1) 7
+    "Token columns count Unicode scalar values and retain source indentation"
+  assert-eq (agda-test-token-column "λ → x" 4 2) 9
+    "Columns after a multibyte arrow remain scalar-based"
+  assert-eq (agda-test-token-column "\tλ → x" 2 2) 8
+    "Indentation, tabs, and multibyte tokens advance source columns by scalar count"
+  assert-eq (agda-test-token-line-at "∀ {n} → Fin n" 2) 73
+    "Tokens preserve their original source line number"
+  :token-boundaries:
+
+  :malformed-boundaries:
+  assert-eq (agda-source-valid? agda-proof-invalid-signature) False
+    "A signature separator requires a type"
+  assert-eq (agda-source-valid? agda-proof-invalid-clause) False
+    "A clause cannot end with an unresolved left-hand side"
+  assert-eq (agda-source-valid? agda-proof-invalid-rhs) False
+    "An equals sign requires a right-hand side"
+  assert-eq (agda-source-valid? agda-proof-invalid-string) False
+    "Unterminated strings are rejected"
+  assert-eq (agda-source-valid? agda-proof-invalid-character) False
+    "Unterminated character literals are rejected"
+  assert-eq (agda-source-valid? agda-proof-invalid-block-comment) False
+    "Unterminated nested-comment state is rejected at end of source"
+  assert-eq (agda-source-valid? agda-proof-invalid-unmatched-close) False
+    "Unmatched closing delimiters are rejected"
+  assert-eq (agda-source-valid? agda-proof-invalid-mismatched-delimiters) False
+    "Crossed nested delimiters are rejected"
+  assert-eq (agda-source-valid? agda-proof-invalid-open-delimiter) False
+    "Unclosed delimiters are rejected at end of source"
+  assert-eq (agda-function-clause-count "truth" agda-proof-unsignatured-clauses) 2
+    "Adjacent clauses group by name when no signature precedes them"
+  assert-eq (agda-function-clause-count "answer" agda-proof-unsignatured-clauses) 1
+    "A nullary equation flushes the preceding unsignatured function"
+  assert-eq (agda-function-signature-has-token? "answer" "Int" agda-proof-unsignatured-clauses) False
+    "Signature queries distinguish functions that declare no type"
+  :malformed-boundaries:

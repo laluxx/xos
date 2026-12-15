@@ -1,0 +1,240 @@
+;;; RegisterInduction.mon --- Structural read-over-write for the actual GPR map
+
+:author Laluxx
+:version 0.19.0
+:keywords finite-map update induction first-hit proof alias-free register semantics
+
+;;; Commentary:
+
+| No alternate map is introduced. All observations and updates below call
+| lookup-concrete-register and replace-concrete-register themselves.
+|
+| The runtime representation is an ordered association list whose update
+| changes the *first matching occurrence*. This is not the same law as an
+| unordered mathematical map if the list has duplicate keys. The theorem
+| below is deliberately stronger in one direction and weaker in another:
+| a first-occurrence witness suffices for read-after-write, regardless of
+| duplication, but ownership/uniqueness remains necessary for frame and
+| compiler-allocation reasoning.
+|
+| A dependent Occurrence witness records precisely the Boolean observations
+| used by the existing runtime algorithms, so the induction follows the
+| executable branches rather than an invented functional-map definition.
+| Existence is discovered by exact 16×16 reflected equality from the prior
+| module and does not postulate a key-decision principle.
+|
+| A universal proof is obtained by recursion on the original list: there
+| is no arbitrary-map axiom and no promotion of a finite sample to proof.
+| The proof terms require native Monad checking before being called proven
+| in the compiler's trusted build.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Builtin.Empty
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.KeyReflection
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.FiniteMap
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.RegisterInduction where
+
+;;; I. A positional witness bound to the actual map, not a free index
+
+data RegisterOccurrence (wanted : GPR) :: List (GPR, Word64) → Set
+  RegisterHere :
+    {head : GPR} {old : Word64} {tail : List (GPR, Word64)} →
+    register=? wanted head ≡ True →
+    RegisterOccurrence wanted ((head , old) ∷ tail)
+  RegisterLater :
+    {head : GPR} {old : Word64} {tail : List (GPR, Word64)} →
+    register=? wanted head ≡ False →
+    RegisterOccurrence wanted tail →
+    RegisterOccurrence wanted ((head , old) ∷ tail)
+
+register-occurrence : (wanted : GPR) → (entries : List (GPR, Word64)) →
+                      Maybe (RegisterOccurrence wanted entries)
+register-occurrence wanted [] = Nothing
+register-occurrence wanted ((head , old) ∷ tail) =
+  reflect-register wanted head
+    | SameRegister _ yesEquality = Just (RegisterHere yesEquality)
+    | DistinctRegister _ noEquality =
+        register-occurrence wanted tail
+          | Nothing = Nothing
+          | Just witness = Just (RegisterLater noEquality witness)
+
+;;; II. Read-after-update, exact first-hit recursion
+
+register-read-after-write :
+  (wanted : GPR) → (value : Word64) →
+  (entries : List (GPR, Word64)) →
+  RegisterOccurrence wanted entries →
+  lookup-concrete-register wanted
+    (replace-concrete-register wanted value entries) ≡ Just value
+register-read-after-write wanted value ((head , old) ∷ tail)
+                          (RegisterHere equality)
+  rewrite equality = refl
+register-read-after-write wanted value ((head , old) ∷ tail)
+                          (RegisterLater inequality rest)
+  rewrite inequality = register-read-after-write wanted value tail rest
+
+;;; III. Absence evidence and the absence-preservation theorem
+
+data RegisterAbsent (wanted : GPR) :: List (GPR, Word64) → Set
+  NoRegisters : RegisterAbsent wanted []
+  NotThisRegister :
+    {head : GPR} {old : Word64} {tail : List (GPR, Word64)} →
+    register=? wanted head ≡ False →
+    RegisterAbsent wanted tail →
+    RegisterAbsent wanted ((head , old) ∷ tail)
+
+register-absence : (wanted : GPR) → (entries : List (GPR, Word64)) →
+                   Either (RegisterOccurrence wanted entries)
+                          (RegisterAbsent wanted entries)
+register-absence wanted [] = Right NoRegisters
+register-absence wanted ((head , old) ∷ tail) =
+  reflect-register wanted head
+    | SameRegister _ equal = Left (RegisterHere equal)
+    | DistinctRegister _ unequal =
+        register-absence wanted tail
+          | Left present = Left (RegisterLater unequal present)
+          | Right absent = Right (NotThisRegister unequal absent)
+
+register-absent-lookup :
+  (wanted : GPR) → (entries : List (GPR, Word64)) →
+  RegisterAbsent wanted entries →
+  lookup-concrete-register wanted entries ≡ Nothing
+register-absent-lookup wanted [] NoRegisters = refl
+register-absent-lookup wanted ((head , old) ∷ tail)
+                       (NotThisRegister inequality rest)
+  rewrite inequality = register-absent-lookup wanted tail rest
+
+register-absent-replace :
+  (wanted : GPR) → (value : Word64) →
+  (entries : List (GPR, Word64)) →
+  RegisterAbsent wanted entries →
+  replace-concrete-register wanted value entries ≡ entries
+register-absent-replace wanted value [] NoRegisters = refl
+register-absent-replace wanted value ((head , old) ∷ tail)
+                        (NotThisRegister inequality rest)
+  rewrite inequality =
+    cong (λ suffix → (head , old) ∷ suffix)
+         (register-absent-replace wanted value tail rest)
+
+;;; IV. Exact domain invariance even for the first-hit update
+
+register-head-keys : (head : GPR) (old value : Word64)
+                     (tail : List (GPR, Word64)) →
+  register-keys ((head , value) ∷ tail) ≡
+  register-keys ((head , old) ∷ tail)
+register-head-keys _ _ _ _ = refl
+
+register-domain-induction :
+  (wanted : GPR) → (value : Word64) →
+  (entries : List (GPR, Word64)) →
+  register-keys (replace-concrete-register wanted value entries) ≡
+  register-keys entries
+register-domain-induction wanted value [] = refl
+register-domain-induction wanted value ((head , old) ∷ tail) =
+  reflect-register wanted head
+    | SameRegister _ equal =
+        register-domain-hit wanted value head old tail equal
+    | DistinctRegister _ unequal =
+        register-domain-skip wanted value head old tail unequal
+
+register-domain-hit :
+  (wanted head : GPR) → (value old : Word64) →
+  (tail : List (GPR, Word64)) →
+  register=? wanted head ≡ True →
+  register-keys (replace-concrete-register wanted value
+    ((head , old) ∷ tail)) ≡ register-keys ((head , old) ∷ tail)
+register-domain-hit wanted head value old tail equal
+  rewrite equal = refl
+
+register-domain-skip :
+  (wanted head : GPR) → (value old : Word64) →
+  (tail : List (GPR, Word64)) →
+  register=? wanted head ≡ False →
+  register-keys (replace-concrete-register wanted value
+    ((head , old) ∷ tail)) ≡ register-keys ((head , old) ∷ tail)
+register-domain-skip wanted head value old tail unequal
+  rewrite unequal =
+    cong (λ keys → head ∷ keys)
+         (register-domain-induction wanted value tail)
+
+;;; V. Non-updating absent locations and nonallocating semantics
+
+register-missing-update : (wanted : GPR) (value : Word64) →
+  (entries : List (GPR, Word64)) →
+  RegisterAbsent wanted entries →
+  replace-concrete-register wanted value entries ≡ entries
+register-missing-update = register-absent-replace
+
+register-witness-implies-present :
+  (wanted : GPR) → (entries : List (GPR, Word64)) →
+  RegisterOccurrence wanted entries →
+  Maybe Word64
+register-witness-implies-present wanted entries _ =
+  lookup-concrete-register wanted entries
+
+;;; VI. Executable certificate at the EXACT proof boundary
+
+data RegisterDiscoveryFault :: Set
+  DiscoveredMissingRegister : GPR → RegisterDiscoveryFault
+  UnexpectedReadResult : GPR → RegisterDiscoveryFault
+  ReplacedWrongLocation : GPR → RegisterDiscoveryFault
+  DomainChangedByUpdate : GPR → RegisterDiscoveryFault
+  InvalidInputValue : Nat → RegisterDiscoveryFault
+
+data RegisterFirstHit :: Set
+  ProvenFirstHit : GPR → Word64 → List (GPR, Word64) →
+                   List (GPR, Word64) → RegisterFirstHit
+
+first-hit-key : RegisterFirstHit → GPR
+first-hit-key (ProvenFirstHit key _ _ _) = key
+
+first-hit-after : RegisterFirstHit → List (GPR, Word64)
+first-hit-after (ProvenFirstHit _ _ _ after) = after
+
+first-hit-before : RegisterFirstHit → List (GPR, Word64)
+first-hit-before (ProvenFirstHit _ _ before _) = before
+
+certify-register-first-hit :
+  GPR → Word64 → List (GPR, Word64) →
+  Either RegisterDiscoveryFault RegisterFirstHit
+certify-register-first-hit key value entries
+  | not (word-in-range? value) =
+      Left (InvalidInputValue (word-magnitude value))
+  | otherwise =
+      register-occurrence key entries
+        | Nothing = Left (DiscoveredMissingRegister key)
+        | Just witness =
+            check-register-first-hit-output key value entries
+              (replace-concrete-register key value entries)
+
+check-register-first-hit-output :
+  GPR → Word64 → List (GPR, Word64) → List (GPR, Word64) →
+  Either RegisterDiscoveryFault RegisterFirstHit
+check-register-first-hit-output key value entries after =
+  lookup-concrete-register key after
+    | Nothing = Left (UnexpectedReadResult key)
+    | Just observed
+      | not (word-equal? observed value) = Left (ReplacedWrongLocation key)
+      | not (register-list=? (register-keys entries)
+                             (register-keys after)) =
+          Left (DomainChangedByUpdate key)
+      | otherwise = Right (ProvenFirstHit key value entries after)
+
+;;; VII. Security boundary
+
+| The executable certificate above replays a concrete update; it does not
+| synthesize an identity proof. Universal read-after-write is established
+| by register-read-after-write and its construction of RegisterOccurrence.
+| A build that cannot type-check those proof terms must reject this theorem
+| as unproved, regardless of certificate test counts.

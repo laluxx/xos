@@ -1,0 +1,247 @@
+;;; Lower.mon --- Typed first-order textual terms to canonical RuntimeHIR
+
+:author Laluxx
+:version 0.18.0
+:keywords compiler elaboration arithmetic ABI deterministic names
+
+;;; Commentary:
+
+| This is a concrete text-to-IR transformation, NOT a derivation of Agda
+| typing. All source syntax is resolved and rejected on invalid references
+| before it can be compared to original annotated Core source. Evaluation
+| order is left-to-right; every primitive/call gets a fresh local binder.
+| No optimization or constant folding can blur the source identity check.
+|
+| The parser accepts positive and negative mathematical integers, but the
+| Signed64 fragment rejects literals outside [-2^63, 2^63-1] before lowering.
+| The operation set excludes division, pointer arithmetic and proof erasure.
+| Foreign declarations are introduced only for resolved module-local calls.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.Bytes
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Text.Resolve
+
+module Compiler.Bootstrap.Text.Lower where
+
+
+;;; I. Integer admissibility is not an implicit truncating cast
+
+signed64-literal? : Int → Bool
+signed64-literal? value = fits-signed-width? 8 value
+
+
+;;; II. Lexical parameter environment; binder IDs use a separate namespace
+
+parameters-from : List String → Nat → List RuntimeParameter
+parameters-from [] _ = []
+parameters-from (_ ∷ rest) next =
+  RuntimeParam next Signed64 ∷ parameters-from rest (S next)
+
+text-parameters : TextDefinition → List RuntimeParameter
+text-parameters definition =
+  parameters-from (definition-parameters definition) 0
+
+
+;;; III. Pure intermediate construction state; no mutable compiler globals
+
+data BuiltExpression :: Set
+  Built : List RuntimeInstruction → RuntimeAtom → Nat → List String →
+          BuiltExpression
+
+built-instructions : BuiltExpression → List RuntimeInstruction
+built-instructions (Built instructions _ _ _) = instructions
+
+built-atom : BuiltExpression → RuntimeAtom
+built-atom (Built _ atom _ _) = atom
+
+built-next : BuiltExpression → Nat
+built-next (Built _ _ next _) = next
+
+built-calls : BuiltExpression → List String
+built-calls (Built _ _ _ calls) = calls
+
+
+data BuiltArguments :: Set
+  ArgumentsBuilt : List RuntimeInstruction → List RuntimeAtom → Nat →
+                   List String → BuiltArguments
+
+argument-code : BuiltArguments → List RuntimeInstruction
+argument-code (ArgumentsBuilt code _ _ _) = code
+
+argument-atoms : BuiltArguments → List RuntimeAtom
+argument-atoms (ArgumentsBuilt _ atoms _ _) = atoms
+
+argument-next : BuiltArguments → Nat
+argument-next (ArgumentsBuilt _ _ next _) = next
+
+argument-calls : BuiltArguments → List String
+argument-calls (ArgumentsBuilt _ _ _ names) = names
+
+
+;;; IV. Resolve calls by the checked text declarations, never a name guess
+
+known-callee-arity : String → List TextDefinition → Maybe Nat
+known-callee-arity name declarations =
+  lookup-declaration name declarations
+    | Nothing = Nothing
+    | Just definition = Just (length (definition-parameters definition))
+
+
+;;; V. Left-to-right expression lowering, rejecting unknown names
+
+lower-expression : TextDefinition → List TextDefinition → Nat →
+                   TextExpression → Either TextFrontendError BuiltExpression
+lower-expression caller declarations next (NumberExpression value span) =
+  if signed64-literal? value
+  then Right (Built [] (LiteralAtom value) next [])
+  else Left (LiteralOutOfRange span)
+lower-expression caller declarations next (VariableExpression name _) =
+  lookup-binder name (definition-parameters caller) 0
+    | Nothing = Left (UnboundTextVariable (definition-name caller) name)
+    | Just identity = Right (Built [] (ParamAtom identity) next [])
+lower-expression caller declarations next
+  (PrimitiveExpression operation arguments span) =
+  if not (nat-equal? (length arguments) (operation-arity operation))
+  then Left (PrimitiveArityMismatch (definition-name caller)
+        (operation-arity operation) (length arguments))
+  else lower-arguments caller declarations next arguments
+    | Left err = Left err
+    | Right (ArgumentsBuilt code atoms finish calls) =
+        Right (Built (Builtin.List._++_ code
+          (HPrimitive (RuntimeBind finish Signed64) operation atoms ∷ []))
+          (LocalAtom finish) (S finish) calls)
+lower-expression caller declarations next
+  (ApplyExpression target arguments _) =
+  known-callee-arity target declarations
+    | Nothing = Left (UnresolvedTextFunction (definition-name caller) target)
+    | Just expected =
+        if not (nat-equal? expected (length arguments))
+        then Left (CallArityMismatch target expected (length arguments))
+        else lower-arguments caller declarations next arguments
+          | Left err = Left err
+          | Right (ArgumentsBuilt code atoms finish calls) =
+              Right (Built (Builtin.List._++_ code
+                (HCall (RuntimeBind finish Signed64) target atoms ∷ []))
+                (LocalAtom finish) (S finish)
+                (Builtin.List._++_ calls (target ∷ [])))
+
+lower-arguments : TextDefinition → List TextDefinition → Nat →
+                  List TextExpression → Either TextFrontendError BuiltArguments
+lower-arguments _ _ next [] = Right (ArgumentsBuilt [] [] next [])
+lower-arguments caller declarations next (first ∷ rest) =
+  lower-expression caller declarations next first
+    | Left err = Left err
+    | Right (Built code atom afterFirst calledFirst) =
+        lower-arguments caller declarations afterFirst rest
+          | Left err = Left err
+          | Right (ArgumentsBuilt moreCode moreAtoms afterRest calledRest) =
+              Right (ArgumentsBuilt (Builtin.List._++_ code moreCode)
+                (atom ∷ moreAtoms) afterRest
+                (Builtin.List._++_ calledFirst calledRest))
+
+
+;;; VI. Source-derived foreign signature without host-world permission
+
+unique-first-occurrences : List String → List String
+unique-first-occurrences names = unique-walk [] names
+
+unique-walk : List String → List String → List String
+unique-walk _ [] = []
+unique-walk seen (name ∷ rest) =
+  if name-in-list? name seen
+  then unique-walk seen rest
+  else name ∷ unique-walk (name ∷ seen) rest
+
+name-in-list? : String → List String → Bool
+name-in-list? _ [] = False
+name-in-list? name (first ∷ rest) =
+  primStringEquality name first or name-in-list? name rest
+
+signed-types : Nat → List RuntimeType
+signed-types zero = []
+signed-types (S count) = Signed64 ∷ signed-types count
+
+foreign-from-name : List TextDefinition → String → Maybe RuntimeForeign
+foreign-from-name definitions name =
+  known-callee-arity name definitions
+    | Nothing = Nothing
+    | Just count = Just (ForeignWord name (signed-types count) Signed64)
+
+foreign-from-names : List TextDefinition → List String →
+                     List RuntimeForeign
+foreign-from-names _ [] = []
+foreign-from-names definitions (name ∷ rest) =
+  foreign-from-name definitions name
+    | Nothing = foreign-from-names definitions rest
+    | Just contract = contract ∷ foreign-from-names definitions rest
+
+
+;;; VII. A declared function becomes one immutable basic block
+
+lower-definition : List TextDefinition → TextDefinition →
+                   Either TextFrontendError RuntimeFunction
+lower-definition declarations definition =
+  lower-expression definition declarations 0 (definition-body definition)
+    | Left err = Left err
+    | Right built =
+        Right (HFunction (definition-name definition) 0
+          (text-parameters definition)
+          (foreign-from-names declarations
+            (unique-first-occurrences (built-calls built)))
+          Signed64
+          [HBlock 0 [] (built-instructions built)
+            (HReturn (built-atom built))])
+
+
+data LoweredTextModule :: Set
+  TextModuleLowered : ResolvedTextModule → List RuntimeFunction →
+                      LoweredTextModule
+
+lowered-source-module : LoweredTextModule → ResolvedTextModule
+lowered-source-module (TextModuleLowered source _) = source
+
+lowered-functions : LoweredTextModule → List RuntimeFunction
+lowered-functions (TextModuleLowered _ functions) = functions
+
+lower-all : List TextDefinition → List TextDefinition →
+            Either TextFrontendError (List RuntimeFunction)
+lower-all _ [] = Right []
+lower-all declarations (first ∷ rest) =
+  lower-definition declarations first
+    | Left err = Left err
+    | Right functionValue =
+        lower-all declarations rest
+          | Left err = Left err
+          | Right functions = Right (functionValue ∷ functions)
+
+lower-text-module : ResolvedTextModule →
+                    Either TextFrontendError LoweredTextModule
+lower-text-module source =
+  let declarations = module-definitions (resolved-text source) in
+  lower-all declarations declarations
+    | Left err = Left err
+    | Right functions = Right (TextModuleLowered source functions)
+
+
+;;; VIII. Traversal witnesses useful for compiler theory obligations
+
+lowered-function-count : LoweredTextModule → Nat
+lowered-function-count lowered = length (lowered-functions lowered)
+
+lowered-instruction-count : List RuntimeFunction → Nat
+lowered-instruction-count [] = 0
+lowered-instruction-count (functionValue ∷ rest) =
+  nat-add (runtime-program-instruction-count (runtime-blocks functionValue))
+    (lowered-instruction-count rest)

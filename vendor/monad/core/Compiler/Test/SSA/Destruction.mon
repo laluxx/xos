@@ -1,0 +1,359 @@
+;;; Destruction.mon --- Executable compiler-pipeline conformance programs
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler lowering canaries adversarial CFG parallel-copies
+
+;;; Commentary:
+
+ This is a compiler acceptance suite, not a collection of proof axioms.
+ The positive programs are passed through the original independently
+ verified SSA producer, critical-edge splitter, parallel-move verifier,
+ liveness solver, and interference extractor.  Negative programs exercise
+ invalid source programs and the acceptance of malicious lowering
+ proposals.  No test interprets running out of resource fuel as success.
+
+ The dynamic observations deliberately operate on nominal labels, never
+ positions in a list.  Constructor cases retain their exact source tags.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Data.Tuple
+import Compiler.IR.CFG
+import Compiler.Test.SSA.Construction
+import Compiler.Pass.SSA.Verify
+import Compiler.IR.Virtual
+import Compiler.Pass.SSA.ParallelCopy
+import Compiler.Pass.SSA.Destroy
+import Compiler.Pass.SSA.VerifyDestruction
+import Compiler.Analysis.Liveness.Virtual
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Test.SSA.Destruction where
+
+
+;;; I. Accept complete compiler artifacts, not partial proposals
+
+data PipelineObservation :: Set
+  AcceptedPipeline : Nat → Nat → Nat → PipelineObservation
+  RejectedPipeline : Nat → AnalysisFailure → PipelineObservation
+
+observe : Nat → Nat → SourceCFG → PipelineObservation
+observe caseId budget graph =
+  compile-and-analyze budget graph
+    | Left failure = RejectedPipeline caseId failure
+    | Right (InterferenceReady (LivenessReady verified rows) pairs) =
+        accepted-virtual verified
+          | VirtualCFG _ _ blocks =
+              AcceptedPipeline caseId (length blocks) (length pairs)
+
+positive-pipeline : Nat → List PipelineObservation
+positive-pipeline fuel =
+  [ observe 1 fuel diamond
+  , observe 2 fuel countdown
+  , observe 3 fuel constructor-switch
+  , observe 4 fuel dominated-diamond
+  , observe 5 fuel shadowed-local
+  ]
+
+negative-pipeline : Nat → List PipelineObservation
+negative-pipeline fuel =
+  [ observe 21 fuel missing-incoming
+  , observe 22 fuel missing-parameter
+  , observe 23 fuel wrong-arity
+  , observe 24 fuel unknown-successor
+  , observe 25 fuel repeated-label
+  , observe 26 fuel unreachable-code
+  , observe 27 fuel repeated-constructor-label
+  ]
+
+accepted? : PipelineObservation → Bool
+accepted? (AcceptedPipeline _ _ _) = True
+accepted? _ = False
+
+rejected? : PipelineObservation → Bool
+rejected? (RejectedPipeline _ _) = True
+rejected? _ = False
+
+all-accepted? : List PipelineObservation → Bool
+all-accepted? [] = True
+all-accepted? (head ∷ rest) = accepted? head and all-accepted? rest
+
+all-rejected? : List PipelineObservation → Bool
+all-rejected? [] = True
+all-rejected? (head ∷ rest) = rejected? head and all-rejected? rest
+
+
+;;; II. A specific φ split is observable in the physical CFG
+
+has-route : BlockId → BlockId → List EdgeRoute → Bool
+has-route source target routes =
+  find-route source target routes
+    | Nothing = False
+    | Just _ = True
+
+diamond-has-both-edge-copies : Nat → Bool
+diamond-has-both-edge-copies fuel =
+  compile-to-virtual fuel diamond
+    | Left _ = False
+    | Right verified =
+        has-route 20 40 (accepted-routes verified)
+          and has-route 30 40 (accepted-routes verified)
+
+switch-retains-default : Nat → Bool
+switch-retains-default fuel =
+  compile-to-virtual fuel constructor-switch
+    | Left _ = False
+    | Right verified =
+        accepted-virtual verified
+          | VirtualCFG _ _ blocks =
+              find-virtual 1 blocks
+                | Nothing = False
+                | Just (VirtualBlock _ _ (VSwitch (VParameter id) arms fallback)) =
+                    (same-id? id 8)
+                      and same-switch-cases? arms [(71 , 11) , (79 , 13)]
+                      and (same-id? fallback 17)
+                | Just _ = False
+
+| The switch target blocks are distinct sources flowing into their join.
+| They need edge splits at the JOIN, not at the switch itself.  This test
+| would detect an over-eager pass which changes unrelated branch tags.
+
+
+;;; III. Construct a hostile candidate, leaving the original SSA untouched
+
+| This transformation intentionally removes every instruction from the
+| first split block.  A verifier that only checks branch target validity
+| would accept it; ours must reject unless the corresponding φ assignments
+| really are all identities (the diamond's are not).
+
+erase-split-code : BlockId → List VBlock → List VBlock
+erase-split-code _ [] = []
+erase-split-code wanted (VirtualBlock id code end ∷ rest)
+  | wanted == id =
+      VirtualBlock id [] end ∷ erase-split-code wanted rest
+erase-split-code wanted (head ∷ rest) =
+  head ∷ erase-split-code wanted rest
+
+rewrite-proposal-with-erasure : BlockId → ProposedLowering →
+                                ProposedLowering
+rewrite-proposal-with-erasure split (LoweringProposal ssa (VirtualCFG entry params blocks) routes next) =
+    LoweringProposal ssa
+      (VirtualCFG entry params (erase-split-code split blocks)) routes next
+
+reject-forged-copy : Nat → Bool
+reject-forged-copy fuel =
+  compile-to-ssa fuel diamond
+    | Left _ = False
+    | Right verified =
+        propose-lowering fuel verified
+          | Left _ = False
+          | Right proposal =
+              proposal-routes proposal
+                | [] = False
+                | Route _ _ split ∷ _ =
+                    check-lowering fuel verified
+                      (rewrite-proposal-with-erasure split proposal)
+                        | Left _ = True
+                        | Right _ = False
+
+
+;;; IV. Altering the discriminant of a constructor case is illegal
+
+forge-case-tag : List VBlock → List VBlock
+forge-case-tag [] = []
+forge-case-tag (VirtualBlock id code (VSwitch selector alternatives fallback) ∷ tail)
+  | same-id? id 1 =
+      VirtualBlock id code
+        (VSwitch selector (forge-first-case-tag alternatives) fallback) ∷ tail
+forge-case-tag (block ∷ tail) = block ∷ forge-case-tag tail
+
+forge-first-case-tag : List (ConId, BlockId) → List (ConId, BlockId)
+forge-first-case-tag [] = []
+forge-first-case-tag (arm ∷ rest) =
+  pair (S (fst arm)) (snd arm) ∷ rest
+
+rewrite-switch-proposal : ProposedLowering → ProposedLowering
+rewrite-switch-proposal (LoweringProposal ssa (VirtualCFG entry params blocks) routes next) =
+    LoweringProposal ssa
+      (VirtualCFG entry params (forge-case-tag blocks)) routes next
+
+reject-forged-switch : Nat → Bool
+reject-forged-switch fuel =
+  compile-to-ssa fuel constructor-switch
+    | Left _ = False
+    | Right verified =
+        propose-lowering fuel verified
+          | Left _ = False
+          | Right proposal =
+              check-lowering fuel verified (rewrite-switch-proposal proposal)
+                | Left _ = True
+                | Right _ = False
+
+
+;;; V. Special cases for simultaneous edge assignment
+
+no-copies : List CopySlot
+no-copies = []
+
+identity-copies : List CopySlot
+identity-copies =
+  [CopySlotOf 1 (VRegister 1) , CopySlotOf 2 (VRegister 2)]
+
+joined-rotations : List CopySlot
+joined-rotations =
+  [ CopySlotOf 1 (VRegister 2)
+  , CopySlotOf 2 (VRegister 3)
+  , CopySlotOf 3 (VRegister 1)
+  , CopySlotOf 4 (VRegister 5)
+  , CopySlotOf 5 (VRegister 4)
+  ]
+
+multiple-cycles : Bool
+multiple-cycles = check-scheduled 80 200 joined-rotations
+
+identity-is-noop : Bool
+identity-is-noop =
+  schedule-copies 8 100 identity-copies
+    | Right (EmptyScheduled next) = _≡ᵇ_ next 100
+    | Right (Scheduled [] next) = _≡ᵇ_ next 100
+    | _ = False
+
+empty-is-noop : Bool
+empty-is-noop =
+  schedule-copies 8 100 no-copies
+    | Right (EmptyScheduled next) = _≡ᵇ_ next 100
+    | Right (Scheduled [] next) = _≡ᵇ_ next 100
+    | _ = False
+
+
+;;; VI. Adversarial route, scratch, and liveness evidence
+
+| These are attacks against the LOWERING VERIFIER, not against the SSA
+| construction pass.  They would pass any checker that merely validates
+| the existence of block labels and the arity of machine instructions.
+
+rewrite-first-route : List EdgeRoute → List EdgeRoute
+rewrite-first-route [] = []
+rewrite-first-route (Route source target via ∷ rest) =
+  Route source target (S via) ∷ rest
+
+forge-route-proposal : ProposedLowering → ProposedLowering
+forge-route-proposal (LoweringProposal ssa virtual routes next) =
+  LoweringProposal ssa virtual (rewrite-first-route routes) next
+
+reject-forged-route : Nat → Bool
+reject-forged-route fuel =
+  compile-to-ssa fuel diamond
+    | Left _ = False
+    | Right original =
+        propose-lowering fuel original
+          | Left _ = False
+          | Right candidate =
+              check-lowering fuel original (forge-route-proposal candidate)
+                | Left _ = True
+                | Right _ = False
+
+forge-scratch-counter : ProposedLowering → ProposedLowering
+forge-scratch-counter
+  (LoweringProposal source virtual routes next) =
+    LoweringProposal source virtual routes Z
+
+reject-forged-scratch-counter : Nat → Bool
+reject-forged-scratch-counter fuel =
+  compile-to-ssa fuel diamond
+    | Left _ = False
+    | Right original =
+        propose-lowering fuel original
+          | Left _ = False
+          | Right candidate =
+              check-lowering fuel original
+                (forge-scratch-counter candidate)
+                  | Left _ = True
+                  | Right _ = False
+
+| Alter a nominal SSA operation, keeping the same type, number of blocks,
+| register IDs, and operand arity.  Structural equality against the
+| accepted SSA snapshot must reject this without consulting any renderer.
+
+forge-ssa-opcode : List SSABlock → List SSABlock
+forge-ssa-opcode [] = []
+forge-ssa-opcode
+  (BasicBlock id phis (Bind reg local Copy args ∷ rest) end ∷ tail) =
+    BasicBlock id phis (Bind reg local Negate args ∷ rest) end ∷ tail
+forge-ssa-opcode (head ∷ tail) = head ∷ forge-ssa-opcode tail
+
+forge-ssa-snapshot : ProposedLowering → ProposedLowering
+forge-ssa-snapshot
+  (LoweringProposal (GraphSSA entry params blocks) virtual routes next) =
+    LoweringProposal (GraphSSA entry params (forge-ssa-opcode blocks))
+      virtual routes next
+
+reject-forged-ssa-snapshot : Nat → Bool
+reject-forged-ssa-snapshot fuel =
+  compile-to-ssa fuel shadowed-local
+    | Left _ = False
+    | Right original =
+        propose-lowering fuel original
+          | Left _ = False
+          | Right candidate =
+              check-lowering fuel original (forge-ssa-snapshot candidate)
+                | Left _ = True
+                | Right _ = False
+
+| The liveness validator reconstructs use/def from the virtual code and
+| derives successor unions.  A false extra live-in is independently
+| rejected even when the candidate carries the same graph.
+
+forge-live-in : List LiveRow → List LiveRow
+forge-live-in [] = []
+forge-live-in (LiveAt block uses defs inside outside ∷ tail) =
+  LiveAt block uses defs (insertⁿ 999999 inside) outside ∷ tail
+
+reject-forged-liveness : Nat → Bool
+reject-forged-liveness fuel =
+  compile-to-virtual fuel diamond
+    | Left _ = False
+    | Right lowered =
+        analyze-liveness fuel lowered
+          | Left _ = False
+          | Right verified =
+              check-liveness lowered
+                (forge-live-in (liveness-rows verified))
+                  | Left _ = True
+                  | Right _ = False
+
+
+;;; VII. One deterministic aggregate result
+
+compiler-lowering-conforms : Nat → Bool
+compiler-lowering-conforms fuel =
+  all-accepted? (positive-pipeline fuel)
+    and all-rejected? (negative-pipeline fuel)
+    and diamond-has-both-edge-copies fuel
+    and switch-retains-default fuel
+    and reject-forged-copy fuel
+    and reject-forged-switch fuel
+    and reject-forged-route fuel
+    and reject-forged-scratch-counter fuel
+    and reject-forged-ssa-snapshot fuel
+    and reject-forged-liveness fuel
+    and swap-canary
+    and rotation-canary
+    and chain-canary
+    and mixed-canary
+    and multiple-cycles
+    and identity-is-noop
+    and empty-is-noop
+    and malicious-sequential-swap
+    and malicious-foreign-write
+    and malicious-unborn-scratch

@@ -1,0 +1,312 @@
+;;; Effects.mon --- Adversarial first-class SSA call-to-ELF programs
+
+:author   Laluxx
+:version  0.6.0
+:keywords compiler SSA first-class-calls canaries adversarial ELF64
+
+;;; Commentary:
+
+ These are executable Monad terms, not Python models of the interface.
+ Every positive canary traverses verified first-class SSA, dominance,
+ effect liveness, stack allocation, simultaneous phi lowering, checked
+ instruction encoding, ELF symbol/relocation construction and byte readback.
+ Every negative canary names a concrete attempt to violate that boundary.
+
+ The interesting cases are intentionally not limited to one block:
+ diamonds exercise phi inputs named by their predecessor; loop backedges
+ exercise φ values used as one another's next incoming values; a call result
+ feeds ordinary arithmetic; and an eight-argument foreign call exercises
+ System V outgoing stack words as well as the six argument registers.
+
+ These definitions are NOT evidence of native execution until they are
+ actually checked/run by the Monad compiler in the integration environment.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.EffectSSA
+import Compiler.Pass.Effects.Verify
+import Compiler.Pass.Effects.Frame
+import Compiler.Analysis.Liveness.Effects
+import Compiler.Pass.Effects.Lower
+import Compiler.Pass.Effects.Object
+import Compiler.Pass.Effects.Audit
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Test.Effects where
+
+
+;;; I. Basic call: result participates in ordinary SSA arithmetic
+
+call-then-add : EffectCFG
+call-then-add = EffectGraph 10 [0]
+  [ EffectBasicBlock 10 []
+      [ Invoke 0 "foreign_add_one" [Parameter 0],
+        Compute 1 Add [Register 0 , Constant 4] ]
+      (SSAReturn (Register 1)) ]
+
+call-then-add-accepted? : Bool
+call-then-add-accepted? =
+  source-to-object-accepts? 100 "monad_call_plus_four" call-then-add
+
+
+;;; II. One call with eight simultaneous word arguments
+
+eight-arguments : EffectCFG
+eight-arguments = EffectGraph 3 [0 , 1]
+  [ EffectBasicBlock 3 []
+      [ Invoke 22 "foreign_sum_eight"
+          [ Parameter 0 , Parameter 1 , Constant 3 , Constant 4 ,
+            Constant 5 , Constant 6 , Constant 7 , Constant 8 ] ]
+      (SSAReturn (Register 22)) ]
+
+eight-arguments-accepted? : Bool
+eight-arguments-accepted? =
+  source-to-object-accepts? 100 "monad_sum_eight" eight-arguments
+
+
+;;; III. A diamond joins two *different* call results
+
+diamond-with-calls : EffectCFG
+diamond-with-calls = EffectGraph 3 [0]
+  [ EffectBasicBlock 3 [] [] (SSABranch (Parameter 0) 5 6),
+    EffectBasicBlock 5 []
+      [Invoke 11 "foreign_positive" [Parameter 0]]
+      (SSAJump 7),
+    EffectBasicBlock 6 []
+      [Invoke 12 "foreign_negative" [Parameter 0]]
+      (SSAJump 7),
+    EffectBasicBlock 7
+      [Merge 0 13 [(5 , Register 11) , (6 , Register 12)]]
+      [Invoke 14 "foreign_finalize" [Register 13]]
+      (SSAReturn (Register 14)) ]
+
+diamond-with-calls-accepted? : Bool
+diamond-with-calls-accepted? =
+  source-to-object-accepts? 200 "monad_diamond" diamond-with-calls
+
+
+;;; IV. Two phi values interchange on the backedge; staging is essential
+
+loop-phi-swap : EffectCFG
+loop-phi-swap = EffectGraph 1 []
+  [ EffectBasicBlock 1 []
+      [Compute 0 Copy [Constant 0],
+       Compute 1 Copy [Constant 1],
+       Compute 2 Copy [Constant 0]]
+      (SSAJump 2),
+    EffectBasicBlock 2
+      [Merge 0 10 [(1 , Register 0) , (3 , Register 11)],
+       Merge 1 11 [(1 , Register 1) , (3 , Register 10)],
+       Merge 2 20 [(1 , Register 2) , (3 , Register 21)]]
+      [Compute 12 Less [Register 20 , Constant 9]]
+      (SSABranch (Register 12) 3 4),
+    EffectBasicBlock 3 []
+      [Invoke 14 "foreign_observe_pair" [Register 10 , Register 11],
+       Compute 21 Add [Register 20 , Constant 1]]
+      (SSAJump 2),
+    EffectBasicBlock 4 [] [] (SSAReturn (Register 11)) ]
+
+loop-phi-swap-accepted? : Bool
+loop-phi-swap-accepted? =
+  source-to-object-accepts? 250 "monad_phi_loop" loop-phi-swap
+
+
+;;; V. Native entry is nominal and independent of list order
+
+nonfirst-entry : EffectCFG
+nonfirst-entry = EffectGraph 5 []
+  [ EffectBasicBlock 7 [] [] (SSAReturn (Constant 99)),
+    EffectBasicBlock 5 []
+      [Invoke 8 "foreign_ping" []]
+      (SSAJump 7) ]
+
+nonfirst-entry-accepted? : Bool
+nonfirst-entry-accepted? =
+  source-to-object-accepts? 100 "monad_nonfirst_entry" nonfirst-entry
+
+
+;;; VI. Zero calls still uses the same exact source-to-object path
+
+word-only-program : EffectCFG
+word-only-program = EffectGraph 0 [0 , 1]
+  [ EffectBasicBlock 0 []
+      [Compute 2 Mul [Parameter 0 , Parameter 1],
+       Compute 3 BitXor [Register 2 , Constant 127],
+       Compute 4 Equal [Register 3 , Constant 0]]
+      (SSAReturn (Register 4)) ]
+
+word-only-accepted? : Bool
+word-only-accepted? =
+  source-to-object-accepts? 100 "monad_word_only" word-only-program
+
+
+;;; VII. Distinct source-level invalidity cases
+
+self-referential-call : EffectCFG
+self-referential-call = EffectGraph 0 []
+  [EffectBasicBlock 0 []
+    [Invoke 8 "foreign_self" [Register 8]]
+    (SSAReturn (Register 8))]
+
+call-result-used-too-early : EffectCFG
+call-result-used-too-early = EffectGraph 0 []
+  [EffectBasicBlock 0 []
+    [Compute 3 Add [Register 4 , Constant 1],
+     Invoke 4 "foreign_late" []]
+    (SSAReturn (Register 3))]
+
+duplicate-call-definition : EffectCFG
+duplicate-call-definition = EffectGraph 0 []
+  [EffectBasicBlock 0 []
+    [Invoke 7 "foreign_first" [],
+     Invoke 7 "foreign_second" []]
+    (SSAReturn (Register 7))]
+
+missing-foreign-parameter : EffectCFG
+missing-foreign-parameter = EffectGraph 0 [0]
+  [EffectBasicBlock 0 []
+    [Invoke 4 "foreign_bad_param" [Parameter 1]]
+    (SSAReturn (Register 4))]
+
+unreachable-foreign-effect : EffectCFG
+unreachable-foreign-effect = EffectGraph 0 []
+  [EffectBasicBlock 0 [] [] (SSAReturn (Constant 0)),
+   EffectBasicBlock 1 [] [Invoke 1 "foreign_ghost" []]
+     (SSAReturn (Register 1))]
+
+bad-phi-predecessor : EffectCFG
+bad-phi-predecessor = EffectGraph 0 []
+  [EffectBasicBlock 0 []
+    [Compute 1 Copy [Constant 1],
+       Compute 2 Copy [Constant 0]] (SSAJump 2),
+   EffectBasicBlock 2
+    [Merge 0 3 [(9 , Register 1)]] []
+    (SSAReturn (Register 3))]
+
+bad-phi-dominance : EffectCFG
+bad-phi-dominance = EffectGraph 0 [0]
+  [EffectBasicBlock 0 [] [] (SSABranch (Parameter 0) 1 2),
+   EffectBasicBlock 1 [] [Compute 4 Copy [Constant 1]] (SSAJump 3),
+   EffectBasicBlock 2 [] [] (SSAJump 3),
+   EffectBasicBlock 3
+     [Merge 0 8 [(1 , Register 4) , (2 , Register 4)]] []
+     (SSAReturn (Register 8))]
+
+unknown-foreign-target : EffectCFG
+unknown-foreign-target = EffectGraph 0 []
+  [EffectBasicBlock 0 [] [Invoke 1 "foreign_missing_block" []]
+    (SSAJump 99)]
+
+bad-word-operation : EffectCFG
+bad-word-operation = EffectGraph 0 []
+  [EffectBasicBlock 0 [] [Compute 1 Quot [Constant 8 , Constant 2]]
+    (SSAReturn (Register 1))]
+
+bad-word-arity : EffectCFG
+bad-word-arity = EffectGraph 0 []
+  [EffectBasicBlock 0 [] [Compute 1 Add [Constant 8]]
+    (SSAReturn (Register 1))]
+
+bad-call-literal : EffectCFG
+bad-call-literal = EffectGraph 0 []
+  [EffectBasicBlock 0 []
+    [Invoke 1 "foreign_bad_immediate" [Constant 18446744073709551616]]
+    (SSAReturn (Register 1))]
+
+unsupported-foreign-switch : EffectCFG
+unsupported-foreign-switch = EffectGraph 0 [0]
+  [EffectBasicBlock 0 [] [Invoke 1 "foreign_before_switch" []]
+    (SSASwitch (Parameter 0) [(1 , 1)] 2),
+   EffectBasicBlock 1 [] [] (SSAReturn (Register 1)),
+   EffectBasicBlock 2 [] [] (SSAReturn (Register 1))]
+
+
+;;; VIII. Strong negative suite: rejection must be observable
+
+self-referential-call-rejected? : Bool
+self-referential-call-rejected? =
+  source-to-object-rejects? 100 "bad_self" self-referential-call
+
+call-result-used-too-early-rejected? : Bool
+call-result-used-too-early-rejected? =
+  source-to-object-rejects? 100 "bad_early" call-result-used-too-early
+
+duplicate-call-definition-rejected? : Bool
+duplicate-call-definition-rejected? =
+  source-to-object-rejects? 100 "bad_duplicate" duplicate-call-definition
+
+missing-foreign-parameter-rejected? : Bool
+missing-foreign-parameter-rejected? =
+  source-to-object-rejects? 100 "bad_parameter" missing-foreign-parameter
+
+unreachable-foreign-effect-rejected? : Bool
+unreachable-foreign-effect-rejected? =
+  source-to-object-rejects? 100 "bad_unreachable" unreachable-foreign-effect
+
+bad-phi-predecessor-rejected? : Bool
+bad-phi-predecessor-rejected? =
+  source-to-object-rejects? 100 "bad_phi_edge" bad-phi-predecessor
+
+bad-phi-dominance-rejected? : Bool
+bad-phi-dominance-rejected? =
+  source-to-object-rejects? 100 "bad_phi_dom" bad-phi-dominance
+
+unknown-foreign-target-rejected? : Bool
+unknown-foreign-target-rejected? =
+  source-to-object-rejects? 100 "bad_target" unknown-foreign-target
+
+bad-word-operation-rejected? : Bool
+bad-word-operation-rejected? =
+  source-to-object-rejects? 100 "bad_primitive" bad-word-operation
+
+bad-word-arity-rejected? : Bool
+bad-word-arity-rejected? =
+  source-to-object-rejects? 100 "bad_arity" bad-word-arity
+
+bad-call-literal-rejected? : Bool
+bad-call-literal-rejected? =
+  source-to-object-rejects? 100 "bad_i64" bad-call-literal
+
+unsupported-foreign-switch-rejected? : Bool
+unsupported-foreign-switch-rejected? =
+  source-to-object-rejects? 100 "bad_switch" unsupported-foreign-switch
+
+
+;;; IX. One test entry for a minimal native integration runner
+
+positive-cases? : Bool
+positive-cases? =
+  call-then-add-accepted? and eight-arguments-accepted? and
+  diamond-with-calls-accepted? and loop-phi-swap-accepted? and
+  nonfirst-entry-accepted? and word-only-accepted?
+
+negative-cases? : Bool
+negative-cases? =
+  self-referential-call-rejected? and
+  call-result-used-too-early-rejected? and
+  duplicate-call-definition-rejected? and
+  missing-foreign-parameter-rejected? and
+  unreachable-foreign-effect-rejected? and
+  bad-phi-predecessor-rejected? and
+  bad-phi-dominance-rejected? and
+  unknown-foreign-target-rejected? and
+  bad-word-operation-rejected? and
+  bad-word-arity-rejected? and
+  bad-call-literal-rejected? and
+  unsupported-foreign-switch-rejected?
+
+all-effect-call-canaries? : Bool
+all-effect-call-canaries? = positive-cases? and negative-cases?

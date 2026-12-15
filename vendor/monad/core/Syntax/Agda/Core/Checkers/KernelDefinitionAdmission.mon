@@ -1,0 +1,205 @@
+;;; KernelDefinitionAdmission.mon --- Prefix-certified interleaved definitions
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core signature-extension dependent-definitions typed-delta opacity
+
+;;; Commentary:
+
+  An ordinary nonrecursive declaration is checked before it exists. Both its type and body are
+  checked in the exact predecessor, then their derivations are quoted into
+  the finite formation fragment stored by =KernelDefine=. Quotation can
+  fail: a successful native check is necessary but not sufficient for this
+  bounded certificate interface. No source flag grants signature authority.
+
+  This staging avoids a dependency cycle between signature syntax and the
+  full native typing calculus. The interpretation below reconstructs every
+  stored formation derivation in =KernelHasType=. There is no second AST,
+  global registry, normalizer or algorithm for inferring declaration bodies.
+
+  Correspondence: upstream =TyDef= and =Signature.getType/getBody=.
+  https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Typing.agda#L94-L97
+  https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Signature.agda
+  Ordered admission and opaque implementation hiding are Monad extensions.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelDefinitionAdmission where
+
+
+;;; I. A total interpretation of the stored admission fragment
+
+definition-typing-native : DefinitionDerivation prefix Γ t A →
+  KernelHasType prefix Γ t A
+definition-typing-native (DOrdinary proof) = KOld proof
+definition-typing-native (DClosedFamily member formed) = KClosedFamily member formed
+definition-typing-native (DLinkedFamily member) = KLinkedFamily member
+definition-typing-native (DRecordFamily member) = KRecordFamily member
+definition-typing-native (DGlobal member) = KDefinedGlobal member
+definition-typing-native (DVariable i) = KVariable i
+definition-typing-native (DAscription proof) =
+  KAscription (definition-typing-native proof)
+definition-typing-native (DPi domain codomain) =
+  KPiFormation (definition-typing-native domain) (definition-typing-native codomain)
+definition-typing-native (DLambda domain body) =
+  KLambda (definition-typing-native domain) (definition-typing-native body)
+definition-typing-native (DApplication function argument) =
+  KApplication (definition-typing-native function) (definition-typing-native argument)
+definition-typing-native (DSigma domain codomain) =
+  KSigmaFormation (definition-typing-native domain) (definition-typing-native codomain)
+definition-typing-native (DPair first second formed) =
+  KDependentPair (definition-typing-native first) (definition-typing-native second)
+    (definition-typing-native formed)
+definition-typing-native (DFirst proof) = KFirstProjection (definition-typing-native proof)
+definition-typing-native (DSecond proof) = KSecondProjection (definition-typing-native proof)
+definition-typing-native (DIdentity formed left right) =
+  KIdentity (definition-typing-native formed) (definition-typing-native left)
+    (definition-typing-native right)
+definition-typing-native (DReflexivity formed value) =
+  KReflexivity (definition-typing-native formed) (definition-typing-native value)
+definition-typing-native (DConvert proof formed conversion) =
+  KKernelConversion (definition-typing-native proof) (definition-typing-native formed)
+    (KCOrdinary conversion)
+
+
+;;; II. Partial quotation accepts only a supported genuine derivation
+
+| Quotation traverses proof constructors, not source syntax or debug tags.
+| In particular the catch-all cannot erase an unsupported case derivation.
+quote-definition-typing : KernelHasType prefix Γ t A →
+  Maybe (DefinitionDerivation prefix Γ t A)
+quote-definition-typing (KOld proof) = Just (DOrdinary proof)
+quote-definition-typing (KClosedFamily member formed) = Just (DClosedFamily member formed)
+quote-definition-typing (KLinkedFamily member) = Just (DLinkedFamily member)
+quote-definition-typing (KRecordFamily member) = Just (DRecordFamily member)
+quote-definition-typing (KDefinedGlobal member) = Just (DGlobal member)
+quote-definition-typing (KVariable i) = Just (DVariable i)
+quote-definition-typing (KAscription proof) = do
+  value ← quote-definition-typing proof
+  Just (DAscription value)
+quote-definition-typing (KPiFormation domain codomain) = do
+  first ← quote-definition-typing domain
+  rest ← quote-definition-typing codomain
+  Just (DPi first rest)
+quote-definition-typing (KLambda domain body) = do
+  formed ← quote-definition-typing domain
+  value ← quote-definition-typing body
+  Just (DLambda formed value)
+quote-definition-typing (KApplication function argument) = do
+  head ← quote-definition-typing function
+  value ← quote-definition-typing argument
+  Just (DApplication head value)
+quote-definition-typing (KSigmaFormation domain codomain) = do
+  first ← quote-definition-typing domain
+  rest ← quote-definition-typing codomain
+  Just (DSigma first rest)
+quote-definition-typing (KDependentPair first second formed) = do
+  left ← quote-definition-typing first
+  right ← quote-definition-typing second
+  sorted ← quote-definition-typing formed
+  Just (DPair left right sorted)
+quote-definition-typing (KFirstProjection proof) = do
+  pair ← quote-definition-typing proof
+  Just (DFirst pair)
+quote-definition-typing (KSecondProjection proof) = do
+  pair ← quote-definition-typing proof
+  Just (DSecond pair)
+quote-definition-typing (KIdentity formed left right) = do
+  carrier ← quote-definition-typing formed
+  first ← quote-definition-typing left
+  second ← quote-definition-typing right
+  Just (DIdentity carrier first second)
+quote-definition-typing (KReflexivity formed value) = do
+  carrier ← quote-definition-typing formed
+  point ← quote-definition-typing value
+  Just (DReflexivity carrier point)
+quote-definition-typing (KKernelConversion proof formed (KCOrdinary conversion)) = do
+  value ← quote-definition-typing proof
+  sorted ← quote-definition-typing formed
+  Just (DConvert value sorted conversion)
+quote-definition-typing _ = Nothing
+
+
+;;; III. The body and its type are checked in the exact predecessor
+
+data DefinitionAdmissionError :: Set
+  DefinitionTypeRejected : NativeCheckError → DefinitionAdmissionError
+  DefinitionBodyRejected : NativeCheckError → DefinitionAdmissionError
+  UnsupportedDefinitionDerivation : DefinitionAdmissionError
+
+certify-kernel-definition : (fuel : Nat) →
+  (prefix : KernelSignature Σ keys) → (definition : Definition) →
+  Either DefinitionAdmissionError (DefinitionFormation prefix definition)
+certify-kernel-definition fuel prefix (Define id A body policy) =
+  native-sort fuel prefix Empty KernelContextEmpty A
+    | Left err → Left (DefinitionTypeRejected err)
+    | Right (SortInKernel level formed) →
+        check-native-term fuel prefix Empty body A
+          | Left err → Left (DefinitionBodyRejected err)
+          | Right (NativeDone typed) →
+              quote-definition-typing typed
+                | Nothing → Left UnsupportedDefinitionDerivation
+                | Just quoted-body →
+                    quote-definition-typing formed
+                      | Nothing → Left UnsupportedDefinitionDerivation
+                      | Just quoted-type →
+                          Right (DefinitionFormed level quoted-type quoted-body)
+
+
+;;; IV. Typed delta replays in the current complete signature
+
+data DefinitionDeltaError :: Set
+  DefinitionMissing : Nat → DefinitionDeltaError
+  DefinitionOpaque : Nat → DefinitionDeltaError
+  DefinitionNeedsConstructor : Nat → DefinitionDeltaError
+  DefinitionDeltaTyping : NativeCheckError → DefinitionDeltaError
+  DefinitionDeltaWrongTarget : DefinitionDeltaError
+
+| A caller's reduct is only a claim. The original member chooses the body,
+| transparency and common type. Neither an old certificate nor a matching
+| printed ID supplies endpoint typing in a different current kernel.
+data ExactDefinitionDelta :: KernelSignature Σ keys → Context n →
+                             Nat → Term n → Set
+  DefinitionDeltaChecked :
+    (A : Term n) →
+    KernelHasType kernel Γ (Global id) A →
+    KernelHasType kernel Γ target A →
+    KernelConverts kernel Γ (Global id) target →
+    ExactDefinitionDelta kernel Γ id target
+
+check-definition-delta : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (id : Nat) → (wanted : Term n) →
+  Either DefinitionDeltaError (ExactDefinitionDelta kernel Γ id wanted)
+check-definition-delta fuel kernel Γ id wanted =
+  lookup-kernel-definition kernel id
+    | Nothing → Left (DefinitionMissing id)
+    | Just (FoundDefinition (Define id A body GuardedTransparent) _) →
+        Left (DefinitionNeedsConstructor id)
+    | Just (FoundDefinition (Define id A body Opaque) _) →
+        Left (DefinitionOpaque id)
+    | Just (FoundDefinition (Define id A body Transparent) member) →
+        same-scoped wanted (embed-closed n body)
+          | Nothing → Left DefinitionDeltaWrongTarget
+          | Just refl →
+              check-native-term fuel kernel Γ (Global id) (embed-closed n A)
+                | Left err → Left (DefinitionDeltaTyping err)
+                | Right (NativeDone source) →
+                    check-native-term fuel kernel Γ (embed-closed n body)
+                      (embed-closed n A)
+                      | Left err → Left (DefinitionDeltaTyping err)
+                      | Right (NativeDone target) →
+                          Right (DefinitionDeltaChecked (embed-closed n A)
+                            source target (KCDefinedDelta member source target))

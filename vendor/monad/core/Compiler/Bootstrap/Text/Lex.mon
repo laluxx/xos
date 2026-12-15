@@ -1,0 +1,207 @@
+;;; Lex.mon --- Total scalar lexer for the restricted Monad source fragment
+
+:author Laluxx
+:version 0.18.0
+:keywords compiler lexical correctness strict-errors Unicode provenance
+
+;;; Commentary:
+
+| Consume the Unicode scalar stream using the canonical Agda String/Char
+| primitives. Restrict identifiers to ASCII intentionally; preserve scalar
+| locations and reject all unsupported punctuation. No token is silently
+| discarded except layout or explicitly recognised comments.
+|
+| Nested {- ... -} comments and -- line comments are supported. A negative
+| literal is lexed as MinusToken then NumberToken, so the parser owns the
+| choice between a unary sign and a type arrow. No host regex/IO parser.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.Char
+import Builtin.String
+import Builtin.List
+import Data.Either
+import Compiler.Bootstrap.Text.Syntax
+
+module Compiler.Bootstrap.Text.Lex where
+
+
+scalar-code : Char → Nat
+scalar-code = primCharToNat
+
+ascii-letter? : Nat → Bool
+ascii-letter? n =
+  (or (and (nat-leq? 65 n) (nat-leq? n 90))
+      (and (nat-leq? 97 n) (nat-leq? n 122)))
+
+ascii-digit? : Nat → Bool
+ascii-digit? n = (and (nat-leq? 48 n) (nat-leq? n 57))
+
+identifier-first? : Nat → Bool
+identifier-first? n = ascii-letter? n or n == 95
+
+identifier-later? : Nat → Bool
+identifier-later? n = identifier-first? n or ascii-digit? n or n == 46
+
+layout? : Nat → Bool
+layout? n = n == 32 or n == 9 or n == 10 or n == 13
+
+
+;;; I. Non-allocating scalar-position traversal
+
+advance-text : TextPosition → List Char → TextPosition
+advance-text position [] = position
+advance-text position (c ∷ rest) =
+  advance-text (next-scalar position (scalar-code c)) rest
+
+
+data LexRun :: Set
+  Run : List Char → TextPosition → LexRun
+
+run-chars : LexRun → List Char
+run-chars (Run chars _) = chars
+
+run-position : LexRun → TextPosition
+run-position (Run _ position) = position
+
+
+;;; II. Consume a bounded prefix; a failed character is never lost
+
+| The lexer returns the unconsumed suffix as well as the collected token.
+| Avoid `read-identifier`'s text-only API when identifying the suffix.
+data LexWord :: Set
+  CollectedWord : List Char → List Char → TextPosition → LexWord
+
+collect-word : List Char → TextPosition → List Char → LexWord
+collect-word [] at reversed = CollectedWord (reverse-bootstrap-list reversed) [] at
+collect-word (c ∷ rest) at reversed =
+  if identifier-later? (scalar-code c)
+  then collect-word rest (next-scalar at (scalar-code c)) (c ∷ reversed)
+  else CollectedWord (reverse-bootstrap-list reversed) (c ∷ rest) at
+
+
+data LexDigits :: Set
+  CollectedDigits : Nat → List Char → TextPosition → LexDigits
+
+collect-digits : List Char → TextPosition → Nat → LexDigits
+collect-digits [] at n = CollectedDigits n [] at
+collect-digits (c ∷ rest) at n =
+  if ascii-digit? (scalar-code c)
+  then collect-digits rest (next-scalar at (scalar-code c))
+                      (n * 10 + (scalar-code c - 48))
+  else CollectedDigits n (c ∷ rest) at
+
+
+;;; III. Explicit comments, including nested block comments
+
+skip-line : List Char → TextPosition → LexRun
+skip-line [] at = Run [] at
+skip-line (c ∷ rest) at =
+  if scalar-code c == 10
+  then Run rest (next-scalar at 10)
+  else skip-line rest (next-scalar at (scalar-code c))
+
+skip-block : Nat → TextPosition → List Char → TextPosition →
+             Either TextFrontendError LexRun
+skip-block zero _ rest at = Right (Run rest at)
+skip-block (S depth) opened [] at = Left (UnterminatedComment opened)
+skip-block (S depth) opened (c ∷ rest) at =
+  let next = next-scalar at (scalar-code c) in
+  if scalar-code c == 123
+  then block-open? depth opened rest next
+  else if scalar-code c == 45
+       then block-close? depth opened rest next
+       else skip-block (S depth) opened rest next
+
+block-open? : Nat → TextPosition → List Char → TextPosition →
+              Either TextFrontendError LexRun
+block-open? depth opened [] at = skip-block (S depth) opened [] at
+block-open? depth opened (c ∷ rest) at =
+  if scalar-code c == 45
+  then skip-block (S (S depth)) opened rest (next-scalar at 45)
+  else skip-block (S depth) opened (c ∷ rest) at
+
+block-close? : Nat → TextPosition → List Char → TextPosition →
+               Either TextFrontendError LexRun
+block-close? depth opened [] at = skip-block (S depth) opened [] at
+block-close? depth opened (c ∷ rest) at =
+  if scalar-code c == 125
+  then skip-block depth opened rest (next-scalar at 125)
+  else skip-block (S depth) opened (c ∷ rest) at
+
+
+;;; IV. Lexical driver; recursive calls consume >=1 scalar
+
+lex-chars : List Char → TextPosition →
+            Either TextFrontendError (List TextToken)
+lex-chars [] _ = Right []
+lex-chars (c ∷ rest) at =
+  let code = scalar-code c in
+  let after = next-scalar at code in
+  if layout? code then lex-chars rest after
+  else if identifier-first? code then
+    collect-word rest after [c]
+      | CollectedWord name suffix finish =
+          lex-emit (WordToken (primStringFromList name))
+                   at finish suffix
+  else if ascii-digit? code then
+    collect-digits rest after (code - 48)
+      | CollectedDigits value suffix finish =
+          lex-emit (NumberToken value) at finish suffix
+  else if code == 58 then lex-emit (PunctuationToken Colon) at after rest
+  else if code == 61 then lex-emit (PunctuationToken Equals) at after rest
+  else if code == 40 then lex-emit (PunctuationToken LeftParen) at after rest
+  else if code == 41 then lex-emit (PunctuationToken RightParen) at after rest
+  else if code == 44 then lex-emit (PunctuationToken Comma) at after rest
+  else if code == 59 then lex-emit (PunctuationToken Semicolon) at after rest
+  else if code == 45 then lex-minus rest at after
+  else if code == 123 then lex-open-block rest at after
+  else Left (UnexpectedScalar at code)
+
+lex-emit : TextTokenKind → TextPosition → TextPosition → List Char →
+           Either TextFrontendError (List TextToken)
+lex-emit kind first last rest =
+  lex-chars rest last
+    | Left error = Left error
+    | Right tokens = Right (Token kind (Between first last) ∷ tokens)
+
+lex-minus : List Char → TextPosition → TextPosition →
+            Either TextFrontendError (List TextToken)
+lex-minus [] begin after = lex-emit MinusToken begin after []
+lex-minus (c ∷ rest) begin after =
+  if scalar-code c == 62
+  then lex-emit (PunctuationToken Arrow) begin
+                (next-scalar after 62) rest
+  else if scalar-code c == 45
+       then skip-line rest (next-scalar after 45)
+         | Run suffix at = lex-chars suffix at
+       else lex-emit MinusToken begin after (c ∷ rest)
+
+lex-open-block : List Char → TextPosition → TextPosition →
+                 Either TextFrontendError (List TextToken)
+lex-open-block [] begin _ = Left (UnexpectedScalar begin 123)
+lex-open-block (c ∷ rest) begin after =
+  if scalar-code c == 45
+  then skip-block 1 begin rest (next-scalar after 45)
+    | Left err = Left err
+    | Right (Run suffix at) = lex-chars suffix at
+  else Left (UnexpectedScalar begin 123)
+
+lex-monad-text : String → Either TextFrontendError (List TextToken)
+lex-monad-text text = lex-chars (primStringToList text) (At 0 1 1)
+
+
+;;; V. Structural source inventory used by caller diagnostics
+
+token-count : List TextToken → Nat
+token-count = length
+
+scalar-source-length : String → Nat
+scalar-source-length source = length (primStringToList source)
+
+first-token-position : List TextToken → TextPosition
+first-token-position [] = At 0 1 1
+first-token-position (token ∷ _) = span-start (token-span token)

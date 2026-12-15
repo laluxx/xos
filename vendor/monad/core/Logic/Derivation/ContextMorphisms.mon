@@ -1,0 +1,352 @@
+;;; ContextMorphisms.mon --- Scoped renaming and substitution for λΠΣ𝒰Id
+
+:author   Laluxx
+:version  0.1.0
+:keywords dependent-type-theory renaming substitution context-morphisms categorical metatheory
+
+;;; Commentary:
+
+ Abstract
+
+ A context morphism is a STRUCTURAL map between object-language scopes.
+ Source context Γ has n binders, target context Δ has m binders. In our
+ newest-first de Bruijn convention, Γ ⇒ Δ maps each index in Fin n to a
+ term in SCExpr m. Renaming is the special case whose images are variables.
+
+ Intrinsic scope is NOT intrinsic typing: CMRenaming and CMSubstitution are
+ total finite-index functions; they do not construct a derivation Γ ⊢ σ : Δ.
+ A semantic context morphism must additionally certify each image against
+ the source variable's transported type in the destination telescope. The
+ constructor-like functions below only build raw maps. None produces Checked,
+ Proof, axioms, or equality reflection.
+
+ The dependent J eliminator has a two-binder motive: under Γ ▷ y ▷ p, the
+ substitution must lift TWICE, whereas its other five arguments remain in
+ Γ. All syntax constructors are explicitly traversed; there is no wildcard
+ fallback quietly leaving an expression untransformed.
+
+ Formal equations, context telescope obligations, executable bounded
+ counterexamples, and the current proof/verification status are documented
+ in docs/Derivation-Context-Morphisms.org. The independent Python model is
+ tests/context_morphisms_reference.py. Native Monad compiler acceptance is
+ not established by these source declarations.
+
+;;; Navigation:
+
+  ContextMorphisms · structural morphisms of object-language scopes
+  ├─ Fin-indexed renaming Γ ↪ Δ and image lookup
+  ├─ Binder lifting (↑ρ) and term transport across every constructor
+  ├─ Simultaneous substitution Γ ⇒ Δ and lifting under Π / Σ / λ / J
+  ├─ Identities and directed composition
+  └─ Typed telescope preservation: research obligation, NOT authority
+
+;;; Code:
+
+import Data.Fin
+import Data.Tuple
+import Builtin.List
+import Builtin.Bool
+import Data.Nat
+import Logic.Derivation.ScopedKernel
+
+module Logic.Derivation.ContextMorphisms where
+  :types
+    CMRenaming CMSubstitution
+  :constructors
+    CMEmptyRenaming CMConsRenaming CMEmptySubstitution CMConsSubstitution
+  :renaming
+    lookup-renaming shift-renaming lift-renaming identity-renaming
+    compose-renaming rename-expression
+  :substitution
+    lookup-substitution shift-substitution lift-substitution
+    identity-substitution compose-substitution compose-substitutions substitute-expression
+    substitute-terms substitute-fields substitute-arms
+  :unexported
+    weaken-terms weaken-fields
+
+
+;;; I. Renaming: Fin n → Fin m, stored newest first
+
+
+| Images are total because an index in Fin n cannot address an empty spine.
+| The destination index is checked by the Fin m constructor; this is still
+| a RAW scope map, not a proof of preservation of types.
+| Signatures and top-level equations are the primary Monad mathematical
+| surface. No method keyword is required; the compiler must preserve the
+| entire dependent binder structure of substitution and the motive of J.
+data CMRenaming :: Nat → Nat → Type
+  CMEmptyRenaming : CMRenaming Z m
+  CMConsRenaming  : Fin m → CMRenaming n m → CMRenaming (S n) m
+
+
+lookup-renaming : CMRenaming n m → Fin n → Fin m
+lookup-renaming CMEmptyRenaming _ =
+    error "lookup-renaming: Fin Z is uninhabited"
+lookup-renaming (CMConsRenaming image _) FZ = image
+lookup-renaming (CMConsRenaming _ rest) (FS i) = lookup-renaming rest i
+
+
+| Weakening only changes the destination, uniformly lifting free indices.
+shift-renaming : CMRenaming n m → CMRenaming n (S m)
+shift-renaming CMEmptyRenaming = CMEmptyRenaming
+shift-renaming (CMConsRenaming image rest) =
+    CMConsRenaming (FS image) (shift-renaming rest)
+
+
+| The newest binder must map to itself, not to any former free variable.
+lift-renaming : CMRenaming n m → CMRenaming (S n) (S m)
+lift-renaming rho = CMConsRenaming FZ (shift-renaming rho)
+
+
+identity-renaming : (n : Nat) → CMRenaming n n
+identity-renaming Z = CMEmptyRenaming
+identity-renaming (S n) = lift-renaming (identity-renaming n)
+
+
+compose-renaming : (n : Nat) → (m : Nat) → (k : Nat) →
+                   (rho : CMRenaming n m) → (tau : CMRenaming m k) →
+                   CMRenaming n k
+compose-renaming Z m k CMEmptyRenaming _ = CMEmptyRenaming
+compose-renaming (S n) m k (CMConsRenaming i rest) tau =
+    CMConsRenaming (lookup-renaming tau i)
+      (compose-renaming n m k rest tau)
+
+
+;;; II. Renaming traverses every object-language constructor
+
+lift-variable-action : (Fin n → Fin m) → Fin (S n) → Fin (S m)
+lift-variable-action _ FZ = FZ
+lift-variable-action action (FS i) = FS (action i)
+
+
+raise-variable : Fin n → Fin (S n)
+raise-variable i = FS i
+
+
+| A functional variable action avoids reading phantom scope indices as
+| runtime values. Its lift fixes the newest binder. Stored renamings and
+| weakening both use this one structural engine, including J and cases.
+| Binder reference: https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Substitute.agda
+| The finite-variable lifting model is checked in
+| proofs/Cycle116/LiftedVariableActions.agda; this is not a proof that
+| the complete Monad traversal preserves typing.
+rename-with : (Fin n → Fin m) → SCExpr n → SCExpr m
+rename-with action (SCVariable i) = SCVariable (action i)
+rename-with _ (SCGlobal id) = SCGlobal id
+rename-with _ (SCSort level) = SCSort level
+rename-with action (SCProduct domain codomain) =
+    SCProduct (rename-with action domain)
+      (rename-with (lift-variable-action action) codomain)
+rename-with action (SCLambda domain body) =
+    SCLambda (rename-with action domain)
+      (rename-with (lift-variable-action action) body)
+rename-with action (SCApplication fn arg) =
+    SCApplication (rename-with action fn) (rename-with action arg)
+rename-with action (SCSum domain codomain) =
+    SCSum (rename-with action domain)
+      (rename-with (lift-variable-action action) codomain)
+rename-with action (SCPair first second sigma) =
+    SCPair (rename-with action first) (rename-with action second)
+      (rename-with action sigma)
+rename-with action (SCFirst scrutinee) =
+  SCFirst (rename-with action scrutinee)
+rename-with action (SCSecond scrutinee) =
+  SCSecond (rename-with action scrutinee)
+rename-with _ SCUnit = SCUnit
+rename-with _ SCStar = SCStar
+rename-with action (SCIdentity ty lhs rhs) =
+    SCIdentity (rename-with action ty)
+      (rename-with action lhs) (rename-with action rhs)
+rename-with action (SCReflexivity ty value) =
+    SCReflexivity (rename-with action ty) (rename-with action value)
+rename-with action (SCJ ty anchor motive base target path) =
+    SCJ (rename-with action ty) (rename-with action anchor)
+      (rename-with (lift-variable-action (lift-variable-action action)) motive)
+      (rename-with action base) (rename-with action target)
+      (rename-with action path)
+rename-with action (SCLet ty value body) =
+    SCLet (rename-with action ty) (rename-with action value)
+      (rename-with (lift-variable-action action) body)
+rename-with action (SCAnnotation term ty) =
+    SCAnnotation (rename-with action term) (rename-with action ty)
+rename-with action (SCConstructor id xs) = SCConstructor id (rename-terms-with action xs)
+rename-with action (SCRecordValue id fs) = SCRecordValue id (rename-fields-with action fs)
+rename-with action (SCProjection id r) = SCProjection id (rename-with action r)
+rename-with action (SCCase v motive arms) =
+    SCCase (rename-with action v)
+           (rename-with (lift-variable-action action) motive)
+           (rename-fields-with action arms)
+
+rename-terms-with : (Fin n → Fin m) → List (SCExpr n) → List (SCExpr m)
+rename-terms-with _ [] = []
+rename-terms-with action [term|rest] =
+  [(rename-with action term)|(rename-terms-with action rest)]
+
+rename-fields-with : (Fin n → Fin m) → List (Nat,SCExpr n) → List (Nat,SCExpr m)
+rename-fields-with _ [] = []
+rename-fields-with action [(id, term)|rest] =
+  [(id, rename-with action term)|(rename-fields-with action rest)]
+
+
+rename-expression : CMRenaming n m → SCExpr n → SCExpr m
+rename-expression rho term = rename-with (lookup-renaming rho) term
+
+
+;;; II.A. Names and syntax-generated eliminations
+
+| These recursive traversals use the SAME scoped renaming; case motives
+| lift under one binder and branch lambda spines supply their own binders.
+rename-terms : CMRenaming n m → List (SCExpr n) → List (SCExpr m)
+rename-terms _ [] = []
+rename-terms ρ [x|xs] = [(rename-expression ρ x)|(rename-terms ρ xs)]
+
+rename-fields : CMRenaming n m → List (Nat,SCExpr n) → List (Nat,SCExpr m)
+rename-fields _ [] = []
+rename-fields ρ [(id, x)|xs] =
+  [(id, rename-expression ρ x)|(rename-fields ρ xs)]
+
+rename-arms : CMRenaming n m → List (Nat, SCExpr n) → List (Nat, SCExpr m)
+rename-arms ρ arms = rename-fields ρ arms
+
+
+
+;;; III. Simultaneous substitutions, also stored newest first
+
+data CMSubstitution :: Nat → Nat → Type
+  CMEmptySubstitution : CMSubstitution Z m
+  CMConsSubstitution  : SCExpr m → CMSubstitution n m →
+                        CMSubstitution (S n) m
+
+
+lookup-substitution : CMSubstitution n m → Fin n → SCExpr m
+lookup-substitution CMEmptySubstitution _ =
+    error "lookup-substitution: Fin Z is uninhabited"
+lookup-substitution (CMConsSubstitution image _) FZ = image
+lookup-substitution (CMConsSubstitution _ rest) (FS i) =
+    lookup-substitution rest i
+
+
+| No special shift instruction is trusted: weakening IS renaming.
+weaken-expression : (m : Nat) → SCExpr m → SCExpr (S m)
+weaken-expression _ term = rename-with raise-variable term
+
+
+weaken-terms : (m : Nat) → List (SCExpr m) → List (SCExpr (S m))
+weaken-terms _ [] = []
+weaken-terms m [term|terms] =
+    [(weaken-expression m term)|(weaken-terms m terms)]
+
+weaken-fields : (m : Nat) → List (Nat,SCExpr m) → List (Nat,SCExpr (S m))
+weaken-fields _ [] = []
+weaken-fields m [(id, term)|fields] =
+    [(id, weaken-expression m term)|(weaken-fields m fields)]
+
+
+shift-substitution : CMSubstitution n m → CMSubstitution n (S m)
+shift-substitution CMEmptySubstitution = CMEmptySubstitution
+shift-substitution (CMConsSubstitution image rest) =
+    CMConsSubstitution (rename-with raise-variable image) (shift-substitution rest)
+
+
+lift-substitution : CMSubstitution n m → CMSubstitution (S n) (S m)
+lift-substitution sigma = CMConsSubstitution (SCVariable FZ)
+    (shift-substitution sigma)
+
+
+identity-substitution : (n : Nat) → CMSubstitution n n
+identity-substitution Z = CMEmptySubstitution
+identity-substitution (S n) = lift-substitution (identity-substitution n)
+
+
+;;; IV. Capture-free substitution through all binders, J's motive twice
+
+substitute-expression : CMSubstitution n m → SCExpr n → SCExpr m
+substitute-expression sigma (SCVariable i) = lookup-substitution sigma i
+substitute-expression _ (SCGlobal id) = SCGlobal id
+substitute-expression _ (SCSort level) = SCSort level
+substitute-expression sigma (SCProduct domain codomain) =
+    SCProduct (substitute-expression sigma domain)
+      (substitute-expression (lift-substitution sigma) codomain)
+substitute-expression sigma (SCLambda domain body) =
+    SCLambda (substitute-expression sigma domain)
+      (substitute-expression (lift-substitution sigma) body)
+substitute-expression sigma (SCApplication fn arg) =
+    SCApplication (substitute-expression sigma fn) (substitute-expression sigma arg)
+substitute-expression sigma (SCSum domain codomain) =
+    SCSum (substitute-expression sigma domain)
+      (substitute-expression (lift-substitution sigma) codomain)
+substitute-expression sigma (SCPair first-value second-value ty) =
+    SCPair (substitute-expression sigma first-value)
+      (substitute-expression sigma second-value)
+      (substitute-expression sigma ty)
+substitute-expression sigma (SCFirst scrutinee) =
+  SCFirst (substitute-expression sigma scrutinee)
+substitute-expression sigma (SCSecond scrutinee) =
+  SCSecond (substitute-expression sigma scrutinee)
+substitute-expression _ SCUnit = SCUnit
+substitute-expression _ SCStar = SCStar
+substitute-expression sigma (SCIdentity ty lhs rhs) =
+    SCIdentity (substitute-expression sigma ty)
+      (substitute-expression sigma lhs) (substitute-expression sigma rhs)
+substitute-expression sigma (SCReflexivity ty value) =
+    SCReflexivity (substitute-expression sigma ty) (substitute-expression sigma value)
+substitute-expression sigma (SCJ ty anchor motive base target path) =
+    SCJ (substitute-expression sigma ty) (substitute-expression sigma anchor)
+      (substitute-expression (lift-substitution (lift-substitution sigma)) motive)
+      (substitute-expression sigma base) (substitute-expression sigma target)
+      (substitute-expression sigma path)
+substitute-expression sigma (SCLet ty value body) =
+    SCLet (substitute-expression sigma ty) (substitute-expression sigma value)
+      (substitute-expression (lift-substitution sigma) body)
+substitute-expression sigma (SCAnnotation term ty) =
+    SCAnnotation (substitute-expression sigma term) (substitute-expression sigma ty)
+substitute-expression σ (SCConstructor id xs) = SCConstructor id (substitute-terms σ xs)
+substitute-expression σ (SCRecordValue id fs) = SCRecordValue id (substitute-fields σ fs)
+substitute-expression σ (SCProjection id r) = SCProjection id (substitute-expression σ r)
+substitute-expression σ (SCCase v motive arms) =
+    SCCase (substitute-expression σ v)
+           (substitute-expression (lift-substitution σ) motive)
+           (substitute-arms σ arms)
+
+substitute-terms : CMSubstitution n m → List (SCExpr n) → List (SCExpr m)
+substitute-terms _ [] = []
+substitute-terms σ [x|xs] =
+    [(substitute-expression σ x)|(substitute-terms σ xs)]
+
+substitute-fields : CMSubstitution n m → List (Nat,SCExpr n) → List (Nat,SCExpr m)
+substitute-fields _ [] = []
+substitute-fields σ [(id, x)|xs] =
+    [(id, substitute-expression σ x)|(substitute-fields σ xs)]
+
+substitute-arms : CMSubstitution n m → List (Nat,SCExpr n) → List (Nat,SCExpr m)
+substitute-arms σ arms = substitute-fields σ arms
+
+
+
+compose-substitution : (n : Nat) → (m : Nat) → (k : Nat) →
+                       (sigma : CMSubstitution n m) →
+                       (tau : CMSubstitution m k) →
+                       CMSubstitution n k
+compose-substitution _ _ _ sigma tau = compose-substitutions sigma tau
+
+
+| Scope indices occur in types, not runtime values. The original explicit
+| API delegates here; the core's inferred-index API uses the SAME engine.
+compose-substitutions : CMSubstitution n m → CMSubstitution m k →
+                        CMSubstitution n k
+compose-substitutions CMEmptySubstitution _ = CMEmptySubstitution
+compose-substitutions (CMConsSubstitution image rest) tau =
+    CMConsSubstitution (substitute-expression tau image)
+      (compose-substitutions rest tau)
+
+
+;;; V. Metatheoretic boundary
+
+| The equations rename(id,e) ≡ e, subst(id,e) ≡ e, and composition ARE
+| untrusted theorems until mechanically proved. The reference checker
+| exercises finite examples only. Full dependent telescope morphisms must
+| additionally check each image's dependent fibre in the destination, the
+| two-binder J motive, universe formation and conversion under transport.
+| Do not export a proof or a certified theorem from this module.
+
+

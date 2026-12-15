@@ -1,0 +1,448 @@
+;;; Symbolic.mon --- Small-step symbolic semantics for allocated instruction fragments
+
+:author   Laluxx
+:version  0.2.0
+:keywords compiler symbolic-execution machine-semantics commuting-diagram spill-proof
+
+;;; Commentary:
+
+ An allocation verifier cannot declare a fragment correct merely because
+ it writes the expected physical register.  A spill load may read the wrong
+ slot; a register transfer may clobber an operand before it is evaluated;
+ a primitive may substitute a different opcode or reverse its arguments.
+
+ We give the abstract machine an executable symbolic semantics.  At each
+ original instruction boundary, every referenced virtual register denotes
+ a fresh formal atom.  Parameters and integers denote distinct atoms.
+ A primitive denotes an UNINTERPRETED expression whose operation and
+ argument order remain observable.  Loads, stores and transfers evolve an
+ explicit finite storage state, and a missing read is a failure.  The
+ accepted final destination must equal the original virtual expression.
+
+ This proof method works regardless of the arithmetic values that would
+ happen to be present at runtime.  It does not confuse equality of test
+ results with equality of programs: `Add(x,y)` is not `Sub(x,y)`, and a
+ constructor tag is not an ordinal case index.
+
+ Each fragment is checked from its own pre-instruction snapshot.  The
+ surrounding verifier additionally proves global live-range non-aliasing,
+ frame ownership, and that each fragment changes only permitted storage.
+ Taken together these are a machine-independent refinement boundary.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Ord
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.IR.Virtual
+import Compiler.IR.Operation
+import Compiler.IR.Machine
+import Compiler.IR.Names
+
+module Compiler.Alloc.Symbolic where
+
+
+;;; I. Free, uninterpreted runtime expressions
+
+data Symbol :: Set
+  OldVirtual : ValueId → Symbol
+  InputParameter : ParamId → Symbol
+  IntegerAtom : AgdaInt → Symbol
+  Applied : Operation → List Symbol → Symbol
+
+| Mutually structural recursion follows the tree of symbolic arguments.
+symbol-equal? : Symbol → Symbol → Bool
+symbol-equal? (OldVirtual x) (OldVirtual y) = _≡ᵇ_ x y
+symbol-equal? (InputParameter x) (InputParameter y) = _≡ᵇ_ x y
+symbol-equal? (IntegerAtom x) (IntegerAtom y) = integer-equal? x y
+symbol-equal? (Applied operation operands) (Applied other arguments) =
+  _∧_ (operation-equal operation other)
+       (symbols-equal? operands arguments)
+symbol-equal? _ _ = False
+
+integer-equal? : AgdaInt → AgdaInt → Bool
+integer-equal? left right = (= left right)
+
+symbols-equal? : List Symbol → List Symbol → Bool
+symbols-equal? [] [] = True
+symbols-equal? (a ∷ rest) (b ∷ others) =
+  _∧_ (symbol-equal? a b) (symbols-equal? rest others)
+symbols-equal? _ _ = False
+
+virtual-symbol : VOperand → Symbol
+virtual-symbol (VRegister virtual) = OldVirtual virtual
+virtual-symbol (VParameter param) = InputParameter param
+virtual-symbol (VImmediate value) = IntegerAtom value
+
+virtual-symbols : List VOperand → List Symbol
+virtual-symbols [] = []
+virtual-symbols (head ∷ rest) =
+  (virtual-symbol head) ∷ (virtual-symbols rest)
+
+expected-instruction-symbol : VInstruction → Symbol
+expected-instruction-symbol (VMove _ source) =
+  virtual-symbol source
+expected-instruction-symbol (VApply _ operation operands) =
+  Applied operation (virtual-symbols operands)
+
+instruction-destination : VInstruction → ValueId
+instruction-destination (VMove destination _) = destination
+instruction-destination (VApply destination _ _) = destination
+
+virtual-inputs : VInstruction → List VOperand
+virtual-inputs (VMove _ operand) = [operand]
+virtual-inputs (VApply _ _ operands) = operands
+
+terminator-inputs : VTerminator → List VOperand
+terminator-inputs (VBranch operand _ _) = [operand]
+terminator-inputs (VSwitch operand _ _) = [operand]
+terminator-inputs (VReturn operand) = [operand]
+terminator-inputs _ = []
+
+
+;;; II. Distinct register file and spill-slot store
+
+data RegisterSymbolCell :: Set
+  RegisterContents : PhysId → Symbol → RegisterSymbolCell
+
+register-symbol-id : RegisterSymbolCell → PhysId
+register-symbol-id (RegisterContents id _) = id
+
+register-symbol-value : RegisterSymbolCell → Symbol
+register-symbol-value (RegisterContents _ value) = value
+
+data SlotSymbolCell :: Set
+  SlotContents : SlotId → Symbol → SlotSymbolCell
+
+slot-symbol-id : SlotSymbolCell → SlotId
+slot-symbol-id (SlotContents id _) = id
+
+slot-symbol-value : SlotSymbolCell → Symbol
+slot-symbol-value (SlotContents _ value) = value
+
+data SymbolState :: Set
+  SymbolsIn : List RegisterSymbolCell → List SlotSymbolCell → SymbolState
+
+symbol-registers : SymbolState → List RegisterSymbolCell
+symbol-registers (SymbolsIn registers _) = registers
+
+symbol-slots : SymbolState → List SlotSymbolCell
+symbol-slots (SymbolsIn _ slots) = slots
+
+empty-symbol-state : SymbolState
+empty-symbol-state = SymbolsIn [] []
+
+make-symbol-state : List RegisterSymbolCell → List SlotSymbolCell → SymbolState
+make-symbol-state registers slots = SymbolsIn registers slots
+
+lookup-register-symbol : PhysId → List RegisterSymbolCell → Maybe Symbol
+lookup-register-symbol _ [] = Nothing
+lookup-register-symbol wanted (entry ∷ rest) =
+  (if (_≡ᵇ_ wanted (register-symbol-id entry))
+    (Just (register-symbol-value entry))
+    (lookup-register-symbol wanted rest))
+
+lookup-slot-symbol : SlotId → List SlotSymbolCell → Maybe Symbol
+lookup-slot-symbol _ [] = Nothing
+lookup-slot-symbol wanted (entry ∷ rest) =
+  (if (_≡ᵇ_ wanted (slot-symbol-id entry))
+    (Just (slot-symbol-value entry))
+    (lookup-slot-symbol wanted rest))
+
+replace-register-symbol : PhysId → Symbol → List RegisterSymbolCell →
+                          List RegisterSymbolCell
+replace-register-symbol physical value [] =
+  RegisterContents physical value ∷ []
+replace-register-symbol physical value (entry ∷ rest) =
+  (if (_≡ᵇ_ physical (register-symbol-id entry))
+    (RegisterContents physical value ∷ rest)
+    (entry ∷ replace-register-symbol physical value rest))
+
+replace-slot-symbol : SlotId → Symbol → List SlotSymbolCell →
+                      List SlotSymbolCell
+replace-slot-symbol id value [] = SlotContents id value ∷ []
+replace-slot-symbol id value (entry ∷ rest) =
+  (if (_≡ᵇ_ id (slot-symbol-id entry))
+    (SlotContents id value ∷ rest)
+    (entry ∷ replace-slot-symbol id value rest))
+
+read-symbol-register : PhysId → SymbolState → Maybe Symbol
+read-symbol-register id state =
+  lookup-register-symbol id (symbol-registers state)
+
+read-symbol-slot : SlotId → SymbolState → Maybe Symbol
+read-symbol-slot id state = lookup-slot-symbol id (symbol-slots state)
+
+write-symbol-register : PhysId → Symbol → SymbolState → SymbolState
+write-symbol-register physical value (SymbolsIn registers slots) =
+  make-symbol-state (replace-register-symbol physical value registers) slots
+
+write-symbol-slot : SlotId → Symbol → SymbolState → SymbolState
+write-symbol-slot id value state =
+  make-symbol-state (symbol-registers state)
+    (replace-slot-symbol id value (symbol-slots state))
+
+
+;;; III. Snapshot construction: old values, not future definitions
+
+data SymbolError :: Set
+  MissingSymbolHome : ValueId → SymbolError
+  CollidingInputRegister : ValueId → SymbolError
+  CollidingInputSlot : ValueId → SymbolError
+  MissingRegisterContents : PhysId → SymbolError
+  MissingSlotContents : SlotId → SymbolError
+  IncorrectSymbolicResult : ValueId → SymbolError
+  WrongSymbolicSelector : SymbolError
+
+seed-register : ValueId → PhysId → SymbolState →
+                Either SymbolError SymbolState
+seed-register virtual physical state =
+  read-symbol-register physical state
+    | Nothing = Right (write-symbol-register physical (OldVirtual virtual) state)
+    | Just previous = seed-register-existing virtual physical state previous
+
+seed-register-existing : ValueId → PhysId → SymbolState → Symbol →
+                        Either SymbolError SymbolState
+seed-register-existing virtual physical state previous =
+  if (symbol-equal? previous (OldVirtual virtual))
+    (Right state)
+    (Left (CollidingInputRegister virtual))
+
+seed-slot : ValueId → SlotId → SymbolState →
+            Either SymbolError SymbolState
+seed-slot virtual slot state =
+  read-symbol-slot slot state
+    | Nothing = Right (write-symbol-slot slot (OldVirtual virtual) state)
+    | Just previous = seed-slot-existing virtual slot state previous
+
+seed-slot-existing : ValueId → SlotId → SymbolState → Symbol →
+                     Either SymbolError SymbolState
+seed-slot-existing virtual slot state previous =
+  if (symbol-equal? previous (OldVirtual virtual))
+    (Right state)
+    (Left (CollidingInputSlot virtual))
+
+seed-operand : List Home → VOperand → SymbolState →
+               Either SymbolError SymbolState
+seed-operand _ (VImmediate _) state = Right state
+seed-operand _ (VParameter _) state = Right state
+seed-operand homes (VRegister virtual) state =
+  find-home virtual homes
+    | Nothing = Left (MissingSymbolHome virtual)
+    | Just (RegisterHome _ physical) = seed-register virtual physical state
+    | Just (StackHome _ slot) = seed-slot virtual slot state
+
+seed-operands : List Home → List VOperand → SymbolState →
+                Either SymbolError SymbolState
+seed-operands _ [] state = Right state
+seed-operands homes (head ∷ rest) state =
+  seed-operand homes head state
+    | Left err = Left err
+    | Right seeded = seed-operands homes rest seeded
+
+
+;;; IV. Interpret one physical operand without implicit undef
+
+read-machine-operand : MachineOperand → SymbolState →
+                       Either SymbolError Symbol
+read-machine-operand (ReadParameter id) _ = Right (InputParameter id)
+read-machine-operand (ReadImmediate value) _ = Right (IntegerAtom value)
+read-machine-operand (ReadPhysical physical) state =
+  read-symbol-register physical state
+    | Nothing = Left (MissingRegisterContents physical)
+    | Just result = Right result
+
+read-machine-operands : List MachineOperand → SymbolState →
+                        Either SymbolError (List Symbol)
+read-machine-operands [] _ = Right []
+read-machine-operands (head ∷ rest) state =
+  read-machine-operand head state
+    | Left err = Left err
+    | Right symbol =
+        read-machine-operands rest state
+          | Left err = Left err
+          | Right symbols = Right (symbol ∷ symbols)
+
+
+;;; V. The small-step virtual machine
+
+step-machine : MachineInstruction → SymbolState →
+               Either SymbolError SymbolState
+step-machine (LoadSlot physical slot) state =
+  read-symbol-slot slot state
+    | Nothing = Left (MissingSlotContents slot)
+    | Just symbol =
+        Right (write-symbol-register physical symbol state)
+step-machine (StoreSlot slot physical) state =
+  read-symbol-register physical state
+    | Nothing = Left (MissingRegisterContents physical)
+    | Just symbol = Right (write-symbol-slot slot symbol state)
+step-machine (Transfer physical operand) state =
+  read-machine-operand operand state
+    | Left err = Left err
+    | Right symbol = Right (write-symbol-register physical symbol state)
+step-machine (Primitive physical operation operands) state =
+  read-machine-operands operands state
+    | Left err = Left err
+    | Right arguments =
+        Right (write-symbol-register physical (Applied operation arguments) state)
+
+execute-fragment : List MachineInstruction → SymbolState →
+                   Either SymbolError SymbolState
+execute-fragment [] state = Right state
+execute-fragment (instruction ∷ rest) state =
+  step-machine instruction state
+    | Left err = Left err
+    | Right next = execute-fragment rest next
+
+
+;;; VI. Observe the exact virtual destination home
+
+read-home-symbol : Home → SymbolState → Either SymbolError Symbol
+read-home-symbol (RegisterHome _ physical) state =
+  read-symbol-register physical state
+    | Nothing = Left (MissingRegisterContents physical)
+    | Just symbol = Right symbol
+read-home-symbol (StackHome _ slot) state =
+  read-symbol-slot slot state
+    | Nothing = Left (MissingSlotContents slot)
+    | Just symbol = Right symbol
+
+check-symbolic-instruction : List Home → VInstruction →
+                             List MachineInstruction →
+                             Either SymbolError ()
+check-symbolic-instruction homes instruction fragment =
+  seed-operands homes (virtual-inputs instruction) empty-symbol-state
+    | Left err = Left err
+    | Right seeded =
+        execute-fragment fragment seeded
+          | Left err = Left err
+          | Right finished =
+              find-home (instruction-destination instruction) homes
+                | Nothing =
+                    Left (MissingSymbolHome (instruction-destination instruction))
+                | Just target =
+                    read-home-symbol target finished
+                      | Left err = Left err
+                      | Right result =
+                          check-symbolic-instruction-result instruction result
+
+check-symbolic-instruction-result : VInstruction → Symbol →
+                                    Either SymbolError ()
+check-symbolic-instruction-result instruction actual =
+  check-symbolic-instruction-equality instruction actual
+    (symbol-equal? actual (expected-instruction-symbol instruction))
+
+check-symbolic-instruction-equality :
+                                      VInstruction → Symbol → Bool →
+                                      Either SymbolError ()
+check-symbolic-instruction-equality _ _ True = Right ()
+check-symbolic-instruction-equality instruction _ False =
+  Left (IncorrectSymbolicResult (instruction-destination instruction))
+
+
+;;; VII. A selector after its own preparation must equal the source
+
+expected-terminator-selector : VTerminator → Maybe Symbol
+expected-terminator-selector (VBranch operand _ _) =
+  Just (virtual-symbol operand)
+expected-terminator-selector (VSwitch operand _ _) =
+  Just (virtual-symbol operand)
+expected-terminator-selector (VReturn operand) =
+  Just (virtual-symbol operand)
+expected-terminator-selector _ = Nothing
+
+machine-terminator-selector : MachineTerminator → Maybe MachineOperand
+machine-terminator-selector (MachineBranch operand _ _) = Just operand
+machine-terminator-selector (MachineSwitch operand _ _) = Just operand
+machine-terminator-selector (MachineReturn operand) = Just operand
+machine-terminator-selector _ = Nothing
+
+check-symbolic-terminator : List Home → VTerminator →
+                            List MachineInstruction → MachineTerminator →
+                            Either SymbolError ()
+check-symbolic-terminator homes source preparation emitted =
+  seed-operands homes (terminator-inputs source) empty-symbol-state
+    | Left err = Left err
+    | Right seeded =
+        execute-fragment preparation seeded
+          | Left err = Left err
+          | Right finished =
+              expected-terminator-selector source
+                | Nothing = Right ()
+                | Just expected =
+                    machine-terminator-selector emitted
+                      | Nothing = Left WrongSymbolicSelector
+                      | Just machineOperand =
+                          read-machine-operand machineOperand finished
+                            | Left err = Left err
+                            | Right actual =
+                                check-symbolic-selector expected actual
+
+check-symbolic-selector : Symbol → Symbol → Either SymbolError ()
+check-symbolic-selector expected actual =
+  check-symbolic-selector-equality
+    (symbol-equal? actual expected)
+
+check-symbolic-selector-equality : Bool → Either SymbolError ()
+check-symbolic-selector-equality True = Right ()
+check-symbolic-selector-equality False = Left WrongSymbolicSelector
+
+
+;;; VIII. Observable abstract traces for canaries
+
+data SymbolObservation :: Set
+  SymbolicAccepted : Symbol → SymbolObservation
+  SymbolicRejected : SymbolError → SymbolObservation
+
+observe-symbolic-fragment : List Home → VInstruction →
+                            List MachineInstruction → SymbolObservation
+observe-symbolic-fragment homes instruction fragment =
+  seed-operands homes (virtual-inputs instruction) empty-symbol-state
+    | Left err = SymbolicRejected err
+    | Right seeded =
+        execute-fragment fragment seeded
+          | Left err = SymbolicRejected err
+          | Right result =
+              find-home (instruction-destination instruction) homes
+                | Nothing =
+                    SymbolicRejected (MissingSymbolHome
+                      (instruction-destination instruction))
+                | Just home =
+                    read-home-symbol home result
+                      | Left err = SymbolicRejected err
+                      | Right symbol = SymbolicAccepted symbol
+
+register-operand = VRegister 10
+
+old-register = OldVirtual 10
+
+operand-list = [register-operand]
+
+expected-symbol-list = [old-register]
+
+
+tests
+  assert-eq
+    (symbol-equal?
+      (virtual-symbol (VImmediate 17))
+      (IntegerAtom 17))
+    True
+    "symbolic immediate atoms compare their signed integer payload"
+  assert-eq
+    (symbol-equal? (IntegerAtom 17) (IntegerAtom 18))
+    False
+    "symbolic immediate atoms distinguish different integer payloads"
+  assert-eq
+    (symbols-equal? (virtual-symbols operand-list) expected-symbol-list)
+    True
+    "symbolic operand lists preserve register parameter and immediate identities"
+
+| Symbolic execution is deliberately oblivious to the emitter.  This
+| prevents the common false proof in which a verifier recomputes the
+| producer's own expected result using the same incorrect helper.

@@ -1,0 +1,206 @@
+;;; FirstOrderCycle04.mon --- Native-source first-order phase canaries
+
+:author Laluxx
+:version 0.4.0
+:keywords self hosting CakeML BVL lexical environment audit regression
+
+;;; Commentary:
+
+| These are Monad declarations to be compiled when native monadc becomes
+| available. Python reference tests are NOT native checks. The examples
+| exercise positive representation, forged field offsets, stolen captures,
+| redirected code labels, duplicated calls, altered result and FFI order.
+| The public driver checks source-to-first-order AND source-to-runtime;
+| constructor-produced phase artifacts alone are not trusted.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.Analysis.FirstOrder.Scope
+import Compiler.Pass.Closure.Represent
+import Compiler.Pass.Closure.RepresentAudit
+import Compiler.Pass.Closure.Audit
+import Compiler.Pass.FirstOrder.Lower
+import Compiler.Driver.FirstOrder
+import Compiler.Driver.Closure
+import Compiler.Test.ClosureCycle03
+
+module Compiler.Test.FirstOrderCycle04 where
+
+
+;;; I. A lifted code declaration with an ordered foreign effect
+
+clock-first-layout : EnvironmentLayout
+clock-first-layout =
+  Layout 40 [EnvField 0 0 Signed64] [Signed64] Signed64
+
+clock-first-code : FirstOrderCode
+clock-first-code =
+  LiftedCode 40 [RuntimeParam 10 Signed64] [RuntimeParam 11 Signed64]
+    Signed64
+    [ HCall (RuntimeBind 20 Signed64) "clock" [ParamAtom 10]
+    , HPrimitive (RuntimeBind 21 Signed64) Add
+        [ParamAtom 10, ParamAtom 11]
+    , HPrimitive (RuntimeBind 22 Signed64) Add
+        [LocalAtom 21, LocalAtom 20]
+    ]
+    (LocalAtom 22)
+
+clock-first-steps : List FirstOrderStep
+clock-first-steps =
+  [ ExecuteWord (HPrimitive (RuntimeBind 1 Signed64) Copy
+      [LiteralAtom (pos 5)])
+  , DeclareEnvironment (MakeEnvironment 70 40 [LocalAtom 1])
+  , ExecuteWord (HPrimitive (RuntimeBind 2 Signed64) Copy
+      [LiteralAtom (pos 7)])
+  , InvokeFirstOrder (RuntimeBind 3 Signed64) 40 70 [LocalAtom 2]
+  , InvokeFirstOrder (RuntimeBind 4 Signed64) 40 70
+      [LiteralAtom (pos 9)]
+  , ExecuteWord (HPrimitive (RuntimeBind 5 Signed64) Add
+      [LocalAtom 3, LocalAtom 4])
+  ]
+
+clock-first : FirstOrderProgram
+clock-first =
+  FirstOrderFunction "cycle03_clock" []
+    [ForeignWord "clock" [Signed64] Signed64]
+    Signed64 [clock-first-layout] [clock-first-code]
+    clock-first-steps (LocalAtom 5)
+
+clock-first-admissible? : Bool
+clock-first-admissible? = first-program-valid? clock-first
+
+clock-first-translation-accepted? : Bool
+clock-first-translation-accepted? =
+  representation-audit-accepts? clock-source clock-first
+
+clock-first-result-audited? : Bool
+clock-first-result-audited? =
+  first-order-to-runtime clock-first
+    | Left _ = False
+    | Right candidate = closure-conversion-accepted? clock-source candidate
+
+clock-first-produces-object? : Bool
+clock-first-produces-object? =
+  first-object-nonempty? 96 clock-source clock-first
+
+clock-source-routes-through-first-order? : Bool
+clock-source-routes-through-first-order? =
+  closure-compile-accepts? 96 clock-source
+
+
+;;; II. Forge a valid-looking but wrongly aligned capture environment
+
+clock-offset-forgery : FirstOrderProgram
+clock-offset-forgery =
+  FirstOrderFunction "cycle03_clock" []
+    [ForeignWord "clock" [Signed64] Signed64] Signed64
+    [Layout 40 [EnvField 0 16 Signed64] [Signed64] Signed64]
+    [clock-first-code] clock-first-steps (LocalAtom 5)
+
+clock-offset-rejected? : Bool
+clock-offset-rejected? =
+  first-order-rejects? clock-offset-forgery and
+  representation-audit-rejects? clock-source clock-offset-forgery
+
+
+;;; III. Reject type-compatible target replacement and capture reassignment
+
+clock-label-forgery : FirstOrderProgram
+clock-label-forgery =
+  FirstOrderFunction "cycle03_clock" []
+    [ForeignWord "clock" [Signed64] Signed64] Signed64
+    [clock-first-layout] [clock-first-code]
+    [ ExecuteWord (HPrimitive (RuntimeBind 1 Signed64) Copy
+        [LiteralAtom (pos 5)])
+    , DeclareEnvironment (MakeEnvironment 70 40 [LocalAtom 1])
+    , ExecuteWord (HPrimitive (RuntimeBind 2 Signed64) Copy
+        [LiteralAtom (pos 7)])
+    , InvokeFirstOrder (RuntimeBind 3 Signed64) 41 70 [LocalAtom 2]
+    , InvokeFirstOrder (RuntimeBind 4 Signed64) 40 70
+        [LiteralAtom (pos 9)]
+    , ExecuteWord (HPrimitive (RuntimeBind 5 Signed64) Add
+        [LocalAtom 3, LocalAtom 4])
+    ]
+    (LocalAtom 5)
+
+clock-label-rejected? : Bool
+clock-label-rejected? =
+  first-order-rejects? clock-label-forgery and
+  representation-audit-rejects? clock-source clock-label-forgery
+
+clock-forward-capture : FirstOrderProgram
+clock-forward-capture =
+  FirstOrderFunction "cycle03_clock" []
+    [ForeignWord "clock" [Signed64] Signed64] Signed64
+    [clock-first-layout] [clock-first-code]
+    [ ExecuteWord (HPrimitive (RuntimeBind 1 Signed64) Copy
+        [LiteralAtom (pos 5)])
+    , DeclareEnvironment (MakeEnvironment 70 40 [LocalAtom 2])
+    , ExecuteWord (HPrimitive (RuntimeBind 2 Signed64) Copy
+        [LiteralAtom (pos 7)])
+    , InvokeFirstOrder (RuntimeBind 3 Signed64) 40 70 [LocalAtom 2]
+    , InvokeFirstOrder (RuntimeBind 4 Signed64) 40 70
+        [LiteralAtom (pos 9)]
+    , ExecuteWord (HPrimitive (RuntimeBind 5 Signed64) Add
+        [LocalAtom 3, LocalAtom 4])
+    ]
+    (LocalAtom 5)
+
+clock-forward-capture-rejected? : Bool
+clock-forward-capture-rejected? =
+  first-order-rejects? clock-forward-capture
+
+
+;;; IV. Forged body must fail although its environment shape is valid
+
+clock-extra-effect-code : FirstOrderCode
+clock-extra-effect-code =
+  LiftedCode 40 [RuntimeParam 10 Signed64] [RuntimeParam 11 Signed64]
+    Signed64
+    [ HCall (RuntimeBind 20 Signed64) "clock" [ParamAtom 10]
+    , HCall (RuntimeBind 23 Signed64) "clock" [ParamAtom 11]
+    , HPrimitive (RuntimeBind 21 Signed64) Add
+        [ParamAtom 10, ParamAtom 11]
+    , HPrimitive (RuntimeBind 22 Signed64) Add
+        [LocalAtom 21, LocalAtom 20]
+    ]
+    (LocalAtom 22)
+
+clock-extra-effect : FirstOrderProgram
+clock-extra-effect =
+  FirstOrderFunction "cycle03_clock" []
+    [ForeignWord "clock" [Signed64] Signed64] Signed64
+    [clock-first-layout] [clock-extra-effect-code]
+    clock-first-steps (LocalAtom 5)
+
+clock-extra-effect-rejected? : Bool
+clock-extra-effect-rejected? =
+  representation-audit-rejects? clock-source clock-extra-effect
+
+
+;;; V. Source-directed checks are not post-hoc machine-code equality
+
+clock-producer-independently-audited? : Bool
+clock-producer-independently-audited? =
+  propose-representation clock-source
+    | Left _ = False
+    | Right proposed =
+        representation-audit-accepts?
+          clock-source (representation-candidate proposed)
+
+clock-logical-environment-size : Nat
+clock-logical-environment-size = layout-size-bytes clock-first-layout
+
+clock-logical-environment-correct? : Bool
+clock-logical-environment-correct? =
+  clock-logical-environment-size == 8 and
+  first-program-call-count clock-first == 2

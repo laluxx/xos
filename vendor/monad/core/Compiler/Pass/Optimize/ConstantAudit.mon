@@ -1,0 +1,240 @@
+;;; ConstantAudit.mon --- Dense replay and independent conditional rewrite audit
+
+:author   Laluxx
+:version  0.23.0
+:keywords compiler translation validation conditional constants CFG projection
+
+;;; Commentary:
+
+ The validator never imports the sparse scheduler or the candidate
+ rewriter. Its fixed point is obtained by synchronous sweeps over the
+ original typed program. Both schedules implement the same finite
+ transfer specification; arithmetic uses the dual word/circuit model.
+ This independence detects missing subscriptions, forgotten loop edges,
+ incorrect termination and forged results, but does not prove the shared
+ transfer specification sound in the kernel.
+
+ A candidate is inspected as a relation to original syntax. Every block,
+ binder, operation, call, argument and branch is accounted for. The
+ independently replayed facts, not the producer's claims, govern all
+ permissions. Both input and output receive fresh erasure admission.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Nat
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.EffectSSA
+import Compiler.Support.NatSet
+import Compiler.Analysis.Constant.Domain
+import Compiler.Analysis.Constant.Flow
+import Compiler.Pass.Erasure.Construct
+import Compiler.Pass.Erasure.Verify
+import Compiler.Driver.RuntimeHIR
+import Compiler.Pass.Optimize.Audit
+
+module Compiler.Pass.Optimize.ConstantAudit where
+
+
+;;; I. Synchronous inflationary replay from the entry seed
+
+data ConstantAuditError :: Set
+  ConstantOriginalRejected : RuntimeAuditError → ConstantAuditError
+  ConstantReplayBudget : ConstantAuditError
+  ConstantReplayUnresolved : ConstantAuditError
+  ConstantIncorrectFacts : ConstantAuditError
+  ConstantChangedSignature : ConstantAuditError
+  ConstantChangedProgram : ConstantAuditError
+  ConstantCandidateConstruction : ConstructError → ConstantAuditError
+  ConstantCandidateRejected : RuntimeAuditError → ConstantAuditError
+
+
+sweep-constant : List RuntimeBlock → List RuntimeBlock → ConstantState →
+                 ConstantState → ConstantState
+sweep-constant _ [] _ output = output
+sweep-constant blocks (block ∷ rest) before output =
+  sweep-constant blocks rest before (transfer-block blocks before block output)
+
+
+replay-constant : Nat → List RuntimeBlock → ConstantState →
+                  Either ConstantAuditError ConstantState
+replay-constant Z _ _ = Left ConstantReplayBudget
+replay-constant (S fuel) blocks before =
+  sweep-constant blocks blocks before before
+    | after =
+        flow-equal? before after
+          | False = replay-constant fuel blocks after
+          | True =
+              flow-resolved? after blocks
+                | False = Left ConstantReplayUnresolved
+                | True = Right after
+
+
+least-constant-flow : RuntimeFunction → Either ConstantAuditError ConstantState
+least-constant-flow source =
+  replay-constant (S (flow-height source)) (runtime-blocks source) (initial-flow source)
+
+
+;;; II. Atom-by-atom validation, not a second invocation of the rewriter
+
+constant-atom-agrees? : List ConstantEntry → RuntimeAtom → RuntimeAtom → Bool
+constant-atom-agrees? facts (LocalAtom name) proposed =
+  lookup-fact name facts
+    | Exact number = same-runtime-atom? (LiteralAtom number) proposed
+    | _ = same-runtime-atom? (LocalAtom name) proposed
+constant-atom-agrees? _ original proposed = same-runtime-atom? original proposed
+
+
+constant-atoms-agree? : List ConstantEntry → List RuntimeAtom → List RuntimeAtom → Bool
+constant-atoms-agree? _ [] [] = True
+constant-atoms-agree? facts (atom ∷ rest) (other ∷ remaining) =
+  constant-atom-agrees? facts atom other and constant-atoms-agree? facts rest remaining
+constant-atoms-agree? _ _ _ = False
+
+
+constant-instruction-agrees? : List ConstantEntry → RuntimeInstruction →
+                               RuntimeInstruction → Bool
+constant-instruction-agrees? facts (HCall binder symbol args) (HCall other name operands) =
+  same-runtime-binder? binder other and primStringEquality symbol name and
+  constant-atoms-agree? facts args operands
+constant-instruction-agrees? facts (HPrimitive binder operation args)
+                                   (HPrimitive other op operands) =
+  same-runtime-binder? binder other and
+  constant-primitive-agrees? (lookup-fact (binder-identity binder) facts)
+    facts operation args op operands
+constant-instruction-agrees? _ _ _ = False
+
+
+constant-primitive-agrees? : ConstantFact → List ConstantEntry → Operation →
+                             List RuntimeAtom → Operation → List RuntimeAtom → Bool
+constant-primitive-agrees? (Exact number) _ _ _ Copy [LiteralAtom proposed] =
+  integer-equal number proposed
+constant-primitive-agrees? (Exact _) _ _ _ _ _ = False
+constant-primitive-agrees? _ facts operation args op operands =
+  operation-equal operation op and constant-atoms-agree? facts args operands
+
+
+constant-code-agrees? : List ConstantEntry → List RuntimeInstruction →
+                        List RuntimeInstruction → Bool
+constant-code-agrees? _ [] [] = True
+constant-code-agrees? facts (instruction ∷ rest) (other ∷ remaining) =
+  constant-instruction-agrees? facts instruction other and
+  constant-code-agrees? facts rest remaining
+constant-code-agrees? _ _ _ = False
+
+
+;;; III. Edge provenance is checked against the original branch arms
+
+constant-target-agrees? : List ConstantEntry → RuntimeTarget → RuntimeTarget → Bool
+constant-target-agrees? facts (HTarget name args) (HTarget other operands) =
+  nat-equal? name other and constant-atoms-agree? facts args operands
+
+
+constant-branch-agrees? : ConstantFact → List ConstantEntry → RuntimeAtom →
+                         RuntimeTarget → RuntimeTarget → RuntimeTerminator → Bool
+constant-branch-agrees? (Exact (pos Z)) facts _ _ no (HJump target) =
+  constant-target-agrees? facts no target
+constant-branch-agrees? (Exact (pos (S Z))) facts _ yes _ (HJump target) =
+  constant-target-agrees? facts yes target
+constant-branch-agrees? (Exact (pos Z)) _ _ _ _ _ = False
+constant-branch-agrees? (Exact (pos (S Z))) _ _ _ _ _ = False
+constant-branch-agrees? _ facts test yes no (HBranch other left right) =
+  constant-atom-agrees? facts test other and
+  constant-target-agrees? facts yes left and constant-target-agrees? facts no right
+constant-branch-agrees? _ _ _ _ _ _ = False
+
+
+constant-terminal-agrees? : List ConstantEntry → RuntimeTerminator → RuntimeTerminator → Bool
+constant-terminal-agrees? facts (HJump target) (HJump other) =
+  constant-target-agrees? facts target other
+constant-terminal-agrees? facts (HBranch test yes no) proposed =
+  constant-branch-agrees? (atom-fact facts test) facts test yes no proposed
+constant-terminal-agrees? facts (HReturn atom) (HReturn other) =
+  constant-atom-agrees? facts atom other
+constant-terminal-agrees? _ (HTrap reason) (HTrap other) = nat-equal? reason other
+constant-terminal-agrees? _ _ _ = False
+
+
+;;; IV. Compare an exact subsequence of original executable blocks
+
+constant-block-agrees? : List ConstantEntry → RuntimeBlock → RuntimeBlock → Bool
+constant-block-agrees? facts (HBlock name binders code terminal)
+                             (HBlock other params body end) =
+  nat-equal? name other and same-runtime-binders? binders params and
+  constant-code-agrees? facts code body and constant-terminal-agrees? facts terminal end
+
+
+constant-blocks-agree? : ConstantState → List RuntimeBlock → List RuntimeBlock → Bool
+constant-blocks-agree? _ [] [] = True
+constant-blocks-agree? _ [] (_ ∷ _) = False
+constant-blocks-agree? state (block ∷ rest) proposed =
+  (_∈?_ (runtime-block-name block) (flow-blocks state))
+    | False = constant-blocks-agree? state rest proposed
+    | True = constant-block-head? state block rest proposed
+
+
+constant-block-head? : ConstantState → RuntimeBlock → List RuntimeBlock → List RuntimeBlock → Bool
+constant-block-head? _ _ _ [] = False
+constant-block-head? state block rest (other ∷ remaining) =
+  constant-block-agrees? (flow-facts state) block other and
+  constant-blocks-agree? state rest remaining
+
+
+;;; V. The public acceptance boundary reconstructs all authority
+
+data CheckedConstant :: Set
+  ConstantAccepted : RuntimeFunction → RuntimeFunction → ConstantState → CheckedConstant
+
+
+constant-original : CheckedConstant → RuntimeFunction
+constant-original (ConstantAccepted source _ _) = source
+
+
+constant-function : CheckedConstant → RuntimeFunction
+constant-function (ConstantAccepted _ candidate _) = candidate
+
+
+constant-flow : CheckedConstant → ConstantState
+constant-flow (ConstantAccepted _ _ state) = state
+
+
+admit-constant-candidate : Nat → RuntimeFunction → RuntimeFunction → ConstantState →
+                           Either ConstantAuditError CheckedConstant
+admit-constant-candidate fuel source candidate state =
+  propose-runtime-lowering candidate
+    | Left failure = Left (ConstantCandidateConstruction failure)
+    | Right erased =
+        verify-runtime-lowering fuel candidate erased
+          | Left failure = Left (ConstantCandidateRejected failure)
+          | Right _ = Right (ConstantAccepted source candidate state)
+
+
+check-constant-candidate : Nat → RuntimeFunction → RuntimeFunction → ConstantState →
+                           Either ConstantAuditError CheckedConstant
+check-constant-candidate fuel source candidate state =
+  same-signature? source candidate
+    | False = Left ConstantChangedSignature
+    | True =
+        constant-blocks-agree? state (runtime-blocks source) (runtime-blocks candidate)
+          | False = Left ConstantChangedProgram
+          | True = admit-constant-candidate fuel source candidate state
+
+
+verify-constant : Nat → RuntimeFunction → EffectCFG → ConstantState → RuntimeFunction →
+                  Either ConstantAuditError CheckedConstant
+verify-constant fuel source erased claimed candidate =
+  verify-runtime-lowering fuel source erased
+    | Left failure = Left (ConstantOriginalRejected failure)
+    | Right _ =
+        least-constant-flow source
+          | Left failure = Left failure
+          | Right state =
+              flow-equal? state claimed
+                | False = Left ConstantIncorrectFacts
+                | True = check-constant-candidate fuel source candidate state

@@ -1,0 +1,96 @@
+;;; Environment.mon --- Well-scoped delayed substitutions for Agda Core
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core environment closures sharing reindexing
+
+;;; Commentary:
+
+ A machine environment is an extension of the ORIGINAL ambient scope, not
+ a new term language. EnvExtend stores a suspended term in the preceding
+ extended scope. The old environment is not copied into the closure.
+
+ The direction of indices matters: Environment n m stores enough delayed
+ bindings to interpret a Term m in the originating scope n. Its structural
+ reification is a substitution m ⇒ n, not n ⇒ m.
+
+ As in Agda.Core.Reduce, the machine preserves delayed substitutions while
+ stepping. Reifying an environment by substitution loses sharing; that is
+ an explicit boundary, not a claim of optimal sharing-preserving quotation.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Maybe
+import Data.Fin
+import Logic.Derivation.ContextMorphisms
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+
+module Syntax.Agda.Core.Reduce.Environment where
+
+
+;;; I. Extension-indexed closure environment
+
+data Environment :: Nat → Nat → Set
+  EnvEmpty  : Environment n n
+  EnvExtend : Environment n m → Term m → Environment n (S m)
+
+| Extending an environment never changes its ORIGINAL source scope.
+empty-environment : (n : Nat) → Environment n n
+empty-environment _ = EnvEmpty
+
+bind-environment : Environment n m → Term m → Environment n (S m)
+bind-environment = EnvExtend
+
+
+;;; II. Find a delayed binding without eagerly substituting the environment
+
+| Nothing means that this index belongs to the original ambient context.
+| Just means that a suspended term occupies a newly introduced binder.
+| The one-binder weakening below is essential: a stored Term m is being
+| observed under the *additional* binder of the extended environment.
+lookup-bound : (m : Nat) → Environment n m → Fin m → Maybe (Term m)
+lookup-bound _ EnvEmpty _ = Nothing
+lookup-bound (S m) (EnvExtend env value) FZ =
+  Just (weaken m value)
+lookup-bound (S m) (EnvExtend env _) (FS i) =
+  lookup-bound m env i
+    | Just previous → Just (weaken m previous)
+    | Nothing       → Nothing
+
+
+;;; III. Quote a delayed environment into the ONE existing substitution GADT
+
+| The newest variable is assigned the old-scope value AFTER earlier
+| substitutions have been applied. Older variables inherit the exact same
+| prefix map. Substitution order cannot be reversed for dependent terms.
+environment-substitution : (n : Nat) → Environment n m → Sub m n
+environment-substitution n EnvEmpty = identity n
+environment-substitution n (EnvExtend env value) =
+  let σ = environment-substitution n env
+  in CMConsSubstitution (reindex σ value) σ
+
+close-environment : (n : Nat) → Environment n m → Term m → Term n
+close-environment n env term =
+  reindex (environment-substitution n env) term
+
+
+;;; IV. Non-authoritative, useful structural observations
+
+| Machine environments are not automatically well-typed substitutions.
+| A value of Environment n m establishes scoping only, never Γ ⊢ σ : Δ.
+extension-depth : Environment n m → Nat
+extension-depth EnvEmpty = Z
+extension-depth (EnvExtend env _) = S (extension-depth env)
+
+| The identity environment reconstructs its term without changing globals.
+identity-environment : (n : Nat) → Term n → Term n
+identity-environment n t = close-environment n (empty-environment n) t
+
+| Delayed application and eager single substitution must agree after
+| reification. In Cycle 68 this is a testable property, not a fabricated
+| dependent equality proof.
+reify-one : (n : Nat) → Term (S n) → Term n → Term n
+reify-one n body argument =
+  close-environment n (EnvExtend (empty-environment n) argument) body

@@ -1,0 +1,126 @@
+;;; KernelNeutralCaseChecking.mon --- Canonical neutral elimination replay
+
+:author Laluxx
+:version 0.1.0
+:keywords Agda dependent-case neutral whnf coverage canonical-inventory
+
+;;; Commentary:
+
+    Γ ⊢ s neutral       K;Γ ⊢ case s P bs : P(s)
+    ---------------------------------------------------
+              K;Γ ⊢ case s P bs neutral
+
+  Neutrality does not follow from a failed attempt to reduce a case.
+  The positive proof instead starts from an intrinsically neutral
+  scrutinee and independently reconstructs KNativeCase from the ORIGINAL
+  immutable KernelSignature. KNativeCase checks dependent motives and
+  every branch against the original nominal constructor inventory.
+
+  The checker can then lift a root case certificate through a function
+  application or projection head. Only the complete term's already
+  checked typing derivation grants typing authority to the final trace.
+
+  Cases on Globals and constructors are deliberately not classified as
+  neutral here. Ambiguous unfolding or unavailable computation produces
+  a separate rejection, never a purported normal form.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelNeutralCaseHead
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+
+module Syntax.Agda.Core.Checkers.KernelNeutralCaseChecking where
+
+
+;;; I. Certified root plus eliminator-spine congruence
+
+data KernelCertifiedNeutralCase :: KernelSignature Σ keys →
+                                   Context n → Term n → Set
+  CertifiedNeutralRoot        : (s : Term n) → (P : Term (S n)) →
+                                (arms : List (Nat, Term n)) →
+                                KernelNeutralHead s →
+                                (checked : KernelNativeCase kernel Γ) →
+                                kernel-native-term checked ≡ Case s P arms →
+                                KernelCertifiedNeutralCase kernel Γ (Case s P arms)
+  CertifiedNeutralApplication :
+                                KernelCertifiedNeutralCase kernel Γ function →
+                                (argument : Term n) →
+                                KernelCertifiedNeutralCase kernel Γ (App function argument)
+  CertifiedNeutralFirst       : KernelCertifiedNeutralCase kernel Γ pair →
+                                KernelCertifiedNeutralCase kernel Γ (First pair)
+  CertifiedNeutralSecond      : KernelCertifiedNeutralCase kernel Γ pair →
+                                KernelCertifiedNeutralCase kernel Γ (Second pair)
+
+| The output is indexed by the entire source. A successful leaf can never
+| be passed off as evidence for another application or another arm list.
+data SomeCertifiedNeutralCase :: KernelSignature Σ keys →
+                                 Context n → Term n → Set
+  CertifiedNeutralFound : KernelCertifiedNeutralCase kernel Γ term →
+                          SomeCertifiedNeutralCase kernel Γ term
+
+
+;;; II. Rejection classes preserve the distinction between stuck and bad
+
+data KernelNeutralError :: Set
+  NeutralNoCheckFuel       : KernelNeutralError
+  NeutralNotVariableHeaded : KernelNeutralError
+  NeutralCaseNotWellTyped  : NativeCheckError → KernelNeutralError
+  NeutralCaseNotNative     : KernelNeutralError
+  NeutralCaseWrongOrigin   : KernelNeutralError
+  NeutralContextError      : KernelNeutralError
+
+
+;;; III. Independent reconstruction of the original case declaration
+
+certify-neutral-case-head : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (term : Term n) →
+  Either KernelNeutralError (SomeCertifiedNeutralCase kernel Γ term)
+certify-neutral-case-head Z _ _ _ = Left NeutralNoCheckFuel
+certify-neutral-case-head (S fuel) kernel Γ (Case s P arms) =
+  neutral-head s
+    | Nothing → Left NeutralNotVariableHeaded
+    | Just (NeutralHeadFound head) →
+        public-synth-native fuel kernel Γ (Case s P arms)
+          | Left err → Left (NeutralCaseNotWellTyped err)
+          | Right (NativeInferred _ (KNativeCase checked)) →
+              same-scoped (kernel-native-term checked) (Case s P arms)
+                | Nothing → Left NeutralCaseWrongOrigin
+                | Just refl → Right (CertifiedNeutralFound
+                    (CertifiedNeutralRoot s P arms head checked refl))
+          | Right _ → Left NeutralCaseNotNative
+certify-neutral-case-head (S fuel) kernel Γ (App f argument) =
+  certify-neutral-case-head fuel kernel Γ f
+    | Left err → Left err
+    | Right (CertifiedNeutralFound proof) → Right
+        (CertifiedNeutralFound (CertifiedNeutralApplication proof argument))
+certify-neutral-case-head (S fuel) kernel Γ (First pair) =
+  certify-neutral-case-head fuel kernel Γ pair
+    | Left err → Left err
+    | Right (CertifiedNeutralFound proof) → Right
+        (CertifiedNeutralFound (CertifiedNeutralFirst proof))
+certify-neutral-case-head (S fuel) kernel Γ (Second pair) =
+  certify-neutral-case-head fuel kernel Γ pair
+    | Left err → Left err
+    | Right (CertifiedNeutralFound proof) → Right
+        (CertifiedNeutralFound (CertifiedNeutralSecond proof))
+certify-neutral-case-head (S fuel) kernel Γ _ = Left NeutralNotVariableHeaded
+
+
+;;; IV. Observations carry no additional typing authority
+
+certified-neutral-root-count : KernelCertifiedNeutralCase kernel Γ term → Nat
+certified-neutral-root-count (CertifiedNeutralRoot _ _ _ _ _ _) = S Z
+certified-neutral-root-count (CertifiedNeutralApplication proof _) =
+  certified-neutral-root-count proof
+certified-neutral-root-count (CertifiedNeutralFirst proof) =
+  certified-neutral-root-count proof
+certified-neutral-root-count (CertifiedNeutralSecond proof) =
+  certified-neutral-root-count proof

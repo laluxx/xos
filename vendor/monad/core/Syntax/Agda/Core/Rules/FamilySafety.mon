@@ -1,0 +1,384 @@
+;;; FamilySafety.mon --- Constructive strictly-positive family formation
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core positivity GADT family-formation evidence totality
+
+;;; Commentary:
+
+ A proof of absence is structural and binder-aware. Direct indexed heads
+ retain their family-free index proofs. Functional recursive fields have a
+ separate strict-positive derivation: every Pi domain is family-free and
+ recursion may occur only in the codomain. Arbitrary nesting, mutual
+ recursion and higher-order indexed admission remain unsupported.
+
+ Every successful operation returns an indexed proof object. No conversion
+ from a syntax-level Boolean to SafeFamily or NoSelf is provided. The proofs
+ here witness occurrence properties only: constructor return typing, family
+ universe formation, index typechecking and kernel admission remain separate.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Data.Bool
+import Data.Maybe
+import Logic.Derivation.ScopedKernel
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.SignatureMembership
+
+module Syntax.Agda.Core.Rules.FamilySafety where
+
+
+;;; I. Absence of one nominal family from the canonical core grammar
+
+data SafetyTarget :: Nat → Set
+  SafetyTerm : Term n → SafetyTarget n
+  SafetyTerms : List (Term n) → SafetyTarget n
+  SafetyFields : List (Nat, Term n) → SafetyTarget n
+
+data NoSelfEvidence :: Nat → SafetyTarget n → Set
+  NoVariable   : NoSelfEvidence family (SafetyTerm (V i))
+  NoOtherName  : Apart family id →
+                 NoSelfEvidence family (SafetyTerm (Global id))
+  NoUniverse   : NoSelfEvidence family (SafetyTerm (U ℓ))
+  NoPi         : NoSelfEvidence family (SafetyTerm a) →
+                 NoSelfEvidence family (SafetyTerm b) →
+                 NoSelfEvidence family (SafetyTerm (Pi a b))
+  NoSigma      : NoSelfEvidence family (SafetyTerm a) →
+                 NoSelfEvidence family (SafetyTerm b) →
+                 NoSelfEvidence family (SafetyTerm (Sigma a b))
+  NoLambda     : NoSelfEvidence family (SafetyTerm a) →
+                 NoSelfEvidence family (SafetyTerm t) →
+                 NoSelfEvidence family (SafetyTerm (Lam a t))
+  NoApplication : NoSelfEvidence family (SafetyTerm f) →
+                  NoSelfEvidence family (SafetyTerm x) →
+                  NoSelfEvidence family (SafetyTerm (App f x))
+  NoPair       : NoSelfEvidence family (SafetyTerm x) →
+                 NoSelfEvidence family (SafetyTerm y) →
+                 NoSelfEvidence family (SafetyTerm a) →
+                 NoSelfEvidence family (SafetyTerm (Pair x y a))
+  NoFirst      : NoSelfEvidence family (SafetyTerm p) →
+                 NoSelfEvidence family (SafetyTerm (First p))
+  NoSecond     : NoSelfEvidence family (SafetyTerm p) →
+                 NoSelfEvidence family (SafetyTerm (Second p))
+  NoUnit       : NoSelfEvidence family (SafetyTerm Unit)
+  NoTrivial    : NoSelfEvidence family (SafetyTerm Trivial)
+  NoIdentity   : NoSelfEvidence family (SafetyTerm a) →
+                 NoSelfEvidence family (SafetyTerm x) →
+                 NoSelfEvidence family (SafetyTerm y) →
+                 NoSelfEvidence family (SafetyTerm (Equal a x y))
+  NoRefl       : NoSelfEvidence family (SafetyTerm a) →
+                 NoSelfEvidence family (SafetyTerm x) →
+                 NoSelfEvidence family (SafetyTerm (Refl a x))
+  NoJ          : NoSelfEvidence family (SafetyTerm a) →
+                 NoSelfEvidence family (SafetyTerm x) →
+                 NoSelfEvidence family (SafetyTerm motive) →
+                 NoSelfEvidence family (SafetyTerm d) →
+                 NoSelfEvidence family (SafetyTerm y) →
+                 NoSelfEvidence family (SafetyTerm p) →
+                 NoSelfEvidence family (SafetyTerm (ElimJ a x motive d y p))
+  NoLet        : NoSelfEvidence family (SafetyTerm a) →
+                 NoSelfEvidence family (SafetyTerm x) →
+                 NoSelfEvidence family (SafetyTerm body) →
+                 NoSelfEvidence family (SafetyTerm (Let a x body))
+  NoAscription : NoSelfEvidence family (SafetyTerm t) →
+                 NoSelfEvidence family (SafetyTerm a) →
+                 NoSelfEvidence family (SafetyTerm (Ascribe t a))
+  NoConstructor : NoSelfEvidence family (SafetyTerms xs) →
+                  NoSelfEvidence family (SafetyTerm (Con id xs))
+  NoRecord     : NoSelfEvidence family (SafetyFields fields) →
+                 NoSelfEvidence family (SafetyTerm (Record id fields))
+  NoProjection : NoSelfEvidence family (SafetyTerm t) →
+                 NoSelfEvidence family (SafetyTerm (Proj id t))
+  NoCase       : NoSelfEvidence family (SafetyTerm t) →
+                 NoSelfEvidence family (SafetyTerm motive) →
+                 NoSelfEvidence family (SafetyFields branches) →
+                 NoSelfEvidence family (SafetyTerm (Case t motive branches))
+  NoTerms      : NoSelfEvidence family (SafetyTerms [])
+  NoTermsCons  : NoSelfEvidence family (SafetyTerm x) →
+                 NoSelfEvidence family (SafetyTerms xs) →
+                 NoSelfEvidence family (SafetyTerms (x ∷ xs))
+  NoFields     : NoSelfEvidence family (SafetyFields [])
+  NoFieldsCons : NoSelfEvidence family (SafetyTerm t) →
+                 NoSelfEvidence family (SafetyFields rest) →
+                 NoSelfEvidence family (SafetyFields ((id, t) ∷ rest))
+
+type NoSelf family term = NoSelfEvidence family (SafetyTerm term)
+type NoSelfTerms family terms = NoSelfEvidence family (SafetyTerms terms)
+type NoSelfFields family fields = NoSelfEvidence family (SafetyFields fields)
+
+
+;;; II. Decidable construction of the preceding indexed judgments
+
+map-no-self : Maybe a → (a → b) → Maybe b
+map-no-self (Just value) f = Just (f value)
+map-no-self Nothing _ = Nothing
+
+combine-no-self2 : Maybe a → Maybe b → (a → b → c) → Maybe c
+combine-no-self2 (Just left) (Just right) f = Just (f left right)
+combine-no-self2 _ _ _ = Nothing
+
+combine-no-self3 : Maybe a → Maybe b → Maybe c →
+                   (a → b → c → d) → Maybe d
+combine-no-self3 (Just first) (Just second) (Just third) f =
+  Just (f first second third)
+combine-no-self3 _ _ _ _ = Nothing
+
+combine-no-self6 : Maybe a → Maybe b → Maybe c → Maybe d → Maybe e → Maybe f →
+                   (a → b → c → d → e → f → g) → Maybe g
+combine-no-self6 (Just a) (Just b) (Just c) (Just d) (Just e) (Just f) build =
+  Just (build a b c d e f)
+combine-no-self6 _ _ _ _ _ _ _ = Nothing
+
+decide-no-self : (family : Nat) → (term : Term n) →
+                 Maybe (NoSelf family term)
+decide-no-self _ (V i) = Just NoVariable
+decide-no-self family (Global id) =
+  apart-nat family id
+    | Just proof → Just (NoOtherName proof)
+    | Nothing → Nothing
+decide-no-self _ (U ℓ) = Just NoUniverse
+decide-no-self f (Pi a b) =
+  combine-no-self2 (decide-no-self f a) (decide-no-self f b)
+    (λ left right → NoPi left right)
+decide-no-self f (Sigma a b) =
+  combine-no-self2 (decide-no-self f a) (decide-no-self f b)
+    (λ left right → NoSigma left right)
+decide-no-self f (Lam a body) =
+  combine-no-self2 (decide-no-self f a) (decide-no-self f body)
+    (λ left right → NoLambda left right)
+decide-no-self f (App x y) =
+  combine-no-self2 (decide-no-self f x) (decide-no-self f y)
+    (λ left right → NoApplication left right)
+decide-no-self f (Pair x y a) =
+  combine-no-self3 (decide-no-self f x) (decide-no-self f y)
+    (decide-no-self f a) (λ first second third → NoPair first second third)
+decide-no-self f (First p) =
+  map-no-self (decide-no-self f p) (λ proof → NoFirst proof)
+decide-no-self f (Second p) =
+  map-no-self (decide-no-self f p) (λ proof → NoSecond proof)
+decide-no-self _ Unit = Just NoUnit
+decide-no-self _ Trivial = Just NoTrivial
+decide-no-self f (Equal a x y) =
+  combine-no-self3 (decide-no-self f a) (decide-no-self f x)
+    (decide-no-self f y)
+    (λ first second third → NoIdentity first second third)
+decide-no-self f (Refl a x) =
+  combine-no-self2 (decide-no-self f a) (decide-no-self f x)
+    (λ type-proof value-proof → NoRefl type-proof value-proof)
+decide-no-self f (ElimJ a x motive d y p) =
+  combine-no-self6 (decide-no-self f a) (decide-no-self f x)
+    (decide-no-self f motive) (decide-no-self f d)
+    (decide-no-self f y) (decide-no-self f p)
+    (λ a-proof x-proof motive-proof d-proof y-proof p-proof →
+      NoJ a-proof x-proof motive-proof d-proof y-proof p-proof)
+decide-no-self f (Let annotation x body) =
+  combine-no-self3 (decide-no-self f annotation) (decide-no-self f x)
+    (decide-no-self f body)
+    (λ annotation-proof value-proof body-proof →
+      NoLet annotation-proof value-proof body-proof)
+decide-no-self f (Ascribe t annotation) =
+  combine-no-self2 (decide-no-self f t) (decide-no-self f annotation)
+    (λ term-proof annotation-proof → NoAscription term-proof annotation-proof)
+decide-no-self f (Con id xs) =
+  map-no-self (decide-no-self-terms f xs) (λ proof → NoConstructor proof)
+decide-no-self f (Record id fields) =
+  map-no-self (decide-no-self-fields f fields) (λ proof → NoRecord proof)
+decide-no-self f (Proj id t) =
+  map-no-self (decide-no-self f t) (λ proof → NoProjection proof)
+decide-no-self f (Case t motive branches) =
+  combine-no-self3 (decide-no-self f t) (decide-no-self f motive)
+    (decide-no-self-fields f branches)
+    (λ term-proof motive-proof branches-proof →
+      NoCase term-proof motive-proof branches-proof)
+
+decide-no-self-terms : (family : Nat) → (xs : List (Term n)) →
+                       Maybe (NoSelfTerms family xs)
+decide-no-self-terms _ [] = Just NoTerms
+decide-no-self-terms f (x ∷ xs) =
+  combine-no-self2 (decide-no-self f x) (decide-no-self-terms f xs)
+    (λ current rest → NoTermsCons current rest)
+
+decide-no-self-fields : (family : Nat) → (xs : List (Nat, Term n)) →
+                        Maybe (NoSelfFields family xs)
+decide-no-self-fields _ [] = Just NoFields
+decide-no-self-fields f ((id, x) ∷ rest) =
+  combine-no-self2 (decide-no-self f x) (decide-no-self-fields f rest)
+    (λ current further → NoFieldsCons current further)
+
+
+;;; III. Direct indexed heads and strictly-positive functional fields
+
+| A recursive index may not itself mention the current inductive family.
+| These are exactly the direct recursive fields allowed by this kernel
+| fragment, not a claim to support arbitrary nested strictly positive functors.
+data FamilyHead :: Nat → Term n → Set
+  HeadFamily : FamilyHead family (Global family)
+  HeadIndex  : FamilyHead family head → NoSelf family index →
+               FamilyHead family (App head index)
+
+prove-family-head : (family : Nat) → (t : Term n) → Maybe (FamilyHead family t)
+prove-family-head family (Global id) =
+  equal-nat family id
+    | Just refl → Just HeadFamily
+    | Nothing → Nothing
+prove-family-head family (App head index) =
+  combine-no-self2 (prove-family-head family head)
+    (decide-no-self family index)
+    (λ prefix absent → HeadIndex prefix absent)
+prove-family-head _ _ = Nothing
+
+| The term's position is relevant. A family in the DOMAIN of a Pi is not
+| an admissible recursive field under this deliberately restricted rule.
+| Agda's constructor-argument rule: recursive Pi domains must not contain
+| the new family, even under another Pi. This is STRICT positivity, not
+| sign counting; (D → Unit) → Unit is deliberately excluded.
+| https://agda.readthedocs.io/en/latest/language/data-types.html#strict-positivity
+| NoSelf traverses all original SCExpr constructors, including J and cases.
+data StrictPositive :: Nat → Term n → Set
+  PositiveAbsent : NoSelf family term → StrictPositive family term
+  PositiveSelf : StrictPositive family (Global family)
+  PositiveFunction : NoSelf family domain →
+    StrictPositive family codomain →
+    StrictPositive family (Pi domain codomain)
+
+prefer-no-self : Maybe a → Maybe a → Maybe a
+prefer-no-self (Just value) _ = Just value
+prefer-no-self Nothing fallback = fallback
+
+prove-global-positive : (family : Nat) → (id : Nat) →
+  Maybe (StrictPositive family (Global id))
+prove-global-positive family id =
+  equal-nat family id
+    | Just refl → Just PositiveSelf
+    | Nothing → Nothing
+
+prove-positive-pi : (family : Nat) → (domain : Term n) →
+  (codomain : Term n) → Maybe (StrictPositive family (Pi domain codomain))
+prove-positive-pi family domain codomain =
+  combine-no-self2 (decide-no-self family domain)
+    (prove-strict-positive family codomain)
+    (λ absent positive → PositiveFunction absent positive)
+
+prove-strict-positive : (family : Nat) → (term : Term n) →
+  Maybe (StrictPositive family term)
+prove-strict-positive family (Global id) =
+  prefer-no-self (prove-global-positive family id)
+    (map-no-self (decide-no-self family (Global id))
+      (λ absent → PositiveAbsent absent))
+prove-strict-positive family (Pi a b) =
+  prefer-no-self
+    (map-no-self (decide-no-self family (Pi a b))
+      (λ absent → PositiveAbsent absent))
+    (prove-positive-pi family a b)
+prove-strict-positive family term =
+  map-no-self (decide-no-self family term)
+    (λ absent → PositiveAbsent absent)
+
+
+data SafeField :: Nat → Term n → Set
+  HigherRecursive : StrictPositive family term → SafeField family term
+  NonRecursiveField : NoSelf family term → SafeField family term
+  DirectRecursive   : FamilyHead family term → SafeField family term
+
+prove-safe-field : (family : Nat) → (term : Term n) → Maybe (SafeField family term)
+prove-safe-field family term =
+  decide-no-self family term
+    | Just absent → Just (NonRecursiveField absent)
+    | Nothing →
+        prove-family-head family term
+          | Just direct → Just (DirectRecursive direct)
+          | Nothing →
+              prove-strict-positive family term
+                | Nothing → Nothing
+                | Just proof → Just (HigherRecursive proof)
+
+| The return term must be headed by the SAME family and is never invented
+| from the constructor name. Indexed terms are retained under field binders.
+data SafeConstructor :: Nat → Constructor n → Set
+  SafeReturn : FamilyHead family result →
+               SafeConstructor family (Returns id name result)
+  SafeTake   : SafeField family (parameter-type p) →
+               SafeConstructor family rest →
+               SafeConstructor family (Takes p rest)
+
+prove-safe-constructor : (family : Nat) → (c : Constructor n) →
+                         Maybe (SafeConstructor family c)
+prove-safe-constructor family (Returns id name t) =
+  map-no-self (prove-family-head family t) (λ result → SafeReturn result)
+prove-safe-constructor family (Takes p rest) =
+  combine-no-self2 (prove-safe-field family (parameter-type p))
+    (prove-safe-constructor family rest)
+    (λ field next → SafeTake field next)
+
+data SafeConstructors :: Nat → List (Constructor n) → Set
+  NoConstructors   : SafeConstructors family []
+  MoreConstructors : SafeConstructor family c → SafeConstructors family rest →
+                     SafeConstructors family (c ∷ rest)
+
+prove-safe-constructors : (family : Nat) → (cs : List (Constructor n)) →
+                          Maybe (SafeConstructors family cs)
+prove-safe-constructors _ [] = Just NoConstructors
+prove-safe-constructors family (c ∷ rest) =
+  combine-no-self2 (prove-safe-constructor family c)
+    (prove-safe-constructors family rest)
+    (λ first remaining → MoreConstructors first remaining)
+
+
+;;; IV. Full parameter telescopes are checked for self occurrence
+
+data SafeFamily :: DataFamily n → Set
+  SafeData      : SafeConstructors id constructors →
+                  SafeFamily (DataBody id moduleId name level constructors)
+  SafeParameter : NoSelf (family-id rest) (parameter-type p) →
+                  SafeFamily rest → SafeFamily (DataBind p rest)
+
+prove-safe-family : (family : DataFamily n) → Maybe (SafeFamily family)
+prove-safe-family (DataBody id moduleId name level cs) =
+  map-no-self (prove-safe-constructors id cs) (λ proofs → SafeData proofs)
+prove-safe-family (DataBind p rest) =
+  combine-no-self2
+    (decide-no-self (family-id rest) (parameter-type p))
+    (prove-safe-family rest)
+    (λ independent safe → SafeParameter independent safe)
+
+| A SafeFamily certifies this deliberately strict syntactic occurrence
+| condition. It does NOT certify a constructor's types, universe levels,
+| return-index typing, or the canonical global signature.
+
+has-family-proof : Maybe a → Bool
+has-family-proof (Just _) = True
+has-family-proof Nothing = False
+
+test-family-id : Nat
+test-family-id = S (S (S (S (S (S (S Z))))))
+
+test-other-id : Nat
+test-other-id = (S test-family-id)
+
+tests
+  :term:
+  assert-eq (has-family-proof
+    (prove-family-head test-family-id (Global test-family-id))) True
+    "a family head is accepted exactly when its global identity matches"
+  assert-eq (has-family-proof (decide-no-self test-family-id (Global test-other-id))) True
+    "a distinct global head has a structural absence witness"
+  assert-eq (has-family-proof (decide-no-self test-family-id (Global test-family-id))) False
+    "the current family head has no absence witness"
+  assert-eq
+    (has-family-proof
+      (prove-strict-positive test-family-id
+        (Pi (Global test-other-id) (Global test-family-id))))
+    True
+    "strict positivity admits recursion only in the codomain"
+  assert-eq
+    (has-family-proof
+      (prove-strict-positive test-family-id
+        (Pi (Global test-family-id) (Global test-family-id))))
+    False
+    "strict positivity rejects recursion in a function domain"
+  :term:

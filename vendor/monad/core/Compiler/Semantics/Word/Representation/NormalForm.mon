@@ -1,0 +1,226 @@
+;;; NormalForm.mon --- Euclidean normal forms and canonical Word64 residues
+
+:author Laluxx
+:version 0.21.0
+:keywords compiler Word64 residue canonical quotient normal form modulo
+
+;;; Commentary:
+
+| Canonical.reduce-mod-word is the ONLY producer of Word64 reductions.
+| A divisional certificate is not an optimization certificate unless its
+| q,r satisfy n=r+q*2^64 and 0<=r<2^64. The canonical representative is
+| precisely r. This distinction matters for signed wraparound, high carry,
+| very large literals and any optimization using modular equivalence.
+|
+| Proof-relevant normal forms carry the original Euclidean witness. The
+| independent runtime gate reads back the original divider. We do not
+| turn a Boolean normal-form check into a proof without the reflection
+| step provided by the existing Compiler.Support.ReflectedNat.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Support.ReflectedNat
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.Representation.Euclidean
+import Compiler.Semantics.Word.Representation.Reflection
+
+module Compiler.Semantics.Word.Representation.NormalForm where
+
+
+;;; I. A residue class is not an unbounded signed integer
+
+word-base : Nat
+word-base = word-modulus
+
+||| This identity is definitional: there is only one modulus in the compiler.
+word-base-definition : word-base ≡ word-modulus
+word-base-definition = refl
+
+||| A bounded remainder is a canonical unsigned representative. It does
+||| not imply that the corresponding term denotes any particular Core type.
+data WordResidue (n : Nat) :: Set
+  ResidueFromDivision : Euclidean n word-modulus → WordResidue n
+
+residue-euclidean : {n : Nat} → WordResidue n → Euclidean n word-modulus
+residue-euclidean (ResidueFromDivision e) = e
+
+residue-quotient : {n : Nat} → WordResidue n → Nat
+residue-quotient (ResidueFromDivision e) = quotient-proof e
+
+residue-remainder : {n : Nat} → WordResidue n → Nat
+residue-remainder (ResidueFromDivision e) = remainder-proof e
+
+residue-equation : {n : Nat} → (w : WordResidue n) →
+  n ≡ residue-remainder w + residue-quotient w * word-modulus
+residue-equation (ResidueFromDivision e) = euclidean-equation e
+
+residue-bound : {n : Nat} → (w : WordResidue n) →
+  LessThan (residue-remainder w) word-modulus
+residue-bound (ResidueFromDivision e) = euclidean-bound e
+
+||| This is a proof-carrying *constructor*, not an unsafe truncation.
+construct-word-residue : (n : Nat) → Maybe (WordResidue n)
+construct-word-residue n =
+  construct-division n word-modulus
+    | Nothing = Nothing
+    | Just quotient = Just (ResidueFromDivision quotient)
+
+
+;;; II. Fast numeric normal-form acceptance
+
+data ResidueFault :: Set
+  InvalidResidue : Nat → ResidueFault
+  IncorrectQuotient : Nat → Nat → ResidueFault
+  IncorrectRemainder : Nat → Nat → ResidueFault
+  IncorrectModulo : Nat → Nat → ResidueFault
+  IncorrectWordRepresentation : ResidueFault
+  CorruptedResidueEvidence : ResidueFault
+
+data CheckedResidue :: Set
+  InspectedResidue : Nat → Nat → Nat → Word64 → CheckedResidue
+
+residue-source : CheckedResidue → Nat
+residue-source (InspectedResidue source _ _ _) = source
+
+residue-q : CheckedResidue → Nat
+residue-q (InspectedResidue _ q _ _) = q
+
+residue-r : CheckedResidue → Nat
+residue-r (InspectedResidue _ _ r _) = r
+
+residue-word : CheckedResidue → Word64
+residue-word (InspectedResidue _ _ _ word) = word
+
+||| O(log n) arithmetic algorithm under the original divider's contract;
+||| does not run reflected equality on a 2^64-sized Peano value.
+check-word-residue : Nat → Either ResidueFault CheckedResidue
+check-word-residue n =
+  divide-positive n word-modulus
+    | Divided q r
+      | r >= word-modulus -> Left (InvalidResidue r)
+      | r + q * word-modulus /= n -> Left (IncorrectModulo n r)
+      | r /= reduce-mod-word n  ->
+          Left (IncorrectRemainder r (reduce-mod-word n))
+      | otherwise -> Right (InspectedResidue n q r (canonical-word n))
+
+||| Untrusted persisted result is replayed in addition to its equation.
+readback-word-residue : CheckedResidue → Bool
+readback-word-residue (InspectedResidue n q r word) =
+  r < word-modulus and n == r + q * word-modulus and
+  quotient-of (divide-positive n word-modulus) == q and
+  remainder-of (divide-positive n word-modulus) == r and
+  r == reduce-mod-word n and
+  word-equal? word (canonical-word n)
+
+
+;;; III. Congruence in the quotient ring Z/(2^64)
+
+||| Two naturals represent the same unsigned Word64 exactly when their
+||| normal forms agree. This is an executable equivalence decision, not
+||| an assertion that their unbounded Nat values are equal.
+congruent-word? : Nat → Nat → Bool
+congruent-word? left right =
+  reduce-mod-word left == reduce-mod-word right
+
+||| A stronger witness for a concrete congruence contains BOTH independently
+||| accepted normal forms. A forged modulo result fails readback.
+data ResidueCongruence :: Set
+  SameWordResidue : CheckedResidue → CheckedResidue →
+                    ResidueCongruence
+
+construct-congruence : Nat → Nat →
+  Either ResidueFault ResidueCongruence
+construct-congruence left right =
+  check-word-residue left
+    | Left fault = Left fault
+    | Right leftResidue =
+        check-word-residue right
+          | Left fault = Left fault
+          | Right rightResidue
+            | residue-r leftResidue /= residue-r rightResidue  ->
+                Left (IncorrectModulo left right)
+            | otherwise -> Right (SameWordResidue leftResidue rightResidue)
+
+readback-congruence : ResidueCongruence → Bool
+readback-congruence (SameWordResidue left right) =
+  readback-word-residue left and readback-word-residue right and
+  residue-r left == residue-r right and
+  word-equal? (residue-word left) (residue-word right)
+
+||| Congruence of values DOES NOT imply equality of original Nat values.
+||| The projection goes to the canonical ring, never back into unbounded Nat.
+congruence-word : ResidueCongruence → Word64
+congruence-word (SameWordResidue left _) = residue-word left
+
+
+;;; IV. Exact Word64 signed encoding stays separate
+
+||| Observe signed interpretation only after canonical unsigned reduction.
+||| Do not reinterpret a high bit of an unbounded mathematical integer.
+canonical-signed : Nat → Int
+canonical-signed n = word-signed (canonical-word n)
+
+canonical-unsigned : Nat → Nat
+canonical-unsigned n = word-unsigned (canonical-word n)
+
+negative-word? : Word64 → Bool
+negative-word? word = word-unsigned word >= word-sign-bit
+
+||| Canonical two's complement is exactly the existing signed decoder.
+sign-consistent? : Word64 → Bool
+sign-consistent? word
+  | not (word-in-range? word) -> False
+sign-consistent? word
+  | negative-word? word -> word-unsigned word >= word-sign-bit
+sign-consistent? word = word-unsigned word < word-sign-bit
+
+||| This property is about representation only. It cannot certify source
+||| language signed overflow behavior for an arbitrary Core primitive.
+
+
+;;; V. Word64 overflow relation, checked without inventing signed axioms
+
+data SumOverflow :: Set
+  NoCarry : SumOverflow
+  OneCarry : SumOverflow
+  OverflowInvalid : Nat → SumOverflow
+
+sum-overflow : Word64 → Word64 → SumOverflow
+sum-overflow x y =
+  divide-positive (word-unsigned x + word-unsigned y) word-modulus
+    | Divided 0 _ = NoCarry
+    | Divided 1 _ = OneCarry
+    | Divided other _ = OverflowInvalid other
+
+||| For canonical inputs, x+y is less than 2*modulus and carry is 0 or 1.
+||| The concrete checker enforces this condition without claiming a general
+||| theorem from it.
+check-addition-normal-form : Word64 → Word64 → Bool
+check-addition-normal-form left right
+  | not (word-in-range? left and word-in-range? right) -> False
+check-addition-normal-form left right =
+  check-word-residue (word-unsigned left + word-unsigned right)
+    | Left _ = False
+    | Right residue =
+        residue-q residue <= 1 and
+        word-equal? (residue-word residue) (add-word left right) and
+        readback-word-residue residue
+
+
+;;; VI. Proof boundaries
+
+| A constructive theorem of full quotient correctness must establish:
+|    n = r + q*B, 0<=r<B, and uniqueness of such q,r.
+| The first two are present in WordResidue, the numeric constructor
+| independently checks both, and the source compiler's divide-positive
+| must still be justified for all inputs. The third is a Nat order theorem,
+| not provided here by a brute-force comparison of two particular outputs.

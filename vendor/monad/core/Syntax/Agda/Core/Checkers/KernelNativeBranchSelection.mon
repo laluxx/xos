@@ -1,0 +1,121 @@
+;;; KernelNativeBranchSelection.mon --- Proof-producing canonical ι selection
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-elimination canonical-branch case-reduction
+
+;;; Commentary:
+
+ To perform certified ι-reduction it is insufficient to read the
+ scrutinee's constructor ID and search the branch list. The reduction
+ rule carries two equalities:
+
+   1. scrutinee(case) ≡ Con id fields
+   2. branch-for id (branches(case)) ≡ Just body
+
+ The equations are *proofs*, not facts emitted by a debug trace. In
+ particular, KCIotaNative must not receive reflexivity terms merely
+ because an implementation looked at the same numeric head earlier.
+ This module turns the reduction's two runtime discriminations into
+ dependently indexed witnesses whose equalities can be consumed by the
+ existing KernelConverts rule. No new expression syntax or case authority
+ is introduced. Proofs remain attached to the SAME KernelNativeCase.
+
+ A neutral scrutinee has no ι step. An absent branch is rejected. In
+ either situation the API returns Nothing, never a fabricated equality.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelNativeBranchSelection where
+
+
+;;; I. Constructor shape is a proposition indexed by the original case
+
+data CaseConstructorHead :: KernelNativeCase kernel Γ → Set
+  ConstructorHead : (id : Nat) → (fields : List (Term n)) →
+    kernel-native-scrutinee checked ≡ Con id fields →
+    CaseConstructorHead checked
+
+constructor-from-case : (checked : KernelNativeCase kernel Γ) →
+  Maybe (CaseConstructorHead checked)
+constructor-from-case checked =
+  kernel-native-scrutinee checked
+    | Con id fields →
+        same-scoped (kernel-native-scrutinee checked) (Con id fields)
+          | Nothing → Nothing
+          | Just refl → Just (ConstructorHead id fields refl)
+    | _ → Nothing
+
+
+;;; II. Branch lookup produces its own dependent equation
+
+data CaseBranchSelection :: KernelNativeCase kernel Γ → Nat → Set
+  SelectedBranch : (body : Term n) →
+    branch-for id (kernel-native-branches checked) ≡ Just body →
+    CaseBranchSelection checked id
+
+select-case-branch : (checked : KernelNativeCase kernel Γ) →
+  (id : Nat) → Maybe (CaseBranchSelection checked id)
+select-case-branch checked id =
+  branch-for id (kernel-native-branches checked)
+    | Nothing → Nothing
+    | Just body → Just (SelectedBranch body refl)
+
+
+;;; III. Joined evidence contains the exact computation premises
+
+| Neither branch nor fields are chosen from an untrusted list: the
+| original KernelNativeCase owns the entire certified inventory.
+data CaseIotaRedex :: KernelNativeCase kernel Γ → Set
+  CaseIotaRedex :
+    (id : Nat) → (fields : List (Term n)) → (body : Term n) →
+    kernel-native-scrutinee checked ≡ Con id fields →
+    branch-for id (kernel-native-branches checked) ≡ Just body →
+    CaseIotaRedex checked
+
+find-native-redex : (checked : KernelNativeCase kernel Γ) →
+  Maybe (CaseIotaRedex checked)
+find-native-redex checked =
+  constructor-from-case checked
+    | Nothing → Nothing
+    | Just (ConstructorHead id fields scrutinee-equality) →
+        select-case-branch checked id
+          | Nothing → Nothing
+          | Just (SelectedBranch body branch-equality) →
+              Just (CaseIotaRedex id fields body
+                scrutinee-equality branch-equality)
+
+
+;;; IV. The reduct is computed from evidence, not supplied by the caller
+
+native-redex-target : CaseIotaRedex checked → Term n
+native-redex-target (CaseIotaRedex id fields body _ _) =
+  apply-constructor-branch body fields
+
+native-redex-id : CaseIotaRedex checked → Nat
+native-redex-id (CaseIotaRedex id _ _ _ _) = id
+
+| A caller may inspect the target but cannot use this observation as
+| type-preservation evidence. KCIotaNative still requires the separate
+| KernelHasType derivation for that exact computed reduct.
+data NativeRedexReport :: Set
+  RedexNotFound : NativeRedexReport
+  RedexComputed : Nat → NativeRedexReport
+
+inspect-native-redex : KernelNativeCase kernel Γ → NativeRedexReport
+inspect-native-redex checked =
+  find-native-redex checked
+    | Nothing → RedexNotFound
+    | Just redex → RedexComputed (native-redex-id redex)
+
+| This module intentionally has no constructor returning KernelConverts.
+| Case selection and typing preservation are separate obligations.

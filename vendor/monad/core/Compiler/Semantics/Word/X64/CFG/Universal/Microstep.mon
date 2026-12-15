@@ -1,0 +1,357 @@
+;;; Microstep.mon --- Reconcile basic-block semantics with real small steps
+
+:author   Laluxx
+:version  0.16.0
+:keywords CompCert executable block big-step small-step commuting square
+
+;;; Commentary:
+
+| Cycle 15 had two executable interpretations of the same native block:
+| execute-native-block folds the instruction list, while native-progress
+| takes individual machine steps.  An equality of *block endpoints* does
+| not prove an equation about native-progress without a bridge.
+|
+| This module independently runs the ORIGINAL small-step interpreters for
+| exactly 1 + length(body) steps, checks the silent-prefix/terminal-event
+| split and compares the result against the ORIGINAL block evaluators.
+| The count is a semantic cost; ELF byte sizes are irrelevant.
+|
+| These checks are concrete, valuation-indexed translation validation.
+| They do not manufacture universal identity proofs from Boolean answers.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.CFG.Shape
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Progress
+
+import Compiler.Semantics.Word.X64.Denotation
+module Compiler.Semantics.Word.X64.CFG.Universal.Microstep where
+
+
+;;; I. A small-step transcript is kept separate from a block square
+
+data MicroFault :: Set
+  InvalidMicroShape : BlockId → MicroFault
+  UnrelatedMicroEntry : BlockId → MicroFault
+  AbstractMicroFailed : BlockId → Nat → AbstractFault → MicroFault
+  NativeMicroFailed : BlockId → Nat → NativeStepFault → MicroFault
+  AbstractMicroMismatch : BlockId → MicroFault
+  NativeMicroMismatch : BlockId → MicroFault
+  MicroWrongSourceCount : BlockId → Nat → Nat → MicroFault
+  MicroWrongTargetCount : BlockId → Nat → Nat → MicroFault
+  MicroWrongSourceEvent : BlockId → MicroFault
+  MicroWrongTargetEvent : BlockId → MicroFault
+  MicroChangedSuccessor : BlockId → MicroFault
+  MicroUnrelatedSuccessor : BlockId → MicroFault
+  MicroWrongVisibleTrace : BlockId → MicroFault
+  MicroWrongStartingPosition : BlockId → MicroFault
+  MicroMalformedClaim : BlockId → MicroFault
+  MicroSourceNotReady : BlockId → MicroFault
+  MicroTargetNotReady : BlockId → MicroFault
+  MicroBlockMismatch : BlockId → BlockId → MicroFault
+  MicroSourceHaltedEarly : BlockId → MicroFault
+  MicroTargetHaltedEarly : BlockId → MicroFault
+  MicroZeroCost : BlockId → MicroFault
+
+
+data AbstractMicroRun :: Set
+  AbstractMicro : AbstractConfiguration → List AbstractWitness →
+                  AbstractConfiguration → AbstractMicroRun
+
+data NativeMicroRun :: Set
+  NativeMicro : NativeConfiguration → List NativeWitness →
+                NativeConfiguration → NativeMicroRun
+
+micro-source-before : AbstractMicroRun → AbstractConfiguration
+micro-source-before (AbstractMicro before _ _) = before
+
+micro-source-after : AbstractMicroRun → AbstractConfiguration
+micro-source-after (AbstractMicro _ _ after) = after
+
+micro-source-witnesses : AbstractMicroRun → List AbstractWitness
+micro-source-witnesses (AbstractMicro _ steps _) = steps
+
+micro-target-before : NativeMicroRun → NativeConfiguration
+micro-target-before (NativeMicro before _ _) = before
+
+micro-target-after : NativeMicroRun → NativeConfiguration
+micro-target-after (NativeMicro _ _ after) = after
+
+micro-target-witnesses : NativeMicroRun → List NativeWitness
+micro-target-witnesses (NativeMicro _ steps _) = steps
+
+source-micro-count : AbstractMicroRun → Nat
+source-micro-count run = length (micro-source-witnesses run)
+
+target-micro-count : NativeMicroRun → Nat
+target-micro-count run = length (micro-target-witnesses run)
+
+source-micro-actions : AbstractMicroRun → List ControlAction
+source-micro-actions run =
+  abstract-witness-actions (micro-source-witnesses run)
+
+target-micro-actions : NativeMicroRun → List ControlAction
+target-micro-actions run =
+  native-witness-actions (micro-target-witnesses run)
+
+
+;;; II. A structural, total walk through the original source semantics
+
+walk-abstract-micro : Nat → Valuation → List RegisterBinding →
+                      MachineCFG → AbstractConfiguration →
+                      Either MicroFault AbstractMicroRun
+walk-abstract-micro Z _ _ _ initial =
+  Right (AbstractMicro initial [] initial)
+walk-abstract-micro (S remaining) rho bindings cfg initial =
+  abstract-position initial
+    | AtAbstract label _ =
+        abstract-progress rho bindings cfg initial
+          | Left fault = Left (AbstractMicroFailed label remaining fault)
+          | Right step =
+              walk-abstract-micro remaining rho bindings cfg
+                (abstract-result step)
+                | Left fault = Left fault
+                | Right (AbstractMicro _ rest final) =
+                    Right (AbstractMicro initial
+                      (ObservedAbstract initial (abstract-action step)
+                        (abstract-result step) ∷ rest) final)
+    | _ = Left (MicroSourceHaltedEarly (machine-entry cfg))
+
+
+;;; III. A structurally separate target walk, not a delegated fold
+
+walk-native-micro : Nat → NativeProgram → NativeConfiguration →
+                    Either MicroFault NativeMicroRun
+walk-native-micro Z _ initial =
+  Right (NativeMicro initial [] initial)
+walk-native-micro (S remaining) cfg initial =
+  native-pc initial
+    | AtNative label _ =
+        native-progress cfg initial
+          | Left fault = Left (NativeMicroFailed label remaining fault)
+          | Right step =
+              walk-native-micro remaining cfg (step-result step)
+                | Left fault = Left fault
+                | Right (NativeMicro _ rest final) =
+                    Right (NativeMicro initial
+                      (ObservedNative initial (step-action step)
+                        (step-result step) ∷ rest) final)
+    | _ = Left (MicroTargetHaltedEarly (native-entry cfg))
+
+
+;;; IV. A body is silent, its terminal transfer is observable
+
+silent-then-event? : List ControlAction → Bool
+silent-then-event? [] = False
+silent-then-event? [τ] = False
+silent-then-event? [_] = True
+silent-then-event? (τ ∷ tail) = silent-then-event? tail
+silent-then-event? _ = False
+
+only-silent? : List ControlAction → Bool
+only-silent? [] = True
+only-silent? (τ ∷ rest) = only-silent? rest
+only-silent? _ = False
+
+last-action : List ControlAction → Maybe ControlAction
+last-action [] = Nothing
+last-action [single] = Just single
+last-action (_ ∷ rest) = last-action rest
+
+source-terminal-event : AbstractMicroRun → Maybe ControlAction
+source-terminal-event run = last-action (source-micro-actions run)
+
+target-terminal-event : NativeMicroRun → Maybe ControlAction
+target-terminal-event run = last-action (target-micro-actions run)
+
+micro-exact-shape? : AbstractMicroRun → NativeMicroRun → Bool
+micro-exact-shape? source target =
+  silent-then-event? (source-micro-actions source) and
+  silent-then-event? (target-micro-actions target)
+
+
+;;; V. An accepted micro-square carries two actual step inventories
+
+data MicroSquare :: Set
+  ExactMicroSquare : BlockId → Valuation →
+                     AbstractMicroRun → NativeMicroRun →
+                     ControlAction → MicroSquare
+
+micro-square-label : MicroSquare → BlockId
+micro-square-label (ExactMicroSquare label _ _ _ _) = label
+
+micro-square-valuation : MicroSquare → Valuation
+micro-square-valuation (ExactMicroSquare _ rho _ _ _) = rho
+
+micro-square-source : MicroSquare → AbstractMicroRun
+micro-square-source (ExactMicroSquare _ _ source _ _) = source
+
+micro-square-target : MicroSquare → NativeMicroRun
+micro-square-target (ExactMicroSquare _ _ _ target _) = target
+
+micro-square-event : MicroSquare → ControlAction
+micro-square-event (ExactMicroSquare _ _ _ _ event) = event
+
+micro-source-cost : MachineBlock → Nat
+micro-source-cost block = S (length (machine-instructions block))
+
+micro-target-cost : NativeBlock → Either CostError Nat
+micro-target-cost block = target-block-cost block
+
+
+;;; VI. Independent big-/small-step reconciliation
+
+check-micro-square : Valuation → List RegisterBinding →
+                     MachineCFG → NativeProgram →
+                     MachineBlock → NativeBlock →
+                     AbstractConfiguration → NativeConfiguration →
+                     Either MicroFault MicroSquare
+check-micro-square rho bindings machine native from to source target
+  | machine-block-id from /= native-block-id to =
+      Left (MicroBlockMismatch (machine-block-id from) (native-block-id to))
+  | not (block-frontier-related? rho source target) =
+      Left (UnrelatedMicroEntry (machine-block-id from))
+  | not (abstract-pc-equal? (abstract-position source)
+                           (AtAbstract (machine-block-id from) 0)) =
+      Left (MicroWrongStartingPosition (machine-block-id from))
+  | not (native-pc-equal? (native-pc target)
+                         (AtNative (native-block-id to) 0)) =
+      Left (MicroWrongStartingPosition (native-block-id to))
+  | otherwise =
+      check-block-pair from to
+        | Left _ = Left (InvalidMicroShape (machine-block-id from))
+        | Right _ =
+            micro-target-cost to
+              | Left _ = Left (InvalidMicroShape (native-block-id to))
+              | Right targetCount =
+                  walk-abstract-micro (micro-source-cost from) rho bindings
+                    machine source
+                    | Left fault = Left fault
+                    | Right src =
+                        walk-native-micro targetCount native target
+                          | Left fault = Left fault
+                          | Right dst =
+                              reconcile-micro-square rho bindings
+                                from to src dst
+
+reconcile-micro-square : Valuation → List RegisterBinding →
+                         MachineBlock → NativeBlock →
+                         AbstractMicroRun → NativeMicroRun →
+                         Either MicroFault MicroSquare
+reconcile-micro-square rho bindings from to src dst
+  | not (micro-exact-shape? src dst) =
+      Left (MicroWrongVisibleTrace (machine-block-id from))
+  | not (same-actions? (visible-actions (source-micro-actions src))
+                       (visible-actions (target-micro-actions dst))) =
+      Left (MicroWrongVisibleTrace (machine-block-id from))
+  | not (block-frontier-related? rho (micro-source-after src)
+                                     (micro-target-after dst)) =
+      Left (MicroUnrelatedSuccessor (machine-block-id from))
+  | otherwise =
+      execute-abstract-block rho bindings from (abstract-data
+        (micro-source-before src))
+        | Left _ = Left (AbstractMicroMismatch (machine-block-id from))
+        | Right (AbstractBlockDone after event) =
+            execute-native-block to (native-data (micro-target-before dst))
+              | Left _ = Left (NativeMicroMismatch (native-block-id to))
+              | Right (NativeBlockDone expected other)
+                | not (abstract-configuration-equal?
+                        after (micro-source-after src)) =
+                    Left (AbstractMicroMismatch (machine-block-id from))
+                | not (native-configuration-equal?
+                        expected (micro-target-after dst)) =
+                    Left (NativeMicroMismatch (native-block-id to))
+                | not (same-action? event other) =
+                    Left (MicroWrongVisibleTrace (machine-block-id from))
+                | not (same-actions?
+                        (visible-actions (source-micro-actions src))
+                        [event]) =
+                    Left (MicroWrongSourceEvent (machine-block-id from))
+                | not (same-actions?
+                        (visible-actions (target-micro-actions dst))
+                        [other]) =
+                    Left (MicroWrongTargetEvent (native-block-id to))
+                | otherwise =
+                    Right (ExactMicroSquare (machine-block-id from)
+                      rho src dst event)
+
+
+;;; VII. Canonical witness identity includes EVERY intermediate state
+
+same-abstract-micro-steps? : List AbstractWitness →
+                             List AbstractWitness → Bool
+same-abstract-micro-steps? [] [] = True
+same-abstract-micro-steps? (first ∷ rest) (other ∷ tail) =
+  abstract-configuration-equal?
+    (abstract-witness-before first) (abstract-witness-before other) and
+  abstract-configuration-equal?
+    (abstract-witness-after first) (abstract-witness-after other) and
+  same-action? (abstract-witness-action first)
+               (abstract-witness-action other) and
+  same-abstract-micro-steps? rest tail
+same-abstract-micro-steps? _ _ = False
+
+same-native-micro-steps? : List NativeWitness → List NativeWitness → Bool
+same-native-micro-steps? [] [] = True
+same-native-micro-steps? (first ∷ rest) (other ∷ tail) =
+  native-configuration-equal?
+    (witness-before first) (witness-before other) and
+  native-configuration-equal?
+    (witness-after first) (witness-after other) and
+  same-action? (witness-action first) (witness-action other) and
+  same-native-micro-steps? rest tail
+same-native-micro-steps? _ _ = False
+
+
+;;; VII. A verifier cannot trust a cached transcript
+
+replay-micro-square : Valuation → List RegisterBinding →
+                      MachineCFG → NativeProgram →
+                      MachineBlock → NativeBlock → MicroSquare →
+                      Either MicroFault MicroSquare
+replay-micro-square rho bindings machine native from to claim =
+  check-micro-square rho bindings machine native from to
+    (micro-source-before (micro-square-source claim))
+    (micro-target-before (micro-square-target claim))
+    | Left fault = Left fault
+    | Right actual
+      | not (same-valuation? (micro-square-valuation claim) rho) =
+          Left (MicroMalformedClaim (micro-square-label claim))
+      | not (abstract-configuration-equal?
+            (micro-source-after (micro-square-source actual))
+            (micro-source-after (micro-square-source claim))) =
+          Left (MicroMalformedClaim (micro-square-label claim))
+      | not (native-configuration-equal?
+            (micro-target-after (micro-square-target actual))
+            (micro-target-after (micro-square-target claim))) =
+          Left (MicroMalformedClaim (micro-square-label claim))
+      | not (same-action? (micro-square-event actual)
+                          (micro-square-event claim)) =
+          Left (MicroMalformedClaim (micro-square-label claim))
+      | not (micro-square-label claim == micro-square-label actual) =
+          Left (MicroMalformedClaim (micro-square-label claim))
+      | not (same-abstract-micro-steps?
+            (micro-source-witnesses (micro-square-source claim))
+            (micro-source-witnesses (micro-square-source actual))) =
+          Left (MicroMalformedClaim (micro-square-label claim))
+      | not (same-native-micro-steps?
+            (micro-target-witnesses (micro-square-target claim))
+            (micro-target-witnesses (micro-square-target actual))) =
+          Left (MicroMalformedClaim (micro-square-label claim))
+      | otherwise = Right actual
+
+;;; End of Microstep.mon

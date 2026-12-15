@@ -1,0 +1,421 @@
+;;; Source.mon --- KernelOriginal Agda Core anchors and phase-separated runtime syntax
+
+:author Laluxx
+:version 0.10.0
+:keywords compiler dependent-type kernel replay @0 erasure source-of-truth
+
+;;; Commentary:
+
+ This is the *only* source presentation added by compiler Cycle 10. Terms
+ and types in KernelAnchor are exactly the existing Agda Core Term, not an
+ imitation of the dependent calculus. A source annotation is a request for
+ the independent kernel to establish Γ ⊢ term : type; a constructor of
+ KernelAnchor is NOT itself a derivation.
+
+ The runtime portion is the existing RuntimeHIR instruction/operand algebra
+ with one extra distinction: arguments to proof-only positions and explicit
+ erased definitions can occur in source but cannot occur in emitted code.
+ Every retained binder has a definite RuntimeType. Zero binders have no
+ runtime representation, and may only be named by proof-only arguments.
+
+ Agda's @0 is a quantitative typing discipline, not a mere optimization hint.
+ This bridge NEVER infers @0 from arbitrary dependent syntax. The frontend
+ must explicitly mark erased positions, and the checker additionally ensures
+ that no runtime use can observe them. No assertion is made that a Core term
+ represents an x86-64 integer: establishing that representation relation
+ requires a separate kernel representation theorem / primitive interface.
+
+ The relevant pre-existing owners remain:
+   Syntax.Agda.Core.Syntax.Term                 — Term n
+   Syntax.Agda.Core.Rules.KernelProgramGoals    — GoalTerm
+   Compiler.IR.RuntimeHIR                      — RuntimeType, HIR
+   Compiler.IR.Operation                       — Operation
+   Compiler.IR.Names                           — nominal IDs
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Parameters
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+
+module Compiler.Frontend.Kernel.Source where
+
+
+;;; I. KernelOriginal terms and phase annotations
+
+| A term and its expected type live in a single, immutable kernel context.
+| The same anchor is submitted as GoalTerm to the independent checker.
+| No representation coercion exists between this type and a RuntimeType.
+data KernelAnchor :: Nat → Set
+  KernelOriginal : Term n → Term n → KernelAnchor n
+
+anchor-term : KernelAnchor n → Term n
+anchor-term (KernelOriginal term _) = term
+
+anchor-type : KernelAnchor n → Term n
+anchor-type (KernelOriginal _ typ) = typ
+
+| The quantity is exactly the existing Agda Core Quantity, not a second
+| compiler-defined relevance algebra. This grammar supports only Many/Zero.
+| The canonical Core Parameters module owns One and its linearity checks.
+| One is not accepted as a runtime erasure policy by this frontend slice.
+
+| An erased reference cannot be confused with an ordinary RuntimeAtom.
+| Both namespaces are explicit despite the current Nat aliases in Names.
+data ProofReference :: Set
+  ProofParameter : ParamId → ProofReference
+  ProofLocal : LocalId → ProofReference
+
+proof-reference-name : ProofReference → Nat
+proof-reference-name (ProofParameter id) = id
+proof-reference-name (ProofLocal id) = id
+
+proof-reference=? : ProofReference → ProofReference → Bool
+proof-reference=? (ProofParameter a) (ProofParameter b) = nat-equal? a b
+proof-reference=? (ProofLocal a) (ProofLocal b) = nat-equal? a b
+proof-reference=? _ _ = False
+
+| A source argument's phase survives until the final erasure checker.
+| It is NOT erased by an evaluator that may accidentally observe it.
+data SourceArgument :: Set
+  WordArgument  : RuntimeAtom → SourceArgument
+  ProofArgument : ProofReference → SourceArgument
+
+source-argument-quantity : SourceArgument → Quantity
+source-argument-quantity (WordArgument _) = Many
+source-argument-quantity (ProofArgument _) = Zero
+
+| The Core quantity policy is the sole owner of runtime admissibility.
+| A new relevance grade cannot be silently treated as a machine value.
+source-may-run? : SourceArgument → Bool
+source-may-run? argument =
+  can-use-in (source-argument-quantity argument) Runtime
+
+
+;;; II. Parametric frontend with exact binder identities
+
+| Each retained input will be a RuntimeParam, in the SAME lexical order.
+| Each erased input is kernel checked but has no ABI register or stack home.
+data SourceParameter :: Nat → Set
+  SourceWordParameter : RuntimeParameter → KernelAnchor n → SourceParameter n
+  SourceErasedParameter : ParamId → KernelAnchor n → SourceParameter n
+
+source-parameter-id : SourceParameter n → ParamId
+source-parameter-id (SourceWordParameter param _) = parameter-identity param
+source-parameter-id (SourceErasedParameter id _) = id
+
+source-parameter-quantity : SourceParameter n → Quantity
+source-parameter-quantity (SourceWordParameter _ _) = Many
+source-parameter-quantity (SourceErasedParameter _ _) = Zero
+
+source-parameter-anchor : SourceParameter n → KernelAnchor n
+source-parameter-anchor (SourceWordParameter _ anchor) = anchor
+source-parameter-anchor (SourceErasedParameter _ anchor) = anchor
+
+source-parameter-runtime : SourceParameter n → Maybe RuntimeParameter
+source-parameter-runtime (SourceWordParameter value _) = Just value
+source-parameter-runtime (SourceErasedParameter _ _) = Nothing
+
+| Distinct constructors prevent an erased block argument from owning an
+| SSA or machine-register home; they do not prevent ill-scoped references.
+data SourceBinder :: Nat → Set
+  SourceWordBinder : RuntimeBinder → KernelAnchor n → SourceBinder n
+  SourceErasedBinder : LocalId → KernelAnchor n → SourceBinder n
+
+source-binder-id : SourceBinder n → LocalId
+source-binder-id (SourceWordBinder binder _) = binder-identity binder
+source-binder-id (SourceErasedBinder id _) = id
+
+source-binder-quantity : SourceBinder n → Quantity
+source-binder-quantity (SourceWordBinder _ _) = Many
+source-binder-quantity (SourceErasedBinder _ _) = Zero
+
+source-binder-anchor : SourceBinder n → KernelAnchor n
+source-binder-anchor (SourceWordBinder _ anchor) = anchor
+source-binder-anchor (SourceErasedBinder _ anchor) = anchor
+
+source-binder-runtime : SourceBinder n → Maybe RuntimeBinder
+source-binder-runtime (SourceWordBinder binder _) = Just binder
+source-binder-runtime (SourceErasedBinder _ _) = Nothing
+
+| Each foreign formal has exactly one phase; proof-only formals are removed
+| from the native ABI. No foreign operation is ever considered pure here.
+data SourceFormal :: Nat → Set
+  WordFormal : RuntimeType → SourceFormal n
+  ProofFormal : KernelAnchor n → SourceFormal n
+
+source-formal-quantity : SourceFormal n → Quantity
+source-formal-quantity (WordFormal _) = Many
+source-formal-quantity (ProofFormal _) = Zero
+
+source-formal-runtime : SourceFormal n → Maybe RuntimeType
+source-formal-runtime (WordFormal typ) = Just typ
+source-formal-runtime (ProofFormal _) = Nothing
+
+data SourceForeign :: Nat → Set
+  SourceExternal : String → List (SourceFormal n) → RuntimeType →
+                   SourceForeign n
+
+source-foreign-name : SourceForeign n → String
+source-foreign-name (SourceExternal name _ _) = name
+
+source-foreign-formals : SourceForeign n → List (SourceFormal n)
+source-foreign-formals (SourceExternal _ args _) = args
+
+source-foreign-result : SourceForeign n → RuntimeType
+source-foreign-result (SourceExternal _ _ result) = result
+
+
+;;; III. Runtime-producing and proof-only definitions
+
+| All operations are the canonical Operation, and all runtime destinations
+| are the canonical RuntimeBinder. A proof-only local is not an EffectSSA
+| Compute or Invoke; Core terms have no FFI effects in this fragment.
+data SourceInstruction :: Nat → Set
+  SourcePrimitive : RuntimeBinder → KernelAnchor n → Operation →
+                    List SourceArgument → SourceInstruction n
+  SourceCall : RuntimeBinder → KernelAnchor n → String →
+               List SourceArgument → SourceInstruction n
+  SourceProofDefinition : LocalId → KernelAnchor n → SourceInstruction n
+
+source-instruction-anchor : SourceInstruction n → KernelAnchor n
+source-instruction-anchor (SourcePrimitive _ anchor _ _) = anchor
+source-instruction-anchor (SourceCall _ anchor _ _) = anchor
+source-instruction-anchor (SourceProofDefinition _ anchor) = anchor
+
+source-instruction-id : SourceInstruction n → LocalId
+source-instruction-id (SourcePrimitive binder _ _ _) = binder-identity binder
+source-instruction-id (SourceCall binder _ _ _) = binder-identity binder
+source-instruction-id (SourceProofDefinition id _) = id
+
+source-instruction-quantity : SourceInstruction n → Quantity
+source-instruction-quantity (SourcePrimitive _ _ _ _) = Many
+source-instruction-quantity (SourceCall _ _ _ _) = Many
+source-instruction-quantity (SourceProofDefinition _ _) = Zero
+
+
+;;; IV. Source CFG with proof arguments on incoming edges
+
+| The list includes erased arguments in their *source* positions. Runtime
+| projection removes precisely those arguments whose destination binder
+| has quantity Zero. It must check the source arity before doing so.
+data SourceTarget :: Set
+  TargetWithEvidence : BlockId → List SourceArgument → SourceTarget
+
+source-target-name : SourceTarget → BlockId
+source-target-name (TargetWithEvidence name _) = name
+
+source-target-arguments : SourceTarget → List SourceArgument
+source-target-arguments (TargetWithEvidence _ arguments) = arguments
+
+data SourceTerminator :: Set
+  SourceJump : SourceTarget → SourceTerminator
+  SourceBranch : SourceArgument → SourceTarget → SourceTarget →
+                 SourceTerminator
+  SourceReturn : SourceArgument → SourceTerminator
+  SourceTrap : Nat → SourceTerminator
+
+source-successors : SourceTerminator → List BlockId
+source-successors (SourceJump edge) = [source-target-name edge]
+source-successors (SourceBranch _ yes no) =
+  [source-target-name yes , source-target-name no]
+source-successors (SourceReturn _) = []
+source-successors (SourceTrap _) = []
+
+| A proof binder may be bound at block entry without allocating a phi.
+| Its proof argument must be present on every incoming source edge.
+data SourceBlock :: Nat → Set
+  SourceBasicBlock : BlockId → List (SourceBinder n) →
+                     List (SourceInstruction n) → SourceTerminator →
+                     SourceBlock n
+
+source-block-name : SourceBlock n → BlockId
+source-block-name (SourceBasicBlock name _ _ _) = name
+
+source-block-parameters : SourceBlock n → List (SourceBinder n)
+source-block-parameters (SourceBasicBlock _ params _ _) = params
+
+source-block-instructions : SourceBlock n → List (SourceInstruction n)
+source-block-instructions (SourceBasicBlock _ _ instructions _) = instructions
+
+source-block-terminator : SourceBlock n → SourceTerminator
+source-block-terminator (SourceBasicBlock _ _ _ term) = term
+
+| KernelOriginal code is represented as SourceFunction, and not as a fabricated
+| already-erased RuntimeFunction. That distinction is checked downstream.
+data SourceFunction :: Nat → Set
+  SourceFunctionBody : String → BlockId → KernelAnchor n →
+    List (SourceParameter n) → List (SourceForeign n) → RuntimeType →
+    List (SourceBlock n) → SourceFunction n
+
+source-function-name : SourceFunction n → String
+source-function-name (SourceFunctionBody name _ _ _ _ _ _) = name
+
+source-function-entry : SourceFunction n → BlockId
+source-function-entry (SourceFunctionBody _ entry _ _ _ _ _) = entry
+
+source-function-anchor : SourceFunction n → KernelAnchor n
+source-function-anchor (SourceFunctionBody _ _ anchor _ _ _ _) = anchor
+
+source-function-parameters : SourceFunction n → List (SourceParameter n)
+source-function-parameters (SourceFunctionBody _ _ _ params _ _ _) = params
+
+source-function-foreigns : SourceFunction n → List (SourceForeign n)
+source-function-foreigns (SourceFunctionBody _ _ _ _ externs _ _) = externs
+
+source-function-result : SourceFunction n → RuntimeType
+source-function-result (SourceFunctionBody _ _ _ _ _ result _) = result
+
+source-function-blocks : SourceFunction n → List (SourceBlock n)
+source-function-blocks (SourceFunctionBody _ _ _ _ _ _ blocks) = blocks
+
+
+;;; V. Structural observations; no authority is produced here
+
+source-parameter-ids : List (SourceParameter n) → List ParamId
+source-parameter-ids [] = []
+source-parameter-ids (head ∷ tail) =
+  source-parameter-id head ∷ source-parameter-ids tail
+
+source-binder-ids : List (SourceBinder n) → List LocalId
+source-binder-ids [] = []
+source-binder-ids (head ∷ tail) =
+  source-binder-id head ∷ source-binder-ids tail
+
+source-instruction-ids : List (SourceInstruction n) → List LocalId
+source-instruction-ids [] = []
+source-instruction-ids (head ∷ tail) =
+  source-instruction-id head ∷ source-instruction-ids tail
+
+source-block-binder-ids : SourceBlock n → List LocalId
+source-block-binder-ids block =
+  source-binder-ids (source-block-parameters block) ++
+  source-instruction-ids (source-block-instructions block)
+
+source-block-ids : List (SourceBlock n) → List BlockId
+source-block-ids [] = []
+source-block-ids (head ∷ tail) =
+  source-block-name head ∷ source-block-ids tail
+
+source-local-ids : List (SourceBlock n) → List LocalId
+source-local-ids [] = []
+source-local-ids (head ∷ tail) =
+  source-block-binder-ids head ++ source-local-ids tail
+
+source-proof-parameter-ids : List (SourceParameter n) → List ParamId
+source-proof-parameter-ids [] = []
+source-proof-parameter-ids (SourceWordParameter _ _ ∷ tail) =
+  source-proof-parameter-ids tail
+source-proof-parameter-ids (SourceErasedParameter id _ ∷ tail) =
+  id ∷ source-proof-parameter-ids tail
+
+source-proof-binder-ids : List (SourceBinder n) → List LocalId
+source-proof-binder-ids [] = []
+source-proof-binder-ids (SourceWordBinder _ _ ∷ tail) =
+  source-proof-binder-ids tail
+source-proof-binder-ids (SourceErasedBinder id _ ∷ tail) =
+  id ∷ source-proof-binder-ids tail
+
+source-proof-instruction-ids : List (SourceInstruction n) → List LocalId
+source-proof-instruction-ids [] = []
+source-proof-instruction-ids (SourcePrimitive _ _ _ _ ∷ tail) =
+  source-proof-instruction-ids tail
+source-proof-instruction-ids (SourceCall _ _ _ _ ∷ tail) =
+  source-proof-instruction-ids tail
+source-proof-instruction-ids (SourceProofDefinition id _ ∷ tail) =
+  id ∷ source-proof-instruction-ids tail
+
+source-proof-block-ids : SourceBlock n → List LocalId
+source-proof-block-ids block =
+  source-proof-binder-ids (source-block-parameters block) ++
+  source-proof-instruction-ids (source-block-instructions block)
+
+source-proof-local-ids : List (SourceBlock n) → List LocalId
+source-proof-local-ids [] = []
+source-proof-local-ids (head ∷ tail) =
+  source-proof-block-ids head ++ source-proof-local-ids tail
+
+find-source-block : BlockId → List (SourceBlock n) → Maybe (SourceBlock n)
+find-source-block _ [] = Nothing
+find-source-block name (block ∷ rest)
+  | name == source-block-name block -> Just block
+find-source-block name (_ ∷ rest) = find-source-block name rest
+
+find-source-external : String → List (SourceForeign n) →
+                       Maybe (SourceForeign n)
+find-source-external _ [] = Nothing
+find-source-external name (external ∷ rest)
+  | primStringEquality name (source-foreign-name external) -> Just external
+find-source-external name (_ ∷ rest) = find-source-external name rest
+
+source-word-parameter-count : List (SourceParameter n) → Nat
+source-word-parameter-count [] = 0
+source-word-parameter-count (SourceWordParameter _ _ ∷ rest) =
+  S (source-word-parameter-count rest)
+source-word-parameter-count (SourceErasedParameter _ _ ∷ rest) =
+  source-word-parameter-count rest
+
+source-proof-parameter-count : List (SourceParameter n) → Nat
+source-proof-parameter-count [] = 0
+source-proof-parameter-count (SourceWordParameter _ _ ∷ rest) =
+  source-proof-parameter-count rest
+source-proof-parameter-count (SourceErasedParameter _ _ ∷ rest) =
+  S (source-proof-parameter-count rest)
+
+source-word-formal-count : List (SourceFormal n) → Nat
+source-word-formal-count [] = 0
+source-word-formal-count (WordFormal _ ∷ tail) =
+  S (source-word-formal-count tail)
+source-word-formal-count (ProofFormal _ ∷ tail) =
+  source-word-formal-count tail
+
+source-erased-formal-count : List (SourceFormal n) → Nat
+source-erased-formal-count [] = 0
+source-erased-formal-count (WordFormal _ ∷ tail) =
+  source-erased-formal-count tail
+source-erased-formal-count (ProofFormal _ ∷ tail) =
+  S (source-erased-formal-count tail)
+
+source-definition-count : List (SourceBlock n) → Nat
+source-definition-count [] = 0
+source-definition-count (block ∷ rest) =
+  length (source-block-instructions block) +
+  source-definition-count rest
+
+source-proof-definition-count : List (SourceBlock n) → Nat
+source-proof-definition-count [] = 0
+source-proof-definition-count (block ∷ rest) =
+  count-proof-definitions (source-block-instructions block) +
+  source-proof-definition-count rest
+
+count-proof-definitions : List (SourceInstruction n) → Nat
+count-proof-definitions [] = 0
+count-proof-definitions (SourceProofDefinition _ _ ∷ rest) =
+  S (count-proof-definitions rest)
+count-proof-definitions (_ ∷ rest) = count-proof-definitions rest
+
+;;; VI. The representation boundary
+
+| SourceFunction carries a provenance anchor for the whole declaration and
+| for every source-level binder / formal / definition. Those anchors are
+| checked by replay, not by comparing printed names or proof digests.
+|
+| Three distinct obligations remain:
+| (1) each kernel term has the claimed dependent type;
+| (2) every omitted position is unobservable from the runtime projection;
+| (3) the machine meaning of every retained primitive/FFI matches the
+|     meaning given to it by the source representation discipline.
+|
+| Cycle 10 implements (1), using KernelProgramReplay, and (2), using two
+| independent traversals. Obligation (3) remains an explicit unsolved
+| cross-language semantics theorem, never a fabricated certificate.

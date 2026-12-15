@@ -1,0 +1,249 @@
+;;; RepresentAudit.mon --- Independent source-directed first-order phase audit
+
+:author Laluxx
+:version 0.4.0
+:keywords translation validation CakeML environment layout provenance
+
+;;; Commentary:
+
+| A first-order program is not authoritative simply because it has passed
+| its own scope check: an adversary could supply an entirely different but
+| well-typed computation. This auditor walks the ORIGINAL ClosureProgram and
+| an untrusted FirstOrderProgram in lockstep and checks every declaration,
+| slot position, byte offset, captured operand, call label, result and FFI.
+|
+| The implementation deliberately does not import Represent.mon or its
+| constructors. It does not hash code, trust a supplied certificate or
+| infer semantic equivalence from byte identity. Results of this module are
+| checked observations, not an unforgeable datatype or HOL4 theorem.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.IR.Operation
+import Compiler.Analysis.Closure.Scope
+import Compiler.Analysis.FirstOrder.Scope
+import Compiler.Driver.RuntimeHIR
+
+module Compiler.Pass.Closure.RepresentAudit where
+
+
+;;; I. Specific rejection categories to locate the first failed obligation
+
+data RepresentationAuditError :: Set
+  SourceNotAdmissible : RepresentationAuditError
+  FirstOrderNotAdmissible : RepresentationAuditError
+  ChangedRepresentationInterface : RepresentationAuditError
+  ChangedCodeInventory : RepresentationAuditError
+  ChangedCodeDefinition : RepresentationAuditError
+  ChangedEnvironmentLayout : RepresentationAuditError
+  ChangedStepCount : RepresentationAuditError
+  ChangedPrimitiveStep : RepresentationAuditError
+  ChangedForeignStep : RepresentationAuditError
+  ChangedCapturedValues : RepresentationAuditError
+  ChangedClosureIdentity : RepresentationAuditError
+  ChangedCallIdentity : RepresentationAuditError
+  ChangedCallLabel : RepresentationAuditError
+  ChangedInvocationArguments : RepresentationAuditError
+  ChangedProgramReturn : RepresentationAuditError
+  ForgedFutureClosure : RepresentationAuditError
+
+
+;;; II. The audit derives target types from SOURCE formals, not FOL layouts
+
+audit-source-types : List RuntimeParameter → List RuntimeType
+audit-source-types [] = []
+audit-source-types (RuntimeParam _ kind ∷ rest) =
+  kind ∷ audit-source-types rest
+
+audit-capture-fields : Nat → List RuntimeType →
+                       List EnvironmentField → Bool
+audit-capture-fields _ [] [] = True
+audit-capture-fields slot (kind ∷ rest)
+                     (EnvField claimed offset actual ∷ remaining) =
+  nat-equal? slot claimed and nat-equal? offset (8 * slot) and
+  runtime-type=? kind actual and
+  audit-capture-fields (S slot) rest remaining
+audit-capture-fields _ _ _ = False
+
+audit-source-layout : ClosureCode → EnvironmentLayout → Bool
+audit-source-layout code (Layout label fields arguments result) =
+  nat-equal? (code-id code) label and
+  audit-capture-fields 0 (audit-source-types (code-captures code)) fields and
+  same-audit-types? (audit-source-types (code-arguments code)) arguments and
+  runtime-type=? (code-result code) result
+
+same-audit-types? : List RuntimeType → List RuntimeType → Bool
+same-audit-types? [] [] = True
+same-audit-types? (a ∷ rest) (b ∷ remaining) =
+  runtime-type=? a b and same-audit-types? rest remaining
+same-audit-types? _ _ = False
+
+
+;;; III. The audit also reconstructs the entire body of each lifted code
+
+audit-source-code : ClosureCode → FirstOrderCode → Bool
+audit-source-code original candidate =
+  nat-equal? (code-id original) (first-code-id candidate) and
+  same-runtime-parameters?
+    (code-captures original) (first-code-captures candidate) and
+  same-runtime-parameters?
+    (code-arguments original) (first-code-arguments candidate) and
+  runtime-type=? (code-result original) (first-code-result candidate) and
+  same-runtime-instructions?
+    (code-instructions original) (first-code-body candidate) and
+  same-runtime-atom?
+    (code-return original) (first-code-return candidate)
+
+audit-code-list : List ClosureCode → List FirstOrderCode →
+                  Either RepresentationAuditError Bool
+audit-code-list [] [] = Right True
+audit-code-list (original ∷ rest) (candidate ∷ others)
+  | audit-source-code original candidate = audit-code-list rest others
+  | otherwise = Left ChangedCodeDefinition
+audit-code-list _ _ = Left ChangedCodeInventory
+
+audit-layout-list : List ClosureCode → List EnvironmentLayout →
+                    Either RepresentationAuditError Bool
+audit-layout-list [] [] = Right True
+audit-layout-list (code ∷ rest) (candidate ∷ others)
+  | audit-source-layout code candidate = audit-layout-list rest others
+  | otherwise = Left ChangedEnvironmentLayout
+audit-layout-list _ _ = Left ChangedEnvironmentLayout
+
+
+;;; IV. Check execution order and lexical provenance, one instruction at a time
+
+data RepresentationAuditState :: Set
+  AuditRepresentationAt : List FirstOrderEnvironment →
+                          RepresentationAuditState
+
+audit-known-environments : RepresentationAuditState →
+                           List FirstOrderEnvironment
+audit-known-environments (AuditRepresentationAt known) = known
+
+audit-extend-environment : FirstOrderEnvironment →
+                           RepresentationAuditState → RepresentationAuditState
+audit-extend-environment environment (AuditRepresentationAt known) =
+  AuditRepresentationAt (environment ∷ known)
+
+same-representation-environment : ClosureId → CodeId →
+                                  List RuntimeAtom →
+                                  FirstOrderEnvironment → Bool
+same-representation-environment expected code values
+                                (MakeEnvironment actual target captured) =
+  nat-equal? expected actual and nat-equal? code target and
+  same-runtime-atoms? values captured
+
+audit-one-step : RepresentationAuditState → ClosureStep → FirstOrderStep →
+                 Either RepresentationAuditError RepresentationAuditState
+audit-one-step state (SClosure identity code captured)
+               (DeclareEnvironment environment)
+  | same-representation-environment identity code captured environment =
+      Right (audit-extend-environment environment state)
+  | otherwise = Left ChangedCapturedValues
+audit-one-step state (SPrimitive binder operator operands)
+               (ExecuteWord (HPrimitive actual candidate arguments))
+  | same-runtime-binder? binder actual and
+    operation-equal operator candidate and
+    same-runtime-atoms? operands arguments = Right state
+  | otherwise = Left ChangedPrimitiveStep
+audit-one-step state (SForeign binder symbol operands)
+               (ExecuteWord (HCall actual name arguments))
+  | same-runtime-binder? binder actual and
+    primStringEquality symbol name and
+    same-runtime-atoms? operands arguments = Right state
+  | otherwise = Left ChangedForeignStep
+audit-one-step state (SInvoke binder closure arguments)
+               (InvokeFirstOrder actual code owner operands)
+  | not (same-runtime-binder? binder actual) = Left ChangedCallIdentity
+  | not (nat-equal? closure owner) = Left ChangedClosureIdentity
+  | otherwise =
+      find-environment closure (audit-known-environments state)
+        | Nothing = Left ForgedFutureClosure
+        | Just environment
+          | not (nat-equal? (environment-code environment) code) =
+              Left ChangedCallLabel
+          | not (same-runtime-atoms? arguments operands) =
+              Left ChangedInvocationArguments
+          | otherwise = Right state
+audit-one-step _ _ _ = Left ChangedStepCount
+
+audit-representation-steps : RepresentationAuditState → List ClosureStep →
+                             List FirstOrderStep →
+                             Either RepresentationAuditError RepresentationAuditState
+audit-representation-steps state [] [] = Right state
+audit-representation-steps state (original ∷ rest)
+                           (candidate ∷ others) =
+  audit-one-step state original candidate
+    | Left failure = Left failure
+    | Right next = audit-representation-steps next rest others
+audit-representation-steps _ _ _ = Left ChangedStepCount
+
+
+;;; V. Full interface and return must match original exactly
+
+audit-representation-interface : ClosureProgram → FirstOrderProgram → Bool
+audit-representation-interface original candidate =
+  primStringEquality (closure-owner original) (first-owner candidate) and
+  same-runtime-parameters?
+    (closure-parameters original) (first-parameters candidate) and
+  same-runtime-foreigns?
+    (closure-foreigns original) (first-foreigns candidate) and
+  runtime-type=? (closure-result original) (first-result candidate)
+
+
+data AuditedFirstOrder :: Set
+  FirstOrderTranslationAudited : ClosureProgram → FirstOrderProgram →
+                                 AuditedFirstOrder
+
+audited-first-source : AuditedFirstOrder → ClosureProgram
+audited-first-source (FirstOrderTranslationAudited source _) = source
+
+audited-first-program : AuditedFirstOrder → FirstOrderProgram
+audited-first-program (FirstOrderTranslationAudited _ program) = program
+
+| A public constructor is not a security boundary. The compiler driver
+| rechecks the original source and candidate every time it is called.
+verify-representation : ClosureProgram → FirstOrderProgram →
+                        Either RepresentationAuditError AuditedFirstOrder
+verify-representation original candidate
+  | not (closure-program-valid? original) = Left SourceNotAdmissible
+  | not (first-program-valid? candidate) = Left FirstOrderNotAdmissible
+  | not (audit-representation-interface original candidate) =
+      Left ChangedRepresentationInterface
+  | not (same-runtime-atom? (closure-return original)
+                             (first-return candidate)) =
+      Left ChangedProgramReturn
+  | otherwise =
+      audit-code-list (closure-definitions original) (first-codes candidate)
+        | Left failure = Left failure
+        | Right _ =
+            audit-layout-list (closure-definitions original)
+                              (first-layouts candidate)
+              | Left failure = Left failure
+              | Right _ =
+                  audit-representation-steps (AuditRepresentationAt [])
+                    (closure-steps original) (first-steps candidate)
+                    | Left failure = Left failure
+                    | Right _ =
+                        Right (FirstOrderTranslationAudited original candidate)
+
+representation-audit-accepts? : ClosureProgram → FirstOrderProgram → Bool
+representation-audit-accepts? source candidate =
+  verify-representation source candidate
+    | Left _ = False
+    | Right _ = True
+
+representation-audit-rejects? : ClosureProgram → FirstOrderProgram → Bool
+representation-audit-rejects? source candidate =
+  not (representation-audit-accepts? source candidate)

@@ -1,0 +1,111 @@
+;;; Live.mon --- Backwards word-slot liveness for the Data-to-Word producer
+
+:author Laluxx
+:version 0.9.0
+:keywords CakeML DataLang WordLang liveness caller-save cutsets
+
+;;; Commentary:
+
+| This is a pure, finite backwards dataflow calculation, without machine
+| registers or stack layout. It uses two disjoint variable namespaces.
+| The cutset at an ordinary call is live-out minus the newly bound result.
+| A branch is joined by union, never by taking one chosen execution path.
+| The independent proof checker recomputes the same obligations without
+| importing this analysis or the translation producer.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Bool
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.DataRecursive
+import Compiler.IR.WordRecursive
+
+module Compiler.Pass.DataToWord.Live where
+
+
+;;; I. Finite sets as duplicate-free lists of word slot numbers
+
+live-has : WordSlot → List WordSlot → Bool
+live-has _ [] = False
+live-has slot (head ∷ rest) =
+  nat-equal? slot head or live-has slot rest
+
+
+live-add : WordSlot → List WordSlot → List WordSlot
+live-add slot slots =
+  if live-has slot slots then slots else slot ∷ slots
+
+
+live-join : List WordSlot → List WordSlot → List WordSlot
+live-join [] right = right
+live-join (slot ∷ left) right =
+  live-join left (live-add slot right)
+
+
+live-remove : WordSlot → List WordSlot → List WordSlot
+live-remove _ [] = []
+live-remove slot (head ∷ rest) =
+  if nat-equal? slot head
+  then live-remove slot rest
+  else head ∷ live-remove slot rest
+
+
+live-atom : RuntimeAtom → List WordSlot
+live-atom (ParamAtom name) = [ word-parameter-slot name ]
+live-atom (LocalAtom name) = [ word-local-slot name ]
+live-atom (LiteralAtom _) = []
+
+
+live-atoms : List RuntimeAtom → List WordSlot
+live-atoms [] = []
+live-atoms (atom ∷ rest) = live-join (live-atom atom) (live-atoms rest)
+
+
+;;; II. An exit consumes every operand of its chosen transfer
+
+live-exit : DataRecExit result → List WordSlot
+live-exit (DRReturn atom) = live-atom atom
+live-exit (DRTail _ _ args) = live-atoms args
+live-exit (DRExitIfZero test yes no) =
+  live-join (live-atom test)
+    (live-join (live-exit yes) (live-exit no))
+
+
+live-before-word : RuntimeInstruction → List WordSlot → List WordSlot
+live-before-word word later =
+  live-join (live-atoms (runtime-instruction-operands word))
+    (live-remove (word-local-slot
+      (binder-identity (runtime-instruction-binder word))) later)
+
+
+live-before-step : DataRecStep → List WordSlot → List WordSlot
+live-before-step (DRSave _ _ captures) later =
+  live-join (live-atoms captures) later
+live-before-step (DRWord word) later = live-before-word word later
+live-before-step (DRCall binder _ _ args) later =
+  live-join (live-atoms args)
+    (live-remove (word-local-slot (binder-identity binder)) later)
+live-before-step (DRIfZero test yes no) later =
+  live-join (live-atom test)
+    (live-join (live-before-steps yes later)
+               (live-before-steps no later))
+
+
+live-before-steps : List DataRecStep → List WordSlot → List WordSlot
+live-before-steps [] later = later
+live-before-steps (step ∷ rest) later =
+  live-before-step step (live-before-steps rest later)
+
+
+live-call-cutset : RuntimeBinder → List DataRecStep →
+                   DataRecExit result → List WordSlot
+live-call-cutset binder following exit =
+  live-remove (word-local-slot (binder-identity binder))
+    (live-before-steps following (live-exit exit))
+
+
+live-call-cutset-with : RuntimeBinder → List WordSlot → List WordSlot
+live-call-cutset-with binder liveAfter =
+  live-remove (word-local-slot (binder-identity binder)) liveAfter

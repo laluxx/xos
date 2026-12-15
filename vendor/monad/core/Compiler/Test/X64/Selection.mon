@@ -1,0 +1,469 @@
+;;; Selection.mon --- Native selector and SysV frame adversarial programs
+
+:author   Laluxx
+:version  0.3.0
+:keywords compiler executable-laws amd64 instruction-selection adversarial-canaries
+
+;;; Commentary:
+
+ A compiler backend should not pass only a happy-path calculation.  These
+ canaries separately exercise target-profile rejection, SysV parameter
+ preservation, signed literal boundaries, two-address opcodes, flags,
+ forged control flow and explicit non-support of object representation.
+
+ The central equality laws do not rely on a pretty-printer.  They run the
+ selected instruction sequence through the independent native symbolic
+ interpreter.  At the end of the file we also invoke the complete compiler
+ entry point on canary source graphs from the earlier verified SSA stage.
+ The tests are Monad definitions and can be executed by a future native
+ compiler; their presence is not evidence that the unavailable monadc
+ binary has already run them.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.Test.SSA.Construction
+import Compiler.IR.Machine
+import Compiler.Pass.Allocate.Verify
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Select
+import Compiler.Semantics.X64
+import Compiler.Target.X64.Verify
+import Compiler.Target.X64.Assembly
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Test.X64.Selection where
+
+
+;;; I. A native profile with distinct accumulator and spill scratch
+
+canary-selector : Selector
+canary-selector = SelectWith amd64-binding (NativeFrame 3 [] 32) R10 R11
+
+canary-bank : RegisterBank
+canary-bank = amd64-word-bank
+
+canary-frame : FramePlan
+canary-frame = NativeFrame 3 [] 32
+
+accepts-profile? : RegisterBank → List RegisterBinding → Bool
+accepts-profile? bank bindings =
+  validate-bindings bank bindings
+    | Left _ = False
+    | Right _ = True
+
+aliasing-register-map : List RegisterBinding
+aliasing-register-map =
+  [ BindPhysical 1 RAX
+  , BindPhysical 2 RAX
+  , BindPhysical 3 RDX
+  , BindPhysical 4 RSI
+  , BindPhysical 100 R10
+  , BindPhysical 101 R11
+  ]
+
+callee-saved-register-map : List RegisterBinding
+callee-saved-register-map =
+  [ BindPhysical 1 RBX
+  , BindPhysical 2 RCX
+  , BindPhysical 3 RDX
+  , BindPhysical 4 RSI
+  , BindPhysical 100 R10
+  , BindPhysical 101 R11
+  ]
+
+missing-register-map : List RegisterBinding
+missing-register-map =
+  [ BindPhysical 1 RAX
+  , BindPhysical 2 RCX
+  , BindPhysical 3 RDX
+  , BindPhysical 4 RSI
+  , BindPhysical 100 R10
+  ]
+
+profile-laws : Bool
+profile-laws =
+  accepts-profile? amd64-word-bank amd64-binding
+    and not (accepts-profile? amd64-word-bank aliasing-register-map)
+    and not (accepts-profile? amd64-word-bank callee-saved-register-map)
+    and not (accepts-profile? amd64-word-bank missing-register-map)
+
+scratch-alias-register-map : List RegisterBinding
+scratch-alias-register-map =
+  [ BindPhysical 100 R10
+  , BindPhysical 101 R10
+  ]
+
+scratch-alias-rejected? : Bool
+scratch-alias-rejected? =
+  select-scratch canary-bank scratch-alias-register-map canary-frame
+    | Left ScratchAliasError = True
+    | Left _ = False
+    | Right _ = False
+
+
+;;; II. Exact signed literal boundaries; no silent narrowing
+
+literal-laws : Bool
+literal-laws =
+  fits-signed32? 0
+    and fits-signed32? 2147483647
+    and fits-signed32? (negsuc 2147483647)
+    and not (fits-signed32? 2147483648)
+    and not (fits-signed32? (negsuc 2147483648))
+    and fits-signed64? 9223372036854775807
+    and fits-signed64? (negsuc 9223372036854775807)
+    and not (fits-signed64? 9223372036854775808)
+    and not (fits-signed64? (negsuc 9223372036854775808))
+
+
+;;; III. Frame layout, including the seventh and eighth word arguments
+
+long-parameter-list : List ParamId
+long-parameter-list = [11 , 22 , 33 , 44 , 55 , 66 , 77 , 88]
+
+canary-long-frame : FramePlan
+canary-long-frame =
+  NativeFrame 2
+    (make-parameter-homes 2 long-parameter-list)
+    80
+
+maybe-offset=? : Maybe Nat → Maybe Nat → Bool
+maybe-offset=? Nothing Nothing = True
+maybe-offset=? (Just a) (Just b) = a == b
+maybe-offset=? _ _ = False
+
+frame-laws : Bool
+frame-laws =
+  valid-frame? 2 long-parameter-list canary-long-frame
+    and maybe-offset=? (parameter-byte-offset canary-long-frame 11) (Just 24)
+    and maybe-offset=? (parameter-byte-offset canary-long-frame 88) (Just 80)
+    and (frame-bytes canary-long-frame == 80)
+    and incoming=? (incoming-at 6) (IncomingStack 16)
+    and incoming=? (incoming-at 7) (IncomingStack 24)
+
+| Equality of the incoming ABI description is structural.
+incoming=? : Incoming → Incoming → Bool
+incoming=? (IncomingRegister a) (IncomingRegister b) = register=? a b
+incoming=? (IncomingStack a) (IncomingStack b) = a == b
+incoming=? _ _ = False
+
+frame-entry-laws : Bool
+frame-entry-laws =
+  incoming=? (incoming-at 0) (IncomingRegister RDI)
+    and incoming=? (incoming-at 1) (IncomingRegister RSI)
+    and incoming=? (incoming-at 2) (IncomingRegister RDX)
+    and incoming=? (incoming-at 3) (IncomingRegister RCX)
+    and incoming=? (incoming-at 4) (IncomingRegister R8)
+    and incoming=? (incoming-at 5) (IncomingRegister R9)
+    and incoming=? (incoming-at 6) (IncomingStack 16)
+    and incoming=? (incoming-at 7) (IncomingStack 24)
+
+canary-long-selector : Selector
+canary-long-selector = SelectWith amd64-binding canary-long-frame R10 R11
+
+long-prologue-success? : Bool
+long-prologue-success? =
+  make-prologue canary-long-selector long-parameter-list
+    | Left _ = False
+    | Right instructions =
+        verify-prologue amd64-word-bank amd64-binding canary-long-frame long-parameter-list instructions
+          | Left _ = False
+          | Right _ = True
+
+
+;;; IV. Every supported operation has an independently replayed witness
+
+accepts-selected-instruction? : MachineInstruction → Bool
+accepts-selected-instruction? source =
+  select-instruction canary-selector source
+    | Left _ = False
+    | Right selected =
+        check-instruction-refinement canary-bank amd64-binding canary-frame
+          source selected
+          | Left _ = False
+          | Right _ = True
+
+operation-canaries : List MachineInstruction
+operation-canaries =
+  [ Transfer 1 (ReadImmediate 2147483647)
+  , Transfer 1 (ReadImmediate 2147483648)
+  , Transfer 2 (ReadPhysical 1)
+  , LoadSlot 1 0
+  , StoreSlot 1 3
+  , Primitive 1 Copy [ReadPhysical 2]
+  , Primitive 1 Add [ReadPhysical 2 , ReadPhysical 3]
+  , Primitive 1 Sub [ReadPhysical 2 , ReadImmediate 13]
+  , Primitive 1 Mul [ReadPhysical 2 , ReadImmediate 2147483648]
+  , Primitive 1 Mul [ReadPhysical 2 , ReadPhysical 3]
+  , Primitive 1 Negate [ReadPhysical 2]
+  , Primitive 1 BitAnd [ReadPhysical 2 , ReadImmediate 63]
+  , Primitive 1 BitOr [ReadPhysical 2 , ReadPhysical 3]
+  , Primitive 1 BitXor [ReadPhysical 2 , ReadImmediate 255]
+  , Primitive 1 Equal [ReadPhysical 2 , ReadPhysical 3]
+  , Primitive 1 Less [ReadPhysical 2 , ReadImmediate 2147483648]
+  , Primitive 1 Sub [ReadPhysical 101 , ReadPhysical 100]
+  , Primitive 100 Less [ReadPhysical 101 , ReadPhysical 100]
+  , Primitive 101 Sub [ReadPhysical 100 , ReadPhysical 101]
+  , Primitive 1 Add [ReadPhysical 100 , ReadImmediate 2147483648]
+  , Primitive 100 Mul [ReadPhysical 101 , ReadImmediate 2147483648]
+  ]
+
+all-operation-canaries? : List MachineInstruction → Bool
+all-operation-canaries? [] = True
+all-operation-canaries? (instruction ∷ rest) =
+  accepts-selected-instruction? instruction
+    and all-operation-canaries? rest
+
+
+;;; V. Wrong flags and operations must be rejected by the replay checker
+
+rejects-native-fragment? : MachineInstruction → List Instruction → Bool
+rejects-native-fragment? source candidate =
+  check-instruction-refinement canary-bank amd64-binding canary-frame
+    source candidate
+    | Left _ = True
+    | Right _ = False
+
+correct-equal : List Instruction
+correct-equal =
+  [ Move64 R10 (FromGPR RCX)
+  , Compare64 R10 (FromGPR RDX)
+  , Move64 R10 (FromSigned32 0)
+  , SetLowByte IfEqual R10
+  , Move64 RAX (FromGPR R10)
+  ]
+
+incorrect-equal-flags : List Instruction
+incorrect-equal-flags =
+  [ Move64 R10 (FromGPR RCX)
+  , Compare64 R10 (FromGPR RDX)
+  , Xor64 R10 (FromGPR R10)
+  , SetLowByte IfEqual R10
+  , Move64 RAX (FromGPR R10)
+  ]
+
+incorrect-equal-opcode : List Instruction
+incorrect-equal-opcode =
+  [ Move64 R10 (FromGPR RCX)
+  , Compare64 R10 (FromGPR RDX)
+  , Move64 R10 (FromSigned32 0)
+  , SetLowByte IfSignedLess R10
+  , Move64 RAX (FromGPR R10)
+  ]
+
+incorrect-equal-partial-byte : List Instruction
+incorrect-equal-partial-byte =
+  [ Move64 R10 (FromGPR RCX)
+  , Compare64 R10 (FromGPR RDX)
+  , SetLowByte IfEqual R10
+  , Move64 RAX (FromGPR R10)
+  ]
+
+incorrect-equal-arguments : List Instruction
+incorrect-equal-arguments =
+  [ Move64 R10 (FromGPR RDX)
+  , Compare64 R10 (FromGPR RCX)
+  , Move64 R10 (FromSigned32 0)
+  , SetLowByte IfEqual R10
+  , Move64 RAX (FromGPR R10)
+  ]
+
+native-flags-laws : Bool
+native-flags-laws =
+  accepts-selected-instruction?
+    (Primitive 1 Equal [ReadPhysical 2 , ReadPhysical 3])
+    and rejects-native-fragment?
+      (Primitive 1 Equal [ReadPhysical 2 , ReadPhysical 3]) incorrect-equal-flags
+    and rejects-native-fragment?
+      (Primitive 1 Equal [ReadPhysical 2 , ReadPhysical 3]) incorrect-equal-opcode
+    and rejects-native-fragment?
+      (Primitive 1 Equal [ReadPhysical 2 , ReadPhysical 3]) incorrect-equal-partial-byte
+
+| Equality is symmetric as a mathematical relation.  The symbolic checker
+| intentionally tracks *ordered* operand syntax rather than assuming that
+| algebraic rewrites have been proven by the source kernel.
+ordered-comparison-law : Bool
+ordered-comparison-law =
+  rejects-native-fragment?
+    (Primitive 1 Less [ReadPhysical 2 , ReadPhysical 3])
+    incorrect-equal-arguments
+
+
+;;; VI. Explicit unsupported constructs are a successful rejection
+
+rejects-machine-primitive? : Operation → List MachineOperand → Bool
+rejects-machine-primitive? operation inputs =
+  select-instruction canary-selector (Primitive 1 operation inputs)
+    | Left _ = True
+    | Right _ = False
+
+unsupported-laws : Bool
+unsupported-laws =
+  rejects-machine-primitive? Quot [ReadPhysical 2 , ReadPhysical 3]
+    and rejects-machine-primitive? ShiftL [ReadPhysical 2 , ReadImmediate 1]
+    and rejects-machine-primitive? ShiftR [ReadPhysical 2 , ReadImmediate 1]
+    and rejects-machine-primitive? (Tagged 9 1) [ReadPhysical 2]
+    and rejects-machine-primitive? (Field 0) [ReadPhysical 2]
+    and rejects-machine-primitive? Add [ReadPhysical 2]
+
+
+;;; VII. End-to-end canaries revisit the original SSA source programs
+
+data NativeCanary :: Set
+  NativeCanaryAccepted : Nat → Nat → Nat → NativeCanary
+  NativeCanaryRejected : Nat → NativeCompilationFailure → NativeCanary
+
+observe-native : Nat → Nat → SourceCFG → NativeCanary
+observe-native identifier fuel source =
+  compile-to-native fuel amd64-word-bank amd64-binding source
+    | Left failure = NativeCanaryRejected identifier failure
+    | Right verified =
+        accepted-native verified
+          | NativeCFG _ _ frame preface blocks =
+              NativeCanaryAccepted identifier (frame-bytes frame)
+                (length preface + native-instruction-count blocks)
+
+native-canary-accepted? : NativeCanary → Bool
+native-canary-accepted? (NativeCanaryAccepted _ _ _) = True
+native-canary-accepted? _ = False
+
+native-canary-rejected? : NativeCanary → Bool
+native-canary-rejected? (NativeCanaryRejected _ _) = True
+native-canary-rejected? _ = False
+
+run-native-canaries : Nat → List NativeCanary
+run-native-canaries fuel =
+  [ observe-native 1 fuel diamond
+  , observe-native 2 fuel countdown
+  , observe-native 3 fuel dominated-diamond
+  , observe-native 4 fuel shadowed-local
+  , observe-native 5 fuel constructor-switch
+  ]
+
+
+;;; VIII. Forge a candidate after allocation and require independent rejection
+
+rejected-native-prologue? : Nat → Bool
+rejected-native-prologue? fuel =
+  compile-to-machine fuel amd64-word-bank diamond
+    | Left _ = False
+    | Right allocation =
+        propose-native allocation amd64-binding
+          | Left _ = False
+          | Right native =
+              native
+                | NativeCFG entry params frame _ blocks =
+                    verify-native allocation amd64-binding
+                      (NativeCFG entry params frame [] blocks)
+                      | Left _ = True
+                      | Right _ = False
+
+rejected-native-entry? : Nat → Bool
+rejected-native-entry? fuel =
+  compile-to-machine fuel amd64-word-bank diamond
+    | Left _ = False
+    | Right allocation =
+        propose-native allocation amd64-binding
+          | Left _ = False
+          | Right native =
+              native
+                | NativeCFG entry params frame preface blocks =
+                    verify-native allocation amd64-binding
+                      (NativeCFG (S entry) params frame preface blocks)
+                      | Left _ = True
+                      | Right _ = False
+
+rejected-native-frame? : Nat → Bool
+rejected-native-frame? fuel =
+  compile-to-machine fuel amd64-word-bank diamond
+    | Left _ = False
+    | Right allocation =
+        propose-native allocation amd64-binding
+          | Left _ = False
+          | Right native =
+              native
+                | NativeCFG entry params (NativeFrame spills homes bytes) preface blocks =
+                    verify-native allocation amd64-binding
+                      (NativeCFG entry params
+                        (NativeFrame spills homes (bytes + 8)) preface blocks)
+                      | Left _ = True
+                      | Right _ = False
+
+
+;;; IX. Executable law table, with no postulated witnesses
+
+data BackendLaw :: Set
+  LawResult : Nat → Bool → BackendLaw
+
+backend-law-results : List BackendLaw
+backend-law-results =
+  [ LawResult 1 profile-laws
+  , LawResult 2 scratch-alias-rejected?
+  , LawResult 3 literal-laws
+  , LawResult 4 frame-entry-laws
+  , LawResult 5 long-prologue-success?
+  , LawResult 6 (all-operation-canaries? operation-canaries)
+  , LawResult 7 native-flags-laws
+  , LawResult 8 unsupported-laws
+  ]
+
+all-backend-laws? : List BackendLaw → Bool
+all-backend-laws? [] = True
+all-backend-laws? (LawResult _ result ∷ rest) =
+  result and all-backend-laws? rest
+
+
+;;; X. Assembly is a real, fallthrough-free compiler output path
+
+data AssemblyCanary :: Set
+  AssemblySucceeded : Nat → AssemblyCanary
+  AssemblyFailed : Nat → AssemblyCompilationFailure → AssemblyCanary
+
+observe-assembly : Nat → Nat → SourceCFG → AssemblyCanary
+observe-assembly identifier fuel source =
+  compile-to-assembly fuel amd64-word-bank amd64-binding source
+    | Left err = AssemblyFailed identifier err
+    | Right _ = AssemblySucceeded identifier
+
+assembly-canary-passed? : AssemblyCanary → Bool
+assembly-canary-passed? (AssemblySucceeded _) = True
+assembly-canary-passed? _ = False
+
+assembly-canary-failed? : AssemblyCanary → Bool
+assembly-canary-failed? (AssemblyFailed _ _) = True
+assembly-canary-failed? _ = False
+
+assembly-suite : Nat → List AssemblyCanary
+assembly-suite fuel =
+  [ observe-assembly 1 fuel diamond
+  , observe-assembly 2 fuel countdown
+  , observe-assembly 3 fuel dominated-diamond
+  , observe-assembly 4 fuel shadowed-local
+  , observe-assembly 5 fuel constructor-switch
+  ]
+
+assembly-unsupported-switch-law : Nat → Bool
+assembly-unsupported-switch-law fuel =
+  compile-to-assembly fuel amd64-word-bank amd64-binding constructor-switch
+    | Left (AssemblyCompilerRejected (NativeSelectionRejected
+              (UnsupportedConstructorSwitch _))) = True
+    | _ = False
+
+
+tests
+  assert-eq scratch-alias-rejected? True
+    "X64 selector rejects overlapping scratch registers"
+

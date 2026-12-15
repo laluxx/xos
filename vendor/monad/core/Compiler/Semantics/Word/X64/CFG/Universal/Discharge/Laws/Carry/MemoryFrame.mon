@@ -1,0 +1,249 @@
+;;; MemoryFrame.mon --- Constructive noninterference of nominal machine slots
+
+:author Laluxx
+:version 0.20.0
+:keywords compiler memory frame read over write updates proof separation
+
+;;; Commentary:
+
+| Existing Concrete memory is a first-match association list.  A write
+| changes the first occurrence of the selected key and leaves the key
+| sequence untouched.  No uniqueness invariant is assumed; duplicate keys
+| are handled faithfully by this first-hit semantics.
+|
+| This module proves a stronger general frame rule.  When the observed key
+| differs from every written key, *any finite sequence of writes* leaves
+| the observer's read unchanged, even if the written keys are absent or
+| duplicated.  The induction proof directly invokes the original
+| Concrete.replace-concrete-memory, not an optimized map with a different
+| duplicate policy.
+|
+| MemoryReflection supplies the exact Boolean-to-identity bridge, so a
+| failed nominal equality is never treated as arbitrary physical alias
+| freedom.  Physical byte-range disjointness remains an independent frame
+| layout obligation and is not hidden inside this theorem.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Builtin.Empty
+import Data.Either
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.MemoryInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.MemoryReflection
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.MemoryFrame where
+
+
+;;; I. A matched write must differ from an unrelated observer
+
+matched-head-not-observer :
+  (written observer head : Memory) →
+  memory=? written observer ≡ False →
+  memory=? written head ≡ True →
+  memory=? observer head ≡ False
+matched-head-not-observer written observer head distinct matched =
+  reflect-memory observer head
+    | OtherMemory _ observed = observed
+    | SameMemory observerHead _ =
+        empty-elim (memory-equality-refutes written observer distinct
+          (trans (memory-equality-sound written head matched)
+                 (sym observerHead)))
+
+
+;;; II. General read-over-write-other by structural induction
+
+memory-read-other-constructive :
+  (written observer : Memory) → (value : Word64) →
+  (entries : List (Memory, Word64)) →
+  memory=? written observer ≡ False →
+  lookup-concrete-memory observer
+    (replace-concrete-memory written value entries) ≡
+  lookup-concrete-memory observer entries
+memory-read-other-constructive written observer value [] distinct = refl
+memory-read-other-constructive written observer value
+                               ((head , old) ∷ tail) distinct =
+  reflect-memory written head
+    | SameMemory _ matched =
+        memory-read-other-matched written observer head value old tail
+          distinct matched
+    | OtherMemory _ unmatched =
+        memory-read-other-skipped written observer head value old tail
+          distinct unmatched
+
+memory-read-other-matched :
+  (written observer head : Memory) → (value old : Word64) →
+  (tail : List (Memory, Word64)) →
+  memory=? written observer ≡ False →
+  memory=? written head ≡ True →
+  lookup-concrete-memory observer
+    (replace-concrete-memory written value ((head , old) ∷ tail)) ≡
+  lookup-concrete-memory observer ((head , old) ∷ tail)
+memory-read-other-matched written observer head value old tail
+                          distinct matched
+  rewrite matched
+        | matched-head-not-observer written observer head distinct matched =
+  refl
+
+memory-read-other-skipped :
+  (written observer head : Memory) → (value old : Word64) →
+  (tail : List (Memory, Word64)) →
+  memory=? written observer ≡ False →
+  memory=? written head ≡ False →
+  lookup-concrete-memory observer
+    (replace-concrete-memory written value ((head , old) ∷ tail)) ≡
+  lookup-concrete-memory observer ((head , old) ∷ tail)
+memory-read-other-skipped written observer head value old tail
+                          distinct unmatched
+  rewrite unmatched =
+    reflect-memory observer head
+      | SameMemory _ matched
+        rewrite matched = refl
+      | OtherMemory _ observerUnmatched
+        rewrite observerUnmatched =
+          memory-read-other-constructive
+            written observer value tail distinct
+
+
+;;; III. Exact finite write sequences, no store coalescing or reordering
+
+type MemoryWrite = (Memory, Word64)
+
+apply-memory-writes :
+  List MemoryWrite → List (Memory, Word64) → List (Memory, Word64)
+apply-memory-writes [] entries = entries
+apply-memory-writes ((key , value) ∷ tail) entries =
+  replace-concrete-memory key value (apply-memory-writes tail entries)
+
+apply-memory-writes-empty :
+  (entries : List (Memory, Word64)) →
+  apply-memory-writes [] entries ≡ entries
+apply-memory-writes-empty entries = refl
+
+apply-memory-writes-cons :
+  (key : Memory) → (value : Word64) →
+  (tail : List MemoryWrite) → (entries : List (Memory, Word64)) →
+  apply-memory-writes ((key , value) ∷ tail) entries ≡
+    replace-concrete-memory key value (apply-memory-writes tail entries)
+apply-memory-writes-cons key value tail entries = refl
+
+
+;;; IV. A proof that EVERY proposed write misses one nominal observer
+
+data DoesNotWrite (observer : Memory) :: List MemoryWrite → Set
+  NoWrites : DoesNotWrite observer []
+  SkipsKey : {written : Memory} {value : Word64}
+             {rest : List MemoryWrite} →
+    memory=? written observer ≡ False →
+    DoesNotWrite observer rest →
+    DoesNotWrite observer ((written , value) ∷ rest)
+
+memory-write-frame :
+  (observer : Memory) → (writes : List MemoryWrite) →
+  (entries : List (Memory, Word64)) →
+  DoesNotWrite observer writes →
+  lookup-concrete-memory observer (apply-memory-writes writes entries) ≡
+  lookup-concrete-memory observer entries
+memory-write-frame observer [] entries NoWrites = refl
+memory-write-frame observer ((key , value) ∷ rest) entries
+                   (SkipsKey keyDistinct restDistinct) =
+  trans (memory-read-other-constructive
+           key observer value (apply-memory-writes rest entries)
+           keyDistinct)
+        (memory-write-frame observer rest entries restDistinct)
+
+
+;;; V. Structural consequences for empty, singleton and concatenation
+
+single-write-elsewhere :
+  (written observer : Memory) → (value : Word64) →
+  (entries : List (Memory, Word64)) →
+  memory=? written observer ≡ False →
+  lookup-concrete-memory observer
+    (apply-memory-writes [(written , value)] entries) ≡
+  lookup-concrete-memory observer entries
+single-write-elsewhere written observer value entries distinct =
+  memory-write-frame observer [(written , value)] entries
+    (SkipsKey distinct NoWrites)
+
+memory-write-frame-tail :
+  (observer : Memory) → (key : Memory) → (value : Word64) →
+  (rest : List MemoryWrite) → (entries : List (Memory, Word64)) →
+  memory=? key observer ≡ False →
+  DoesNotWrite observer rest →
+  lookup-concrete-memory observer
+    (apply-memory-writes ((key , value) ∷ rest) entries) ≡
+  lookup-concrete-memory observer entries
+memory-write-frame-tail observer key value rest entries distinct noRest =
+  memory-write-frame observer ((key , value) ∷ rest) entries
+    (SkipsKey distinct noRest)
+
+write-frame-identity :
+  (observer : Memory) → (entries : List (Memory, Word64)) →
+  lookup-concrete-memory observer (apply-memory-writes [] entries) ≡
+  lookup-concrete-memory observer entries
+write-frame-identity observer entries = refl
+
+
+;;; VI. Executable readback and hostile mutations
+
+data MemoryFrameFault :: Set
+  DeclaredObserverWasWritten : Memory → MemoryFrameFault
+  WrongFrameObservation : Memory → MemoryFrameFault
+  ChangedPhysicalOwner : Memory → MemoryFrameFault
+  ChangedWriteOrder : MemoryFrameFault
+  ForgedFrameConclusion : MemoryFrameFault
+
+data CheckedMemoryFrame :: Set
+  ObservedFrame : Memory → List MemoryWrite → List (Memory, Word64) →
+                  Maybe Word64 → CheckedMemoryFrame
+
+all-writes-disjoint? : Memory → List MemoryWrite → Bool
+all-writes-disjoint? observer [] = True
+all-writes-disjoint? observer ((key , _) ∷ rest) =
+  not (memory=? key observer) and all-writes-disjoint? observer rest
+
+check-frame-observer :
+  Memory → List MemoryWrite → List (Memory, Word64) →
+  Either MemoryFrameFault CheckedMemoryFrame
+check-frame-observer observer writes entries
+  | not (all-writes-disjoint? observer writes) =
+      Left (DeclaredObserverWasWritten observer)
+check-frame-observer observer writes entries =
+  lookup-concrete-memory observer entries
+    | before
+      | lookup-concrete-memory observer
+          (apply-memory-writes writes entries)
+        | after
+          | maybe-word-equal? before after =
+              Right (ObservedFrame observer writes entries before)
+          | otherwise = Left (WrongFrameObservation observer)
+
+maybe-word-equal? : Maybe Word64 → Maybe Word64 → Bool
+maybe-word-equal? Nothing Nothing = True
+maybe-word-equal? (Just a) (Just b) = word-equal? a b
+maybe-word-equal? _ _ = False
+
+memory-frame-readback : CheckedMemoryFrame → Maybe Word64 → Bool
+memory-frame-readback (ObservedFrame observer writes entries _) claimed =
+  all-writes-disjoint? observer writes and
+  maybe-word-equal? claimed
+    (lookup-concrete-memory observer (apply-memory-writes writes entries)) and
+  maybe-word-equal? claimed (lookup-concrete-memory observer entries)
+
+
+;;; VII. Physical aliasing is outside this nominal theorem
+
+| This proof quantifies over Memory constructors and their Nat identities.
+| A target ABI frame still must show that every distinct nominal key has
+| a distinct physical address range, subject to width and alignment.  The
+| theorem deliberately cannot certify an incorrect overlapping frame.
+|
+| The executable `apply-memory-writes` is a proof/test convenience only;
+| no existing code-generation pass is switched to this list fold.

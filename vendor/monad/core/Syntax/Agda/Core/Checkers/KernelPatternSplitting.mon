@@ -1,0 +1,171 @@
+;;; KernelPatternSplitting.mon --- Kernel-owned indexed pattern plans
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core case-splitting dependent-coverage kernel-inventories
+
+;;; Commentary:
+
+ This module connects the immutable unified kernel signature (Cycle 76)
+ to the proof-relevant typed equation worklist (Cycle 77) and the
+ dependent branch checker (Cycle 75). No fresh constructor IDs are made.
+
+ There are two deliberately different results:
+   * PreparedOpenSplit: a well-formed, exact-coverage plan in ANY context.
+   * CheckedClosedSplit: branch typing evidence checked against the SAME
+     original formed indexed family in the EMPTY context.
+
+ A genuine open dependent split additionally requires a typed transport of
+ formation and equations along context morphisms. It is not implemented by
+ shifting raw terms or by declaring every missing constructor impossible.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.IndexedFamilies
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Syntax.PatternProblems
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Rules.CheckedIndexEquations
+import Syntax.Agda.Core.Rules.EquationRefinement
+import Syntax.Agda.Core.Checkers.IndexedAdmission
+import Syntax.Agda.Core.Checkers.IndexedCoverage
+import Syntax.Agda.Core.Checkers.IndexedCaseAdmission
+import Syntax.Agda.Core.Checkers.ProofRelevantUnifier
+import Syntax.Agda.Core.Rules.ContextEquivalences
+
+module Syntax.Agda.Core.Checkers.KernelPatternSplitting where
+
+
+;;; I. A split target is resolved from a trusted kernel member
+
+data KernelSplitRequest :: Nat → Set
+  RequestSplit : Nat → List (EquationRequest n) →
+                 List (Nat, Term n) → KernelSplitRequest n
+
+data KernelSplitError :: Set
+  BadSplitProblem : PatternLookupError → KernelSplitError
+  BadSplitArms    : IndexedCoverageError → KernelSplitError
+  BadSplitTree    : CaseError → KernelSplitError
+  BadSplitTyping  : TypedCaseError → KernelSplitError
+  UnresolvedSplit : KernelSplitError
+
+| This stage checks all constructor identities exactly once. It deliberately
+| does not assert that its arms are type-correct or that an indexed branch
+| is impossible. The proof-indexed membership is kept in the result.
+data PreparedOpenSplit :: KernelSignature Σ keys → Context n → Set
+  OpenSplitReady : (family : AppliedIndexedFamily 0) →
+                   IndexedMember kernel family →
+                   FormedIndexed Σ family →
+                   EquationTelescope Σ Γ →
+                   CompleteCase n →
+                   PreparedOpenSplit kernel Γ
+
+prepare-open-split : (fuel : Nat) →
+                     (kernel : KernelSignature Σ keys) →
+                     (Γ : Context n) → KernelSplitRequest n →
+                     Either KernelSplitError (PreparedOpenSplit kernel Γ)
+prepare-open-split fuel kernel Γ (RequestSplit familyId requests arms) =
+  resolve-pattern-problem fuel kernel Γ familyId requests
+    | Left err → Left (BadSplitProblem err)
+    | Right (ResolvedProblem (ForIndexed family member formed equations)) →
+        formed
+          | IndexedWellFormed _ _ _ forms _ _ _ →
+              check-formed-arm-identifiers forms arms
+                | Left err → Left (BadSplitArms err)
+                | Right _ →
+                    compile-complete (formed-ids forms) arms
+                      | Left err → Left (BadSplitTree err)
+                      | Right tree →
+                          Right (OpenSplitReady family member formed equations tree)
+
+
+;;; II. A closed dependent split can check its branches now
+
+| FormedIndexed is indexed over Empty. Therefore this operation cannot
+| accidentally pass its certificate to a checker with a different Γ.
+| The case motive is scoped under exactly one scrutinee binder.
+data CheckedClosedSplit :: KernelSignature Σ keys → Term 1 → Set
+  ClosedSplitReady : (family : AppliedIndexedFamily 0) →
+                     IndexedMember kernel family →
+                     (formed : FormedIndexed Σ family) →
+                     TypedIndexedCase Σ (applied-family-id family)
+                       Empty (applied-indices family)
+                       (applied-constructors family) motive →
+                     CheckedClosedSplit kernel motive
+
+check-closed-split : (fuel : Nat) →
+                     (kernel : KernelSignature Σ keys) →
+                     Nat → (motive : Term 1) →
+                     List (Nat, Term 0) →
+                     Either KernelSplitError (CheckedClosedSplit kernel motive)
+check-closed-split fuel kernel id motive arms =
+  lookup-kernel-indexed kernel id
+    | Nothing → Left (BadSplitProblem (UnknownPatternFamily id))
+    | Just (FoundIndexed family formed member) →
+        formed
+          | IndexedWellFormed _ _ _ forms _ _ _ →
+              check-typed-indexed-case fuel (kernel-globals kernel)
+                Empty forms motive arms
+                | Left err → Left (BadSplitTyping err)
+                | Right checked →
+                    Right (ClosedSplitReady family member formed checked)
+
+
+;;; III. Typed equations and branch coverage are independent obligations
+
+data OpenSplitDisposition :: Set
+  ExactButUnresolved : OpenSplitDisposition
+  ReflexivelySolved  : OpenSplitDisposition
+
+preview-open-split : (split : PreparedOpenSplit kernel Γ) →
+                     OpenSplitDisposition
+preview-open-split (OpenSplitReady _ _ _ equations _) =
+  refine-problem equations
+    | ReflexiveSuccess _ _ → ReflexivelySolved
+    | AwaitingEquations _ → ExactButUnresolved
+
+| The first-class generated syntax of a family can be displayed or quoted
+| without proving the dependent case typing judgment. Only the checked
+| closed path constructs the branch premise; neither path creates TyCase.
+
+
+;;; IV. A split plan does not license deleting identity-proof binders
+
+| A proposed context change is accepted only with a proof-carrying
+| equivalence. Checking constructor inventory alone cannot establish it.
+data EquivalenceBackedSplit :: KernelSignature Σ keys →
+                               Context n → Context m → Set
+  SplitWithEquivalence :
+                         PreparedOpenSplit kernel Γ →
+                         CertifiedContextEquivalence Σ Γ Δ →
+                         EquivalenceBackedSplit kernel Γ Δ
+
+attach-split-equivalence : PreparedOpenSplit kernel Γ →
+                           CertifiedContextEquivalence Σ Γ Δ →
+                           EquivalenceBackedSplit kernel Γ Δ
+attach-split-equivalence = SplitWithEquivalence
+
+| The next cycle must establish genuine constructor no-confusion and
+| dependent equation equivalences before granting impossible branches.
+
+;;; V. Cycle 79: all closed alternatives remain explicit
+
+| Pattern coverage is based on the ORIGINAL inventory and never uses
+| display names for identity. A proposed indexed split must retain its
+| dependent context equivalence, and unsupported no-confusion is blocked.
+data SplitCoverageStatus :: Set
+  ExactInventory : Nat → SplitCoverageStatus
+  AwaitingIndexedNoConfusion : SplitCoverageStatus
+
+split-coverage-status : PreparedOpenSplit kernel Γ → SplitCoverageStatus
+split-coverage-status (OpenSplitReady _ _ _ _ _) =
+  AwaitingIndexedNoConfusion
+
+| The closed-case path is in KernelCaseRefinement, not merged into this
+| indexed-only checker: their available elimination authorities differ.

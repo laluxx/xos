@@ -1,0 +1,402 @@
+;;; Simulation.mon --- Certificate-checking simulation of selected native code
+
+:author Laluxx
+:version 0.13.0
+:keywords compiler correctness trace refinement translation validation proof replay
+
+;;; Commentary:
+
+| We establish a *commuting square* for a specific instruction and initial
+| symbolic environment, not merely agreement of opcode spellings:
+|
+|                    step-native(i, S)
+|             S ----------------------------> S'
+|             |                                |
+|        denote ρ                         denote ρ
+|             |                                |
+|             v                                v
+|             C ----------------------------> C'
+|                    concrete-step(i, C)
+|
+| Each square is checked using the old symbolic semantics (Cycle 3) and
+| independent concrete instruction transfer functions (Cycle 13), which
+| use canonical Word64 meaning (Cycle 12). Both sides must succeed and
+| the *entire* register, memory and observed-flag inventories must agree.
+|
+| A trace certificate is an ordered list of such squares. The checker
+| ignores the claimed outcomes and rebuilds every square from the input
+| instructions. A forged certificate never authorizes code generation.
+|
+| CONDITIONAL SEQUENCE THEOREM, by induction on instruction lists:
+|
+|   If (a) C ~ρ S initially,
+|      (b) each instruction's concrete transfer commutes with denotation,
+|      (c) neither semantics fails and each intermediate state is valid,
+|   then concrete-run is related to execute-native at the final state.
+|
+| Base: [] has identity semantics on both sides. Step: use the local
+| commuting square for the head, then apply the inductive hypothesis
+| to the tail. Both sequence operations are left-to-right folds.
+|
+| This is a mathematical proof of composition, with assumptions (b),(c)
+| explicitly tracked by the finite checker. It is NOT a formal theorem
+| that arbitrary Core programs compile correctly, nor a kernel-checked
+| proof that the local commuting laws hold for every Word64 input.
+|
+| The compiler's verified native selector remains the authority for
+| original-machine-to-symbolic shape, ownership, aliasing and CFG edges.
+| This module strengthens the *concrete* part of that story; it does not
+| replace or silently bypass the existing verification gates.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+
+module Compiler.Semantics.Word.X64.Simulation where
+
+
+;;; I. Evidence has explicit initial and terminal states
+
+data SimulationError :: Set
+  InvalidStartingEnvironment : DenotationError → SimulationError
+  InvalidConcreteStart : SimulationError
+  SymbolicStepFailed : Nat → StepError → SimulationError
+  ConcreteStepFailed : Nat → ConcreteError → SimulationError
+  DenotationFailed : Nat → DenotationError → SimulationError
+  ConcreteEffectDisagrees : Nat → Instruction → SimulationError
+  IncorrectClaimedInput : SimulationError
+  IncorrectClaimedOutput : SimulationError
+  InvalidComparisonProof : Nat → ComparisonFault → SimulationError
+  InvalidTestProof : Nat → SimulationError
+  MalformedWitnessChain : Nat → SimulationError
+  NoncanonicalFinalState : SimulationError
+
+
+data StepObservation :: Set
+  CheckedSquare : Nat → Instruction → MachineState → MachineState →
+                  ConcreteState → ConcreteState → StepObservation
+
+square-index : StepObservation → Nat
+square-index (CheckedSquare index _ _ _ _ _) = index
+
+square-instruction : StepObservation → Instruction
+square-instruction (CheckedSquare _ instruction _ _ _ _) = instruction
+
+square-before-symbolic : StepObservation → MachineState
+square-before-symbolic (CheckedSquare _ _ before _ _ _) = before
+
+square-after-symbolic : StepObservation → MachineState
+square-after-symbolic (CheckedSquare _ _ _ after _ _) = after
+
+square-before-concrete : StepObservation → ConcreteState
+square-before-concrete (CheckedSquare _ _ _ _ before _) = before
+
+square-after-concrete : StepObservation → ConcreteState
+square-after-concrete (CheckedSquare _ _ _ _ _ after) = after
+
+
+;;; II. Explicit arithmetic and comparison premises
+
+| The mathematical CMP identity is checked as a separate obligation.
+| It is not inferred from the fact that an earlier symbolic state used
+| a ComparedWords constructor.
+
+verify-cmp-premise : Nat → GPR → WordSource → ConcreteState →
+                     Either SimulationError ()
+verify-cmp-premise index left right before =
+  read-concrete-register left before
+    | Left err = Left (ConcreteStepFailed index err)
+    | Right a =
+        read-concrete-source right before
+          | Left err = Left (ConcreteStepFailed index err)
+          | Right b =
+              check-comparison a b
+                | Left failure = Left (InvalidComparisonProof index failure)
+                | Right _ = Right ()
+
+verify-test-premise : Nat → GPR → GPR → ConcreteState →
+                      Either SimulationError ()
+verify-test-premise index first second before =
+  concrete-test first second before
+    | Left err = Left (ConcreteStepFailed index err)
+    | Right _ =
+        read-concrete-register first before
+          | Left err = Left (ConcreteStepFailed index err)
+          | Right word
+            | test-flag-law? word -> Right ()
+            | otherwise -> Left (InvalidTestProof index)
+
+verify-step-premises : Nat → Instruction → ConcreteState →
+                       Either SimulationError ()
+verify-step-premises index (Compare64 left right) before =
+  verify-cmp-premise index left right before
+verify-step-premises index (Test64 first second) before =
+  verify-test-premise index first second before
+verify-step-premises _ _ _ = Right ()
+
+
+;;; III. Construct a local commuting square from first principles
+
+check-native-square : Nat → Valuation → Instruction → MachineState →
+                      ConcreteState → Either SimulationError StepObservation
+check-native-square index rho instruction symbolic concrete =
+  denote-state rho symbolic
+    | Left err = Left (InvalidStartingEnvironment err)
+    | Right denoted
+      | not (concrete-state-equal? denoted concrete) ->
+          Left InvalidConcreteStart
+      | otherwise ->
+          verify-step-premises index instruction concrete
+            | Left err = Left err
+            | Right _ =
+                step-native instruction symbolic
+                  | Left err = Left (SymbolicStepFailed index err)
+                  | Right nextSymbolic =
+                      concrete-step instruction concrete
+                        | Left err = Left (ConcreteStepFailed index err)
+                        | Right nextConcrete =
+                            denote-state rho nextSymbolic
+                              | Left err = Left (DenotationFailed index err)
+                              | Right nextMeaning
+                                | concrete-state-equal? nextMeaning nextConcrete ->
+                                    Right (CheckedSquare index instruction
+                                            symbolic nextSymbolic
+                                            concrete nextConcrete)
+                                | otherwise ->
+                                    Left (ConcreteEffectDisagrees index instruction)
+
+
+;;; IV. Runtime derivation objects are always untrusted input
+
+| Public constructors are convenient for serialization, but never grant
+| a proof. A verifier must reconstruct the transition and compare every
+| field, including the initial and terminal physical states.
+
+data ClaimedSquare :: Set
+  ClaimSquare : Nat → Valuation → Instruction → MachineState →
+                ConcreteState → MachineState → ConcreteState → ClaimedSquare
+
+verify-claimed-square : ClaimedSquare → Either SimulationError StepObservation
+verify-claimed-square
+  (ClaimSquare index rho instruction symbolic concrete claimedSym claimedCon) =
+    check-native-square index rho instruction symbolic concrete
+      | Left err = Left err
+      | Right accepted
+        | not (concrete-state-equal?
+                (square-after-concrete accepted) claimedCon) ->
+            Left IncorrectClaimedOutput
+        | otherwise ->
+            denote-state rho claimedSym
+              | Left err = Left (DenotationFailed index err)
+              | Right expected
+                | not (concrete-state-equal? expected claimedCon) ->
+                    Left IncorrectClaimedOutput
+                | otherwise ->
+                    same-symbolic-state?
+                      (square-after-symbolic accepted) claimedSym
+                      | True = Right accepted
+                      | False = Left IncorrectClaimedOutput
+
+| The symbolic state has a source-level structural comparator independent
+| of the denotation. This prevents accepting two distinct claimed symbolic
+| states merely because a single valuation happens to collapse them.
+
+same-symbolic-registers? : List (GPR, Meaning) →
+                           List (GPR, Meaning) → Bool
+same-symbolic-registers? [] [] = True
+same-symbolic-registers? ((ra , va) ∷ as) ((rb , vb) ∷ bs) =
+  register=? ra rb and meaning=? va vb and
+  same-symbolic-registers? as bs
+same-symbolic-registers? _ _ = False
+
+same-symbolic-memory? : List (Memory, Meaning) →
+                        List (Memory, Meaning) → Bool
+same-symbolic-memory? [] [] = True
+same-symbolic-memory? ((ma , va) ∷ as) ((mb , vb) ∷ bs) =
+  memory=? ma mb and meaning=? va vb and
+  same-symbolic-memory? as bs
+same-symbolic-memory? _ _ = False
+
+same-symbolic-flags? : SymbolicFlags → SymbolicFlags → Bool
+same-symbolic-flags? FlagsUnavailable FlagsUnavailable = True
+same-symbolic-flags? (ComparedWords a b) (ComparedWords c d) =
+  meaning=? a c and meaning=? b d
+same-symbolic-flags? (TestedWord a) (TestedWord b) = meaning=? a b
+same-symbolic-flags? _ _ = False
+
+same-symbolic-state? : MachineState → MachineState → Bool
+same-symbolic-state? a b =
+  same-symbolic-registers? (state-registers a) (state-registers b) and
+  same-symbolic-memory? (state-memory a) (state-memory b) and
+  same-symbolic-flags? (state-flags a) (state-flags b)
+
+
+;;; V. A proof sequence is composed, not sampled once at the endpoint
+
+data CheckedTrace :: Set
+  NativeTrace : Valuation → MachineState → ConcreteState →
+                List StepObservation → MachineState → ConcreteState →
+                CheckedTrace
+
+trace-steps : CheckedTrace → List StepObservation
+trace-steps (NativeTrace _ _ _ steps _ _) = steps
+
+trace-final-symbolic : CheckedTrace → MachineState
+trace-final-symbolic (NativeTrace _ _ _ _ result _) = result
+
+trace-final-concrete : CheckedTrace → ConcreteState
+trace-final-concrete (NativeTrace _ _ _ _ _ result) = result
+
+run-checked-squares : Nat → Valuation → List Instruction →
+                      MachineState → ConcreteState →
+                      Either SimulationError (List StepObservation)
+run-checked-squares _ _ [] _ _ = Right []
+run-checked-squares index rho (instruction ∷ rest) symbolic concrete =
+  check-native-square index rho instruction symbolic concrete
+    | Left err = Left err
+    | Right square =
+        run-checked-squares (S index) rho rest
+          (square-after-symbolic square) (square-after-concrete square)
+          | Left err = Left err
+          | Right tail = Right (square ∷ tail)
+
+last-symbolic : MachineState → List StepObservation → MachineState
+last-symbolic initial [] = initial
+last-symbolic _ (head ∷ rest) =
+  last-symbolic (square-after-symbolic head) rest
+
+last-concrete : ConcreteState → List StepObservation → ConcreteState
+last-concrete initial [] = initial
+last-concrete _ (head ∷ rest) =
+  last-concrete (square-after-concrete head) rest
+
+
+;;; VI. Assemble checked derivations for arbitrary finite instruction lists
+
+check-native-trace : Valuation → List Instruction → MachineState →
+                     Either SimulationError CheckedTrace
+check-native-trace rho instructions initial =
+  denote-state rho initial
+    | Left err = Left (InvalidStartingEnvironment err)
+    | Right concrete
+      | not (valid-concrete-state? concrete) -> Left InvalidConcreteStart
+      | otherwise ->
+          run-checked-squares 0 rho instructions initial concrete
+            | Left err = Left err
+            | Right observations =
+                last-symbolic initial observations
+                  | finalSymbolic =
+                      last-concrete concrete observations
+                        | finalConcrete =
+                            Right (NativeTrace rho initial concrete
+                                   observations finalSymbolic finalConcrete)
+
+
+;;; VII. Reject forged trace certificates by whole-trace reconstruction
+
+data TraceClaim :: Set
+  ClaimTrace : Valuation → List Instruction → MachineState →
+               List StepObservation → ConcreteState → TraceClaim
+
+verify-trace-claim : TraceClaim → Either SimulationError CheckedTrace
+verify-trace-claim (ClaimTrace rho instructions initial claimedSteps claimedFinal) =
+  check-native-trace rho instructions initial
+    | Left err = Left err
+    | Right recomputed
+      | not (concrete-state-equal?
+                (trace-final-concrete recomputed) claimedFinal) ->
+          Left IncorrectClaimedOutput
+      | otherwise ->
+          verify-step-inventory 0 (trace-steps recomputed) claimedSteps
+            | False = Left (MalformedWitnessChain 0)
+            | True = Right recomputed
+
+verify-step-inventory : Nat → List StepObservation →
+                        List StepObservation → Bool
+verify-step-inventory _ [] [] = True
+verify-step-inventory index (expected ∷ tail) (claimed ∷ rest) =
+  square-index expected == index and
+  square-index claimed == index and
+  instruction=? (square-instruction expected) (square-instruction claimed) and
+  same-symbolic-state? (square-before-symbolic expected)
+                       (square-before-symbolic claimed) and
+  same-symbolic-state? (square-after-symbolic expected)
+                       (square-after-symbolic claimed) and
+  concrete-state-equal? (square-before-concrete expected)
+                        (square-before-concrete claimed) and
+  concrete-state-equal? (square-after-concrete expected)
+                        (square-after-concrete claimed) and
+  verify-step-inventory (S index) tail rest
+verify-step-inventory _ _ _ = False
+
+
+;;; VIII. The observable theorem instance: the full machine state refines
+
+trace-observes-refinement? : CheckedTrace → Bool
+trace-observes-refinement? (NativeTrace rho _ _ _ symbolic concrete) =
+  state-related? rho symbolic concrete
+
+trace-accepted? : Valuation → List Instruction → MachineState → Bool
+trace-accepted? rho code state =
+  check-native-trace rho code state
+    | Left _ = False
+    | Right checked = trace-observes-refinement? checked
+
+trace-rejected? : Valuation → List Instruction → MachineState → Bool
+trace-rejected? rho code state = not (trace-accepted? rho code state)
+
+
+;;; IX. Conditional sequential-composition checker
+
+| For any single closed environment, this checks the induction step:
+|    ⟦ run (p ++ q) S ⟧ρ = run q (run p ⟦S⟧ρ).
+| Unlike reusing the same interpreter twice, the two sides derive from
+| different semantic functions. The theorem in the Commentary explains
+| why sound local commuting squares compose for all finite lists.
+
+trace-composition? : Valuation → List Instruction → List Instruction →
+                     MachineState → Bool
+trace-composition? rho first second start =
+  check-native-trace rho (first ++ second) start
+    | Left _ = False
+    | Right together =
+        check-native-trace rho first start
+          | Left _ = False
+          | Right prefix =
+              check-native-trace rho second
+                (trace-final-symbolic prefix)
+                | Left _ = False
+                | Right suffix =
+                    concrete-state-equal?
+                      (trace-final-concrete together)
+                      (trace-final-concrete suffix) and
+                    same-symbolic-state?
+                      (trace-final-symbolic together)
+                      (trace-final-symbolic suffix)
+
+
+;;; X. Machine-fragment bridge: the old symbolic interpreter is reused
+
+verify-concrete-fragment : Valuation → List Instruction → MachineState →
+                           Either SimulationError CheckedTrace
+verify-concrete-fragment = check-native-trace
+
+check-native-body-valuation : Valuation → List Instruction →
+                              MachineState → Bool
+check-native-body-valuation rho code initial =
+  verify-concrete-fragment rho code initial
+    | Left _ = False
+    | Right certificate = trace-observes-refinement? certificate

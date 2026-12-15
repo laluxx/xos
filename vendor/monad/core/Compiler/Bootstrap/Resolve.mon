@@ -1,0 +1,314 @@
+;;; Resolve.mon --- Closed-world ABI resolution and dependency extraction
+
+:author Laluxx
+:version 0.14.0
+:keywords bootstrap module-linkage typed-foreign resolution closed-world
+
+;;; Commentary:
+
+| The runtime emitter represents a direct call as an ELF relocation. The
+| linker can resolve that symbol but cannot recover a HIR signature or
+| dependent telescope. Here we compare every declared foreign signature
+| against the original exporting RuntimeFunction or a named host contract
+| BEFORE compiling any object. Undeclared symbols fail closed.
+|
+| An explicit host interface is a stated trust dependency, not evidence of
+| self-hosting. The *closed* program is precisely the manifest with no host
+| interfaces. Host imports and local exports cannot share a symbol name.
+| Forward references are permitted, but cycle detection is left to Schedule;
+| self and mutually recursive exports form cycles in this acyclic slice.
+| Later SCC lowering needs a stronger assembly/linking proof than a DAG.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Maybe
+import Compiler.IR.RuntimeHIR
+import Compiler.Bootstrap.Interface
+
+module Compiler.Bootstrap.Resolve where
+
+
+;;; I. Fine-grained diagnostic domain
+
+data BootstrapResolutionError :: Set
+  EmptyUnitName : BootstrapResolutionError
+  EmptyHostName : BootstrapResolutionError
+  DuplicateUnitName : String → BootstrapResolutionError
+  DuplicateHostName : String → BootstrapResolutionError
+  ExportHostCollision : String → BootstrapResolutionError
+  DuplicateImportName : String → String → BootstrapResolutionError
+  EmptyForeignName : String → BootstrapResolutionError
+  MissingImportedSymbol : String → String → BootstrapResolutionError
+  ImportedABIMismatch : String → String → BootstrapResolutionError
+  SelfImportRequiresRecursion : String → BootstrapResolutionError
+  UnresolvedImportCycle : List String → BootstrapResolutionError
+
+
+data ResolvedImport :: Set
+  InternalLink : String → String → RuntimeForeign → ResolvedImport
+  HostLink : String → String → RuntimeForeign → ResolvedImport
+
+
+link-from : ResolvedImport → String
+link-from (InternalLink owner _ _) = owner
+link-from (HostLink owner _ _) = owner
+
+
+link-to : ResolvedImport → String
+link-to (InternalLink _ target _) = target
+link-to (HostLink _ target _) = target
+
+
+link-contract : ResolvedImport → RuntimeForeign
+link-contract (InternalLink _ _ contract) = contract
+link-contract (HostLink _ _ contract) = contract
+
+
+link-is-host? : ResolvedImport → Bool
+link-is-host? (InternalLink _ _ _) = False
+link-is-host? (HostLink _ _ _) = True
+
+
+;;; II. Unique symbol namespace, before nominal lookup
+
+validate-symbol-tables : BootstrapManifest →
+                         Either BootstrapResolutionError ()
+validate-symbol-tables manifest =
+  validate-export-names (unit-names (manifest-units manifest))
+    | Left err = Left err
+    | Right _ =
+        validate-host-names (host-names (manifest-hosts manifest))
+          | Left err = Left err
+          | Right _ =
+              validate-host-collisions (manifest-units manifest)
+                                       (manifest-hosts manifest)
+
+
+validate-export-names : List String → Either BootstrapResolutionError ()
+validate-export-names names =
+  validate-export-names-after-empty (has-empty-name? names) names
+
+validate-export-names-after-empty : Bool → List String →
+                                   Either BootstrapResolutionError ()
+validate-export-names-after-empty True _ = Left EmptyUnitName
+validate-export-names-after-empty False names =
+  first-duplicate-name names
+    | Just name = Left (DuplicateUnitName name)
+    | Nothing = Right ()
+
+
+validate-host-names : List String → Either BootstrapResolutionError ()
+validate-host-names names =
+  validate-host-names-after-empty (has-empty-name? names) names
+
+validate-host-names-after-empty : Bool → List String →
+                                 Either BootstrapResolutionError ()
+validate-host-names-after-empty True _ = Left EmptyHostName
+validate-host-names-after-empty False names =
+  first-duplicate-name names
+    | Just name = Left (DuplicateHostName name)
+    | Nothing = Right ()
+
+
+validate-host-collisions : List BootstrapUnit → List BootstrapHost →
+                           Either BootstrapResolutionError ()
+validate-host-collisions [] _ = Right ()
+validate-host-collisions (unit ∷ rest) hosts =
+  (if (host-present? (unit-name unit) hosts)
+    (left-error (ExportHostCollision (unit-name unit)))
+    (validate-host-collisions rest hosts))
+
+
+;;; III. Resolve one declared import against an exact ABI
+
+resolve-import : BootstrapManifest → BootstrapUnit → RuntimeForeign →
+                 Either BootstrapResolutionError ResolvedImport
+resolve-import manifest unit foreign =
+  resolve-import-name manifest unit foreign (foreign-name foreign)
+
+
+resolve-import-name : BootstrapManifest → BootstrapUnit → RuntimeForeign →
+                      String → Either BootstrapResolutionError ResolvedImport
+resolve-import-name manifest unit foreign name =
+  (if (primStringEquality name "")
+    (left-error (EmptyForeignName (unit-name unit)))
+    (resolve-import-provider manifest unit foreign name))
+
+
+resolve-import-provider : BootstrapManifest → BootstrapUnit → RuntimeForeign →
+                         String → Either BootstrapResolutionError ResolvedImport
+resolve-import-provider manifest unit foreign name =
+  resolve-provider-choice manifest unit foreign name
+    (find-unit name (manifest-units manifest))
+
+
+resolve-provider-choice : BootstrapManifest → BootstrapUnit → RuntimeForeign →
+                          String → Maybe BootstrapUnit →
+                          Either BootstrapResolutionError ResolvedImport
+resolve-provider-choice manifest unit foreign name (Just provider) =
+  (if (primStringEquality name (unit-name unit))
+      (Left (SelfImportRequiresRecursion name))
+      (if (provider-matches? (unit-source provider) foreign)
+          (resolved-internal-link unit name foreign)
+          (left-error (ImportedABIMismatch (unit-name unit) name))))
+resolve-provider-choice manifest unit foreign name Nothing =
+  resolve-host-choice manifest unit foreign name
+    (find-host name (manifest-hosts manifest))
+
+
+resolve-host-choice : BootstrapManifest → BootstrapUnit → RuntimeForeign →
+                      String → Maybe BootstrapHost →
+                      Either BootstrapResolutionError ResolvedImport
+resolve-host-choice manifest unit foreign name Nothing =
+  left-error (MissingImportedSymbol (unit-name unit) name)
+resolve-host-choice manifest unit foreign name (Just host) =
+  (if (host-matches? host foreign)
+    (resolved-host-link unit name foreign)
+    (left-error (ImportedABIMismatch (unit-name unit) name)))
+
+
+resolved-internal-link : BootstrapUnit → String → RuntimeForeign →
+                         Either BootstrapResolutionError ResolvedImport
+resolved-internal-link unit name foreign =
+  resolved-link (InternalLink (unit-name unit) name foreign)
+
+
+resolved-host-link : BootstrapUnit → String → RuntimeForeign →
+                     Either BootstrapResolutionError ResolvedImport
+resolved-host-link unit name foreign =
+  resolved-link (HostLink (unit-name unit) name foreign)
+
+
+resolved-link : ResolvedImport →
+                Either BootstrapResolutionError ResolvedImport
+resolved-link link = Right link
+
+
+left-error : BootstrapResolutionError → Either BootstrapResolutionError a
+left-error failure = Left failure
+
+
+resolve-foreigns : BootstrapManifest → BootstrapUnit →
+                   List RuntimeForeign →
+                   Either BootstrapResolutionError (List ResolvedImport)
+resolve-foreigns _ _ [] = Right []
+resolve-foreigns manifest unit (foreign ∷ rest) =
+  resolve-import manifest unit foreign
+    | Left err = Left err
+    | Right resolved =
+        resolve-foreigns manifest unit rest
+          | Left err = Left err
+          | Right tail = Right (resolved ∷ tail)
+
+
+resolve-unit : BootstrapManifest → BootstrapUnit →
+               Either BootstrapResolutionError (List ResolvedImport)
+resolve-unit manifest unit =
+  first-duplicate-name (foreign-names (unit-foreigns unit))
+    | Just name = left-error (DuplicateImportName (unit-name unit) name)
+    | Nothing = resolve-foreigns manifest unit (unit-foreigns unit)
+
+
+resolve-units : BootstrapManifest → List BootstrapUnit →
+                Either BootstrapResolutionError (List ResolvedImport)
+resolve-units _ [] = Right []
+resolve-units manifest (unit ∷ rest) =
+  resolve-unit manifest unit
+    | Left err = Left err
+    | Right bindings =
+        resolve-units manifest rest
+          | Left err = Left err
+          | Right tail = Right (_++_ bindings tail)
+
+
+;;; IV. Admitted environment retains all original source declarations
+
+data ResolvedBootstrap :: Set
+  ResolvedManifest : BootstrapManifest → List ResolvedImport →
+                     ResolvedBootstrap
+
+
+resolved-original : ResolvedBootstrap → BootstrapManifest
+resolved-original (ResolvedManifest source _) = source
+
+
+resolved-links : ResolvedBootstrap → List ResolvedImport
+resolved-links (ResolvedManifest _ links) = links
+
+
+resolve-bootstrap : BootstrapManifest →
+                    Either BootstrapResolutionError ResolvedBootstrap
+resolve-bootstrap manifest =
+  validate-symbol-tables manifest
+    | Left err = Left err
+    | Right _ =
+        resolve-units manifest (manifest-units manifest)
+          | Left err = Left err
+          | Right links = Right (ResolvedManifest manifest links)
+
+
+;;; V. Internal dependency graph, with no guessed symbol origins
+
+internal-dependencies : String → List ResolvedImport → List String
+internal-dependencies _ [] = []
+internal-dependencies owner (InternalLink from target _ ∷ rest) =
+  (if (primStringEquality owner from)
+    (target ∷ internal-dependencies owner rest)
+    (internal-dependencies owner rest))
+internal-dependencies owner (HostLink _ _ _ ∷ rest) =
+  internal-dependencies owner rest
+
+
+dependencies-of : ResolvedBootstrap → BootstrapUnit → List String
+dependencies-of resolved unit =
+  internal-dependencies (unit-name unit) (resolved-links resolved)
+
+
+has-host-edge? : List ResolvedImport → Bool
+has-host-edge? [] = False
+has-host-edge? (link ∷ rest) =
+  link-is-host? link or has-host-edge? rest
+
+
+resolved-is-closed? : ResolvedBootstrap → Bool
+resolved-is-closed? resolved =
+  closed-bootstrap-manifest? (resolved-original resolved) and
+  not (has-host-edge? (resolved-links resolved))
+
+
+;;; VI. All declaration edges are present in the recorded evidence
+
+link-count : List ResolvedImport → Nat
+link-count [] = 0
+link-count (_ ∷ rest) = S (link-count rest)
+
+
+foreign-count : List BootstrapUnit → Nat
+foreign-count units = foreign-count-into units Z
+
+foreign-count-into : List BootstrapUnit → Nat → Nat
+foreign-count-into [] count = count
+foreign-count-into (unit ∷ rest) count =
+  foreign-count-unit (unit-foreigns unit) rest count
+
+foreign-count-unit : List RuntimeForeign → List BootstrapUnit → Nat → Nat
+foreign-count-unit [] rest count = foreign-count-into rest count
+foreign-count-unit (_ ∷ foreign-rest) units count =
+  foreign-count-unit foreign-rest units (S count)
+
+
+resolved-count-coherent? : ResolvedBootstrap → Bool
+resolved-count-coherent? resolved =
+  count-equal? (link-count (resolved-links resolved)) (foreign-count (manifest-units (resolved-original resolved)))
+
+count-equal? : Nat → Nat → Bool
+count-equal? Z Z = True
+count-equal? Z (S _) = False
+count-equal? (S _) Z = False
+count-equal? (S left) (S right) = count-equal? left right

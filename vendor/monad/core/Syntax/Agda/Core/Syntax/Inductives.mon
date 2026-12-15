@@ -1,0 +1,265 @@
+;;; Inductives.mon --- First-class dependent data and record declarations
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core GADT indexed-constructor data record generated-namespace
+
+;;; Commentary:
+
+ A family is a telescope of PARAMETERS followed by indexed constructors.
+ A constructor is itself a telescope of fields ending in a return type;
+ GADT-style return indices remain terms in the full extended context.
+ Neither family nor record members are generated with an opaque primitive.
+ Names and presentations are derived structurally from the declarations.
+
+ This cycle does not claim general inductive admission: positivity, coverage,
+ termination and proof-relevant constructor typing are separate obligations.
+ The conservative direct-recursion checker below fails on all unsupported
+ occurrences rather than permitting potentially negative recursive types.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Maybe
+import Logic.Derivation.ContextMorphisms
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Module
+import Syntax.Agda.Core.Syntax.Globals
+
+module Syntax.Agda.Core.Syntax.Inductives where
+
+
+;;; I. GADT constructor return types retain their binder scope
+
+data Constructor :: Nat → Set
+  Returns : Nat → String → Term n → Constructor n
+  Takes   : Parameter n → Constructor (S n) → Constructor n
+
+constructor-arity : Constructor n → Nat
+constructor-arity (Returns _ _ _) = Z
+constructor-arity (Takes _ body) = S (constructor-arity body)
+
+constructor-id : Constructor n → Nat
+constructor-id (Returns id _ _) = id
+constructor-id (Takes _ body) = constructor-id body
+
+constructor-name : Constructor n → String
+constructor-name (Returns _ name _) = name
+constructor-name (Takes _ body) = constructor-name body
+
+rename-constructor : Ren n m → Constructor n → Constructor m
+rename-constructor ρ (Returns id name target) =
+  Returns id name (rename ρ target)
+rename-constructor ρ (Takes p body) =
+  Takes (rename-parameter ρ p) (rename-constructor (lift-renaming ρ) body)
+
+substitute-constructor : Sub n m → Constructor n → Constructor m
+substitute-constructor σ (Returns id name target) =
+  Returns id name (reindex σ target)
+substitute-constructor σ (Takes p body) =
+  Takes (substitute-parameter σ p) (substitute-constructor (lift σ) body)
+
+
+;;; II. Families use the same dependent binder grammar as modules
+
+| Object and generated module have independently declared identities.
+| A type's name and its module's name can coincide, but their origins
+| never have to be fabricated from a string or guessed numeric offset.
+
+data DataFamily :: Nat → Set
+  DataBody : Nat → Nat → String → Level → List (Constructor n) → DataFamily n
+  DataBind : Parameter n → DataFamily (S n) → DataFamily n
+
+family-id : DataFamily n → Nat
+family-id (DataBody id _ _ _ _) = id
+family-id (DataBind _ rest) = family-id rest
+
+family-name : DataFamily n → String
+family-name (DataBody _ _ name _ _) = name
+family-name (DataBind _ rest) = family-name rest
+
+family-parameters : DataFamily n → Nat
+family-parameters (DataBody _ _ _ _ _) = Z
+family-parameters (DataBind _ rest) = S (family-parameters rest)
+
+rename-family : Ren n m → DataFamily n → DataFamily m
+rename-family ρ (DataBody id moduleId name level constructors) =
+  DataBody id moduleId name level (rename-constructors ρ constructors)
+rename-family ρ (DataBind parameter rest) =
+  DataBind (rename-parameter ρ parameter)
+           (rename-family (lift-renaming ρ) rest)
+
+rename-constructors : Ren n m → List (Constructor n) → List (Constructor m)
+rename-constructors _ [] = []
+rename-constructors ρ (c ∷ cs) =
+  _++_ [rename-constructor ρ c] (rename-constructors ρ cs)
+
+substitute-family : Sub n m → DataFamily n → DataFamily m
+substitute-family σ (DataBody id moduleId name level constructors) =
+  DataBody id moduleId name level (substitute-constructors σ constructors)
+substitute-family σ (DataBind parameter rest) =
+  DataBind (substitute-parameter σ parameter)
+           (substitute-family (lift σ) rest)
+
+substitute-constructors : Sub n m → List (Constructor n) → List (Constructor m)
+substitute-constructors _ [] = []
+substitute-constructors σ (c ∷ cs) =
+  _++_ [substitute-constructor σ c] (substitute-constructors σ cs)
+
+| This is binder elimination, not typechecking. The checker must first
+| verify the supplied witness against the instantiated parameter type.
+instantiate-family : (n : Nat) → DataFamily n → Term n → Maybe (DataFamily n)
+instantiate-family n (DataBind _ body) argument =
+  Just (substitute-family (single n argument) body)
+instantiate-family _ (DataBody _ _ _ _ _) _ = Nothing
+
+
+;;; III. Generated namespaces are consequences of declarations
+
+family-names : DataFamily n → List GlobalName
+family-names (DataBind _ body) = family-names body
+family-names (DataBody id moduleId name _ constructors) =
+  _++_
+    [Named id name DatatypeKind RootOwner,
+     Named moduleId name ModuleKind RootOwner]
+    (constructor-names id constructors)
+
+constructor-names : Nat → List (Constructor n) → List GlobalName
+constructor-names _ [] = []
+constructor-names owner (constructor ∷ rest) =
+  _++_ [Named (constructor-id constructor) (constructor-name constructor) ConstructorKind (UnderData owner)]
+       (constructor-names owner rest)
+
+| Data declarations produce a *namespace view*, but are not ordinary
+| executable values. Constructor identities stay the same after opening.
+family-namespace : DataFamily n → List (Presented n)
+family-namespace (DataBind _ rest) = []
+family-namespace (DataBody _ _ _ _ constructors) =
+  constructor-presentations constructors
+
+constructor-presentations : List (Constructor n) → List (Presented n)
+constructor-presentations [] = []
+constructor-presentations (constructor ∷ rest) =
+  _++_ [constructor-presentation constructor]
+       (constructor-presentations rest)
+
+constructor-presentation : Constructor n → Presented n
+constructor-presentation constructor =
+  Present (constructor-name constructor) ConstructorSpace
+          (constructor-id constructor) (constructor-type constructor) Public
+
+| The Pi spine is constructed over the very same binder telescope. This
+| works equally for indexed GADT returns and recursive constructor fields.
+constructor-type : Constructor n → Term n
+constructor-type (Returns _ _ target) = target
+constructor-type (Takes parameter rest) =
+  Pi (parameter-type parameter) (constructor-type rest)
+
+
+;;; IV. Records expose projections with their ORIGINAL field identities
+
+data RecordFields :: Nat → Set
+  FieldEnd  : RecordFields n
+  FieldBind : Nat → Parameter n → RecordFields (S n) → RecordFields n
+
+record-field-count : RecordFields n → Nat
+record-field-count FieldEnd = Z
+record-field-count (FieldBind _ _ rest) = S (record-field-count rest)
+
+rename-fields : Ren n m → RecordFields n → RecordFields m
+rename-fields _ FieldEnd = FieldEnd
+rename-fields ρ (FieldBind id p rest) =
+  FieldBind id (rename-parameter ρ p) (rename-fields (lift-renaming ρ) rest)
+
+substitute-fields : Sub n m → RecordFields n → RecordFields m
+substitute-fields _ FieldEnd = FieldEnd
+substitute-fields σ (FieldBind id p rest) =
+  FieldBind id (substitute-parameter σ p) (substitute-fields (lift σ) rest)
+
+data RecordFamily :: Nat → Set
+  RecordBody : Nat → Nat → String → Nat → Level → RecordFields n → RecordFamily n
+  RecordBind : Parameter n → RecordFamily (S n) → RecordFamily n
+
+record-id : RecordFamily n → Nat
+record-id (RecordBody id _ _ _ _ _) = id
+record-id (RecordBind _ body) = record-id body
+
+record-parameters : RecordFamily n → Nat
+record-parameters (RecordBody _ _ _ _ _ _) = Z
+record-parameters (RecordBind _ body) = S (record-parameters body)
+
+substitute-record : Sub n m → RecordFamily n → RecordFamily m
+substitute-record σ (RecordBody id moduleId name ctor level fields) =
+  RecordBody id moduleId name ctor level (substitute-fields σ fields)
+substitute-record σ (RecordBind p body) =
+  RecordBind (substitute-parameter σ p) (substitute-record (lift σ) body)
+
+record-names : RecordFamily n → List GlobalName
+record-names (RecordBind _ body) = record-names body
+record-names (RecordBody id moduleId name ctor _ fields) =
+  _++_
+    [Named id name RecordKind RootOwner,
+     Named moduleId name ModuleKind RootOwner,
+     Named ctor name ConstructorKind (UnderRecord id)]
+    (projection-names id fields)
+
+projection-names : Nat → RecordFields n → List GlobalName
+projection-names _ FieldEnd = []
+projection-names owner (FieldBind id p rest) =
+  _++_
+    [Named id (parameter-name p) ProjectionKind (UnderRecord owner)]
+    (projection-names owner rest)
+
+| One global inventory for a mixed language of data and records.
+| Registration is atomic and prevents constructor/field identity spoofing.
+register-family : Globals → DataFamily n → Either ScopeError Globals
+register-family globals family = register-many globals (family-names family)
+
+register-record : Globals → RecordFamily n → Either ScopeError Globals
+register-record globals record = register-many globals (record-names record)
+
+
+;;; V. Scoped inventories and constructor views, without generated aliases
+
+| DataBind parameters are not thrown away by collection. A constructor
+| identified through a parameterized family is still the SAME declaration;
+| the caller must instantiate all parameters before using its return type.
+all-family-constructor-ids : DataFamily n → List Nat
+all-family-constructor-ids (DataBind _ rest) = all-family-constructor-ids rest
+all-family-constructor-ids (DataBody _ _ _ _ cs) = constructor-identifiers cs
+
+constructor-identifiers : List (Constructor n) → List Nat
+constructor-identifiers [] = []
+constructor-identifiers (c ∷ cs) =
+  _++_ [constructor-id c] (constructor-identifiers cs)
+
+find-family-constructor : Nat → DataFamily n → Maybe Nat
+find-family-constructor id family =
+  find-constructor-id id (all-family-constructor-ids family)
+
+find-constructor-id : Nat → List Nat → Maybe Nat
+find-constructor-id _ [] = Nothing
+find-constructor-id id (current ∷ rest) =
+  if same-id id current then Just current else find-constructor-id id rest
+
+| Constructor arity is computed from its typed telescope, not copied
+| from surface notation. The eventual parser may freely choose a different
+| syntax for GADTs while consuming this same first-class representation.
+data ConstructorView :: Nat → Set
+  ViewConstructor : Nat → String → Nat → Term n → ConstructorView n
+
+constructor-view : Constructor n → ConstructorView n
+constructor-view ctor =
+  ViewConstructor (constructor-id ctor) (constructor-name ctor)
+    (constructor-arity ctor) (constructor-type ctor)
+
+constructor-views : List (Constructor n) → List (ConstructorView n)
+constructor-views [] = []
+constructor-views (c ∷ cs) =
+  _++_ [constructor-view c] (constructor-views cs)

@@ -1,0 +1,635 @@
+;;; ScopedUniverseClosing.mon --- Indexed level action on the original scoped syntax
+
+:author Laluxx
+:version 0.1.0
+:keywords predicative-universes scoped-metavariables rigid-instantiation SCExpr
+
+;;; Commentary:
+
+  The supplied solver owns max-plus/Horn arithmetic. This module only records
+  its level substitution as an indexed action on the EXISTING SCExpr grammar.
+  Term variables and nominal origins are unchanged; J retains two binders,
+  case motives one, and constructor methods their original ambient scope.
+
+  Rigid universe parameters are instantiated by explicit closed arguments.
+  A flexible assignment expands through a RIGID polynomial with an empty meta
+  environment, so unresolved or cyclic flexible substitutions cannot hide in
+  a successful closing derivation. Native typing is a separate later step.
+
+  References: Agda Core TyPi/TyType and its scoped substitution discipline.
+  https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Typing.agda#L201-L210
+  https://agda.readthedocs.io/en/latest/language/universe-levels.html
+  The partial universe solver and contextual metadata are Monad extensions.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Equality
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.LevelSemantics
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Logic.Derivation.LevelConstraints
+import Logic.Derivation.Universe.Polynomial
+import Logic.Derivation.Universe.Constraints
+import Logic.Derivation.Universe.Solver
+import Logic.Derivation.Universe.Elaboration
+
+module Syntax.Agda.Core.Syntax.ScopedUniverseClosing where
+
+
+;;; I. Raw universe arguments and contextual meta declarations
+
+data RigidUniverseArgument :: Set
+  RigidArgument : String → Level → RigidUniverseArgument
+
+
+data ScopedUniverseMeta :: Set
+  UniverseMeta : Nat → List String → ScopedUniverseMeta
+
+
+data UniverseClosingError :: Set
+  UniverseClosingFuel : UniverseClosingError
+  UniverseClosingRigidMissing : String → UniverseClosingError
+  UniverseClosingMetaMissing : Nat → UniverseClosingError
+  UniverseClosingOpenArgument : String → UniverseClosingError
+
+
+| This is a receipt of the specified primitive name comparison, not
+| equality reflection from a Boolean into arbitrary term conversion.
+true-comparison : (b : Bool) → Maybe (b ≡ True)
+true-comparison True = Just refl
+true-comparison False = Nothing
+
+
+data RigidArgumentMember :: List RigidUniverseArgument → String → Level → Set
+  RigidArgumentHere : primStringEquality wanted name ≡ True →
+    RigidArgumentMember [RigidArgument name closed|rest] wanted closed
+  RigidArgumentLater : RigidArgumentMember rest wanted closed →
+    RigidArgumentMember [other|rest] wanted closed
+
+
+data LocatedRigidArgument :: List RigidUniverseArgument → String → Set
+  RigidArgumentFound : (closed : Level) → RigidArgumentMember rigids wanted closed →
+    LocatedRigidArgument rigids wanted
+
+
+find-rigid-argument : (rigids : List RigidUniverseArgument) → (wanted : String) →
+  Maybe (LocatedRigidArgument rigids wanted)
+find-rigid-argument [] _ = Nothing
+find-rigid-argument [RigidArgument name closed|rest] wanted =
+  true-comparison (primStringEquality wanted name)
+    | Just same → Just (RigidArgumentFound closed (RigidArgumentHere same))
+    | Nothing →
+        find-rigid-argument rest wanted
+          | Nothing → Nothing
+          | Just (RigidArgumentFound found proof) →
+              Just (RigidArgumentFound found (RigidArgumentLater proof))
+
+
+data GroundBindingMember :: List GroundBinding → Nat → Polynomial → Set
+  GroundBindingHere : GroundBindingMember [(id ↦ᵘ polynomial)|rest] id polynomial
+  GroundBindingLater : GroundBindingMember rest id polynomial →
+    GroundBindingMember [other|rest] id polynomial
+
+
+data LocatedGroundBinding :: List GroundBinding → Nat → Set
+  GroundBindingFound : (polynomial : Polynomial) → GroundBindingMember bindings id polynomial →
+    LocatedGroundBinding bindings id
+
+
+find-ground-binding : (bindings : List GroundBinding) → (wanted : Nat) →
+  Maybe (LocatedGroundBinding bindings wanted)
+find-ground-binding [] _ = Nothing
+find-ground-binding [(id ↦ᵘ polynomial)|rest] wanted =
+  same-identifier wanted id
+    | Just refl → Just (GroundBindingFound polynomial GroundBindingHere)
+    | Nothing →
+        find-ground-binding rest wanted
+          | Nothing → Nothing
+          | Just (GroundBindingFound found proof) →
+              Just (GroundBindingFound found (GroundBindingLater proof))
+
+
+;;; II. Closing one level returns a relation, closedness and its actual value
+
+data UniverseLevelClosing :: List RigidUniverseArgument → List GroundBinding →
+  Level → Level → Set
+  ULZero : UniverseLevelClosing rigids bindings DCZero DCZero
+  ULSuccessor : UniverseLevelClosing rigids bindings source closed →
+    UniverseLevelClosing rigids bindings (DCSuccessor source) (DCSuccessor closed)
+  ULMaximum : UniverseLevelClosing rigids bindings a left →
+    UniverseLevelClosing rigids bindings b right →
+    UniverseLevelClosing rigids bindings (DCMaximum a b) (DCMaximum left right)
+  ULRigid : RigidArgumentMember rigids name closed → ClosedLevel closed →
+    UniverseLevelClosing rigids bindings (DCParameter name) closed
+  ULMeta : GroundBindingMember bindings id polynomial →
+    UniverseLevelClosing rigids [] (reify polynomial) closed →
+    UniverseLevelClosing rigids bindings (DCMeta id) closed
+
+
+universe-level-closed : UniverseLevelClosing rigids bindings source closed → ClosedLevel closed
+universe-level-closed ULZero = ClosedZero
+universe-level-closed (ULSuccessor inner) = ClosedSuc (universe-level-closed inner)
+universe-level-closed (ULMaximum left right) =
+  ClosedMax (universe-level-closed left) (universe-level-closed right)
+universe-level-closed (ULRigid _ proof) = proof
+universe-level-closed (ULMeta _ inner) = universe-level-closed inner
+
+
+data ClosedUniverseLevel :: List RigidUniverseArgument → List GroundBinding → Level → Set
+  UniverseLevelClosed : (closed : Level) → (value : Nat) →
+    UniverseLevelClosing rigids bindings source closed → LevelValue closed value →
+    ClosedUniverseLevel rigids bindings source
+
+
+close-universe-level : (fuel : Nat) → (rigids : List RigidUniverseArgument) →
+  (bindings : List GroundBinding) → (source : Level) →
+  Either UniverseClosingError (ClosedUniverseLevel rigids bindings source)
+close-universe-level Z _ _ _ = Left UniverseClosingFuel
+close-universe-level (S fuel) _ _ DCZero = Right (UniverseLevelClosed DCZero Z ULZero LevelZero)
+close-universe-level (S fuel) rigids bindings (DCSuccessor source) =
+  close-universe-level fuel rigids bindings source
+    | Left err → Left err
+    | Right (UniverseLevelClosed closed value proof evaluated) →
+        Right (UniverseLevelClosed (DCSuccessor closed) (S value)
+          (ULSuccessor proof) (LevelSuccessor evaluated))
+close-universe-level (S fuel) rigids bindings (DCMaximum a b) =
+  close-universe-level fuel rigids bindings a
+    | Left err → Left err
+    | Right (UniverseLevelClosed left lv lp le) →
+        close-universe-level fuel rigids bindings b
+          | Left err → Left err
+          | Right (UniverseLevelClosed right rv rp re) →
+              Right (UniverseLevelClosed (DCMaximum left right) (max-nat lv rv)
+                (ULMaximum lp rp) (LevelMaximum le re))
+close-universe-level (S fuel) rigids bindings (DCParameter name) =
+  find-rigid-argument rigids name
+    | Nothing → Left (UniverseClosingRigidMissing name)
+    | Just (RigidArgumentFound closed member) →
+        closed-evidence closed
+          | Nothing → Left (UniverseClosingOpenArgument name)
+          | Just formed →
+              level-value closed
+                | Nothing → Left (UniverseClosingOpenArgument name)
+                | Just (KnownLevel value evaluated) →
+                    Right (UniverseLevelClosed closed value (ULRigid member formed) evaluated)
+close-universe-level (S fuel) rigids bindings (DCMeta id) =
+  find-ground-binding bindings id
+    | Nothing → Left (UniverseClosingMetaMissing id)
+    | Just (GroundBindingFound polynomial member) →
+        close-universe-level fuel rigids [] (reify polynomial)
+          | Left err → Left err
+          | Right (UniverseLevelClosed closed value proof evaluated) →
+              Right (UniverseLevelClosed closed value (ULMeta member proof) evaluated)
+
+
+;;; III. One indexed level action over all original scoped constructors
+
+mutual
+  data UniverseTermClosing :: List RigidUniverseArgument → List GroundBinding →
+    Term n → Term n → Set
+    UTCVariable : UniverseTermClosing rigids bindings (V i) (V i)
+    UTCGlobal : UniverseTermClosing rigids bindings (Global id) (Global id)
+    UTCUniverse : UniverseLevelClosing rigids bindings source closed →
+      UniverseTermClosing rigids bindings (U source) (U closed)
+    UTCUnit : UniverseTermClosing rigids bindings Unit Unit
+    UTCStar : UniverseTermClosing rigids bindings Trivial Trivial
+    UTCProduct : UniverseTermClosing rigids bindings domain domain′ →
+      UniverseTermClosing rigids bindings body body′ →
+      UniverseTermClosing rigids bindings (Pi domain body) (Pi domain′ body′)
+    UTCLambda : UniverseTermClosing rigids bindings domain domain′ →
+      UniverseTermClosing rigids bindings body body′ →
+      UniverseTermClosing rigids bindings (Lam domain body) (Lam domain′ body′)
+    UTCApplication : UniverseTermClosing rigids bindings function function′ →
+      UniverseTermClosing rigids bindings argument argument′ →
+      UniverseTermClosing rigids bindings (App function argument) (App function′ argument′)
+    UTCSum : UniverseTermClosing rigids bindings domain domain′ →
+      UniverseTermClosing rigids bindings body body′ →
+      UniverseTermClosing rigids bindings (Sigma domain body) (Sigma domain′ body′)
+    UTCPair : UniverseTermClosing rigids bindings first first′ →
+      UniverseTermClosing rigids bindings second second′ →
+      UniverseTermClosing rigids bindings annotation annotation′ →
+      UniverseTermClosing rigids bindings (Pair first second annotation) (Pair first′ second′ annotation′)
+    UTCFirst : UniverseTermClosing rigids bindings pair pair′ →
+      UniverseTermClosing rigids bindings (First pair) (First pair′)
+    UTCSecond : UniverseTermClosing rigids bindings pair pair′ →
+      UniverseTermClosing rigids bindings (Second pair) (Second pair′)
+    UTCIdentity : UniverseTermClosing rigids bindings carrier carrier′ →
+      UniverseTermClosing rigids bindings left left′ →
+      UniverseTermClosing rigids bindings right right′ →
+      UniverseTermClosing rigids bindings (Equal carrier left right) (Equal carrier′ left′ right′)
+    UTCReflexivity : UniverseTermClosing rigids bindings carrier carrier′ →
+      UniverseTermClosing rigids bindings point point′ →
+      UniverseTermClosing rigids bindings (Refl carrier point) (Refl carrier′ point′)
+    UTCJ : UniverseTermClosing rigids bindings carrier carrier′ →
+      UniverseTermClosing rigids bindings anchor anchor′ →
+      UniverseTermClosing rigids bindings motive motive′ →
+      UniverseTermClosing rigids bindings base base′ →
+      UniverseTermClosing rigids bindings target target′ →
+      UniverseTermClosing rigids bindings path path′ →
+      UniverseTermClosing rigids bindings (ElimJ carrier anchor motive base target path) (ElimJ carrier′ anchor′ motive′ base′ target′ path′)
+    UTCLet : UniverseTermClosing rigids bindings domain domain′ →
+      UniverseTermClosing rigids bindings value value′ →
+      UniverseTermClosing rigids bindings body body′ →
+      UniverseTermClosing rigids bindings (Let domain value body) (Let domain′ value′ body′)
+    UTCAscription : UniverseTermClosing rigids bindings term term′ →
+      UniverseTermClosing rigids bindings annotation annotation′ →
+      UniverseTermClosing rigids bindings (Ascribe term annotation) (Ascribe term′ annotation′)
+    UTCProjection : UniverseTermClosing rigids bindings receiver receiver′ →
+      UniverseTermClosing rigids bindings (Proj field receiver) (Proj field receiver′)
+    UTCConstructor : UniverseTermsClosing rigids bindings arguments closedArguments →
+      UniverseTermClosing rigids bindings (Con id arguments) (Con id closedArguments)
+    UTCRecord : UniverseFieldsClosing rigids bindings fields closedFields →
+      UniverseTermClosing rigids bindings (Record id fields) (Record id closedFields)
+    UTCCase : UniverseTermClosing rigids bindings scrutinee closedScrutinee →
+      UniverseTermClosing rigids bindings motive closedMotive →
+      UniverseFieldsClosing rigids bindings fields closedFields →
+      UniverseTermClosing rigids bindings (Case scrutinee motive fields)
+        (Case closedScrutinee closedMotive closedFields)
+
+  data UniverseTermsClosing :: List RigidUniverseArgument → List GroundBinding →
+    List (Term n) → List (Term n) → Set
+    UTCEnd : UniverseTermsClosing rigids bindings [] []
+    UTCTake : UniverseTermClosing rigids bindings term closed →
+      UniverseTermsClosing rigids bindings rest closedRest →
+      UniverseTermsClosing rigids bindings [term|rest] [closed|closedRest]
+
+  data UniverseFieldsClosing :: List RigidUniverseArgument → List GroundBinding →
+    List (Nat, Term n) → List (Nat, Term n) → Set
+    UFCEnd : UniverseFieldsClosing rigids bindings [] []
+    UFCTake : UniverseTermClosing rigids bindings term closed →
+      UniverseFieldsClosing rigids bindings rest closedRest →
+      UniverseFieldsClosing rigids bindings [(id, term)|rest] [(id, closed)|closedRest]
+
+
+data UniverseContextClosing :: List RigidUniverseArgument → List GroundBinding →
+  Context n → Context n → Set
+  UCCEmpty : UniverseContextClosing rigids bindings Empty Empty
+  UCCExtend : UniverseContextClosing rigids bindings Γ Δ →
+    UniverseTermClosing rigids bindings A B →
+    UniverseContextClosing rigids bindings (Extend Γ A) (Extend Δ B)
+
+
+data ClosedUniverseTerm :: List RigidUniverseArgument → List GroundBinding → Term n → Set
+  UniverseTermClosed : (result : Term n) → UniverseTermClosing rigids bindings source result →
+    ClosedUniverseTerm rigids bindings source
+
+
+data ClosedUniverseTerms :: List RigidUniverseArgument → List GroundBinding → List (Term n) → Set
+  UniverseTermsClosed : (result : List (Term n)) → UniverseTermsClosing rigids bindings source result →
+    ClosedUniverseTerms rigids bindings source
+
+
+data ClosedUniverseFields :: List RigidUniverseArgument → List GroundBinding → List (Nat, Term n) → Set
+  UniverseFieldsClosed : (result : List (Nat, Term n)) → UniverseFieldsClosing rigids bindings source result →
+    ClosedUniverseFields rigids bindings source
+
+
+data ClosedUniverseContext :: List RigidUniverseArgument → List GroundBinding → Context n → Set
+  UniverseContextClosed : (result : Context n) → UniverseContextClosing rigids bindings source result →
+    ClosedUniverseContext rigids bindings source
+
+
+;;; IV. The checker produces the exact structural action, not a Boolean
+
+mutual
+  close-universe-term : (fuel : Nat) → (rigids : List RigidUniverseArgument) →
+    (bindings : List GroundBinding) → (source : Term n) →
+    Either UniverseClosingError (ClosedUniverseTerm rigids bindings source)
+  close-universe-term Z _ _ _ = Left UniverseClosingFuel
+  close-universe-term (S fuel) _ _ (V i) = Right (UniverseTermClosed (V i) UTCVariable)
+  close-universe-term (S fuel) _ _ (Global id) = Right (UniverseTermClosed (Global id) UTCGlobal)
+  close-universe-term (S fuel) _ _ Unit = Right (UniverseTermClosed Unit UTCUnit)
+  close-universe-term (S fuel) _ _ Trivial = Right (UniverseTermClosed Trivial UTCStar)
+  close-universe-term (S fuel) rigids bindings (U level) =
+    close-universe-level fuel rigids bindings level
+      | Left err → Left err
+      | Right (UniverseLevelClosed closed _ proof _) →
+          Right (UniverseTermClosed (U closed) (UTCUniverse proof))
+  close-universe-term (S fuel) rigids bindings (Pi domain body) =
+    close-universe-term fuel rigids bindings domain
+      | Left err → Left err
+      | Right (UniverseTermClosed domain′ domainProof) →
+          close-universe-term fuel rigids bindings body
+            | Left err → Left err
+            | Right (UniverseTermClosed body′ bodyProof) →
+                Right (UniverseTermClosed (Pi domain′ body′)
+                  (UTCProduct domainProof bodyProof))
+  close-universe-term (S fuel) rigids bindings (Lam domain body) =
+    close-universe-term fuel rigids bindings domain
+      | Left err → Left err
+      | Right (UniverseTermClosed domain′ domainProof) →
+          close-universe-term fuel rigids bindings body
+            | Left err → Left err
+            | Right (UniverseTermClosed body′ bodyProof) →
+                Right (UniverseTermClosed (Lam domain′ body′)
+                  (UTCLambda domainProof bodyProof))
+  close-universe-term (S fuel) rigids bindings (App function argument) =
+    close-universe-term fuel rigids bindings function
+      | Left err → Left err
+      | Right (UniverseTermClosed function′ functionProof) →
+          close-universe-term fuel rigids bindings argument
+            | Left err → Left err
+            | Right (UniverseTermClosed argument′ argumentProof) →
+                Right (UniverseTermClosed (App function′ argument′)
+                  (UTCApplication functionProof argumentProof))
+  close-universe-term (S fuel) rigids bindings (Sigma domain body) =
+    close-universe-term fuel rigids bindings domain
+      | Left err → Left err
+      | Right (UniverseTermClosed domain′ domainProof) →
+          close-universe-term fuel rigids bindings body
+            | Left err → Left err
+            | Right (UniverseTermClosed body′ bodyProof) →
+                Right (UniverseTermClosed (Sigma domain′ body′)
+                  (UTCSum domainProof bodyProof))
+  close-universe-term (S fuel) rigids bindings (Pair first second annotation) =
+    close-universe-term fuel rigids bindings first
+      | Left err → Left err
+      | Right (UniverseTermClosed first′ firstProof) →
+          close-universe-term fuel rigids bindings second
+            | Left err → Left err
+            | Right (UniverseTermClosed second′ secondProof) →
+                close-universe-term fuel rigids bindings annotation
+                  | Left err → Left err
+                  | Right (UniverseTermClosed annotation′ annotationProof) →
+                      Right (UniverseTermClosed (Pair first′ second′ annotation′)
+                        (UTCPair firstProof secondProof annotationProof))
+  close-universe-term (S fuel) rigids bindings (First pair) =
+    close-universe-term fuel rigids bindings pair
+      | Left err → Left err
+      | Right (UniverseTermClosed pair′ pairProof) →
+          Right (UniverseTermClosed (First pair′)
+            (UTCFirst pairProof))
+  close-universe-term (S fuel) rigids bindings (Second pair) =
+    close-universe-term fuel rigids bindings pair
+      | Left err → Left err
+      | Right (UniverseTermClosed pair′ pairProof) →
+          Right (UniverseTermClosed (Second pair′)
+            (UTCSecond pairProof))
+  close-universe-term (S fuel) rigids bindings (Equal carrier left right) =
+    close-universe-term fuel rigids bindings carrier
+      | Left err → Left err
+      | Right (UniverseTermClosed carrier′ carrierProof) →
+          close-universe-term fuel rigids bindings left
+            | Left err → Left err
+            | Right (UniverseTermClosed left′ leftProof) →
+                close-universe-term fuel rigids bindings right
+                  | Left err → Left err
+                  | Right (UniverseTermClosed right′ rightProof) →
+                      Right (UniverseTermClosed (Equal carrier′ left′ right′)
+                        (UTCIdentity carrierProof leftProof rightProof))
+  close-universe-term (S fuel) rigids bindings (Refl carrier point) =
+    close-universe-term fuel rigids bindings carrier
+      | Left err → Left err
+      | Right (UniverseTermClosed carrier′ carrierProof) →
+          close-universe-term fuel rigids bindings point
+            | Left err → Left err
+            | Right (UniverseTermClosed point′ pointProof) →
+                Right (UniverseTermClosed (Refl carrier′ point′)
+                  (UTCReflexivity carrierProof pointProof))
+  close-universe-term (S fuel) rigids bindings (ElimJ carrier anchor motive base target path) =
+    close-universe-term fuel rigids bindings carrier
+      | Left err → Left err
+      | Right (UniverseTermClosed carrier′ carrierProof) →
+          close-universe-term fuel rigids bindings anchor
+            | Left err → Left err
+            | Right (UniverseTermClosed anchor′ anchorProof) →
+                close-universe-J-motive fuel rigids bindings motive
+                  | Left err → Left err
+                  | Right (UniverseTermClosed motive′ motiveProof) →
+                      close-universe-term fuel rigids bindings base
+                        | Left err → Left err
+                        | Right (UniverseTermClosed base′ baseProof) →
+                            close-universe-term fuel rigids bindings target
+                              | Left err → Left err
+                              | Right (UniverseTermClosed target′ targetProof) →
+                                  close-universe-term fuel rigids bindings path
+                                    | Left err → Left err
+                                    | Right (UniverseTermClosed path′ pathProof) →
+                                        Right (UniverseTermClosed (ElimJ carrier′ anchor′ motive′ base′ target′ path′)
+                                          (UTCJ carrierProof anchorProof motiveProof baseProof targetProof pathProof))
+  close-universe-term (S fuel) rigids bindings (Let domain value body) =
+    close-universe-term fuel rigids bindings domain
+      | Left err → Left err
+      | Right (UniverseTermClosed domain′ domainProof) →
+          close-universe-term fuel rigids bindings value
+            | Left err → Left err
+            | Right (UniverseTermClosed value′ valueProof) →
+                close-universe-term fuel rigids bindings body
+                  | Left err → Left err
+                  | Right (UniverseTermClosed body′ bodyProof) →
+                      Right (UniverseTermClosed (Let domain′ value′ body′)
+                        (UTCLet domainProof valueProof bodyProof))
+  close-universe-term (S fuel) rigids bindings (Ascribe term annotation) =
+    close-universe-term fuel rigids bindings term
+      | Left err → Left err
+      | Right (UniverseTermClosed term′ termProof) →
+          close-universe-term fuel rigids bindings annotation
+            | Left err → Left err
+            | Right (UniverseTermClosed annotation′ annotationProof) →
+                Right (UniverseTermClosed (Ascribe term′ annotation′)
+                  (UTCAscription termProof annotationProof))
+  close-universe-term (S fuel) rigids bindings (Proj field receiver) =
+    close-universe-term fuel rigids bindings receiver
+      | Left err → Left err
+      | Right (UniverseTermClosed receiver′ receiverProof) →
+          Right (UniverseTermClosed (Proj field receiver′)
+            (UTCProjection receiverProof))
+  close-universe-term (S fuel) rigids bindings (Con id arguments) =
+    close-universe-terms fuel rigids bindings arguments
+      | Left err → Left err
+      | Right (UniverseTermsClosed result proof) →
+          Right (UniverseTermClosed (Con id result) (UTCConstructor proof))
+  close-universe-term (S fuel) rigids bindings (Record id fields) =
+    close-universe-fields fuel rigids bindings fields
+      | Left err → Left err
+      | Right (UniverseFieldsClosed result proof) →
+          Right (UniverseTermClosed (Record id result) (UTCRecord proof))
+  close-universe-term (S fuel) rigids bindings (Case scrutinee motive fields) =
+    close-universe-term fuel rigids bindings scrutinee
+      | Left err → Left err
+      | Right (UniverseTermClosed closedScrutinee sp) →
+          close-universe-term fuel rigids bindings motive
+            | Left err → Left err
+            | Right (UniverseTermClosed closedMotive mp) →
+                close-universe-fields fuel rigids bindings fields
+                  | Left err → Left err
+                  | Right (UniverseFieldsClosed closedFields fp) →
+                      Right (UniverseTermClosed (Case closedScrutinee closedMotive closedFields)
+                        (UTCCase sp mp fp))
+
+  | The alias states the two-binder J scope explicitly; it does not lift or
+  | substitute term variables because this action changes only levels.
+  close-universe-J-motive : (fuel : Nat) → (rigids : List RigidUniverseArgument) →
+    (bindings : List GroundBinding) → (motive : Term (S (S n))) →
+    Either UniverseClosingError (ClosedUniverseTerm rigids bindings motive)
+  close-universe-J-motive = close-universe-term
+
+  close-universe-terms : (fuel : Nat) → (rigids : List RigidUniverseArgument) →
+    (bindings : List GroundBinding) → (source : List (Term n)) →
+    Either UniverseClosingError (ClosedUniverseTerms rigids bindings source)
+  close-universe-terms Z _ _ _ = Left UniverseClosingFuel
+  close-universe-terms (S fuel) _ _ [] = Right (UniverseTermsClosed [] UTCEnd)
+  close-universe-terms (S fuel) rigids bindings [term|rest] =
+    close-universe-term fuel rigids bindings term
+      | Left err → Left err
+      | Right (UniverseTermClosed closed proof) →
+          close-universe-terms fuel rigids bindings rest
+            | Left err → Left err
+            | Right (UniverseTermsClosed closedRest tail) →
+                Right (UniverseTermsClosed [closed|closedRest] (UTCTake proof tail))
+
+  close-universe-fields : (fuel : Nat) → (rigids : List RigidUniverseArgument) →
+    (bindings : List GroundBinding) → (source : List (Nat, Term n)) →
+    Either UniverseClosingError (ClosedUniverseFields rigids bindings source)
+  close-universe-fields Z _ _ _ = Left UniverseClosingFuel
+  close-universe-fields (S fuel) _ _ [] = Right (UniverseFieldsClosed [] UFCEnd)
+  close-universe-fields (S fuel) rigids bindings [(id, term)|rest] =
+    close-universe-term fuel rigids bindings term
+      | Left err → Left err
+      | Right (UniverseTermClosed closed proof) →
+          close-universe-fields fuel rigids bindings rest
+            | Left err → Left err
+            | Right (UniverseFieldsClosed closedRest tail) →
+                Right (UniverseFieldsClosed [(id, closed)|closedRest] (UFCTake proof tail))
+
+
+close-universe-context : (fuel : Nat) → (rigids : List RigidUniverseArgument) →
+  (bindings : List GroundBinding) → (source : Context n) →
+  Either UniverseClosingError (ClosedUniverseContext rigids bindings source)
+close-universe-context Z _ _ _ = Left UniverseClosingFuel
+close-universe-context (S fuel) _ _ Empty = Right (UniverseContextClosed Empty UCCEmpty)
+close-universe-context (S fuel) rigids bindings (Extend Γ A) =
+  close-universe-context fuel rigids bindings Γ
+    | Left err → Left err
+    | Right (UniverseContextClosed Δ contextProof) →
+        close-universe-term fuel rigids bindings A
+          | Left err → Left err
+          | Right (UniverseTermClosed B domainProof) →
+              Right (UniverseContextClosed (Extend Δ B) (UCCExtend contextProof domainProof))
+
+
+;;; V. Active meta inventory includes every source annotation and context
+
+mutual
+  scoped-universe-metas : Term n → List Nat
+  scoped-universe-metas (V i) = []
+  scoped-universe-metas (Global id) = []
+  scoped-universe-metas (U level) = level-metas level
+  scoped-universe-metas Unit = []
+  scoped-universe-metas Trivial = []
+  scoped-universe-metas (Pi domain body) = merge-nats (scoped-universe-metas domain) ((scoped-universe-metas body))
+  scoped-universe-metas (Lam domain body) = merge-nats (scoped-universe-metas domain) ((scoped-universe-metas body))
+  scoped-universe-metas (App function argument) = merge-nats (scoped-universe-metas function) ((scoped-universe-metas argument))
+  scoped-universe-metas (Sigma domain body) = merge-nats (scoped-universe-metas domain) ((scoped-universe-metas body))
+  scoped-universe-metas (Pair first second annotation) = merge-nats (scoped-universe-metas first) (merge-nats (scoped-universe-metas second) ((scoped-universe-metas annotation)))
+  scoped-universe-metas (First pair) = (scoped-universe-metas pair)
+  scoped-universe-metas (Second pair) = (scoped-universe-metas pair)
+  scoped-universe-metas (Equal carrier left right) = merge-nats (scoped-universe-metas carrier) (merge-nats (scoped-universe-metas left) ((scoped-universe-metas right)))
+  scoped-universe-metas (Refl carrier point) = merge-nats (scoped-universe-metas carrier) ((scoped-universe-metas point))
+  scoped-universe-metas (ElimJ carrier anchor motive base target path) = merge-nats (scoped-universe-metas carrier) (merge-nats (scoped-universe-metas anchor) (merge-nats (scoped-universe-metas motive) (merge-nats (scoped-universe-metas base) (merge-nats (scoped-universe-metas target) ((scoped-universe-metas path))))))
+  scoped-universe-metas (Let domain value body) = merge-nats (scoped-universe-metas domain) (merge-nats (scoped-universe-metas value) ((scoped-universe-metas body)))
+  scoped-universe-metas (Ascribe term annotation) = merge-nats (scoped-universe-metas term) ((scoped-universe-metas annotation))
+  scoped-universe-metas (Proj field receiver) = (scoped-universe-metas receiver)
+  scoped-universe-metas (Con _ arguments) = scoped-terms-metas arguments
+  scoped-universe-metas (Record _ fields) = scoped-fields-metas fields
+  scoped-universe-metas (Case scrutinee motive fields) =
+    merge-nats (scoped-universe-metas scrutinee)
+      (merge-nats (scoped-universe-metas motive) (scoped-fields-metas fields))
+
+
+  scoped-terms-metas : List (Term n) → List Nat
+  scoped-terms-metas [] = []
+  scoped-terms-metas [term|rest] = merge-nats (scoped-universe-metas term) (scoped-terms-metas rest)
+
+
+  scoped-fields-metas : List (Nat, Term n) → List Nat
+  scoped-fields-metas [] = []
+  scoped-fields-metas [(_, term)|rest] = merge-nats (scoped-universe-metas term) (scoped-fields-metas rest)
+
+
+  context-universe-metas : Context n → List Nat
+  context-universe-metas Empty = []
+  context-universe-metas (Extend Γ A) = merge-nats (context-universe-metas Γ) (scoped-universe-metas A)
+
+
+
+;;; VI. Scope predicates inspect symbolic support before closing parameters
+
+| Contextual meta-variables retain their permitted parameter dependencies.
+| This restricted universe-only instance follows the scope discipline in
+| Nanevski/Pfenning/Pientka, Contextual Modal Type Theory, section 7:
+| https://www.cs.cmu.edu/~fp/papers/tocl07.pdf
+| It does not implement that paper's full dependent contextual calculus.
+
+rigid-argument-names : List RigidUniverseArgument → List String
+rigid-argument-names [] = []
+rigid-argument-names [RigidArgument name _|rest] = [name|rigid-argument-names rest]
+
+
+universe-name-in? : String → List String → Bool
+universe-name-in? _ [] = False
+universe-name-in? name [key|rest] =
+  primStringEquality name key or universe-name-in? name rest
+
+
+universe-names-in? : List String → List String → Bool
+universe-names-in? [] _ = True
+universe-names-in? [name|rest] allowed =
+  universe-name-in? name allowed and universe-names-in? rest allowed
+
+
+universe-meta-ids : List ScopedUniverseMeta → List Nat
+universe-meta-ids [] = []
+universe-meta-ids [UniverseMeta id _|rest] = [id|universe-meta-ids rest]
+
+
+find-universe-meta : Nat → List ScopedUniverseMeta → Maybe (List String)
+find-universe-meta _ [] = Nothing
+find-universe-meta wanted [UniverseMeta id scope|rest] =
+  same-identifier wanted id
+    | Just refl → Just scope
+    | Nothing → find-universe-meta wanted rest
+
+
+rigid-arguments-scoped? : List String → List RigidUniverseArgument → Bool
+rigid-arguments-scoped? _ [] = True
+rigid-arguments-scoped? seen [RigidArgument name level|rest] =
+  valid-universe-name? name and not (universe-name-in? name seen) and
+    closed-level? level and rigid-arguments-scoped? [name|seen] rest
+
+
+universe-metas-scoped? : List Nat → List String → List ScopedUniverseMeta → Bool
+universe-metas-scoped? _ _ [] = True
+universe-metas-scoped? seen allowed [UniverseMeta id scope|rest] =
+  not (contains? id seen) and universe-names-in? scope allowed and
+    universe-metas-scoped? [id|seen] allowed rest
+
+
+universe-bindings-scoped? : List ScopedUniverseMeta → List GroundBinding → Bool
+universe-bindings-scoped? _ [] = True
+universe-bindings-scoped? metas [(id ↦ᵘ polynomial)|rest] =
+  find-universe-meta id metas
+    | Nothing → False
+    | Just allowed → universe-names-in? (rigid-support polynomial) allowed and
+        universe-bindings-scoped? metas rest
+
+
+universe-scopes? : List RigidUniverseArgument → List ScopedUniverseMeta →
+  List GroundBinding → Bool
+universe-scopes? rigids metas bindings =
+  rigid-arguments-scoped? [] rigids and
+    universe-metas-scoped? [] (rigid-argument-names rigids) metas and
+    unique-bindings? bindings and all-ground? bindings and
+    same-set? (universe-meta-ids metas) (binding-domain bindings) and
+    universe-bindings-scoped? metas bindings
+
+;;; ScopedUniverseClosing.mon ends here

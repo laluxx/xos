@@ -1,0 +1,192 @@
+;;; Prepare.mon --- Budgeted canonicalization, revision invalidation and checked history
+
+:author   Laluxx
+:version  0.28.0
+:keywords compiler loop preparation phase ordering graph expansion audit history
+
+;;; Commentary:
+
+ Reducing optimization and preparatory canonicalization have different
+ resource contracts. Cycle 26 rejects growing rounds; inserting adapters
+ necessarily grows the graph. We therefore expose a separate preparation
+ stage, after reducing optimization and before a loop transformation.
+ Running the reducing CFG normalizer immediately afterwards may undo the
+ adapters and is not a valid preparation schedule.
+
+ Every accepted edit grows the inventory by exactly one silent block.
+ With budget k the final graph has at most B(original)+k blocks. A fresh
+ audited forest is constructed after every edit, since membership and
+ nesting can change. We do not assume global decrease of the number of
+ outstanding obligations in nested loops. Instead we report Ready only
+ after the current audited forest has no requests, and report Limit when
+ another request exists but the resource budget is exhausted.
+
+ Public history constructors are untrusted. Readback reconstructs the
+ deterministic preparation from its original admitted source and checks
+ all intermediate candidate revisions. This is executable translation
+ validation, not a kernel-checked end-to-end semantic preservation proof.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Analysis.Loop.Canonical
+import Compiler.Pass.Optimize.ControlAudit
+import Compiler.Pass.Loop.Contract
+import Compiler.Pass.Loop.Factor
+import Compiler.Pass.Loop.FactorAudit
+import Compiler.Pass.Loop.Plan
+
+module Compiler.Pass.Loop.Prepare where
+
+
+data PreparationStop :: Set
+  PreparationReady : PreparationStop
+  PreparationLimit : PreparationStop
+  PreparationEntryUnsupported : PreparationStop
+  PreparationIrreducible : PreparationStop
+
+
+data PreparationStep :: Set
+  PreparedBoundary : BoundaryEdit → RuntimeFunction → PreparationStep
+
+
+data LoopPreparation :: Set
+  PreparedLoops : RuntimeFunction → RuntimeFunction → List PreparationStep →
+                  PreparationStop → LoopPreparation
+
+
+preparation-source : LoopPreparation → RuntimeFunction
+preparation-source (PreparedLoops source _ _ _) = source
+
+
+preparation-function : LoopPreparation → RuntimeFunction
+preparation-function (PreparedLoops _ final _ _) = final
+
+
+preparation-history : LoopPreparation → List PreparationStep
+preparation-history (PreparedLoops _ _ history _) = history
+
+
+preparation-stop : LoopPreparation → PreparationStop
+preparation-stop (PreparedLoops _ _ _ stop) = stop
+
+
+data PreparationError :: Set
+  PreparationAdmissionFailed : ControlAuditError → PreparationError
+  PreparationAnalysisFailed : LoopAnalysisError → PreparationError
+  PreparationProposalFailed : PreparationError
+  PreparationEditRejected : FactorError → PreparationError
+  PreparationRecognitionMismatch : PreparationError
+  PreparationReadbackMismatch : PreparationError
+
+
+;;; I. Observe the current graph even when the edit budget is exhausted
+
+
+prepare-revision : Nat → Nat → RuntimeFunction → RuntimeFunction →
+                   Either PreparationError LoopPreparation
+prepare-revision fuel budget original current =
+  capture-loops current
+    | Left failure = Left (PreparationAnalysisFailed failure)
+    | Right snapshot =
+        inspect-preparation fuel budget original current snapshot (choose-boundary snapshot)
+
+
+inspect-preparation : Nat → Nat → RuntimeFunction → RuntimeFunction → LoopSnapshot →
+                      BoundaryDecision → Either PreparationError LoopPreparation
+inspect-preparation fuel budget original current snapshot BoundariesReady =
+  canonical-forest? snapshot
+    | False = Left PreparationRecognitionMismatch
+    | True = prepare-decision fuel budget original current BoundariesReady
+inspect-preparation fuel budget original current _ decision =
+  prepare-decision fuel budget original current decision
+
+
+prepare-decision : Nat → Nat → RuntimeFunction → RuntimeFunction → BoundaryDecision →
+                   Either PreparationError LoopPreparation
+prepare-decision _ _ original current BoundariesReady =
+  Right (PreparedLoops original current [] PreparationReady)
+prepare-decision _ _ original current UnsupportedEntryLoop =
+  Right (PreparedLoops original current [] PreparationEntryUnsupported)
+prepare-decision _ _ original current UnsupportedIrreducible =
+  Right (PreparedLoops original current [] PreparationIrreducible)
+prepare-decision _ Z original current (NeedsBoundary _) =
+  Right (PreparedLoops original current [] PreparationLimit)
+prepare-decision fuel (S remaining) original current
+  (NeedsBoundary (FactorBoundary _ _ destination owners)) =
+    propose-factor current destination owners
+      | Nothing = Left PreparationProposalFailed
+      | Just (BoundaryCandidate edit candidate) =
+          verify-factor fuel current edit candidate
+            | Left failure = Left (PreparationEditRejected failure)
+            | Right _ = continue-preparation fuel remaining original edit candidate
+
+
+continue-preparation : Nat → Nat → RuntimeFunction → BoundaryEdit → RuntimeFunction →
+                       Either PreparationError LoopPreparation
+continue-preparation fuel remaining original edit candidate =
+  prepare-revision fuel remaining original candidate
+    | Left failure = Left failure
+    | Right (PreparedLoops source final history stop) =
+        Right (PreparedLoops source final (PreparedBoundary edit candidate ∷ history) stop)
+
+
+prepare-loops : Nat → Nat → RuntimeFunction → Either PreparationError LoopPreparation
+prepare-loops fuel budget source =
+  admit-control fuel source
+    | Left failure = Left (PreparationAdmissionFailed failure)
+    | Right _ = prepare-revision fuel budget source source
+
+
+;;; II. Authenticate the ordered history and stopping observation at readback
+
+
+same-preparation-stop? : PreparationStop → PreparationStop → Bool
+same-preparation-stop? PreparationReady PreparationReady = True
+same-preparation-stop? PreparationLimit PreparationLimit = True
+same-preparation-stop? PreparationEntryUnsupported PreparationEntryUnsupported = True
+same-preparation-stop? PreparationIrreducible PreparationIrreducible = True
+same-preparation-stop? _ _ = False
+
+
+same-boundary-edit? : BoundaryEdit → BoundaryEdit → Bool
+same-boundary-edit? (FactorEdges a owners x) (FactorEdges b others y) =
+  nat-equal? a b and nat-equal? x y and same-owner-vector? owners others
+
+
+same-owner-vector? : List Nat → List Nat → Bool
+same-owner-vector? [] [] = True
+same-owner-vector? (x ∷ xs) (y ∷ ys) = nat-equal? x y and same-owner-vector? xs ys
+same-owner-vector? _ _ = False
+
+
+same-preparation-history? : List PreparationStep → List PreparationStep → Bool
+same-preparation-history? [] [] = True
+same-preparation-history? (PreparedBoundary a x ∷ xs) (PreparedBoundary b y ∷ ys) =
+  same-boundary-edit? a b and runtime-source-identical? x y and same-preparation-history? xs ys
+same-preparation-history? _ _ = False
+
+
+preparation-identical? : LoopPreparation → LoopPreparation → Bool
+preparation-identical? (PreparedLoops a x xs stop) (PreparedLoops b y ys other) =
+  runtime-source-identical? a b and runtime-source-identical? x y and
+  same-preparation-history? xs ys and same-preparation-stop? stop other
+
+
+readback-preparation : Nat → Nat → RuntimeFunction → LoopPreparation →
+                       Either PreparationError LoopPreparation
+readback-preparation fuel budget original claimed =
+  prepare-loops fuel budget original
+    | Left failure = Left failure
+    | Right rebuilt =
+        preparation-identical? rebuilt claimed
+          | False = Left PreparationReadbackMismatch
+          | True = Right rebuilt

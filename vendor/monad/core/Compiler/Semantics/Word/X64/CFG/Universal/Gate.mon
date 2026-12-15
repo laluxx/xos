@@ -1,0 +1,274 @@
+;;; Gate.mon --- Independent acceptance of productive CFG microtraces
+
+:author   Laluxx
+:version  0.16.0
+:keywords verified native gate loop lasso soundness readback
+
+;;; Commentary:
+
+| This is an OPTIONAL, valuation-indexed verification layer. It never
+| replaces the required original code generation gate, never accepts a
+| source program from raw unverified IR, and never converts a concrete
+| transcript into UniversalCFGStep or LassoProof.
+|
+| NativeAccepted is rechecked by the independent Cycle 3 verifier before
+| any concrete microstep execution. The same machine/native pair must
+| subsequently pass the Cycle 15 block-shape verifier. Each prefix then
+| uses Microstep's independent small-step interpreters. Periodic-orbit
+| claims are additionally checked by replaying at least one full period.
+|
+| In this architecture, executable evidence and proof-relevant universal
+| evidence are different capabilities with different constructors.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Machine
+import Compiler.Pass.Allocate.Verify
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Verify
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.CFG.Shape
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Gate
+import Compiler.Semantics.Word.X64.CFG.Universal.Microstep
+import Compiler.Semantics.Word.X64.CFG.Universal.Prefix
+import Compiler.Semantics.Word.X64.CFG.Universal.Lasso
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Gate where
+
+
+;;; I. Each validation failure carries the real rejected boundary
+
+data UniversalGateFault :: Set
+  NativeAuthorityFailed : CFGGateFault → UniversalGateFault
+  MicroPrefixRejected : PrefixFault → UniversalGateFault
+  MicroLassoRejected : LassoFault → UniversalGateFault
+  InvalidNativeShape : UniversalGateFault
+  WrongGateValuation : UniversalGateFault
+  WrongGateNative : UniversalGateFault
+  GateSourceMismatch : UniversalGateFault
+  GateTargetMismatch : UniversalGateFault
+  GateMissingInitialRelation : UniversalGateFault
+  GateClaimInventedTrace : UniversalGateFault
+  GateClaimedDivergenceFromFuel : UniversalGateFault
+  GateClaimedCompletionFromFuel : UniversalGateFault
+  GateCycleNotRepeatable : UniversalGateFault
+  GateWrongPeriod : UniversalGateFault
+  GateNotProductive : UniversalGateFault
+  GateNotExecutable : UniversalGateFault
+  GateWrongPreviousAuthority : UniversalGateFault
+  GateFalseTerminalObservation : UniversalGateFault
+  GateWrongSourceClock : UniversalGateFault
+  GateWrongTargetClock : UniversalGateFault
+  GateWrongEmissionBoundary : UniversalGateFault
+
+
+;;; II. Compile-side authority remains the exact previous native checker
+
+data MicroTicket :: Set
+  AcceptedMicroPrefix : VerifiedNative → MicroCFGPrefix → MicroTicket
+  AcceptedMicroLasso : VerifiedNative → CheckedLasso → MicroTicket
+
+micro-ticket-native : MicroTicket → VerifiedNative
+micro-ticket-native (AcceptedMicroPrefix accepted _) = accepted
+micro-ticket-native (AcceptedMicroLasso accepted _) = accepted
+
+micro-ticket-valuation : MicroTicket → Valuation
+micro-ticket-valuation (AcceptedMicroPrefix _ prefix) = prefix-rho prefix
+micro-ticket-valuation (AcceptedMicroLasso _ lasso) =
+  prefix-rho (lasso-stem lasso)
+
+micro-ticket-prefix : MicroTicket → MicroCFGPrefix
+micro-ticket-prefix (AcceptedMicroPrefix _ prefix) = prefix
+micro-ticket-prefix (AcceptedMicroLasso _ lasso) = lasso-stem lasso
+
+micro-ticket-is-lasso? : MicroTicket → Bool
+micro-ticket-is-lasso? (AcceptedMicroLasso _ _) = True
+micro-ticket-is-lasso? _ = False
+
+
+;;; III. Create a finite prefix only from independently reaccepted native IR
+
+check-universal-prefix : Nat → Valuation → VerifiedNative →
+                         MachineState → ConcreteState →
+                         Either UniversalGateFault MicroTicket
+check-universal-prefix budget rho proposal symbolic concrete =
+  replay-native-authority proposal
+    | Left err = Left (NativeAuthorityFailed err)
+    | Right checked =
+        check-micro-prefix budget rho
+          (native-ticket-bindings checked)
+          (native-ticket-machine checked)
+          (accepted-native checked)
+          (abstract-initial (native-ticket-machine checked) symbolic)
+          (native-initial (accepted-native checked) concrete)
+            | Left fault = Left (MicroPrefixRejected fault)
+            | Right prefix
+              | prefix-productivity? prefix =
+                  Right (AcceptedMicroPrefix checked prefix)
+              | otherwise = Left GateNotProductive
+
+
+;;; IV. Exact periodic evidence is a separate acceptance class
+
+check-universal-lasso : Nat → Nat → Valuation → VerifiedNative →
+                        MachineState → ConcreteState →
+                        Either UniversalGateFault MicroTicket
+check-universal-lasso stemFuel periodFuel rho proposal symbolic concrete =
+  replay-native-authority proposal
+    | Left err = Left (NativeAuthorityFailed err)
+    | Right checked =
+        check-cfg-shape (native-ticket-machine checked)
+                        (accepted-native checked)
+          | Left _ = Left InvalidNativeShape
+          | Right _ =
+              check-lasso stemFuel periodFuel rho
+                (native-ticket-bindings checked)
+                (native-ticket-machine checked)
+                (accepted-native checked)
+                (abstract-initial (native-ticket-machine checked) symbolic)
+                (native-initial (accepted-native checked) concrete)
+                | Left fault = Left (MicroLassoRejected fault)
+                | Right lasso = Right (AcceptedMicroLasso checked lasso)
+
+
+;;; V. Claim readback begins from the stored original compiler authority
+
+verify-micro-ticket : MicroTicket →
+                      Either UniversalGateFault MicroTicket
+verify-micro-ticket (AcceptedMicroPrefix proposed claim) =
+  replay-native-authority proposed
+    | Left err = Left (NativeAuthorityFailed err)
+    | Right checked =
+        verify-micro-prefix (native-ticket-bindings checked)
+          (native-ticket-machine checked) (accepted-native checked) claim
+          | Left fault = Left (MicroPrefixRejected fault)
+          | Right actual
+            | not (same-micro-prefix? claim actual) =
+                Left GateClaimInventedTrace
+            | otherwise = Right (AcceptedMicroPrefix checked actual)
+verify-micro-ticket (AcceptedMicroLasso proposed claim) =
+  replay-native-authority proposed
+    | Left err = Left (NativeAuthorityFailed err)
+    | Right checked =
+        verify-lasso (native-ticket-bindings checked)
+          (native-ticket-machine checked) (accepted-native checked) claim
+          | Left fault = Left (MicroLassoRejected fault)
+          | Right actual = Right (AcceptedMicroLasso checked actual)
+
+
+;;; VI. Admission of a repeated orbit requires a replayed nonempty cycle
+
+check-gated-repetitions : Nat → MicroTicket →
+                          Either UniversalGateFault RepeatCertificate
+check-gated-repetitions n proposed =
+  verify-micro-ticket proposed
+    | Left fault = Left fault
+    | Right (AcceptedMicroPrefix _ _) =
+        Left GateClaimedDivergenceFromFuel
+    | Right (AcceptedMicroLasso checked lasso) =
+        check-repetitions n
+          (native-ticket-bindings checked)
+          (native-ticket-machine checked)
+          (accepted-native checked) lasso
+            | Left fault = Left (MicroLassoRejected fault)
+            | Right witnessed = Right witnessed
+
+
+;;; VII. The old completed-run ticket and the new microstep ticket agree
+
+check-prior-gate-agreement : Nat → Valuation → VerifiedNative →
+                             MachineState → ConcreteState →
+                             Either UniversalGateFault MicroTicket
+check-prior-gate-agreement budget rho proposal source target =
+  check-cfg-ticket budget rho proposal source target
+    | Left fault = Left (NativeAuthorityFailed fault)
+    | Right old =
+        check-universal-prefix budget rho proposal source target
+          | Left fault = Left fault
+          | Right (AcceptedMicroPrefix checked micro)
+            | cfg-ticket-edge-count old /= prefix-blocks micro =
+                Left GateWrongSourceClock
+            | not (same-actions? (cfg-ticket-observations old)
+                                 (prefix-visible micro)) =
+                Left GateClaimInventedTrace
+            | cfg-ticket-completed? old /= prefix-complete? micro =
+                Left GateFalseTerminalObservation
+            | otherwise = Right (AcceptedMicroPrefix checked micro)
+          | Right _ = Left GateClaimInventedTrace
+
+
+;;; VIII. Observations and costs are exposed without fictional universality
+
+micro-ticket-observations : MicroTicket → List ControlAction
+micro-ticket-observations (AcceptedMicroPrefix _ prefix) =
+  prefix-visible prefix
+micro-ticket-observations (AcceptedMicroLasso _ lasso) =
+  prefix-visible (lasso-stem lasso) ++
+    prefix-visible (lasso-cycle lasso)
+
+micro-ticket-source-cost : MicroTicket → Nat
+micro-ticket-source-cost (AcceptedMicroPrefix _ prefix) =
+  prefix-source-steps prefix
+micro-ticket-source-cost (AcceptedMicroLasso _ lasso) =
+  prefix-source-steps (lasso-stem lasso) +
+    prefix-source-steps (lasso-cycle lasso)
+
+micro-ticket-target-cost : MicroTicket → Nat
+micro-ticket-target-cost (AcceptedMicroPrefix _ prefix) =
+  prefix-target-steps prefix
+micro-ticket-target-cost (AcceptedMicroLasso _ lasso) =
+  prefix-target-steps (lasso-stem lasso) +
+    prefix-target-steps (lasso-cycle lasso)
+
+micro-ticket-block-count : MicroTicket → Nat
+micro-ticket-block-count (AcceptedMicroPrefix _ prefix) =
+  prefix-blocks prefix
+micro-ticket-block-count (AcceptedMicroLasso _ lasso) =
+  prefix-blocks (lasso-stem lasso) + lasso-block-period lasso
+
+
+;;; IX. Bounded continuation is not proof of nontermination
+
+prefix-only? : MicroTicket → Bool
+prefix-only? (AcceptedMicroPrefix _ _) = True
+prefix-only? _ = False
+
+periodic-proof-observed? : MicroTicket → Bool
+periodic-proof-observed? (AcceptedMicroLasso _ lasso) =
+  cycle-valid? (lasso-cycle lasso)
+periodic-proof-observed? _ = False
+
+require-executable-termination : MicroTicket →
+                                 Either UniversalGateFault MicroTicket
+require-executable-termination proposed =
+  verify-micro-ticket proposed
+    | Left fault = Left fault
+    | Right checked
+      | micro-ticket-is-lasso? checked =
+          Left GateClaimedCompletionFromFuel
+      | prefix-complete? (micro-ticket-prefix checked) -> Right checked
+      | otherwise -> Left GateClaimedCompletionFromFuel
+
+
+;;; X. This gate does not certify any input-independent lowering theorem
+
+| `check-universal-prefix` is named for the Universal/ subsystem, not
+| for any hidden quantification over all initial states. The only general
+| guarantee requires a term of UniversalCFGStep from Theorem.mon, whose
+| constructor demands every related source step have a matched target.
+| No function in this module creates such a term from an exhaustive test
+| count, a solver log, a lasso, or a finite execution transcript.
+
+;;; End of Gate.mon

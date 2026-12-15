@@ -1,0 +1,243 @@
+;;; IndexUnification.mon --- Proof-relevant index equations and typed transport
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core proof-relevant-unification occurs-check J transport
+
+;;; Commentary:
+
+ Unification is not a comparison of pretty-printed terms. Equal equations
+ are deleted by actual identity evidence. A flexible variable may only be
+ proposed as a solution with a scoped, typed right-hand side and a
+ constructive occurs check. Such a proposal is NOT yet a typed context
+ equivalence: dependent substitution preservation is its missing premise.
+
+ This implements the safe common core of proof-relevant unification from
+ Cockx/Devriese/Piessens. Higher-dimensional injectivity of indexed
+ constructors is deliberately NOT inferred from syntactic head equality.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.IndexConstraints
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Rules.IndexUnification where
+
+
+;;; I. Structural absence of a flexible de Bruijn variable
+
+mutual
+  data NoFlex :: Fin n → Term n → Set
+    AbsentVariable : ApartFin i j → NoFlex i (V j)
+    AbsentGlobal   : NoFlex i (Global id)
+    AbsentUniverse : NoFlex i (U ℓ)
+    AbsentPi       : NoFlex i A → NoFlex (FS i) B → NoFlex i (Pi A B)
+    AbsentSigma    : NoFlex i A → NoFlex (FS i) B → NoFlex i (Sigma A B)
+    AbsentLam      : NoFlex i A → NoFlex (FS i) t → NoFlex i (Lam A t)
+    AbsentApp      : NoFlex i f → NoFlex i x → NoFlex i (App f x)
+    AbsentPair     : NoFlex i x → NoFlex i y → NoFlex i A →
+                     NoFlex i (Pair x y A)
+    AbsentFirst    : NoFlex i p → NoFlex i (First p)
+    AbsentSecond   : NoFlex i p → NoFlex i (Second p)
+    AbsentUnit     : NoFlex i Unit
+    AbsentTrivial  : NoFlex i Trivial
+    AbsentEqual    : NoFlex i A → NoFlex i x → NoFlex i y →
+                     NoFlex i (Equal A x y)
+    AbsentRefl     : NoFlex i A → NoFlex i x → NoFlex i (Refl A x)
+    AbsentJ        : NoFlex i A → NoFlex i x →
+                     NoFlex (FS (FS i)) P → NoFlex i d →
+                     NoFlex i y → NoFlex i p →
+                     NoFlex i (ElimJ A x P d y p)
+    AbsentLet      : NoFlex i A → NoFlex i x → NoFlex (FS i) t →
+                     NoFlex i (Let A x t)
+    AbsentAscribe  : NoFlex i t → NoFlex i A → NoFlex i (Ascribe t A)
+    AbsentCon      : NoFlexTerms i xs → NoFlex i (Con id xs)
+    AbsentRecord   : NoFlexFields i fields → NoFlex i (Record id fields)
+    AbsentProj     : NoFlex i t → NoFlex i (Proj field t)
+    AbsentCase     : NoFlex i scrutinee → NoFlex (FS i) motive →
+                     NoFlexFields i arms → NoFlex i (Case scrutinee motive arms)
+
+  data NoFlexTerms :: Fin n → List (Term n) → Set
+    NoFlexNil  : NoFlexTerms i []
+    NoFlexCons : NoFlex i t → NoFlexTerms i ts → NoFlexTerms i (t ∷ ts)
+
+  data NoFlexFields :: Fin n → List (Nat, Term n) → Set
+    NoFlexFieldsNil  : NoFlexFields i []
+    NoFlexFieldsCons : NoFlex i t → NoFlexFields i rest →
+                       NoFlexFields i ((id, t) ∷ rest)
+
+| ApartFin is inductively impossible when both variables are identical.
+data ApartFin :: Fin n → Fin n → Set
+  DifferentZeroLeft  : ApartFin FZ (FS j)
+  DifferentZeroRight : ApartFin (FS i) FZ
+  DifferentSuccess   : ApartFin i j → ApartFin (FS i) (FS j)
+
+apart-fin : (i j : Fin n) → Maybe (ApartFin i j)
+apart-fin FZ FZ = Nothing
+apart-fin FZ (FS _) = Just DifferentZeroLeft
+apart-fin (FS _) FZ = Just DifferentZeroRight
+apart-fin (FS i) (FS j) =
+  apart-fin i j
+    | Nothing → Nothing
+    | Just proof → Just (DifferentSuccess proof)
+
+mutual
+  no-flex : (i : Fin n) → (t : Term n) → Maybe (NoFlex i t)
+  no-flex i (V j) =
+    apart-fin i j
+      | Just witness → Just (AbsentVariable witness)
+      | Nothing → Nothing
+  no-flex _ (Global _) = Just AbsentGlobal
+  no-flex _ (U _) = Just AbsentUniverse
+  no-flex i (Pi A B) = do
+    a ← no-flex i A
+    b ← no-flex (FS i) B
+    Just (AbsentPi a b)
+  no-flex i (Sigma A B) = do
+    a ← no-flex i A
+    b ← no-flex (FS i) B
+    Just (AbsentSigma a b)
+  no-flex i (Lam A t) = do
+    a ← no-flex i A
+    b ← no-flex (FS i) t
+    Just (AbsentLam a b)
+  no-flex i (App f x) = do
+    a ← no-flex i f
+    b ← no-flex i x
+    Just (AbsentApp a b)
+  no-flex i (Pair x y A) = do
+    a ← no-flex i x
+    b ← no-flex i y
+    c ← no-flex i A
+    Just (AbsentPair a b c)
+  no-flex i (First p) = do
+    a ← no-flex i p
+    Just (AbsentFirst a)
+  no-flex i (Second p) = do
+    a ← no-flex i p
+    Just (AbsentSecond a)
+  no-flex _ Unit = Just AbsentUnit
+  no-flex _ Trivial = Just AbsentTrivial
+  no-flex i (Equal A x y) = do
+    a ← no-flex i A
+    b ← no-flex i x
+    c ← no-flex i y
+    Just (AbsentEqual a b c)
+  no-flex i (Refl A x) = do
+    a ← no-flex i A
+    b ← no-flex i x
+    Just (AbsentRefl a b)
+  no-flex i (ElimJ A x P d y p) = do
+    a ← no-flex i A
+    b ← no-flex i x
+    c ← no-flex (FS (FS i)) P
+    e ← no-flex i d
+    f ← no-flex i y
+    g ← no-flex i p
+    Just (AbsentJ a b c e f g)
+  no-flex i (Let A x t) = do
+    a ← no-flex i A
+    b ← no-flex i x
+    c ← no-flex (FS i) t
+    Just (AbsentLet a b c)
+  no-flex i (Ascribe t A) = do
+    a ← no-flex i t
+    b ← no-flex i A
+    Just (AbsentAscribe a b)
+  no-flex i (Con id xs) = do
+    a ← no-flex-terms i xs
+    Just (AbsentCon a)
+  no-flex i (Record id fields) = do
+    a ← no-flex-fields i fields
+    Just (AbsentRecord a)
+  no-flex i (Proj id t) = do
+    a ← no-flex i t
+    Just (AbsentProj a)
+  no-flex i (Case t motive arms) = do
+    a ← no-flex i t
+    b ← no-flex (FS i) motive
+    c ← no-flex-fields i arms
+    Just (AbsentCase a b c)
+
+  no-flex-terms : (i : Fin n) → (xs : List (Term n)) →
+                  Maybe (NoFlexTerms i xs)
+  no-flex-terms _ [] = Just NoFlexNil
+  no-flex-terms i (x ∷ xs) = do
+    a ← no-flex i x
+    b ← no-flex-terms i xs
+    Just (NoFlexCons a b)
+
+  no-flex-fields : (i : Fin n) → (xs : List (Nat, Term n)) →
+                   Maybe (NoFlexFields i xs)
+  no-flex-fields _ [] = Just NoFlexFieldsNil
+  no-flex-fields i ((id, x) ∷ xs) = do
+    a ← no-flex i x
+    b ← no-flex-fields i xs
+    Just (NoFlexFieldsCons a b)
+
+
+;;; II. Typed proposals are not silently promoted to context morphisms
+
+data TypedFlexibleSolution :: (Σ : Signature k) → (Γ : Context n) →
+                              Fin n → Term n → Set
+  FlexibleSolved : NoFlex i term →
+                   HasType Σ Γ term (lookup-type n Γ i) →
+                   TypedFlexibleSolution Σ Γ i term
+
+data IndexUnificationError :: Set
+  OccursInSolution : IndexUnificationError
+  BadSolutionType  : DerivationError → IndexUnificationError
+  BlockedEquation  : IndexUnificationError
+
+solve-flexible : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                 (Γ : Context n) → (i : Fin n) → (t : Term n) →
+                 Either IndexUnificationError (TypedFlexibleSolution Σ Γ i t)
+solve-flexible fuel valid Γ i t =
+  no-flex i t
+    | Nothing → Left OccursInSolution
+    | Just absent →
+        check-proof fuel valid Γ t (lookup-type n Γ i)
+          | Left err → Left (BadSolutionType err)
+          | Right (Done proof) → Right (FlexibleSolved absent proof)
+
+
+;;; III. An equality transport is an actual J term and typing derivation
+
+| Weaken P under the proof binder: P's variable 0 denotes the endpoint,
+| now at variable 1. The proof variable is unused by transport's motive.
+transport-term : (n : Nat) → (A x y : Term n) →
+                 (P : Term (S n)) → (d p : Term n) → Term n
+transport-term n A x y P d p =
+  ElimJ A x (weaken (S n) P) d y p
+
+data CheckedTransport :: (Σ : Signature k) → (Γ : Context n) →
+                         (A x y : Term n) → Term (S n) →
+                         (d p : Term n) → Set
+  TransportProof :
+                   HasType Σ Γ (transport-term n A x y P d p) (instantiate n P y) →
+                   CheckedTransport Σ Γ A x y P d p
+
+check-transport : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                  (Γ : Context n) → (A x y : Term n) →
+                  (P : Term (S n)) → (d p : Term n) →
+                  Either DerivationError (CheckedTransport Σ Γ A x y P d p)
+check-transport fuel valid Γ A x y P d p =
+  check-proof fuel valid Γ (transport-term n A x y P d p)
+    (instantiate n P y)
+    | Left err → Left err
+    | Right (Done proof) → Right (TransportProof proof)
+
+| Crucially, no function turns a TypedFlexibleSolution into a checked
+| substitution of the entire dependent context. That requires transport of
+| ALL later binding types and proof-relevant equivalence of equation systems.

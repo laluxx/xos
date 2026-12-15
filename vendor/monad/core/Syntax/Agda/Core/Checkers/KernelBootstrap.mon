@@ -1,0 +1,176 @@
+;;; KernelBootstrap.mon --- Monad-native kernel verification entrypoint
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core native-checking bootstrap compiler-api dependent-types
+
+;;; Commentary:
+
+ A native monadc bootstrap needs one public operation over one validated
+ KernelSignature, not independently trusted tables for ordinary functions,
+ data constructors, case trees, conversion and universe formation. This
+ dispatcher connects the actual Monad-written checkers. It accepts
+ UNTRUSTED requests and returns derivation-carrying results only.
+
+ Every branch delegates to the established source-of-truth algorithm.
+ In particular a purported ι-conversion cannot skip motive, branch,
+ original constructor fields or canonical value validation. No new SCExpr,
+ HasType or substitution representation is introduced.
+
+ A source-level universe constraint batch has a deliberately separate
+ admission route. It checks an entire acyclic assignment environment and
+ the entire ordered constraint conjunction; this is NOT a term-typing
+ certificate and does not manufacture a KernelHasType. Its outcome only
+ records the successful count, not an unchecked kind coercion.
+
+ This module is not yet linked into production monadc. Until the native
+ compiler executes it, source tests are integration contracts, not evidence
+ that the compiler has become self-hosting.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelConversion
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelConversionReplay
+import Syntax.Agda.Core.Checkers.KernelConversionTrace
+import Syntax.Agda.Core.Checkers.CanonicalValues
+import Logic.Derivation.LevelConstraints
+import Syntax.Agda.Core.Checkers.UniverseConstraintAdmission
+
+module Syntax.Agda.Core.Checkers.KernelBootstrap where
+
+
+;;; I. Request syntax is not a second term language
+
+| A request is merely an operation on the one SCExpr n representation.
+| Neither a claimed proof nor a claimed result can appear in the payload.
+data KernelCheckRequest :: Nat → Set
+  CheckSort : Term n → KernelCheckRequest n
+
+  CheckUniverseConstraints : List LevelAssignment → List LevelConstraint →
+                             KernelCheckRequest n
+
+  CheckConstructor : Nat → Nat → List (Term n) → KernelCheckRequest n
+
+  CheckCase : Nat → Term n → Term (S n) → List (Nat, Term n) →
+              KernelCheckRequest n
+
+  CheckIota : Nat → Term n → Term (S n) → List (Nat, Term n) →
+              KernelCheckRequest n
+
+  CheckConversion : Term n → Term n → KernelCheckRequest n
+
+  CheckTrace : Term n → List (KernelTraceInstruction n) →
+               KernelCheckRequest n
+
+
+;;; II. Result constructors retain original kernel-owned derivations
+
+data KernelCheckResult :: KernelSignature Σ keys → Context n → Set
+  SortVerified : (A : Term n) → KernelSort kernel Γ A →
+                 KernelCheckResult kernel Γ
+
+  UniverseConstraintsVerified : (requests : List LevelConstraint) →
+                                AdmittedUniverseBatch requests →
+                                KernelCheckResult kernel Γ
+
+  ConstructorVerified : SomeKernelConstructor kernel Γ →
+                        KernelCheckResult kernel Γ
+
+  CaseVerified : SomeKernelCase kernel Γ →
+                 KernelCheckResult kernel Γ
+
+  IotaVerified : SomeReplayedIota kernel Γ →
+                 KernelCheckResult kernel Γ
+
+  ConversionVerified : CertifiedKernelEquality kernel Γ →
+                       KernelCheckResult kernel Γ
+
+  TraceVerified : (start : Term n) → SomeKernelTrace kernel Γ start →
+                  KernelCheckResult kernel Γ
+
+
+data KernelCheckError :: Set
+  CheckSortFailed        : KernelSortError → KernelCheckError
+  CheckUniverseFailed    : UniverseBatchError → KernelCheckError
+  CheckConstructorFailed : CanonicalValueError → KernelCheckError
+  CheckCaseFailed        : ClosedEliminationError → KernelCheckError
+  CheckIotaFailed        : KernelReplayError → KernelCheckError
+  CheckConversionFailed  : KernelConversionError → KernelCheckError
+  CheckTraceFailed       : KernelTraceError → KernelCheckError
+
+
+;;; III. Every accepted request has an actual proof-producing algorithm
+
+verify-kernel-request : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  KernelCheckRequest n → Either KernelCheckError (KernelCheckResult kernel Γ)
+verify-kernel-request fuel kernel Γ (CheckUniverseConstraints env requests) =
+  replay-universe-request fuel env requests
+    | Left err → Left (CheckUniverseFailed err)
+    | Right checked → Right (UniverseConstraintsVerified requests checked)
+verify-kernel-request fuel kernel Γ (CheckSort A) =
+  check-kernel-sort fuel kernel Γ A
+    | Left err → Left (CheckSortFailed err)
+    | Right sorted → Right (SortVerified A sorted)
+verify-kernel-request fuel kernel Γ (CheckConstructor family ctor fields) =
+  check-kernel-constructor fuel kernel Γ family ctor fields
+    | Left err → Left (CheckConstructorFailed err)
+    | Right proof → Right (ConstructorVerified proof)
+verify-kernel-request fuel kernel Γ (CheckCase family term P arms) =
+  check-kernel-case fuel kernel Γ family term P arms
+    | Left err → Left (CheckCaseFailed err)
+    | Right proof → Right (CaseVerified proof)
+verify-kernel-request fuel kernel Γ (CheckIota family term P arms) =
+  replay-inferred-iota fuel kernel Γ family term P arms
+    | Left err → Left (CheckIotaFailed err)
+    | Right proof → Right (IotaVerified proof)
+verify-kernel-request fuel kernel Γ (CheckConversion a b) =
+  check-old-kernel-conversion fuel kernel Γ a b
+    | Left err → Left (CheckConversionFailed err)
+    | Right proof →
+        Right (ConversionVerified (EqualInKernel a b proof))
+verify-kernel-request fuel kernel Γ (CheckTrace start instructions) =
+  replay-kernel-trace fuel kernel Γ start instructions
+    | Left err → Left (CheckTraceFailed err)
+    | Right proof → Right (TraceVerified start proof)
+
+
+;;; IV. Native handoff can inspect the exact verified action
+
+| A consumer is free to erase evidence AFTER independent rechecking.
+| Extracting a term is not permission to accept an unchecked declaration.
+data KernelCheckOutcome :: Nat → Set
+  SortAccepted      : Term n → Level → KernelCheckOutcome n
+  UniverseConstraintsAccepted : Nat → KernelCheckOutcome n
+  TermAccepted      : Term n → Term n → KernelCheckOutcome n
+  IotaAccepted      : Term n → Term n → Term n → KernelCheckOutcome n
+  ConversionAccepted : Term n → Term n → KernelCheckOutcome n
+
+check-outcome : KernelCheckResult kernel Γ → KernelCheckOutcome n
+check-outcome (SortVerified A sorted) =
+  SortAccepted A (kernel-sort-level sorted)
+check-outcome (UniverseConstraintsVerified requests checked) =
+  UniverseConstraintsAccepted (admitted-universe-count checked)
+check-outcome (ConstructorVerified checked) =
+  TermAccepted (kernel-constructor-expression checked)
+    (kernel-constructor-type checked)
+check-outcome (CaseVerified checked) =
+  TermAccepted (kernel-case-expression checked) (kernel-case-type checked)
+check-outcome (IotaVerified checked) =
+  IotaAccepted (replayed-source checked) (replayed-target checked)
+    (replayed-type checked)
+check-outcome (ConversionVerified (EqualInKernel a b _)) =
+  ConversionAccepted a b
+check-outcome (TraceVerified source proof) =
+  ConversionAccepted source (trace-endpoint proof)
+
+| Full self-hosting still needs a source parser, trusted proof decoder,
+| native code generation and an independently executed replay stage.
+| No source-level API declaration may be counted as monadc integration.

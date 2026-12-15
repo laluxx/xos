@@ -1,0 +1,267 @@
+;;; Object.mon --- Direct ELF64 emission from a call-bearing SSA program
+
+:author   Laluxx
+:version  0.6.0
+:keywords compiler SSA external-calls ELF64 relocations assembler-free
+
+;;; Commentary:
+
+ Object emission is a continuation of the accepted call-aware SSA path.
+ It consumes *directly* the CallBlock fragments emitted by Effect.Lower;
+ no Cycle 3 dummy native function or Cycle 5 CallRequest insertion manifest
+ is manufactured. The encoder is the existing, checked Cycle 4/5 byte
+ encoder. This slice supplies only the small composition previously missing.
+
+ The function prologue is followed by a five-byte entry jump, allowing
+ source blocks to appear in arbitrary list order. Local block branches
+ use rel32 fixups resolved against nominal labels. External calls use a
+ five-byte CALL rel32 with a zero relocation field. ELF64 RELA entries use
+ R_X86_64_PLT32 and signed addend -4; only the linker resolves externals.
+
+ Crucially, an ELF file being writable is not an acceptance proof. The
+ verifier reopens the actual byte sequence, compares section tables and
+ relocation records, checks local control-flow patch disjointness, and
+ compares observed call relocations to the source call inventory.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.X64.ABI
+import Compiler.X64.ISA
+import Compiler.X64.Object.Bytes
+import Compiler.X64.Object.Encoding
+import Compiler.X64.Object.Layout
+import Compiler.X64.Object.ELF
+import Compiler.X64.Object.Verify
+import Compiler.X64.Calls.IR
+import Compiler.X64.Calls.Layout
+import Compiler.SSA.Calls.IR
+import Compiler.SSA.Calls.Verify
+import Compiler.SSA.Calls.Frame
+import Compiler.SSA.Calls.Lower
+
+module Compiler.SSA.Calls.Object where
+
+
+;;; I. A separate compilation error domain
+
+data EffectObjectError :: Set
+  LayoutEncodingFailure : EncodingError → EffectObjectError
+  ObjectCallEncodingFailure : CallError → EffectObjectError
+  ObjectBranchFixupFailure : LayoutError → EffectObjectError
+  ObjectMissingEntry : BlockId → EffectObjectError
+  ObjectDuplicateBlock : BlockId → EffectObjectError
+  ObjectRelocationOverlapsBranch : EffectObjectError
+  ObjectRelocationOverlapsRelocation : Nat → EffectObjectError
+  ObjectBranchPatchOverlaps : Nat → EffectObjectError
+  ObjectCallRelocationMalformed : EffectObjectError
+  ObjectCallRelocationCountMismatch : Nat → Nat → EffectObjectError
+  ObjectEffectELFError : ELFError → EffectObjectError
+  ObjectEffectReadbackError : ELFReadFailure → EffectObjectError
+  ObjectEffectTextMismatch : EffectObjectError
+  ObjectSourceCallMismatch : EffectObjectError
+  ObjectEffectFrameInvalid : EffectObjectError
+
+
+;;; II. Strongly identified object witness
+
+data EffectObject :: Set
+  SourceEffectObject : EffectNativeProgram → LaidOutCalls →
+                       ELFObject → EffectObject
+
+effect-object-source : EffectObject → EffectNativeProgram
+effect-object-source (SourceEffectObject source _ _) = source
+
+effect-object-layout : EffectObject → LaidOutCalls
+effect-object-layout (SourceEffectObject _ layout _) = layout
+
+effect-object-elf : EffectObject → ELFObject
+effect-object-elf (SourceEffectObject _ _ object) = object
+
+effect-object-bytes : EffectObject → ByteVector
+effect-object-bytes object = elf-file-bytes (effect-object-elf object)
+
+effect-object-text : EffectObject → ByteVector
+effect-object-text object =
+  call-text-bytes (effect-object-layout object)
+
+
+;;; III. Local branches and external references are disjoint domains
+
+layout-effect-call-blocks : FramePlan → Nat → List CallBlock →
+                            Either EffectObjectError CallPassOne
+layout-effect-call-blocks frame origin blocks =
+  call-layout-blocks frame origin blocks
+    | Left err = Left (ObjectCallEncodingFailure err)
+    | Right first = Right first
+
+layout-effect-prologue : FramePlan → List Instruction →
+                         Either EffectObjectError ByteVector
+layout-effect-prologue frame code =
+  encode-instructions frame code
+    | Left err = Left (LayoutEncodingFailure err)
+    | Right bytes = Right bytes
+
+layout-effect-function : EffectNativeProgram →
+                         Either EffectObjectError LaidOutCalls
+layout-effect-function program =
+  effect-native-frame program
+    | effectFrame =
+        effect-frame-plan effectFrame
+          | frame =
+              layout-effect-prologue frame (effect-native-prologue program)
+                | Left err = Left err
+                | Right header =
+                    layout-effect-call-blocks frame (length header + 5)
+                                              (effect-native-blocks program)
+                      | Left err = Left err
+                      | Right (UnresolvedCalls body labels holes extents refs) =
+                          find-duplicate-label labels
+                            | Just duplicate = Left (ObjectDuplicateBlock duplicate)
+                            | Nothing =
+                                find-label (effect-native-entry program) labels
+                                  | Nothing =
+                                      Left (ObjectMissingEntry (effect-native-entry program))
+                                  | Just entry =
+                                      [233 , 0 , 0 , 0 , 0]
+                                        | entryJump =
+                                            header ++ entryJump ++ body
+                                              | rawBytes =
+                                                  PatchPC32 (length header + 1)
+                                                    (effect-native-entry program) ∷ holes
+                                                    | branches
+                                                      | not (call-patch-ref-disjoint? branches refs) ->
+                                                          Left ObjectRelocationOverlapsBranch
+                                                      | otherwise ->
+                                                          find-overlapping-patch branches
+                                                            | Just location =
+                                                                Left (ObjectBranchPatchOverlaps location)
+                                                            | Nothing =
+                                                                find-relocation-overlap refs
+                                                                  | Just location =
+                                                                      Left (ObjectRelocationOverlapsRelocation location)
+                                                                  | Nothing =
+                                                                      resolve-patches labels branches rawBytes
+                                                                        | Left err =
+                                                                            Left (ObjectBranchFixupFailure err)
+                                                                        | Right final =
+                                                                            Right (CallText final labels branches
+                                                                              extents refs entry)
+
+
+;;; IV. Independent readback constraints on literal call opcode bytes
+
+count-external-relocations : List ExternalRelocation → Nat
+count-external-relocations [] = 0
+count-external-relocations (_ ∷ rest) =
+  S (count-external-relocations rest)
+
+expected-relocations : EffectNativeProgram → Nat
+expected-relocations program =
+  program-call-count (effect-blocks
+    (verified-effects-source (effect-native-source program)))
+
+check-effect-call-holes : EffectNativeProgram → LaidOutCalls →
+                          Either EffectObjectError ()
+check-effect-call-holes program layout
+  | not (call-layout-invariants? layout) ->
+      Left ObjectCallRelocationMalformed
+  | not (call-relocation-invariants? (call-text-bytes layout)
+        (call-text-relocations layout)) ->
+      Left ObjectCallRelocationMalformed
+  | count-external-relocations (call-text-relocations layout) /=
+      expected-relocations program ->
+      Left (ObjectCallRelocationCountMismatch
+        (expected-relocations program)
+        (count-external-relocations (call-text-relocations layout)))
+  | not (native-preserves-call-count? program) ->
+      Left ObjectSourceCallMismatch
+  | otherwise -> Right ()
+
+
+;;; V. Relocatable ELF writer with no post-hoc insertion requests
+
+write-effect-object : String → EffectNativeProgram →
+                      Either EffectObjectError EffectObject
+write-effect-object owner program =
+  layout-effect-function program
+    | Left err = Left err
+    | Right layout =
+        check-effect-call-holes program layout
+          | Left err = Left err
+          | Right _ =
+              write-elf64-relocatable owner
+                (call-text-bytes layout)
+                (effect-native-imports program)
+                (call-text-relocations layout)
+                | Left err = Left (ObjectEffectELFError err)
+                | Right object =
+                    readback-elf object (effect-native-imports program)
+                      | Left err = Left (ObjectEffectReadbackError err)
+                      | Right accepted
+                        | not (contains-exact-text? accepted (call-text-bytes layout)) ->
+                            Left ObjectEffectTextMismatch
+                        | otherwise -> Right (SourceEffectObject program layout accepted)
+
+
+;;; VI. An opaque verifier result is not the same as ELF existence
+
+data VerifiedEffectObject :: Set
+  EffectObjectAccepted : VerifiedEffects → EffectObject →
+                         VerifiedEffectObject
+
+accepted-effect-object : VerifiedEffectObject → EffectObject
+accepted-effect-object (EffectObjectAccepted _ object) = object
+
+accepted-effect-ssa : VerifiedEffectObject → VerifiedEffects
+accepted-effect-ssa (EffectObjectAccepted source _) = source
+
+accepted-effect-bytes : VerifiedEffectObject → ByteVector
+accepted-effect-bytes object =
+  effect-object-bytes (accepted-effect-object object)
+
+accepted-effect-entry : VerifiedEffectObject → BlockId
+accepted-effect-entry accepted =
+  effect-entry (verified-effects-source (accepted-effect-ssa accepted))
+
+accepted-effect-imports : VerifiedEffectObject → List String
+accepted-effect-imports accepted =
+  effect-imports (verified-effects-source (accepted-effect-ssa accepted))
+
+
+;;; VII. Useful structural identities for later independent verification
+
+object-call-sites : EffectObject → List ExternalRelocation
+object-call-sites object =
+  call-text-relocations (effect-object-layout object)
+
+object-block-addresses : EffectObject → List LabelAddress
+object-block-addresses object =
+  call-text-labels (effect-object-layout object)
+
+object-branch-fixups : EffectObject → List BranchPatch
+object-branch-fixups object =
+  call-text-branches (effect-object-layout object)
+
+object-call-site-count : EffectObject → Nat
+object-call-site-count object =
+  length (object-call-sites object)
+
+object-has-entry? : EffectObject → Bool
+object-has-entry? object =
+  find-label (effect-native-entry (effect-object-source object))
+    (object-block-addresses object)
+    | Nothing = False
+    | Just _ = True
+
+object-has-no-overlapping-fixups? : EffectObject → Bool
+object-has-no-overlapping-fixups? object =
+  call-patch-ref-disjoint? (object-branch-fixups object)
+                           (object-call-sites object)

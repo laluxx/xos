@@ -1,0 +1,183 @@
+;;; BootstrapCycle14.mon --- Positive and adversarial module-linking canaries
+
+:author Laluxx
+:version 0.14.0
+:keywords bootstrap cycle14 self-hosting test ABI source replay
+
+;;; Commentary:
+
+| These are executable Monad source expressions, not output from monadc.
+| The Python tests in core/tests provide a separately run reference model;
+| they do not instantiate these Monad definitions in a native executable.
+| Both must remain distinct from a kernel proof of phase simulation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Bootstrap.Interface
+import Compiler.Bootstrap.Resolve
+import Compiler.Bootstrap.Schedule
+import Compiler.Bootstrap.Audit
+import Compiler.Bootstrap.Driver
+import Compiler.Bootstrap.Stage
+
+module Compiler.Test.BootstrapCycle14 where
+
+
+;;; I. Three actual word-level functions with nontrivial call ordering
+
+leaf-source : RuntimeFunction
+leaf-source =
+  HFunction "cycle14_leaf" 0 [] [] Unsigned64
+    [ HBlock 0 [] [] (HReturn (LiteralAtom 37)) ]
+
+
+middle-source : RuntimeFunction
+middle-source =
+  HFunction "cycle14_middle" 0 []
+    [ ForeignWord "cycle14_leaf" [] Unsigned64 ] Unsigned64
+    [ HBlock 0 []
+        [ HCall (RuntimeBind 1 Unsigned64) "cycle14_leaf" [] ]
+        (HReturn (LocalAtom 1)) ]
+
+
+root-source : RuntimeFunction
+root-source =
+  HFunction "cycle14_root" 0 []
+    [ ForeignWord "cycle14_middle" [] Unsigned64 ] Unsigned64
+    [ HBlock 0 []
+        [ HCall (RuntimeBind 2 Unsigned64) "cycle14_middle" [] ]
+        (HReturn (LocalAtom 2)) ]
+
+
+shuffled-sources : BootstrapManifest
+shuffled-sources =
+  Manifest [ UnitSource root-source
+           , UnitSource leaf-source
+           , UnitSource middle-source ] []
+
+
+expected-schedule : List String
+expected-schedule =
+  [ "cycle14_leaf", "cycle14_middle", "cycle14_root" ]
+
+
+;;; II. Genuine source lookup and deterministic dependency scheduling
+
+cycle14-reorders-correctly? : Bool
+cycle14-reorders-correctly? =
+  schedule-manifest shuffled-sources
+    | Left _ = False
+    | Right planned =
+        same-name-list? (unit-names planned) expected-schedule
+
+
+cycle14-audits-honest-schedule? : Bool
+cycle14-audits-honest-schedule? =
+  schedule-manifest shuffled-sources
+    | Left _ = False
+    | Right planned =
+        replay-schedule shuffled-sources planned
+          | Left _ = False
+          | Right _ = True
+
+
+cycle14-rejects-early-consumer? : Bool
+cycle14-rejects-early-consumer? =
+  replay-schedule shuffled-sources (manifest-units shuffled-sources)
+    | Left _ = True
+    | Right _ = False
+
+
+;;; III. Missing symbols, retagged arguments and duplicates fail closed
+
+cycle14-missing-source : BootstrapManifest
+cycle14-missing-source =
+  Manifest [UnitSource root-source] []
+
+
+cycle14-missing-rejected? : Bool
+cycle14-missing-rejected? =
+  resolve-bootstrap cycle14-missing-source
+    | Left _ = True
+    | Right _ = False
+
+
+cycle14-wrong-abi-source : RuntimeFunction
+cycle14-wrong-abi-source =
+  HFunction "cycle14_wrong_abi" 0 []
+    [ ForeignWord "cycle14_leaf" [Unsigned64] Unsigned64 ] Unsigned64
+    [ HBlock 0 []
+        [ HCall (RuntimeBind 1 Unsigned64) "cycle14_leaf"
+                [LiteralAtom 42] ]
+        (HReturn (LocalAtom 1)) ]
+
+
+cycle14-wrong-abi-rejected? : Bool
+cycle14-wrong-abi-rejected? =
+  resolve-bootstrap (Manifest
+    [UnitSource cycle14-wrong-abi-source, UnitSource leaf-source] [])
+    | Left _ = True
+    | Right _ = False
+
+
+cycle14-duplicate-rejected? : Bool
+cycle14-duplicate-rejected? =
+  resolve-bootstrap (Manifest
+    [UnitSource leaf-source, UnitSource leaf-source] [])
+    | Left _ = True
+    | Right _ = False
+
+
+;;; IV. A self call is not silently accepted as a DAG module
+
+cycle14-self-recursive : RuntimeFunction
+cycle14-self-recursive =
+  HFunction "cycle14_self" 0 []
+    [ ForeignWord "cycle14_self" [] Unsigned64 ] Unsigned64
+    [ HBlock 0 []
+        [ HCall (RuntimeBind 1 Unsigned64) "cycle14_self" [] ]
+        (HReturn (LocalAtom 1)) ]
+
+
+cycle14-self-call-rejected? : Bool
+cycle14-self-call-rejected? =
+  resolve-bootstrap (Manifest [UnitSource cycle14-self-recursive] [])
+    | Left _ = True
+    | Right _ = False
+
+
+;;; V. The actual checked object pipeline, not just schedule planning
+
+cycle14-object-production : Nat →
+                            Either BootstrapCompileError BootstrapBundle
+cycle14-object-production fuel =
+  compile-bootstrap fuel shuffled-sources
+
+
+cycle14-object-count-is-three? : Nat → Bool
+cycle14-object-count-is-three? fuel =
+  cycle14-object-production fuel
+    | Left _ = False
+    | Right bundle = bundle-object-count bundle == 3
+
+
+cycle14-produced-order-exact? : Nat → Bool
+cycle14-produced-order-exact? fuel =
+  cycle14-object-production fuel
+    | Left _ = False
+    | Right bundle = same-name-list?
+        (bundle-object-names bundle) expected-schedule
+
+
+cycle14-no-host-is-not-self-hosted? : Nat → Bool
+cycle14-no-host-is-not-self-hosted? fuel =
+  cycle14-object-production fuel
+    | Left _ = False
+    | Right bundle = bundle-is-closed? bundle and
+                       not self-hosting-complete?

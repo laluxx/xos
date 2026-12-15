@@ -1,0 +1,205 @@
+;;; KernelConversion.mon --- Certified beta-delta-iota conversion of the kernel
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core correct-by-construction conversion typed-iota replay
+
+;;; Commentary:
+
+ Cycle 82 extends the SAME conversion theory, under the SAME immutable
+ KernelSignature. The old Converts judgment embeds via KCOrdinary, while
+ a new KCIota step requires Cycle 81's actual dependent subject-reduction
+ proof. It is never manufactured from a successful evaluator call alone.
+
+ The typed conversion boundary additionally packages BOTH typing
+ derivations at exactly one type. This gives a proof-producing primitive
+ for the compiler's eventual independent certificate checker. The
+ operation remains conservative: missing type formation or conversion
+ evidence is an error, not permission for an axiom or a normalization guess.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.ClosedCaseElimination
+import Syntax.Agda.Core.Checkers.Converter
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Reduce.KernelIota
+import Syntax.Agda.Core.Reduce.KernelIotaPreservation
+
+module Syntax.Agda.Core.Rules.KernelConversion where
+
+
+;;; I. Conversion is not a Boolean property of untyped expressions
+
+| Every inhabitant has one original, statically recovered kernel. A
+| conversion proof can be used only in that exact trusted signature.
+data CertifiedKernelEquality :: KernelSignature Σ keys → Context n → Set
+  EqualInKernel : (left right : Term n) →
+                  KernelConverts kernel Γ left right →
+                  CertifiedKernelEquality kernel Γ
+
+left-side : CertifiedKernelEquality kernel Γ → Term n
+left-side (EqualInKernel left _ _) = left
+
+right-side : CertifiedKernelEquality kernel Γ → Term n
+right-side (EqualInKernel _ right _) = right
+
+| An equality of raw terms is not by itself a preservation theorem.
+| Separate typing witnesses are mandatory whenever a reduction is
+| exposed as a compiler-usable typed conversion certificate.
+data TypedKernelEquality :: KernelSignature Σ keys → Context n → Set
+  SameTypedTerm : (left right A : Term n) →
+                  KernelHasType kernel Γ left A →
+                  KernelHasType kernel Γ right A →
+                  KernelConverts kernel Γ left right →
+                  TypedKernelEquality kernel Γ
+
+typed-equality-left : TypedKernelEquality kernel Γ → Term n
+typed-equality-left (SameTypedTerm left _ _ _ _ _) = left
+
+typed-equality-right : TypedKernelEquality kernel Γ → Term n
+typed-equality-right (SameTypedTerm _ right _ _ _ _) = right
+
+typed-equality-type : TypedKernelEquality kernel Γ → Term n
+typed-equality-type (SameTypedTerm _ _ A _ _ _) = A
+
+
+;;; II. Ordinary reduction remains an explicitly certified subcalculus
+
+data KernelConversionError :: Set
+  KernelOldConversionRejected : ConversionError → KernelConversionError
+  KernelIotaRejected          : IotaPreservationError → KernelConversionError
+  KernelWrongSource           : KernelConversionError
+  KernelWrongTarget           : KernelConversionError
+  KernelWrongType             : KernelConversionError
+  KernelDifferentGoals        : KernelConversionError
+
+| The same Converter.mon constructs a derivation. Nothing consults
+| an external evaluator, random checksum or textual conversion flag.
+check-old-kernel-conversion : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (a b : Term n) →
+  Either KernelConversionError (KernelConverts kernel Γ a b)
+check-old-kernel-conversion fuel kernel Γ a b =
+  convert-evidence fuel (kernel-globals kernel) Γ a b
+    | Left err → Left (KernelOldConversionRejected err)
+    | Right proof → Right (KCOrdinary proof)
+
+| Reflexivity is admissible without running normalization, but it does not
+| imply that either endpoint is itself well typed.
+kernel-refl : (t : Term n) → KernelConverts kernel Γ t t
+kernel-refl _ = KCOrdinary ConvRefl
+
+kernel-sym : KernelConverts kernel Γ a b → KernelConverts kernel Γ b a
+kernel-sym = KCSymmetric
+
+kernel-trans : KernelConverts kernel Γ a b →
+               KernelConverts kernel Γ b c →
+               KernelConverts kernel Γ a c
+kernel-trans = KCTransitive
+
+kernel-app-cong : KernelConverts kernel Γ f g →
+                  KernelConverts kernel Γ a b →
+                  KernelConverts kernel Γ (App f a) (App g b)
+kernel-app-cong = KCApplication
+
+
+;;; III. Proof-producing ι is derived, not introduced by the caller
+
+| This is a COMPLETE typed conversion between case and reduct. Its
+| constructor cannot be invoked with a raw, unchecked SomeKernelIota.
+checked-preservation-as-conversion :
+  (proof : TypedKernelReduction kernel Γ) →
+  KernelConverts kernel Γ
+    (typed-reduction-source proof) (typed-reduction-target proof)
+checked-preservation-as-conversion (IotaPreserved case step same target) =
+  KCIota case step same target
+
+| Source and reduct are BOTH kernel-typed at the original motive instance.
+| This is a stronger result than merely returning a reduction endpoint.
+checked-preservation-as-typed-equality :
+  TypedKernelReduction kernel Γ → TypedKernelEquality kernel Γ
+checked-preservation-as-typed-equality preserved =
+  SameTypedTerm (typed-reduction-source preserved)
+    (typed-reduction-target preserved) (typed-reduction-type preserved)
+    (typed-source-proof preserved) (typed-target-proof preserved)
+    (checked-preservation-as-conversion preserved)
+
+| A forward reduction is reconstructed from the authoritative case;
+| client-provided endpoints are checked independently afterwards.
+check-typed-iota-conversion : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  ClosedEliminator kernel Γ →
+  Either KernelConversionError (TypedKernelEquality kernel Γ)
+check-typed-iota-conversion fuel kernel Γ case =
+  check-typed-kernel-iota fuel kernel Γ case
+    | Left err → Left (KernelIotaRejected err)
+    | Right preservation →
+        Right (checked-preservation-as-typed-equality preservation)
+
+
+;;; IV. Exact goal replay; no interchangeable family or result type
+
+| The expected source, target and type are part of the request, never
+| authority. They are pattern-matched with proof-producing scoped equality
+| against independently computed results. A wrong label cannot be coerced.
+check-iota-conversion-goal : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  ClosedEliminator kernel Γ →
+  (expected-source expected-target expected-type : Term n) →
+  Either KernelConversionError
+    (KernelConverts kernel Γ expected-source expected-target)
+check-iota-conversion-goal fuel kernel Γ case wanted-source wanted-target wanted-type =
+  check-typed-kernel-iota fuel kernel Γ case
+    | Left err → Left (KernelIotaRejected err)
+    | Right preserved →
+        same-scoped wanted-source (typed-reduction-source preserved)
+          | Nothing → Left KernelWrongSource
+          | Just refl →
+              same-scoped wanted-target (typed-reduction-target preserved)
+                | Nothing → Left KernelWrongTarget
+                | Just refl →
+                    same-scoped wanted-type (typed-reduction-type preserved)
+                      | Nothing → Left KernelWrongType
+                      | Just refl → Right (checked-preservation-as-conversion preserved)
+
+
+;;; V. Conversion under application and finite transitive chains
+
+| Only actual kernel conversion derivations can enter the chain. This
+| facility is useful for beta then iota, or iota then a certified delta.
+data KernelConversionChain :: KernelSignature Σ keys → Context n →
+                              Term n → Term n → Set
+  ChainIdentity : KernelConversionChain kernel Γ t t
+  ChainStep : KernelConverts kernel Γ a b →
+              KernelConversionChain kernel Γ b c →
+              KernelConversionChain kernel Γ a c
+
+interpret-kernel-chain : KernelConversionChain kernel Γ a b →
+                         KernelConverts kernel Γ a b
+interpret-kernel-chain ChainIdentity = KCOrdinary ConvRefl
+interpret-kernel-chain (ChainStep proof remainder) =
+  KCTransitive proof (interpret-kernel-chain remainder)
+
+reverse-kernel-equality : CertifiedKernelEquality kernel Γ →
+                          CertifiedKernelEquality kernel Γ
+reverse-kernel-equality (EqualInKernel left right proof) =
+  EqualInKernel right left (KCSymmetric proof)
+
+| Building a transitive equality preserves endpoint identity at the type
+| level. A requested unification between unrelated AST nodes is rejected.
+compose-kernel-equalities :
+  KernelConverts kernel Γ a b → KernelConverts kernel Γ b c →
+  CertifiedKernelEquality kernel Γ
+compose-kernel-equalities first second =
+  EqualInKernel a c (KCTransitive first second)
+
+| Completing this conversion fragment does not justify unrestricted
+| conversion across open inductive families. Indexed ι and recursive
+| eliminators still require their own preservation derivations.

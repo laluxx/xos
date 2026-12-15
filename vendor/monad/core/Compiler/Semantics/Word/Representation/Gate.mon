@@ -1,0 +1,256 @@
+;;; Gate.mon --- Fail-closed Word64 representation and arithmetic admission
+
+:author Laluxx
+:version 0.21.0
+:keywords compiler translation validation quotient bit arithmetic acceptance
+
+;;; Commentary:
+
+| This is the executable entry point for Cycle 21 representation checks.
+| It sits AFTER the existing kernel representation registry and BEFORE
+| machine-word arithmetic certificates are consumed. It does not replace
+| any earlier source-type checks, effect checks, or native CFG checks.
+|
+| Four independent facts must be simultaneously replayable:
+|   * Euclidean normalization by the ORIGINAL divider;
+|   * little-endian bits from the ORIGINAL quotient extraction;
+|   * reconstruction by the ORIGINAL word-from-bits fold;
+|   * the ORIGINAL 64-wire carry network agrees with Canonical.add-word.
+|
+| A composite check is useful for translation validation of a concrete
+| execution. Its result is an observational witness, never a universally
+| quantified theorem. The theorem-bearing route has different types.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.Representation.Euclidean
+import Compiler.Semantics.Word.Representation.Reflection
+import Compiler.Semantics.Word.Representation.Bits
+import Compiler.Semantics.Word.Representation.Reconstruction
+import Compiler.Semantics.Word.Representation.NormalForm
+import Compiler.Semantics.Word.Representation.Refinement
+
+module Compiler.Semantics.Word.Representation.Gate where
+
+
+;;; I. Explicit, phase-indexed acceptance failures
+
+data GatePhase :: Set
+  CheckSource : GatePhase
+  CheckDivision : GatePhase
+  CheckExtraction : GatePhase
+  CheckReconstruction : GatePhase
+  CheckArithmetic : GatePhase
+  CheckReadback : GatePhase
+  CheckObservations : GatePhase
+
+data GateFault :: Set
+  FailedSourceWord : Word64 → GateFault
+  FailedDivision : GatePhase → GateFault
+  FailedBits : GatePhase → GateFault
+  FailedResidue : GatePhase → GateFault
+  FailedAddition : GatePhase → GateFault
+  ForgedWitness : GatePhase → GateFault
+  FailedWordProjection : Nat → GateFault
+  CorruptedOutput : GateFault
+  FailedBatchEntry : Nat → GateFault
+
+data AcceptedWord :: Set
+  AdmittedWord : Word64 → CheckedWordDecomposition →
+    WordReconstruction → CheckedResidue → AcceptedWord
+
+accepted-value : AcceptedWord → Word64
+accepted-value (AdmittedWord word _ _ _) = word
+
+accepted-bits : AcceptedWord → Wires
+accepted-bits (AdmittedWord _ decomposition _ _) =
+  checked-decomposition-bits decomposition
+
+accepted-normal-form : AcceptedWord → CheckedResidue
+accepted-normal-form (AdmittedWord _ _ _ normal) = normal
+
+||| All admitted words must be in the canonical range, and all four
+||| representations must describe that exact word.
+check-represented-word : Word64 → Either GateFault AcceptedWord
+check-represented-word word
+  | not (word-in-range? word) -> Left (FailedSourceWord word)
+check-represented-word word =
+  check-word-decomposition word
+    | Left _ = Left (FailedBits CheckExtraction)
+    | Right decomposition =
+        check-reconstruct (checked-decomposition-bits decomposition)
+          | Left _ = Left (FailedBits CheckReconstruction)
+          | Right reconstructed =
+              check-word-residue (word-unsigned word)
+                | Left _ = Left (FailedResidue CheckDivision)
+                | Right normal
+                  | not (word-equal? (reconstructed-word reconstructed) word)  ->
+                      Left (FailedBits CheckReconstruction)
+                  | not (word-equal? (residue-word normal) word)  ->
+                      Left (FailedResidue CheckDivision)
+                  | otherwise ->
+                      Right (AdmittedWord word decomposition reconstructed normal)
+
+||| A witness is rechecked from the underlying original operations.
+||| This makes post-validation mutation observable.
+readback-represented-word : AcceptedWord → Bool
+readback-represented-word (AdmittedWord word decomposition reconstructed normal) =
+  word-in-range? word and
+  readback-word-decomposition decomposition and
+  readback-reconstruction reconstructed and
+  readback-word-residue normal and
+  word-equal? word (checked-decomposition-word decomposition) and
+  wires-equal? (checked-decomposition-bits decomposition)
+               (reconstructed-bits reconstructed) and
+  word-equal? word (reconstructed-word reconstructed) and
+  word-equal? word (residue-word normal) and
+  complete-word-boundary? decomposition
+
+
+;;; II. Use the existing canonical operation, never a second one
+
+data AcceptedAddition :: Set
+  AdmittedAddition : AcceptedWord → AcceptedWord → CheckedAddition →
+                     AcceptedAddition
+
+accept-left : AcceptedAddition → Word64
+accept-left (AdmittedAddition x _ _) = accepted-value x
+
+accept-right : AcceptedAddition → Word64
+accept-right (AdmittedAddition _ y _) = accepted-value y
+
+accept-result : AcceptedAddition → Word64
+accept-result (AdmittedAddition _ _ sum) = checked-result sum
+
+||| Each input's decomposition is accepted separately before evaluation.
+check-represented-addition : Word64 → Word64 →
+  Either GateFault AcceptedAddition
+check-represented-addition left right =
+  check-represented-word left
+    | Left fault = Left fault
+    | Right leftWitness =
+        check-represented-word right
+          | Left fault = Left fault
+          | Right rightWitness =
+              check-word-refinement left right
+                | Left _ = Left (FailedAddition CheckArithmetic)
+                | Right sum
+                  | not (readback-word-refinement sum)  ->
+                      Left (ForgedWitness CheckReadback)
+                  | otherwise ->
+                      Right (AdmittedAddition leftWitness rightWitness sum)
+
+readback-represented-addition : AcceptedAddition → Bool
+readback-represented-addition (AdmittedAddition left right sum) =
+  readback-represented-word left and readback-represented-word right and
+  word-equal? (accepted-value left) (checked-left sum) and
+  word-equal? (accepted-value right) (checked-right sum) and
+  readback-word-refinement sum and
+  word-equal? (checked-result sum)
+    (add-word (accepted-value left) (accepted-value right))
+
+
+;;; III. Exact source-visible result and overflow, no flag speculation
+
+data ObservedArithmetic :: Set
+  NoWordOverflow : Word64 → ObservedArithmetic
+  UnsignedWordOverflow : Word64 → ObservedArithmetic
+  InvalidOverflow : ObservedArithmetic
+
+||| Unsigned carry-out and signed OF are DIFFERENT predicates.
+||| We report only the proven unsigned carry represented by the circuit.
+unsigned-observation : AcceptedAddition → ObservedArithmetic
+unsigned-observation (AdmittedAddition left right sum) =
+  checked-carry sum
+    | 0 = NoWordOverflow (checked-result sum)
+    | 1 = UnsignedWordOverflow (checked-result sum)
+    | _ = InvalidOverflow
+
+check-observed-arithmetic : AcceptedAddition → Bool
+check-observed-arithmetic admission =
+  unsigned-observation admission
+    | NoWordOverflow word =
+        readback-represented-addition admission and
+        word-equal? word (accept-result admission) and
+        word-unsigned (accept-left admission) +
+          word-unsigned (accept-right admission) < word-modulus
+    | UnsignedWordOverflow word =
+        readback-represented-addition admission and
+        word-equal? word (accept-result admission) and
+        word-unsigned (accept-left admission) +
+          word-unsigned (accept-right admission) >= word-modulus
+    | InvalidOverflow = False
+
+
+;;; IV. Exact bit-observation readback, not only endpoint agreement
+
+check-all-bit-projections : Nat → CheckedWordDecomposition → Bool
+check-all-bit-projections Z _ = True
+check-all-bit-projections (S count) decomposition =
+  check-all-bit-projections count decomposition and
+  check-bit-projection count decomposition
+
+||| The test bound is 64, not an unbounded traversal of huge Nat values.
+check-every-bit : AcceptedWord → Bool
+check-every-bit (AdmittedWord _ decomposition _ _) =
+  check-all-bit-projections 64 decomposition
+
+check-complete-word : Word64 → Bool
+check-complete-word word =
+  check-represented-word word
+    | Left _ = False
+    | Right accepted =
+        readback-represented-word accepted and check-every-bit accepted
+
+
+;;; V. Batch audit for compiler block inputs and constant pools
+
+data CheckedBatch :: Set
+  CheckedNil : CheckedBatch
+  CheckedCons : AcceptedWord → CheckedBatch → CheckedBatch
+
+batch-length : CheckedBatch → Nat
+batch-length CheckedNil = 0
+batch-length (CheckedCons _ rest) = S (batch-length rest)
+
+batch-words : CheckedBatch → List Word64
+batch-words CheckedNil = []
+batch-words (CheckedCons head rest) = accepted-value head ∷ batch-words rest
+
+check-word-batch-from : Nat → List Word64 →
+  Either GateFault CheckedBatch
+check-word-batch-from _ [] = Right CheckedNil
+check-word-batch-from index (head ∷ rest) =
+  check-represented-word head
+    | Left _ = Left (FailedBatchEntry index)
+    | Right accepted =
+        check-word-batch-from (S index) rest
+          | Left fault = Left fault
+          | Right remaining = Right (CheckedCons accepted remaining)
+
+check-word-batch : List Word64 → Either GateFault CheckedBatch
+check-word-batch = check-word-batch-from 0
+
+readback-word-batch : CheckedBatch → Bool
+readback-word-batch CheckedNil = True
+readback-word-batch (CheckedCons head rest) =
+  readback-represented-word head and readback-word-batch rest
+
+
+;;; VI. Honest role in compiler admission
+
+| This gate is a concrete translation validator. A theorem about all
+| source terms requires kernel-checked Word64Bridge witnesses and the
+| separate source-semantics correspondence assumptions. Accepting this
+| gate never casts CheckedAddition to ProvedAddition, never converts
+| Boolean equalities to identity, and never alters upstream kernel claims.

@@ -1,0 +1,101 @@
+;;; KernelNativeCaseReplay.mon --- Exact motive and dependent branch replay
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core native-case proof-replay dependent-branches
+
+;;; Commentary:
+
+ A closed case is not a list of branches with a trusted coverage bit.
+ Its scrutinee is certified in the same kernel as the family, its motive
+ is formed under Γ extended by the original family, and each branch is
+ checked at the dependent Π telescope of its ORIGINAL constructor.
+
+ This module makes an external case request independently recheckable.
+ It does not implement indexed equation splitting, impossible branches,
+ general induction hypotheses, or conversion from evaluator status.
+
+ The replay checker does not accept an externally supplied branch order:
+ the checked case must reconstruct the exact canonical Term expression.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelNativeCaseReplay where
+
+
+;;; I. The case statement and its dependent result type are exact indexes
+
+data ExactNativeCase :: KernelSignature Σ keys → Context n →
+                        Term n → Term n → Set
+  ExactNativeCaseEvidence :
+    (case : KernelNativeCase kernel Γ) →
+    term ≡ kernel-native-term case →
+    A ≡ kernel-native-type case →
+    ExactNativeCase kernel Γ term A
+
+exact-native-case-typing : ExactNativeCase kernel Γ term A →
+  KernelHasType kernel Γ term A
+exact-native-case-typing (ExactNativeCaseEvidence case refl refl) =
+  KNativeCase case
+
+
+;;; II. Precise failure discriminants for the independent check
+
+data NativeCaseReplayError :: Set
+  NativeCaseOutOfFuel : NativeCaseReplayError
+  NativeCaseCheckRejected : NativeCheckError → NativeCaseReplayError
+  NativeCaseNeedsNativeProof : NativeCaseReplayError
+  NativeCaseWrongFamily : NativeCaseReplayError
+  NativeCaseWrongTerm : NativeCaseReplayError
+  NativeCaseWrongType : NativeCaseReplayError
+
+
+;;; III. Rebuild original inductive membership and branch evidence
+
+| The ordinary ClosedEliminator is insufficient for a branch that uses
+| KNativeConstructor. A successful KNativeCase provides precisely that
+| stronger dependency and is demanded here instead of accepting KOld.
+replay-exact-native-case : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (family : Nat) → (scrutinee : Term n) →
+  (motive : Term (S n)) → (arms : List (Nat, Term n)) →
+  (term A : Term n) →
+  Either NativeCaseReplayError (ExactNativeCase kernel Γ term A)
+replay-exact-native-case Z _ _ _ _ _ _ _ _ = Left NativeCaseOutOfFuel
+replay-exact-native-case (S fuel) kernel Γ family scrutinee P arms term A =
+  public-synth-native fuel kernel Γ (Case scrutinee P arms)
+    | Left err → Left (NativeCaseCheckRejected err)
+    | Right (NativeInferred T (KNativeCase checked)) →
+        public-synth-native fuel kernel Γ scrutinee
+          | Right (NativeInferred (Global recovered-family) _) →
+              same-identifier family recovered-family
+                | Nothing → Left NativeCaseWrongFamily
+                | Just refl →
+                    same-scoped term (kernel-native-term checked)
+                      | Nothing → Left NativeCaseWrongTerm
+                      | Just refl →
+                          same-scoped A (kernel-native-type checked)
+                            | Nothing → Left NativeCaseWrongType
+                            | Just refl →
+                                Right (ExactNativeCaseEvidence checked refl refl)
+          | _ → Left NativeCaseWrongFamily
+    | Right _ → Left NativeCaseNeedsNativeProof
+
+
+;;; IV. A typing derivation, not a success flag, is the replay output
+
+native-case-proof :
+  ExactNativeCase kernel Γ term A → KernelHasType kernel Γ term A
+native-case-proof = exact-native-case-typing
+
+| Expected source and result are independently compared, so a forged
+| branch list or an unrelated motive cannot reach KNativeCase.

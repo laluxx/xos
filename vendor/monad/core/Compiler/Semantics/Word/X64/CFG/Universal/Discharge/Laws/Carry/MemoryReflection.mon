@@ -1,0 +1,250 @@
+;;; MemoryReflection.mon --- Original memory key equality, without host axioms
+
+:author Laluxx
+:version 0.20.0
+:keywords compiler equality reflection memory nominal constructor proof
+
+;;; Commentary:
+
+| The original target ISA.Memory has exactly three disjoint constructors.
+| All carry a Nat identifier.  Cycle 20 changes ONLY the comparator's Nat
+| branch so it calls ReflectedNat.nat-key-equal?; it does not change the identity
+| or representation of Memory.
+|
+| We can now derive `memory=? x y ≡ True -> x ≡ y` and its converse for
+| EVERY key, rather than assuming that host `==` reflects Nat identity.
+| The proof is exhaustive over the original three constructors and recurses
+| structurally on their Nat fields.  The resulting witness feeds original
+| Concrete.replace-concrete-memory, without inventing a second memory map.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.Equality
+import Builtin.Empty
+import Builtin.Decidable
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.Support.ReflectedNat
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.MemoryInduction
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.MemoryReflection where
+
+
+;;; I. Proof-valued decision for the ORIGINAL nominal memory key
+
+data ReflectedMemory (a b : Memory) :: Set
+  SameMemory : a ≡ b → memory=? a b ≡ True → ReflectedMemory a b
+  OtherMemory : (a ≡ b → ⊥) → memory=? a b ≡ False →
+                ReflectedMemory a b
+
+memory-local-injective : {x y : Nat} →
+  LocalWord x ≡ LocalWord y → x ≡ y
+memory-local-injective refl = refl
+
+memory-parameter-injective : {x y : Nat} →
+  ParameterWord x ≡ ParameterWord y → x ≡ y
+memory-parameter-injective refl = refl
+
+memory-incoming-injective : {x y : Nat} →
+  IncomingArgument x ≡ IncomingArgument y → x ≡ y
+memory-incoming-injective refl = refl
+
+reflect-memory : (a b : Memory) → ReflectedMemory a b
+reflect-memory (LocalWord x) (LocalWord y) =
+  reflect-nat x y
+    | SameNat identity observed = SameMemory (cong LocalWord identity) observed
+    | OtherNat refute observed =
+        OtherMemory (λ identity → refute (memory-local-injective identity)) observed
+reflect-memory (ParameterWord x) (ParameterWord y) =
+  reflect-nat x y
+    | SameNat identity observed =
+        SameMemory (cong ParameterWord identity) observed
+    | OtherNat refute observed =
+        OtherMemory (λ identity → refute (memory-parameter-injective identity))
+                    observed
+reflect-memory (IncomingArgument x) (IncomingArgument y) =
+  reflect-nat x y
+    | SameNat identity observed =
+        SameMemory (cong IncomingArgument identity) observed
+    | OtherNat refute observed =
+        OtherMemory (λ identity → refute (memory-incoming-injective identity))
+                    observed
+reflect-memory (LocalWord _) (ParameterWord _) = OtherMemory (λ ()) refl
+reflect-memory (LocalWord _) (IncomingArgument _) = OtherMemory (λ ()) refl
+reflect-memory (ParameterWord _) (LocalWord _) = OtherMemory (λ ()) refl
+reflect-memory (ParameterWord _) (IncomingArgument _) = OtherMemory (λ ()) refl
+reflect-memory (IncomingArgument _) (LocalWord _) = OtherMemory (λ ()) refl
+reflect-memory (IncomingArgument _) (ParameterWord _) = OtherMemory (λ ()) refl
+
+
+;;; II. Bridge between runtime Boolean observation and intensional identity
+
+memory-equality-sound : (a b : Memory) →
+  memory=? a b ≡ True → a ≡ b
+memory-equality-sound a b observed =
+  reflect-memory a b
+    | SameMemory identity _ = identity
+    | OtherMemory _ falseProof =
+        empty-elim (false-true-contradiction
+          (trans (sym falseProof) observed))
+
+memory-equality-complete : (a b : Memory) →
+  a ≡ b → memory=? a b ≡ True
+memory-equality-complete (LocalWord x) .(LocalWord x) refl =
+  nat-key-reflexive x
+memory-equality-complete (ParameterWord x) .(ParameterWord x) refl =
+  nat-key-reflexive x
+memory-equality-complete (IncomingArgument x) .(IncomingArgument x) refl =
+  nat-key-reflexive x
+
+memory-equality-refutes : (a b : Memory) →
+  memory=? a b ≡ False → a ≡ b → ⊥
+memory-equality-refutes a b falseProof identity =
+  false-true-contradiction
+    (trans (sym falseProof) (memory-equality-complete a b identity))
+
+memory-decidable-reflected : (a b : Memory) → Dec (a ≡ b)
+memory-decidable-reflected a b =
+  reflect-memory a b
+    | SameMemory identity _ = yes identity
+    | OtherMemory refute _ = no refute
+
+memory-equality-symmetric : (a b : Memory) →
+  memory=? a b ≡ memory=? b a
+memory-equality-symmetric a b =
+  reflect-memory a b
+    | SameMemory identity _ =
+        trans (memory-equality-complete a b identity)
+              (sym (memory-equality-complete b a (sym identity)))
+    | OtherMemory notEqual abFalse =
+        reflect-memory b a
+          | OtherMemory _ baFalse =
+              trans abFalse (sym baFalse)
+          | SameMemory reverseEquality _ =
+              empty-elim (notEqual (sym reverseEquality))
+
+memory-equality-transport : {a b : Memory} →
+  a ≡ b → (observer : Memory) →
+  memory=? a observer ≡ memory=? b observer
+memory-equality-transport refl observer = refl
+
+memory-equality-transport-right : {a b : Memory} →
+  a ≡ b → (observer : Memory) →
+  memory=? observer a ≡ memory=? observer b
+memory-equality-transport-right refl observer = refl
+
+
+;;; III. Constructive occurrence inventory for a first-hit memory map
+
+data OccurrenceDecision (wanted : Memory) :: List (Memory, Word64) → Set
+  FoundOwned : {entries : List (Memory, Word64)} →
+    MemoryOccurrence wanted entries → OccurrenceDecision wanted entries
+  MissingOwned : {entries : List (Memory, Word64)} →
+    MemoryAbsent wanted entries → OccurrenceDecision wanted entries
+
+memory-occurrence-decision :
+  (wanted : Memory) → (entries : List (Memory, Word64)) →
+  OccurrenceDecision wanted entries
+memory-occurrence-decision wanted [] = MissingOwned NoMemory
+memory-occurrence-decision wanted ((key , old) ∷ rest) =
+  reflect-memory wanted key
+    | SameMemory _ observed = FoundOwned (MemoryHere observed)
+    | OtherMemory _ observed =
+        memory-occurrence-decision wanted rest
+          | FoundOwned occurrence = FoundOwned (MemoryLater observed occurrence)
+          | MissingOwned absent = MissingOwned (NotThisMemory observed absent)
+
+
+;;; IV. Total read-over-write for every owned key
+
+data MemoryReadLaw (key : Memory) (value : Word64)
+                   (entries : List (Memory, Word64)) :: Set
+  PresentMemoryLaw :
+    lookup-concrete-memory key
+      (replace-concrete-memory key value entries) ≡ Just value →
+    memory-keys (replace-concrete-memory key value entries) ≡
+      memory-keys entries →
+    MemoryReadLaw key value entries
+  AbsentMemoryLaw :
+    lookup-concrete-memory key entries ≡ Nothing →
+    replace-concrete-memory key value entries ≡ entries →
+    MemoryReadLaw key value entries
+
+memory-read-law :
+  (key : Memory) → (value : Word64) →
+  (entries : List (Memory, Word64)) →
+  MemoryReadLaw key value entries
+memory-read-law key value entries =
+  memory-occurrence-decision key entries
+    | FoundOwned occurrence =
+        PresentMemoryLaw
+          (memory-read-after-write key value entries occurrence)
+          (memory-domain-induction key value entries)
+    | MissingOwned absent =
+        AbsentMemoryLaw
+          (memory-absent-lookup key entries absent)
+          (memory-absent-update key value entries absent)
+
+
+;;; V. Independently computed executable memory diagnostics
+
+data MemoryReflectionFault :: Set
+  IncorrectEqualityBranch : Memory → Memory → MemoryReflectionFault
+  MissingOwner : Memory → MemoryReflectionFault
+  MissingUpdatedObservation : Memory → MemoryReflectionFault
+  WrongUpdatedValue : Memory → MemoryReflectionFault
+  ChangedUnrelatedKey : Memory → MemoryReflectionFault
+  ForgedUpdate : MemoryReflectionFault
+
+data CheckedMemoryReflection :: Set
+  ReflectedWrite : Memory → Word64 → List (Memory, Word64) →
+                   List (Memory, Word64) → CheckedMemoryReflection
+
+memory-equality-inspection : Memory → Memory → Bool
+memory-equality-inspection a b =
+  reflect-memory a b
+    | SameMemory _ _ = memory=? a b
+    | OtherMemory _ _ = not (memory=? a b)
+
+check-memory-reflected-write :
+  Memory → Word64 → List (Memory, Word64) →
+  Either MemoryReflectionFault CheckedMemoryReflection
+check-memory-reflected-write key value entries =
+  memory-occurrence-decision key entries
+    | MissingOwned _ = Left (MissingOwner key)
+    | FoundOwned _ =
+        replace-concrete-memory key value entries
+          | actual
+            | lookup-concrete-memory key actual
+              | Nothing = Left (MissingUpdatedObservation key)
+              | Just seen
+                | not (word-equal? seen value) = Left (WrongUpdatedValue key)
+                | otherwise = Right (ReflectedWrite key value entries actual)
+
+readback-memory-reflected-write :
+  CheckedMemoryReflection → List (Memory, Word64) → Bool
+readback-memory-reflected-write
+  (ReflectedWrite key value entries _) claimed =
+  memory-entry-list=?
+    (replace-concrete-memory key value entries) claimed
+
+memory-entry-list=? : List (Memory, Word64) → List (Memory, Word64) → Bool
+memory-entry-list=? [] [] = True
+memory-entry-list=? ((ka , va) ∷ as) ((kb , vb) ∷ bs) =
+  memory=? ka kb and word-equal? va vb and memory-entry-list=? as bs
+memory-entry-list=? _ _ = False
+
+
+;;; VI. Boundary: nominal identity does not prove physical disjointness
+
+| A reflected `LocalWord i` and reflected `IncomingArgument j` are
+| different *nominal* keys.  They may denote overlapping physical bytes
+| if frame layout or an ABI adapter is wrong.  The existing allocation/
+| frame-layout validator remains responsible for proving that separate
+| nominal owners have distinct physical storage where required.

@@ -1,0 +1,157 @@
+;;; Executable.mon --- Source-replayed closed-world ELF64 executable driver
+
+:author Laluxx
+:version 0.16.0
+:keywords compiler self-hosting Agda kernel executable checked linking
+
+;;; Commentary:
+
+| The public source-to-executable route takes original Signature, Context,
+| SourceFunction, RepresentationWorld and KernelRequest values. It does not
+| take independently supplied IR objects or source-certificate flags.
+| Recompile every original Core-backed unit, replay the whole bundle, reject
+| host-world assumptions, lay out complete ELF objects, apply relocation
+| arithmetic and run the independent ELF64/rel32 readback. All steps are
+| pure and either return a complete candidate or a precise phase error.
+|
+| A Linux executable here is a real byte format, not a claim that Monad's
+| compiler itself has been compiled or executed. We still need textual .mon
+| elaboration, a working compiler runner, runtime primitives, and a
+| compositional end-to-end semantics theorem for actual self-hosting.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Either
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Compiler.Support.Bytes
+import Compiler.Bootstrap.Kernel.Source
+import Compiler.Bootstrap.Kernel.Plan
+import Compiler.Bootstrap.Kernel.Compile
+import Compiler.Bootstrap.Kernel.Replay
+import Compiler.Bootstrap.Link.Model
+import Compiler.Bootstrap.Link.Layout
+import Compiler.Bootstrap.Link.Executable
+import Compiler.Bootstrap.Link.Readback
+import Compiler.Bootstrap.Link.Simulation
+
+module Compiler.Bootstrap.Kernel.Executable where
+
+
+;;; I. Errors record the compilation stage which actually failed
+
+data KernelExecutableError :: Set
+  KernelExecutableCompileFailed : KernelModuleCompileError → KernelExecutableError
+  KernelExecutableReplayFailed : KernelBundleReplayError → KernelExecutableError
+  KernelExecutableLinkFailed : LinkError → KernelExecutableError
+  KernelExecutableRelationFailed : KernelExecutableError
+
+
+;;; II. Closed-world linking is a separate, reproducible transaction
+
+check-closed-kernel-bundle : KernelBootstrapBundle Σ Γ →
+                             Either LinkError ()
+check-closed-kernel-bundle bundle =
+  let source = plan-original (kernel-bundle-plan bundle) in
+  if not (kernel-manifest-closed? source)
+  then Left (LinkHasHostInterfaces (kernel-manifest-host-count source))
+  else if not (kernel-bundle-host-assumptions bundle == 0)
+       then Left (LinkHasUnprovedHostWorld
+                   (kernel-bundle-host-assumptions bundle))
+       else Right ()
+
+
+link-closed-kernel-bundle : KernelBootstrapBundle Σ Γ → LinkEntryContract →
+                            Either LinkError ExecutableReadback
+link-closed-kernel-bundle bundle entry =
+  check-closed-kernel-bundle bundle
+    | Left err = Left err
+    | Right _ =
+        layout-kernel-objects (kernel-bundle-objects bundle)
+          | Left err = Left err
+          | Right layout =
+              emit-kernel-executable layout entry
+                | Left err = Left err
+                | Right candidate = admit-executable-readback candidate
+
+
+;;; III. The trusted *entry point* is original source plus fresh kernel replay
+
+data SourceExecutable :: Signature k → Context n → Set
+  SourceLinkedExecutable : KernelBootstrapBundle Σ Γ →
+                           ExecutableReadback → FiniteLinkRelation →
+                           SourceExecutable Σ Γ
+
+
+source-executable-bytes : SourceExecutable Σ Γ → ByteVector
+source-executable-bytes (SourceLinkedExecutable _ accepted _) =
+  readback-executable-bytes accepted
+
+
+source-executable-bundle : SourceExecutable Σ Γ → KernelBootstrapBundle Σ Γ
+source-executable-bundle (SourceLinkedExecutable source _ _) = source
+
+
+source-executable-relation : SourceExecutable Σ Γ → FiniteLinkRelation
+source-executable-relation (SourceLinkedExecutable _ _ relation) = relation
+
+
+;;; IV. Link output cannot skip source-derived recompilation
+
+compile-kernel-executable :
+  Nat → (Σ : Signature k) → (Γ : Context n) →
+  KernelSourceManifest n → LinkEntryContract →
+  Either KernelExecutableError (SourceExecutable Σ Γ)
+compile-kernel-executable fuel Σ Γ original entry =
+  compile-kernel-bootstrap fuel Σ Γ original
+    | Left err = Left (KernelExecutableCompileFailed err)
+    | Right bundle =
+        replay-kernel-bundle fuel Σ Γ original bundle
+          | Left err = Left (KernelExecutableReplayFailed err)
+          | Right _ =
+              link-closed-kernel-bundle bundle entry
+                | Left err = Left (KernelExecutableLinkFailed err)
+                | Right accepted =
+                    check-finite-link-relation accepted
+                      | Nothing = Left KernelExecutableRelationFailed
+                      | Just relation = Right
+                          (SourceLinkedExecutable bundle accepted relation)
+
+
+;;; V. This predicate is a Monad canary, not a native build result
+
+kernel-executable-admitted? :
+  Nat → (Σ : Signature k) → (Γ : Context n) →
+  KernelSourceManifest n → LinkEntryContract → Bool
+kernel-executable-admitted? fuel Σ Γ original entry =
+  compile-kernel-executable fuel Σ Γ original entry
+    | Left _ = False
+    | Right _ = True
+
+
+;;; VI. Outstanding prerequisites for a compiler binary
+
+data SelfHostingNextStep :: Set
+  MonadTextToCheckedCoreElaboration : SelfHostingNextStep
+  RuntimePrimitivesAndMemoryModel : SelfHostingNextStep
+  NativeCompilationOfCompilerUnits : SelfHostingNextStep
+  ELFLoaderAndSystemVProof : SelfHostingNextStep
+  ExecutedStageOneCompiler : SelfHostingNextStep
+  StageTwoAndStageThreeRebuild : SelfHostingNextStep
+
+
+unresolved-self-hosting-steps : List SelfHostingNextStep
+unresolved-self-hosting-steps =
+  [ MonadTextToCheckedCoreElaboration
+  , RuntimePrimitivesAndMemoryModel
+  , NativeCompilationOfCompilerUnits
+  , ELFLoaderAndSystemVProof
+  , ExecutedStageOneCompiler
+  , StageTwoAndStageThreeRebuild
+  ]

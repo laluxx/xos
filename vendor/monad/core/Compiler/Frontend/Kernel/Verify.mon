@@ -1,0 +1,484 @@
+;;; Verify.mon --- Independent relevance, proof-typing and runtime-HIR readback
+
+:author Laluxx
+:version 0.10.0
+:keywords compiler kernel erased-argument audit source-to-HIR refinement
+
+;;; Commentary:
+
+ This verifier intentionally imports neither Erase.mon nor its helpers.
+ It consumes an ORIGINAL SourceFunction and a separately supplied proposed
+ RuntimeFunction, then reconstructs every retained element in lexical order.
+ In particular, the verifier verifies *what disappeared*: proof positions
+ must match the source proof-formal / block-parameter mask, each erased use
+ must refer to an available erased binder, and its source type must match
+ the target source type. Runtime operations and calls must not be reordered.
+
+ Matching source types here is conservative structural equality of original
+ Agda Core terms, not definitional equality. This is sufficient to reject
+ a forged erased argument whose declared type is visibly different; it may
+ reject convertible but syntactically distinct proofs. Each KernelOriginal term
+ and claimed type is independently rechecked by the kernel in Driver.mon.
+
+ This source-to-runtime audit is NOT a semantic proof equating an arbitrary
+ Agda term to a machine integer. Runtime primitives remain specified by
+ Compiler.IR.Operation / Compiler.Analysis.Validate.RuntimeHIR. The omission
+ of proof-only arguments is shown observationally safe for this restricted
+ source grammar because runtime operands have no constructor for a proof.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Syntax.Agda.Core.Rules.Conversion
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Frontend.Kernel.Source
+
+module Compiler.Frontend.Kernel.Verify where
+
+
+;;; I. Precise independent failures
+
+data KernelAuditError :: Set
+  AuditSourceParameterRepeated : ParamId → KernelAuditError
+  AuditSourceBlockRepeated : BlockId → KernelAuditError
+  AuditSourceLocalRepeated : LocalId → KernelAuditError
+  AuditEntryMissing : BlockId → KernelAuditError
+  AuditEntryHasArguments : BlockId → KernelAuditError
+  AuditRuntimeHIRRejected : RuntimeError → KernelAuditError
+  AuditFunctionOwnerChanged : KernelAuditError
+  AuditFunctionEntryChanged : KernelAuditError
+  AuditFunctionResultChanged : KernelAuditError
+  AuditRuntimeParameterChanged : KernelAuditError
+  AuditExternalChanged : String → KernelAuditError
+  AuditExternalFormalChanged : String → KernelAuditError
+  AuditRuntimeBlockChanged : BlockId → KernelAuditError
+  AuditRuntimeBinderChanged : BlockId → KernelAuditError
+  AuditRuntimeInstructionChanged : BlockId → Nat → KernelAuditError
+  AuditUnknownExternal : BlockId → String → KernelAuditError
+  AuditRuntimeCallArity : BlockId → String → KernelAuditError
+  AuditIllegalProofPosition : BlockId → KernelAuditError
+  AuditUnknownProof : BlockId → ProofReference → KernelAuditError
+  AuditProofTypeChanged : BlockId → KernelAuditError
+  AuditMissingTarget : BlockId → KernelAuditError
+  AuditIncorrectEdge : BlockId → BlockId → KernelAuditError
+  AuditTerminalChanged : BlockId → KernelAuditError
+  AuditExtraRuntimeCode : BlockId → KernelAuditError
+
+
+;;; II. Kernel-only lexical environment, not a second runtime typechecker
+
+data ProofScope :: Nat → Set
+  ProofEnvironment : List (ParamId, KernelAnchor n) →
+          List (LocalId, KernelAnchor n) → ProofScope n
+
+find-param-proof : ParamId → List (ParamId, KernelAnchor n) →
+                   Maybe (KernelAnchor n)
+find-param-proof _ [] = Nothing
+find-param-proof name ((id , anchor) ∷ rest)
+  | name == id -> Just anchor
+find-param-proof name (_ ∷ rest) = find-param-proof name rest
+
+find-local-proof : LocalId → List (LocalId, KernelAnchor n) →
+                   Maybe (KernelAnchor n)
+find-local-proof _ [] = Nothing
+find-local-proof name ((id , anchor) ∷ rest)
+  | name == id -> Just anchor
+find-local-proof name (_ ∷ rest) = find-local-proof name rest
+
+scope-lookup : ProofReference → ProofScope n → Maybe (KernelAnchor n)
+scope-lookup (ProofParameter id) (ProofEnvironment params _) =
+  find-param-proof id params
+scope-lookup (ProofLocal id) (ProofEnvironment _ locals) =
+  find-local-proof id locals
+
+scope-extend : LocalId → KernelAnchor n → ProofScope n → ProofScope n
+scope-extend id anchor (ProofEnvironment params locals) =
+  ProofEnvironment params ((id , anchor) ∷ locals)
+
+proof-params : List (SourceParameter n) →
+               List (ParamId, KernelAnchor n)
+proof-params [] = []
+proof-params (SourceWordParameter _ _ ∷ rest) = proof-params rest
+proof-params (SourceErasedParameter id anchor ∷ rest) =
+  (id , anchor) ∷ proof-params rest
+
+proof-block-binders : List (SourceBinder n) →
+                      List (LocalId, KernelAnchor n)
+proof-block-binders [] = []
+proof-block-binders (SourceWordBinder _ _ ∷ rest) =
+  proof-block-binders rest
+proof-block-binders (SourceErasedBinder id anchor ∷ rest) =
+  (id , anchor) ∷ proof-block-binders rest
+
+scope-at-entry : SourceFunction n → SourceBlock n → ProofScope n
+scope-at-entry source block =
+  ProofEnvironment (proof-params (source-function-parameters source))
+        (proof-block-binders (source-block-parameters block))
+
+| Use the one kernel's structural comparison, not a local duplicate.
+| For type equality, proof erasure is intentionally MORE restrictive than
+| kernel conversion; no undeclared coercion of proof types is admitted.
+same-proof-type? : KernelAnchor n → KernelAnchor n → Bool
+same-proof-type? (KernelOriginal _ left) (KernelOriginal _ right) =
+  same-term left right
+
+check-erased-at : BlockId → ProofScope n → KernelAnchor n →
+                  SourceArgument → Either KernelAuditError ()
+check-erased-at owner scope formal (ProofArgument reference) =
+  scope-lookup reference scope
+    | Nothing = Left (AuditUnknownProof owner reference)
+    | Just bound =
+        if same-proof-type? bound formal
+        then Right ()
+        else Left (AuditProofTypeChanged owner)
+check-erased-at owner _ _ (WordArgument _) =
+  Left (AuditIllegalProofPosition owner)
+
+
+;;; III. Independent source-to-runtime comparison of word operands
+
+same-runtime-atom? : RuntimeAtom → RuntimeAtom → Bool
+same-runtime-atom? (LocalAtom a) (LocalAtom b) = a == b
+same-runtime-atom? (ParamAtom a) (ParamAtom b) = a == b
+same-runtime-atom? (LiteralAtom a) (LiteralAtom b) = a == b
+same-runtime-atom? _ _ = False
+
+check-word-at : BlockId → SourceArgument → RuntimeAtom →
+                Either KernelAuditError ()
+check-word-at owner (WordArgument expected) actual =
+  if same-runtime-atom? expected actual
+  then Right ()
+  else Left (AuditIllegalProofPosition owner)
+check-word-at owner (ProofArgument _) _ =
+  Left (AuditIllegalProofPosition owner)
+
+check-runtime-arguments : BlockId → List SourceArgument →
+                          List RuntimeAtom → Either KernelAuditError ()
+check-runtime-arguments _ [] [] = Right ()
+check-runtime-arguments owner (source ∷ rest) (actual ∷ tail) =
+  check-word-at owner source actual
+    | Left err = Left err
+    | Right _ = check-runtime-arguments owner rest tail
+check-runtime-arguments owner _ _ =
+  Left (AuditIllegalProofPosition owner)
+
+
+;;; IV. Parameter / signature masks, checked positionally
+
+same-runtime-parameter? : RuntimeParameter → RuntimeParameter → Bool
+same-runtime-parameter? (RuntimeParam a x) (RuntimeParam b y) =
+  a == b and runtime-type=? x y
+
+same-runtime-binder? : RuntimeBinder → RuntimeBinder → Bool
+same-runtime-binder? (RuntimeBind a x) (RuntimeBind b y) =
+  a == b and runtime-type=? x y
+
+audit-parameters : List (SourceParameter n) → List RuntimeParameter → Bool
+audit-parameters [] [] = True
+audit-parameters (SourceErasedParameter _ _ ∷ rest) actual =
+  audit-parameters rest actual
+audit-parameters (SourceWordParameter expected _ ∷ rest)
+                 (actual ∷ tail) =
+  same-runtime-parameter? expected actual and audit-parameters rest tail
+audit-parameters _ _ = False
+
+audit-formals : List (SourceFormal n) → List RuntimeType → Bool
+audit-formals [] [] = True
+audit-formals (ProofFormal _ ∷ rest) types = audit-formals rest types
+audit-formals (WordFormal expected ∷ rest) (actual ∷ tail) =
+  runtime-type=? expected actual and audit-formals rest tail
+audit-formals _ _ = False
+
+audit-externals : List (SourceForeign n) → List RuntimeForeign → Bool
+audit-externals [] [] = True
+audit-externals (SourceExternal name formals result ∷ rest)
+                (ForeignWord name2 types result2 ∷ tail) =
+  primStringEquality name name2 and
+  runtime-type=? result result2 and
+  audit-formals formals types and audit-externals rest tail
+audit-externals _ _ = False
+
+audit-binders : List (SourceBinder n) → List RuntimeBinder → Bool
+audit-binders [] [] = True
+audit-binders (SourceErasedBinder _ _ ∷ rest) actual =
+  audit-binders rest actual
+audit-binders (SourceWordBinder expected _ ∷ rest)
+              (actual ∷ tail) =
+  same-runtime-binder? expected actual and audit-binders rest tail
+audit-binders _ _ = False
+
+
+;;; V. Reconstruct the exact mixed-phase foreign call
+
+check-call-arguments : BlockId → ProofScope n → String →
+  List (SourceFormal n) → List SourceArgument → List RuntimeAtom →
+  Either KernelAuditError ()
+check-call-arguments _ _ _ [] [] [] = Right ()
+check-call-arguments owner scope symbol (ProofFormal anchor ∷ formals)
+                     (proof ∷ args) runtime =
+  check-erased-at owner scope anchor proof
+    | Left err = Left err
+    | Right _ = check-call-arguments owner scope symbol formals args runtime
+check-call-arguments owner scope symbol (WordFormal _ ∷ formals)
+                     (source ∷ args) (runtime ∷ tail) =
+  check-word-at owner source runtime
+    | Left err = Left err
+    | Right _ = check-call-arguments owner scope symbol formals args tail
+check-call-arguments owner _ symbol _ _ _ =
+  Left (AuditRuntimeCallArity owner symbol)
+
+
+;;; VI. Independent instruction matching with explicit proof scope
+
+| We walk the ORIGINAL source list and the independently proposed emitted
+| list simultaneously, without using Erase's lower/check-instruction path.
+| A proof-only definition advances the proof scope but not the code cursor.
+audit-instruction-sequence : SourceFunction n → BlockId → ProofScope n →
+  Nat → List (SourceInstruction n) → List RuntimeInstruction →
+  Either KernelAuditError (ProofScope n)
+audit-instruction-sequence _ owner scope _ [] [] = Right scope
+audit-instruction-sequence _ owner _ _ [] (_ ∷ _) =
+  Left (AuditExtraRuntimeCode owner)
+audit-instruction-sequence source owner scope position
+  (SourceProofDefinition id anchor ∷ rest) runtime =
+  audit-instruction-sequence source owner (scope-extend id anchor scope)
+                             (S position) rest runtime
+audit-instruction-sequence source owner scope position
+  (SourcePrimitive expected _ operation args ∷ rest)
+  (HPrimitive actual nativeOperation words ∷ runtime)
+  | same-runtime-binder? expected actual and
+    operation-equal operation nativeOperation ->
+      check-runtime-arguments owner args words
+        | Left err = Left err
+        | Right _ =
+            audit-instruction-sequence source owner scope (S position)
+                                       rest runtime
+audit-instruction-sequence source owner scope position
+  (SourceCall expected _ symbol args ∷ rest)
+  (HCall actual actualSymbol words ∷ runtime)
+  | same-runtime-binder? expected actual and
+    primStringEquality symbol actualSymbol ->
+      find-source-external symbol (source-function-foreigns source)
+        | Nothing = Left (AuditUnknownExternal owner symbol)
+        | Just external =
+            check-call-arguments owner scope symbol
+              (source-foreign-formals external) args words
+              | Left err = Left err
+              | Right _ =
+                  audit-instruction-sequence source owner scope
+                                             (S position) rest runtime
+audit-instruction-sequence source owner _ position _ _ =
+  Left (AuditRuntimeInstructionChanged owner position)
+
+
+;;; VII. Exact source edge projections and proof arguments
+
+| The constructor cannot cheat by selecting the first outgoing edge with
+| a matching target name: every target, source argument and destination
+| parameter is matched in its original position.
+audit-edge-arguments : BlockId → ProofScope n →
+  List (SourceBinder n) → List SourceArgument → List RuntimeAtom →
+  Either KernelAuditError ()
+audit-edge-arguments _ _ [] [] [] = Right ()
+audit-edge-arguments owner scope
+  (SourceErasedBinder _ anchor ∷ binders) (actual ∷ args) runtime =
+  check-erased-at owner scope anchor actual
+    | Left err = Left err
+    | Right _ = audit-edge-arguments owner scope binders args runtime
+audit-edge-arguments owner scope
+  (SourceWordBinder _ _ ∷ binders) (actual ∷ args) (word ∷ words) =
+  check-word-at owner actual word
+    | Left err = Left err
+    | Right _ = audit-edge-arguments owner scope binders args words
+audit-edge-arguments owner _ _ _ _ =
+  Left (AuditIllegalProofPosition owner)
+
+audit-target : SourceFunction n → BlockId → ProofScope n →
+               SourceTarget → RuntimeTarget → Either KernelAuditError ()
+audit-target source owner scope (TargetWithEvidence destination args)
+             (HTarget actual words) =
+  if destination == actual
+  then find-source-block destination (source-function-blocks source)
+         | Nothing = Left (AuditMissingTarget destination)
+         | Just block =
+             audit-edge-arguments owner scope
+               (source-block-parameters block) args words
+  else Left (AuditIncorrectEdge owner destination)
+
+
+;;; VIII. Terminators and control-flow observability
+
+audit-terminator : SourceFunction n → BlockId → ProofScope n →
+  SourceTerminator → RuntimeTerminator → Either KernelAuditError ()
+audit-terminator source owner scope (SourceJump edge) (HJump actual) =
+  audit-target source owner scope edge actual
+audit-terminator source owner scope
+  (SourceBranch sourceTest yes no) (HBranch actualTest yes2 no2) =
+  if source-target-name yes == source-target-name no
+  then Left (AuditTerminalChanged owner)
+  else check-word-at owner sourceTest actualTest
+         | Left err = Left err
+         | Right _ =
+             audit-target source owner scope yes yes2
+               | Left err = Left err
+               | Right _ = audit-target source owner scope no no2
+audit-terminator _ owner _ (SourceReturn source) (HReturn actual) =
+  check-word-at owner source actual
+audit-terminator _ _ _ (SourceTrap x) (HTrap y)
+  | x == y -> Right ()
+audit-terminator _ owner _ _ _ = Left (AuditTerminalChanged owner)
+
+
+;;; IX. Independent blocks, uniqueness and runtime admission
+
+audit-one-block : SourceFunction n → SourceBlock n → RuntimeBlock →
+                  Either KernelAuditError ()
+audit-one-block source block runtime
+  | source-block-name block == runtime-block-name runtime and
+    audit-binders (source-block-parameters block)
+                  (runtime-block-parameters runtime) ->
+      audit-instruction-sequence source (source-block-name block)
+        (scope-at-entry source block) 0
+        (source-block-instructions block)
+        (runtime-block-instructions runtime)
+        | Left err = Left err
+        | Right scope =
+            audit-terminator source (source-block-name block) scope
+              (source-block-terminator block)
+              (runtime-block-terminator runtime)
+audit-one-block source block runtime =
+  Left (AuditRuntimeBlockChanged (source-block-name block))
+
+audit-blocks : SourceFunction n → List (SourceBlock n) →
+               List RuntimeBlock → Either KernelAuditError ()
+audit-blocks _ [] [] = Right ()
+audit-blocks source (block ∷ rest) (runtime ∷ tail) =
+  audit-one-block source block runtime
+    | Left err = Left err
+    | Right _ = audit-blocks source rest tail
+audit-blocks source (block ∷ _) _ =
+  Left (AuditRuntimeBlockChanged (source-block-name block))
+audit-blocks _ [] (_ ∷ _) = Left (AuditExtraRuntimeCode 0)
+
+audit-source-uniqueness : SourceFunction n → Either KernelAuditError ()
+audit-source-uniqueness source =
+  first-repeated (source-parameter-ids (source-function-parameters source))
+    | Just duplicate = Left (AuditSourceParameterRepeated duplicate)
+    | Nothing =
+        first-repeated (source-block-ids (source-function-blocks source))
+          | Just duplicate = Left (AuditSourceBlockRepeated duplicate)
+          | Nothing =
+              first-repeated (source-local-ids (source-function-blocks source))
+                | Just duplicate = Left (AuditSourceLocalRepeated duplicate)
+                | Nothing =
+                    find-source-block (source-function-entry source)
+                                      (source-function-blocks source)
+                      | Nothing = Left (AuditEntryMissing
+                                         (source-function-entry source))
+                      | Just block =
+                          if length (source-block-parameters block) == 0
+                          then Right ()
+                          else Left (AuditEntryHasArguments
+                                       (source-function-entry source))
+
+
+;;; X. Checked acceptance retaining BOTH original and erased program
+
+data VerifiedKernelErasure :: Nat → Set
+  AcceptedKernelErasure : SourceFunction n → RuntimeFunction →
+                          CheckedRuntimeHIR → VerifiedKernelErasure n
+
+verified-kernel-source : VerifiedKernelErasure n → SourceFunction n
+verified-kernel-source (AcceptedKernelErasure source _ _) = source
+
+verified-kernel-runtime : VerifiedKernelErasure n → RuntimeFunction
+verified-kernel-runtime (AcceptedKernelErasure _ runtime _) = runtime
+
+verified-kernel-runtime-types : VerifiedKernelErasure n → CheckedRuntimeHIR
+verified-kernel-runtime-types (AcceptedKernelErasure _ _ checked) = checked
+
+| The verifier does not invoke propose-kernel-erasure, nor does it trust
+| phase masks from that pass. Its own traversal checks retained values,
+| omitted proof positions, binding scope and identical source proof types.
+audit-root : SourceFunction n → RuntimeFunction →
+             Either KernelAuditError ()
+audit-root source runtime
+  | not (primStringEquality (source-function-name source)
+                            (runtime-owner runtime)) ->
+      Left AuditFunctionOwnerChanged
+audit-root source runtime
+  | not (source-function-entry source == runtime-entry runtime) ->
+      Left AuditFunctionEntryChanged
+audit-root source runtime
+  | not (runtime-type=? (source-function-result source)
+                       (runtime-result runtime)) ->
+      Left AuditFunctionResultChanged
+audit-root source runtime
+  | not (audit-parameters (source-function-parameters source)
+                          (runtime-parameters runtime)) ->
+      Left AuditRuntimeParameterChanged
+audit-root source runtime
+  | not (audit-externals (source-function-foreigns source)
+                         (runtime-foreigns runtime)) ->
+      Left (AuditExternalChanged (source-function-name source))
+audit-root _ _ = Right ()
+
+verify-kernel-erasure : SourceFunction n → RuntimeFunction →
+                        Either KernelAuditError (VerifiedKernelErasure n)
+verify-kernel-erasure source runtime =
+  audit-source-uniqueness source
+    | Left err = Left err
+    | Right _ =
+        audit-root source runtime
+          | Left err = Left err
+          | Right _ =
+              audit-blocks source (source-function-blocks source)
+                                  (runtime-blocks runtime)
+                | Left err = Left err
+                | Right _ =
+                    check-runtime-hir runtime
+                      | Left err = Left (AuditRuntimeHIRRejected err)
+                      | Right checked =
+                          Right (AcceptedKernelErasure source runtime checked)
+
+
+;;; XI. Checkable conservation accounting, never an admission substitute
+
+retained-parameter-count : VerifiedKernelErasure n → Nat
+retained-parameter-count verified =
+  length (runtime-parameters (verified-kernel-runtime verified))
+
+retained-definition-count : VerifiedKernelErasure n → Nat
+retained-definition-count verified =
+  runtime-program-instruction-count
+    (runtime-blocks (verified-kernel-runtime verified))
+
+retained-foreign-count : VerifiedKernelErasure n → Nat
+retained-foreign-count verified =
+  length (runtime-foreigns (verified-kernel-runtime verified))
+
+source-block-conservation? : VerifiedKernelErasure n → Bool
+source-block-conservation? verified =
+  length (source-function-blocks (verified-kernel-source verified)) ==
+  length (runtime-blocks (verified-kernel-runtime verified))
+
+source-relevance-conservation? : VerifiedKernelErasure n → Bool
+source-relevance-conservation? verified =
+  length (source-function-parameters (verified-kernel-source verified)) ==
+    retained-parameter-count verified +
+    source-proof-parameter-count
+      (source-function-parameters (verified-kernel-source verified))
+
+| A forged AcceptedKernelErasure is NOT sufficient to publish code: the
+| canonical driver always calls verify-kernel-erasure, reconstructs the
+| original kernel goals, and performs independent replay from the RAW Σ.

@@ -1,0 +1,771 @@
+;;; KernelSignature.mon --- One proof-indexed spine for global language objects
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core authoritative-signature inductive-world GADT records provenance
+
+;;; Commentary:
+
+ A Monad kernel signature is a single immutable inductive object.  Its
+ entries may represent ordinary root definitions (CheckedSignature),
+ prefix-certified interleaved definitions (DefinitionFormation),
+ admitted closed data types, formed indexed families, or bounded closed records.
+
+ The distinction between FORMATION and INTRODUCTION AUTHORITY is part of
+ the *type* of each entry.  In particular an indexed-family formation has
+ NOT established TyCase, disjointness for arbitrary index constraints or
+ dependent subject reduction.  Its existence in the spine cannot be used
+ to manufacture any of those judgments.
+
+ All source names share one nominal key space.  A family/module pair can
+ share a printed spelling but never the same nominal origin, nor collide
+ with a constructor, projection, record or ordinary global definition.
+
+ This is a conservative extension of Cycle 67's CheckedSignature and the
+ Cycle 73-75 formation judgments, not another SCExpr or substitute system.
+ Cycle 87 adds a tightly delimited linked-family introduction capability:
+ a NEW closed datatype may use an EARLIER admitted closed family as a field
+ type. The formation evidence lives in this SAME nominal spine, and keeps
+ the predecessor as an index. Cycle 120 admits nonrecursive definitions
+ in the same spine, certified
+ against their exact predecessor. Indexed/mutual families and recursors
+ remain outside that extension.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.LevelSemantics
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.IndexConstraints
+import Syntax.Agda.Core.Syntax.IndexedFamilies
+import Syntax.Agda.Core.Syntax.InductiveSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Checkers.FamilyAdmission
+import Syntax.Agda.Core.Syntax.RecursorSchemes
+import Syntax.Agda.Core.Rules.RecursorGuard
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Rules.RecordFormation
+import Syntax.Agda.Core.Checkers.IndexedAdmission
+
+module Syntax.Agda.Core.Syntax.KernelSignature where
+
+
+;;; I. One spine with explicitly different admission capabilities
+
+| Closed datatypes acquire their supported constructor authority. Bounded
+| closed records acquire introduction and named projections in KernelCaseTyping;
+| nonempty eta has separate checked premises. Indexed formation alone still
+| cannot grant dependent elimination or index disjointness.
+data KernelSignature :: Signature k → List Nat → Set
+  KernelRoot : CheckedSignature Σ → KernelSignature Σ []
+
+  KernelData :
+    (prefix : KernelSignature Σ occupied) →
+    (family : DataFamily 0) →
+    CertifiedInductive Σ family →
+    DisjointKeys (family-keys family) occupied →
+    KernelSignature Σ (family-keys family ++ occupied)
+
+  | An earlier family may occur as a field type in a later closed family.
+  | The formation witness is indexed by THIS predecessor, not by an
+  | arbitrary nominal environment reconstructed from printed names.
+  KernelLinkedData :
+    (prefix : KernelSignature Σ occupied) →
+    (family : DataFamily 0) →
+    LinkedClosedFormation prefix family →
+    DisjointKeys (family-keys family) occupied →
+    KernelSignature Σ (family-keys family ++ occupied)
+
+  KernelIndexed :
+    (prefix : KernelSignature Σ occupied) →
+    (family : AppliedIndexedFamily 0) →
+    FormedIndexed Σ family →
+    DisjointKeys (applied-keys family) occupied →
+    KernelSignature Σ (applied-keys family ++ occupied)
+
+  KernelRecord :
+    (prefix : KernelSignature Σ occupied) →
+    (record : RecordFamily 0) →
+    FormedRecord Σ record →
+    DisjointKeys (record-keys record) occupied →
+    KernelSignature Σ (record-keys record ++ occupied)
+
+  | The low-level formation derivation breaks the module dependency knot:
+  | it is a checked fragment of KernelHasType over the SAME SCExpr, not
+  | another evaluator or a source approval bit. Its native interpretation
+  | is total in KernelDefinitionAdmission; unsupported quotation rejects.
+  KernelDefine :
+    (prefix : KernelSignature Σ occupied) → (definition : Definition) →
+    DefinitionFormation prefix definition →
+    Fresh Σ (identifier definition) →
+    DisjointKeys [identifier definition] occupied →
+    KernelSignature Σ (identifier definition ∷ occupied)
+
+applied-keys : AppliedIndexedFamily n → List Nat
+applied-keys (AppliedIndexed id mid _ _ _ cs) =
+  id ∷ mid ∷ constructor-identifiers cs
+
+| This is ONLY the legacy ordinary ROOT, not the interleaved definition set.
+| New definitions are resolved by lookup-kernel-definition in the same spine.
+| The ordinary signature is projected from the actual root certificate.
+| No member of a source application may replace it with an external table.
+kernel-globals : KernelSignature Σ keys → CheckedSignature Σ
+kernel-globals (KernelRoot checked) = checked
+kernel-globals (KernelDefine previous _ _ _ _) = kernel-globals previous
+kernel-globals (KernelData previous _ _ _) = kernel-globals previous
+kernel-globals (KernelLinkedData previous _ _ _) = kernel-globals previous
+kernel-globals (KernelIndexed previous _ _ _) = kernel-globals previous
+kernel-globals (KernelRecord previous _ _ _) = kernel-globals previous
+
+kernel-keys : KernelSignature Σ keys → List Nat
+kernel-keys (KernelRoot _) = []
+kernel-keys (KernelDefine previous definition _ _ _) =
+  identifier definition ∷ kernel-keys previous
+kernel-keys (KernelData prefix family _ _) =
+  family-keys family ++ kernel-keys prefix
+kernel-keys (KernelLinkedData prefix family _ _) =
+  family-keys family ++ kernel-keys prefix
+kernel-keys (KernelIndexed prefix family _ _) =
+  applied-keys family ++ kernel-keys prefix
+kernel-keys (KernelRecord prefix record _ _) =
+  record-keys record ++ kernel-keys prefix
+
+
+;;; II. Intrinsic membership in the SAME kernel signature
+
+| Each member proof preserves the original entry and its formation data.
+| A syntactic name is never itself a membership proof.
+data DataMember :: KernelSignature Σ keys → DataFamily 0 → Set
+  DefinitionDataMember : DataMember prefix family →
+    DataMember (KernelDefine prefix definition formed fresh distinct) family
+  CurrentData        : DataMember (KernelData prefix family cert fresh) family
+  ThroughData        : DataMember prefix family →
+                       DataMember (KernelData prefix other cert fresh) family
+  ThroughLinkedData  : DataMember prefix family →
+                       DataMember (KernelLinkedData prefix other cert fresh) family
+  ThroughIndexedData : DataMember prefix family →
+                       DataMember (KernelIndexed prefix other cert fresh) family
+  ThroughRecordData  : DataMember prefix family →
+                       DataMember (KernelRecord prefix other cert fresh) family
+
+data IndexedMember :: KernelSignature Σ keys → AppliedIndexedFamily 0 → Set
+  DefinitionIndexedMember : IndexedMember prefix family →
+    IndexedMember (KernelDefine prefix definition formed fresh distinct) family
+  CurrentIndexed       : IndexedMember (KernelIndexed prefix family cert fresh) family
+  ThroughDataIndexed   : IndexedMember prefix family →
+                         IndexedMember (KernelData prefix other cert fresh) family
+  ThroughLinkedIndexed : IndexedMember prefix family →
+                         IndexedMember (KernelLinkedData prefix other cert fresh) family
+  ThroughIndexed       : IndexedMember prefix family →
+                         IndexedMember (KernelIndexed prefix other cert fresh) family
+  ThroughRecordIndexed : IndexedMember prefix family →
+                         IndexedMember (KernelRecord prefix other cert fresh) family
+
+data RecordMember :: KernelSignature Σ keys → RecordFamily 0 → Set
+  DefinitionRecordMember : RecordMember prefix record →
+    RecordMember (KernelDefine prefix definition formed fresh distinct) record
+  CurrentRecord        : RecordMember (KernelRecord prefix record cert fresh) record
+  ThroughDataRecord    : RecordMember prefix record →
+                         RecordMember (KernelData prefix other cert fresh) record
+  ThroughLinkedRecord  : RecordMember prefix record →
+                         RecordMember (KernelLinkedData prefix other cert fresh) record
+  ThroughIndexedRecord : RecordMember prefix record →
+                         RecordMember (KernelIndexed prefix other cert fresh) record
+  ThroughRecord        : RecordMember prefix record →
+                         RecordMember (KernelRecord prefix other cert fresh) record
+
+
+;;; II.a. Constructor formation relative to an immutable earlier kernel
+
+| No constructor here can introduce a reference to a later datatype.
+| A former-family field carries a predecessor membership proof. Neither
+| an ID nor the result of source name resolution can be substituted for it.
+data EarlierClosed :: KernelSignature Σ keys → DataFamily 0 → Set
+  EarlierOriginal : DataMember kernel family →
+                    EarlierClosed kernel family
+  EarlierLinked : LinkedDataMember kernel family →
+                  EarlierClosed kernel family
+
+data LinkedDataMember :: KernelSignature Σ keys → DataFamily 0 → Set
+  DefinitionLinkedDataMember : LinkedDataMember prefix family →
+    LinkedDataMember (KernelDefine prefix definition formed fresh distinct) family
+  LinkedHere : LinkedDataMember (KernelLinkedData previous family cert fresh) family
+  LinkedThroughOriginal : LinkedDataMember previous family →
+    LinkedDataMember (KernelData previous other cert fresh) family
+  LinkedThroughLinked : LinkedDataMember previous family →
+    LinkedDataMember (KernelLinkedData previous other cert fresh) family
+  LinkedThroughIndexed : LinkedDataMember previous family →
+    LinkedDataMember (KernelIndexed previous other cert fresh) family
+  LinkedThroughRecord : LinkedDataMember previous family →
+    LinkedDataMember (KernelRecord previous other cert fresh) family
+
+| A regular field is sorted in the original certified ordinary prefix.
+| A linked field is exactly the global head of an *earlier* closed family.
+| The self recursive case is the direct-positive field of prior cycles.
+| No negative recursive occurrences, untyped equality fields, or unknown
+| applied family heads can enter this formation judgment.
+data LinkedFieldFormation :: KernelSignature Σ keys → Nat →
+                             Context n → Term n → Set
+  LinkedFunction : NoSelf family A →
+    LinkedFieldFormation prefix family Γ A →
+    LinkedFieldFormation prefix family (Extend Γ A) B →
+    LinkedFieldFormation prefix family Γ (Pi A B)
+  LinkedRecordType :
+    RecordMember prefix (RecordBody id mid name ctor level fields) →
+    Apart family id → LinkedFieldFormation prefix family Γ (Global id)
+  LinkedDefinitionType :
+    DefinitionMember prefix (Define id (U ℓ) body policy) →
+    Apart family id → LinkedFieldFormation prefix family Γ (Global id)
+  LinkedOrdinary : NoSelf family A → HasType Σ Γ A (U ℓ) →
+    LinkedFieldFormation prefix family Γ A
+  LinkedPredecessor :
+    (previous : DataFamily 0) →
+    EarlierClosed prefix previous →
+    Apart family (family-id previous) →
+    LinkedFieldFormation prefix family Γ (Global (family-id previous))
+  LinkedRecursive : LinkedFieldFormation prefix family Γ (Global family)
+
+data LinkedConstructorFormation :: KernelSignature Σ keys → Nat →
+                                   Context n → Constructor n → Set
+  LinkedReturn : LinkedConstructorFormation prefix family Γ
+                   (Returns ctor name (Global family))
+  LinkedTake : LinkedFieldFormation prefix family Γ (parameter-type p) →
+               LinkedConstructorFormation prefix family
+                 (Extend Γ (parameter-type p)) rest →
+               LinkedConstructorFormation prefix family Γ (Takes p rest)
+
+data LinkedConstructorForms :: KernelSignature Σ keys → Nat →
+                               Context n → List (Constructor n) → Set
+  LinkedFormsNil : LinkedConstructorForms prefix family Γ []
+  LinkedFormsCons : LinkedConstructorFormation prefix family Γ c →
+                    LinkedConstructorForms prefix family Γ cs →
+                    LinkedConstructorForms prefix family Γ (c ∷ cs)
+
+| This is an INTRODUCTION certificate for closed, strictly-positive
+| families, not a general recursive eliminator or a proof of no-confusion.
+| The original ordinary signature is retained for ALL regular fields.
+data LinkedClosedFormation :: KernelSignature Σ keys → DataFamily 0 → Set
+  LinkedCertified :
+    ClosedLevel level →
+    StagedFamily (DataBody id mid name level cs) →
+    (forms : LinkedConstructorForms prefix id Empty cs) →
+    BoundedLinkedForms forms level →
+    UniqueKeys (family-keys (DataBody id mid name level cs)) →
+    FreshOrdinary Σ (family-keys (DataBody id mid name level cs)) →
+    LinkedClosedFormation prefix (DataBody id mid name level cs)
+
+data LocatedKernelLinked :: KernelSignature Σ keys → Set
+  FoundLinked : (family : DataFamily 0) →
+                LinkedClosedFormation previous family →
+                LinkedDataMember kernel family →
+                LocatedKernelLinked kernel
+
+| This projected membership is the *only* source of linked constructor
+| provenance. Indexed formation and records never satisfy it.
+lookup-kernel-linked : (kernel : KernelSignature Σ keys) → Nat →
+                       Maybe (LocatedKernelLinked kernel)
+lookup-kernel-linked (KernelRoot _) _ = Nothing
+lookup-kernel-linked (KernelDefine previous _ _ _ _) wanted =
+  lookup-kernel-linked previous wanted
+    | Nothing → Nothing
+    | Just (FoundLinked original proof member) →
+        Just (FoundLinked original proof (DefinitionLinkedDataMember member))
+lookup-kernel-linked (KernelLinkedData previous family cert fresh) id =
+  equal-nat id (family-id family)
+    | Just refl → Just (FoundLinked family cert LinkedHere)
+    | Nothing →
+        lookup-kernel-linked previous id
+          | Nothing → Nothing
+          | Just (FoundLinked old proof member) →
+              Just (FoundLinked old proof (LinkedThroughLinked member))
+lookup-kernel-linked (KernelData previous _ _ _) id =
+  lookup-kernel-linked previous id
+    | Nothing → Nothing
+    | Just (FoundLinked old proof member) →
+        Just (FoundLinked old proof (LinkedThroughOriginal member))
+lookup-kernel-linked (KernelIndexed previous _ _ _) id =
+  lookup-kernel-linked previous id
+    | Nothing → Nothing
+    | Just (FoundLinked old proof member) →
+        Just (FoundLinked old proof (LinkedThroughIndexed member))
+lookup-kernel-linked (KernelRecord previous _ _ _) id =
+  lookup-kernel-linked previous id
+    | Nothing → Nothing
+    | Just (FoundLinked old proof member) →
+        Just (FoundLinked old proof (LinkedThroughRecord member))
+
+| The witness stores the actual original constructor, not merely an ID.
+| This is distinct from CanonicalHeads.ConstructorAt to avoid importing a
+| later layer into the signature syntax; it carries the same structural law.
+data LinkedConstructorAt :: List (Constructor n) → Constructor n → Set
+  LinkedFirst : LinkedConstructorAt (c ∷ cs) c
+  LinkedLater : LinkedConstructorAt cs c →
+                LinkedConstructorAt (other ∷ cs) c
+
+data LinkedLocatedConstructor :: List (Constructor n) → Set
+  LinkedLocated : (c : Constructor n) →
+                  LinkedConstructorAt cs c → LinkedLocatedConstructor cs
+
+locate-linked-constructor : (cs : List (Constructor n)) → Nat →
+                            Maybe (LinkedLocatedConstructor cs)
+locate-linked-constructor [] _ = Nothing
+locate-linked-constructor (c ∷ cs) wanted =
+  equal-nat wanted (constructor-id c)
+    | Just refl → Just (LinkedLocated c LinkedFirst)
+    | Nothing →
+        locate-linked-constructor cs wanted
+          | Nothing → Nothing
+          | Just (LinkedLocated found member) →
+              Just (LinkedLocated found (LinkedLater member))
+
+| The head has the same nominal and syntactic provenance as the linked
+| declaration in the one kernel spine. Its location is not caller chosen.
+data LocatedLinkedHead :: KernelSignature Σ keys → Set
+  LinkedHead : (family : DataFamily 0) →
+               LinkedDataMember kernel family →
+               (constructor : Constructor 0) →
+               LinkedConstructorAt (family-constructors-closed family) constructor →
+               LocatedLinkedHead kernel
+
+linked-head-id : LocatedLinkedHead kernel → Nat
+linked-head-id (LinkedHead _ _ ctor _) = constructor-id ctor
+
+linked-head-family : LocatedLinkedHead kernel → Nat
+linked-head-family (LinkedHead family _ _ _) = family-id family
+
+linked-head-constructor : LocatedLinkedHead kernel → Constructor 0
+linked-head-constructor (LinkedHead _ _ ctor _) = ctor
+
+| Search for the family owning the constructor; recheck that family's
+| membership against the COMPLETE signature, then retrieve the constructor
+| from that member's own immutable inventory.
+find-linked-head-family : KernelSignature Σ keys → Nat → Maybe Nat
+find-linked-head-family (KernelRoot _) _ = Nothing
+find-linked-head-family (KernelDefine previous _ _ _ _) wanted =
+  find-linked-head-family previous wanted
+find-linked-head-family (KernelLinkedData prefix family _ _) wanted =
+  locate-linked-constructor (family-constructors-closed family) wanted
+    | Just _ → Just (family-id family)
+    | Nothing → find-linked-head-family prefix wanted
+find-linked-head-family (KernelData prefix _ _ _) wanted =
+  find-linked-head-family prefix wanted
+find-linked-head-family (KernelIndexed prefix _ _ _) wanted =
+  find-linked-head-family prefix wanted
+find-linked-head-family (KernelRecord prefix _ _ _) wanted =
+  find-linked-head-family prefix wanted
+
+lookup-linked-head : (kernel : KernelSignature Σ keys) → Nat →
+                     Maybe (LocatedLinkedHead kernel)
+lookup-linked-head kernel wanted =
+  find-linked-head-family kernel wanted
+    | Nothing → Nothing
+    | Just id →
+        lookup-kernel-linked kernel id
+          | Nothing → Nothing
+          | Just (FoundLinked family proof member) →
+              locate-linked-constructor (family-constructors-closed family) wanted
+                | Nothing → Nothing
+                | Just (LinkedLocated ctor position) →
+                    Just (LinkedHead family member ctor position)
+
+
+;;; III. Typed, nominally stable lookup results
+
+data LocatedKernelData :: KernelSignature Σ keys → Set
+  FoundData : (family : DataFamily 0) →
+              CertifiedInductive Σ family →
+              DataMember kernel family →
+              LocatedKernelData kernel
+
+data LocatedKernelIndexed :: KernelSignature Σ keys → Set
+  FoundIndexed : (family : AppliedIndexedFamily 0) →
+                 FormedIndexed Σ family →
+                 IndexedMember kernel family →
+                 LocatedKernelIndexed kernel
+
+data LocatedKernelRecord :: KernelSignature Σ keys → Set
+  FoundRecord : (record : RecordFamily 0) →
+                FormedRecord Σ record →
+                RecordMember kernel record →
+                LocatedKernelRecord kernel
+
+lookup-kernel-data : (kernel : KernelSignature Σ keys) → Nat →
+                     Maybe (LocatedKernelData kernel)
+lookup-kernel-data (KernelRoot _) _ = Nothing
+lookup-kernel-data (KernelDefine previous _ _ _ _) wanted =
+  lookup-kernel-data previous wanted
+    | Nothing → Nothing
+    | Just (FoundData original proof member) →
+        Just (FoundData original proof (DefinitionDataMember member))
+lookup-kernel-data (KernelData previous family cert fresh) wanted =
+  equal-nat wanted (family-id family)
+    | Just refl → Just (FoundData family cert CurrentData)
+    | Nothing →
+        lookup-kernel-data previous wanted
+          | Nothing → Nothing
+          | Just (FoundData older proof membership) →
+              Just (FoundData older proof (ThroughData membership))
+lookup-kernel-data (KernelLinkedData previous _ _ _) wanted =
+  lookup-kernel-data previous wanted
+    | Nothing → Nothing
+    | Just (FoundData older proof membership) →
+        Just (FoundData older proof (ThroughLinkedData membership))
+lookup-kernel-data (KernelIndexed previous _ _ _) wanted =
+  lookup-kernel-data previous wanted
+    | Nothing → Nothing
+    | Just (FoundData older proof membership) →
+        Just (FoundData older proof (ThroughIndexedData membership))
+lookup-kernel-data (KernelRecord previous _ _ _) wanted =
+  lookup-kernel-data previous wanted
+    | Nothing → Nothing
+    | Just (FoundData older proof membership) →
+        Just (FoundData older proof (ThroughRecordData membership))
+
+lookup-kernel-indexed : (kernel : KernelSignature Σ keys) → Nat →
+                        Maybe (LocatedKernelIndexed kernel)
+lookup-kernel-indexed (KernelRoot _) _ = Nothing
+lookup-kernel-indexed (KernelDefine previous _ _ _ _) wanted =
+  lookup-kernel-indexed previous wanted
+    | Nothing → Nothing
+    | Just (FoundIndexed original proof member) →
+        Just (FoundIndexed original proof (DefinitionIndexedMember member))
+lookup-kernel-indexed (KernelIndexed previous family proof distinct) wanted =
+  equal-nat wanted (applied-family-id family)
+    | Just refl → Just (FoundIndexed family proof CurrentIndexed)
+    | Nothing →
+        lookup-kernel-indexed previous wanted
+          | Nothing → Nothing
+          | Just (FoundIndexed earlier formed member) →
+              Just (FoundIndexed earlier formed (ThroughIndexed member))
+lookup-kernel-indexed (KernelLinkedData previous _ _ _) wanted =
+  lookup-kernel-indexed previous wanted
+    | Nothing → Nothing
+    | Just (FoundIndexed earlier formed member) →
+        Just (FoundIndexed earlier formed (ThroughLinkedIndexed member))
+lookup-kernel-indexed (KernelData previous _ _ _) wanted =
+  lookup-kernel-indexed previous wanted
+    | Nothing → Nothing
+    | Just (FoundIndexed earlier formed member) →
+        Just (FoundIndexed earlier formed (ThroughDataIndexed member))
+lookup-kernel-indexed (KernelRecord previous _ _ _) wanted =
+  lookup-kernel-indexed previous wanted
+    | Nothing → Nothing
+    | Just (FoundIndexed earlier formed member) →
+        Just (FoundIndexed earlier formed (ThroughRecordIndexed member))
+
+lookup-kernel-record : (kernel : KernelSignature Σ keys) → Nat →
+                       Maybe (LocatedKernelRecord kernel)
+lookup-kernel-record (KernelRoot _) _ = Nothing
+lookup-kernel-record (KernelDefine previous _ _ _ _) wanted =
+  lookup-kernel-record previous wanted
+    | Nothing → Nothing
+    | Just (FoundRecord original proof member) →
+        Just (FoundRecord original proof (DefinitionRecordMember member))
+lookup-kernel-record (KernelRecord previous record proof distinct) wanted =
+  equal-nat wanted (record-id record)
+    | Just refl → Just (FoundRecord record proof CurrentRecord)
+    | Nothing →
+        lookup-kernel-record previous wanted
+          | Nothing → Nothing
+          | Just (FoundRecord older formed member) →
+              Just (FoundRecord older formed (ThroughRecord member))
+lookup-kernel-record (KernelLinkedData previous _ _ _) wanted =
+  lookup-kernel-record previous wanted
+    | Nothing → Nothing
+    | Just (FoundRecord older formed member) →
+        Just (FoundRecord older formed (ThroughLinkedRecord member))
+lookup-kernel-record (KernelData previous _ _ _) wanted =
+  lookup-kernel-record previous wanted
+    | Nothing → Nothing
+    | Just (FoundRecord older formed member) →
+        Just (FoundRecord older formed (ThroughDataRecord member))
+lookup-kernel-record (KernelIndexed previous _ _ _) wanted =
+  lookup-kernel-record previous wanted
+    | Nothing → Nothing
+    | Just (FoundRecord older formed member) →
+        Just (FoundRecord older formed (ThroughIndexedRecord member))
+
+
+;;; IV. Publication and lookup capabilities are deliberately disjoint
+
+| Typed introduction in the supported closed fragment is recovered from
+| CertifiedInductive.  Indexed formations remain discoverable for source
+| elaboration but cannot be promoted to TyIndexedIntroduction by lookup.
+data KernelCapability :: Set
+  CheckedDefinitionIntroduction : KernelCapability
+  ClosedConstructorIntroduction : KernelCapability
+  LinkedConstructorIntroduction : KernelCapability
+  IndexedFormationOnly          : KernelCapability
+  ClosedRecordIntroductionAndProjection : KernelCapability
+
+kernel-capabilities : KernelSignature Σ keys → List KernelCapability
+kernel-capabilities (KernelRoot _) = []
+kernel-capabilities (KernelDefine previous _ _ _ _) =
+  CheckedDefinitionIntroduction ∷ kernel-capabilities previous
+kernel-capabilities (KernelData previous _ _ _) =
+  ClosedConstructorIntroduction ∷ kernel-capabilities previous
+kernel-capabilities (KernelLinkedData previous _ _ _) =
+  LinkedConstructorIntroduction ∷ kernel-capabilities previous
+kernel-capabilities (KernelIndexed previous _ _ _) =
+  IndexedFormationOnly ∷ kernel-capabilities previous
+kernel-capabilities (KernelRecord previous _ _ _) =
+  ClosedRecordIntroductionAndProjection ∷ kernel-capabilities previous
+
+
+;;; V. Certified indexed membership as a reusable first-class lookup
+
+| The lookup returns the ORIGINAL formed family and its intrinsic member.
+| Name resolution never reconstitutes formation proof from a source literal.
+data ResolvedIndexedOrigin :: KernelSignature Σ keys → Set
+  OriginIndexed : (family : AppliedIndexedFamily 0) →
+                  IndexedMember kernel family →
+                  FormedIndexed Σ family →
+                  ResolvedIndexedOrigin kernel
+
+resolve-indexed-origin : (kernel : KernelSignature Σ keys) → Nat →
+                         Maybe (ResolvedIndexedOrigin kernel)
+resolve-indexed-origin kernel id =
+  lookup-kernel-indexed kernel id
+    | Nothing → Nothing
+    | Just (FoundIndexed family formed member) →
+        Just (OriginIndexed family member formed)
+
+| Notice that ResolvedIndexedOrigin does not imply TyCase, no-confusion,
+| injectivity, or a dependent substitution equivalence. Those have to be
+| proved against this SAME kernel before indexed pattern omission.
+
+;;; VI. Cycle 79: nominal membership is a total kernel-owned observation
+
+| The lookup checks the exact stored signature; modules importing or
+| renaming the constructor never mint new origins. A Boolean observation
+| is useful to a compiler scheduler but does NOT prove no-confusion.
+kernel-closed-constructor-known : KernelSignature Σ keys → Nat → Nat → Bool
+kernel-closed-constructor-known kernel family constructor =
+  lookup-kernel-data kernel family
+    | Just (FoundData declared _ _) →
+        find-constructor-member (family-constructors-closed declared) constructor
+          | Nothing → False
+          | Just _ → True
+    | Nothing →
+        lookup-kernel-linked kernel family
+          | Just (FoundLinked declared _ _) →
+              find-constructor-member (family-constructors-closed declared) constructor
+                | Just _ → True
+                | Nothing → False
+          | Nothing → False
+
+family-constructors-closed : DataFamily 0 → List (Constructor 0)
+family-constructors-closed (DataBody _ _ _ _ cs) = cs
+family-constructors-closed (DataBind _ _) = []
+
+
+;;; VI. Nonrecursive definitions own their exact predecessor derivations
+
+| Primary correspondence: upstream TyDef and Signature.getType/getBody.
+| https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Typing.agda#L94-L97
+| https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Signature.agda
+| Ordered certified admission and opacity are Monad extensions. Membership
+| contains the ORIGINAL definition, including body and transparency flag.
+data DefinitionMember :: KernelSignature Σ keys → Definition → Set
+  DefinitionHere :
+    DefinitionMember (KernelDefine prefix definition formed fresh distinct) definition
+  DefinitionThroughDefinition : DefinitionMember prefix definition →
+    DefinitionMember (KernelDefine prefix other formed fresh distinct) definition
+  DefinitionThroughData : DefinitionMember prefix definition →
+    DefinitionMember (KernelData prefix family formed distinct) definition
+  DefinitionThroughLinked : DefinitionMember prefix definition →
+    DefinitionMember (KernelLinkedData prefix family formed distinct) definition
+  DefinitionThroughIndexed : DefinitionMember prefix definition →
+    DefinitionMember (KernelIndexed prefix family formed distinct) definition
+  DefinitionThroughRecord : DefinitionMember prefix definition →
+    DefinitionMember (KernelRecord prefix record formed distinct) definition
+
+| A finite evidence language for declaration formation. Every constructor
+| has a total interpretation into the existing KernelHasType judgment.
+| It contains no new term syntax, inference procedure, case rule or decoder.
+| Native conversions outside ordinary Converts are not quotable this cycle.
+data DefinitionDerivation :: KernelSignature Σ keys → Context n →
+                             Term n → Term n → Set
+  DOrdinary : HasType Σ Γ t A → DefinitionDerivation prefix Γ t A
+  DClosedFamily :
+    DataMember prefix (DataBody id mid name level cs) →
+    CertifiedInductive Σ (DataBody id mid name level cs) →
+    DefinitionDerivation prefix Γ (Global id) (U level)
+  DLinkedFamily :
+    LinkedDataMember prefix (DataBody id mid name level cs) →
+    DefinitionDerivation prefix Γ (Global id) (U level)
+  DRecordFamily :
+    RecordMember prefix (RecordBody id mid name ctor level fields) →
+    DefinitionDerivation prefix Γ (Global id) (U level)
+  DGlobal : DefinitionMember prefix definition →
+    DefinitionDerivation prefix Γ (Global (identifier definition))
+      (embed-closed n (declared-type definition))
+  DVariable : (i : Fin n) →
+    DefinitionDerivation prefix Γ (V i) (lookup-type n Γ i)
+  DAscription : DefinitionDerivation prefix Γ t A →
+    DefinitionDerivation prefix Γ (Ascribe t A) A
+  DPi : DefinitionDerivation prefix Γ A (U ℓ) →
+    DefinitionDerivation prefix (Extend Γ A) B (U k) →
+    DefinitionDerivation prefix Γ (Pi A B) (U (DCMaximum ℓ k))
+  DLambda : DefinitionDerivation prefix Γ A (U ℓ) →
+    DefinitionDerivation prefix (Extend Γ A) body B →
+    DefinitionDerivation prefix Γ (Lam A body) (Pi A B)
+  DApplication : DefinitionDerivation prefix Γ f (Pi A B) →
+    DefinitionDerivation prefix Γ x A →
+    DefinitionDerivation prefix Γ (App f x) (instantiate n B x)
+  DSigma : DefinitionDerivation prefix Γ A (U ℓ) →
+    DefinitionDerivation prefix (Extend Γ A) B (U k) →
+    DefinitionDerivation prefix Γ (Sigma A B) (U (DCMaximum ℓ k))
+  DPair : DefinitionDerivation prefix Γ x A →
+    DefinitionDerivation prefix Γ y (instantiate n B x) →
+    DefinitionDerivation prefix Γ (Sigma A B) (U ℓ) →
+    DefinitionDerivation prefix Γ (Pair x y (Sigma A B)) (Sigma A B)
+  DFirst : DefinitionDerivation prefix Γ pair (Sigma A B) →
+    DefinitionDerivation prefix Γ (First pair) A
+  DSecond : DefinitionDerivation prefix Γ pair (Sigma A B) →
+    DefinitionDerivation prefix Γ (Second pair) (instantiate n B (First pair))
+  DIdentity : DefinitionDerivation prefix Γ A (U ℓ) →
+    DefinitionDerivation prefix Γ x A → DefinitionDerivation prefix Γ y A →
+    DefinitionDerivation prefix Γ (Equal A x y) (U ℓ)
+  DReflexivity : DefinitionDerivation prefix Γ A (U ℓ) →
+    DefinitionDerivation prefix Γ x A →
+    DefinitionDerivation prefix Γ (Refl A x) (Equal A x x)
+  DConvert : DefinitionDerivation prefix Γ t A →
+    DefinitionDerivation prefix Γ B (U ℓ) → Converts Σ Γ A B →
+    DefinitionDerivation prefix Γ t B
+
+| Canonical recursive definitions have a separate admission derivation.
+| These low-level receipts retain actual predecessor proofs, not approval bits.
+| Their interpreter is KernelRecursorPublication; unsupported quotation fails.
+data StoredRecursorOwner :: KernelSignature Σ keys → Nat → List (Constructor 0) → Set
+  StoredRecursorData :
+    DataMember prefix (DataBody family mid name universe constructors) →
+    CertifiedInductive Σ (DataBody family mid name universe constructors) →
+    StoredRecursorOwner prefix family constructors
+  StoredRecursorLinked :
+    LinkedDataMember prefix (DataBody family mid name universe constructors) →
+    LinkedClosedFormation previous (DataBody family mid name universe constructors) →
+    StoredRecursorOwner prefix family constructors
+
+
+data StoredRecursorMethods :: KernelSignature Σ keys → Nat →
+  List (Constructor 0) → Term 1 → List (Nat, Term 0) → Set
+  StoredMethodsNil : StoredRecursorMethods prefix family [] motive []
+  StoredMethodsCons : (goal : Term 0) → (level : Level) →
+    constructor-method-goal family c motive ≡ Right goal →
+    DefinitionDerivation prefix Empty goal (U level) →
+    DefinitionDerivation prefix Empty method goal →
+    StoredRecursorMethods prefix family cs motive methods →
+    StoredRecursorMethods prefix family (c ∷ cs) motive
+      ((constructor-id c, method) ∷ methods)
+
+
+| Ordinary bodies remain checked in the predecessor. The second constructor
+| is the explicit structural-recursion admission rule, NOT arbitrary recursion.
+| Its closed methods cannot name the fresh recursive global in that predecessor.
+| Every recursive use in the generated body is covered by the full guard graph.
+data DefinitionFormation :: KernelSignature Σ keys → Definition → Set
+  DefinitionFormed : (level : Level) →
+    DefinitionDerivation prefix Empty A (U level) →
+    DefinitionDerivation prefix Empty body A →
+    DefinitionFormation prefix (Define id A body policy)
+  GuardedDefinitionFormed : (constructors : List (Constructor 0)) →
+    StoredRecursorOwner prefix family constructors →
+    (motiveLevel typeLevel : Level) →
+    DefinitionDerivation prefix (Extend Empty (Global family)) motive (U motiveLevel) →
+    DefinitionDerivation prefix Empty (recursor-type family motive) (U typeLevel) →
+    StoredRecursorMethods prefix family constructors motive methods →
+    (step : Term 0) → recursor-step family constructors motive methods ≡ Right step →
+    GuardedStep family constructors motive methods step →
+    DefinitionFormation prefix
+      (Define id (recursor-type family motive) (App step (Global id)) (guarded-transparency policy))
+
+
+data LocatedKernelDefinition :: KernelSignature Σ keys → Nat → Set
+  FoundDefinition : (definition : Definition) →
+    DefinitionMember kernel definition →
+    LocatedKernelDefinition kernel (identifier definition)
+
+lookup-kernel-definition : (kernel : KernelSignature Σ keys) → (wanted : Nat) →
+  Maybe (LocatedKernelDefinition kernel wanted)
+lookup-kernel-definition (KernelRoot _) _ = Nothing
+lookup-kernel-definition (KernelDefine prefix definition _ _ _) wanted =
+  equal-nat wanted (identifier definition)
+    | Just refl → Just (FoundDefinition definition DefinitionHere)
+    | Nothing →
+        lookup-kernel-definition prefix wanted
+          | Nothing → Nothing
+          | Just (FoundDefinition old member) →
+              Just (FoundDefinition old (DefinitionThroughDefinition member))
+lookup-kernel-definition (KernelData prefix _ _ _) wanted =
+  lookup-kernel-definition prefix wanted
+    | Nothing → Nothing
+    | Just (FoundDefinition old member) →
+        Just (FoundDefinition old (DefinitionThroughData member))
+lookup-kernel-definition (KernelLinkedData prefix _ _ _) wanted =
+  lookup-kernel-definition prefix wanted
+    | Nothing → Nothing
+    | Just (FoundDefinition old member) →
+        Just (FoundDefinition old (DefinitionThroughLinked member))
+lookup-kernel-definition (KernelIndexed prefix _ _ _) wanted =
+  lookup-kernel-definition prefix wanted
+    | Nothing → Nothing
+    | Just (FoundDefinition old member) →
+        Just (FoundDefinition old (DefinitionThroughIndexed member))
+lookup-kernel-definition (KernelRecord prefix _ _ _) wanted =
+  lookup-kernel-definition prefix wanted
+    | Nothing → Nothing
+    | Just (FoundDefinition old member) →
+        Just (FoundDefinition old (DefinitionThroughRecord member))
+
+
+;;; VII. Linked universe receipts retain the exact predecessor and field proof
+
+| Universe order is numerical evidence, not a subtyping rule. A linked
+| predecessor contributes its actual declared level, never the new level.
+| The sorts of recursive Pi fields are reconstructed compositionally.
+data LinkedFieldLevel :: LinkedFieldFormation prefix family Γ A → Level → Level → Set
+  LinkedOrdinaryLevel : (absent : NoSelf family A) →
+    (typed : HasType Σ Γ A (U ℓ)) →
+    LinkedFieldLevel (LinkedOrdinary absent typed) level ℓ
+  LinkedRecursiveLevel : LinkedFieldLevel LinkedRecursive level level
+  LinkedPreviousLevel : (earlier : EarlierClosed prefix (DataBody id mid name ℓ cs)) →
+    (apart : Apart family id) →
+    LinkedFieldLevel (LinkedPredecessor (DataBody id mid name ℓ cs) earlier apart) level ℓ
+  LinkedRecordLevel :
+    (member : RecordMember prefix (RecordBody id mid name ctor ℓ fields)) →
+    (apart : Apart family id) →
+    LinkedFieldLevel (LinkedRecordType member apart) level ℓ
+  LinkedDefinitionLevel :
+    (member : DefinitionMember prefix (Define id (U ℓ) body policy)) →
+    (apart : Apart family id) →
+    LinkedFieldLevel (LinkedDefinitionType member apart) level ℓ
+  LinkedFunctionLevel : (absent : NoSelf family A) →
+    LinkedFieldLevel domain level ℓ → LinkedFieldLevel codomain level k →
+    LinkedFieldLevel (LinkedFunction absent domain codomain) level (DCMaximum ℓ k)
+
+
+data BoundedLinkedField :: LinkedFieldFormation prefix family Γ A → Level → Set
+  LinkedFieldBound : (actual : Level) → LinkedFieldLevel proof level actual →
+    ClosedLevelBelow actual level → BoundedLinkedField proof level
+
+
+data BoundedLinkedConstructor :: LinkedConstructorFormation prefix family Γ c → Level → Set
+  LinkedBoundReturn : BoundedLinkedConstructor LinkedReturn level
+  LinkedBoundTake : parameter-quantity p ≡ Many →
+    BoundedLinkedField first level → BoundedLinkedConstructor rest level →
+    BoundedLinkedConstructor (LinkedTake {p = p} first rest) level
+
+
+data BoundedLinkedForms :: LinkedConstructorForms prefix family Γ cs → Level → Set
+  LinkedBoundNil : BoundedLinkedForms LinkedFormsNil level
+  LinkedBoundCons : BoundedLinkedConstructor first level →
+    BoundedLinkedForms rest level → BoundedLinkedForms (LinkedFormsCons first rest) level

@@ -1,0 +1,146 @@
+;;; BootstrapHeadMachine.mon --- Proof-indexed ordinary head computation
+
+:author Laluxx
+:version 0.1.0
+:keywords dependent-beta zeta projections path-induction head-trace
+
+;;; Commentary:
+
+  source ↦ᴴ target records a syntactic computation, not a typing theorem.
+  β and ζ use the canonical capture-avoiding substitution. Function and
+  projection contexts evaluate only their head. J computes only when its
+  carrier, anchor and reflexivity witness agree by structural identity.
+
+  No constructor-case dispatch, global delta, evaluation under binders,
+  or eta is hidden in this strategy. A Case without an ordinary step
+  still requires the separate mixed machine's certified case handling.
+  Normality below is explicitly relative to this bounded head strategy.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Rules.BootstrapHeadMachine where
+
+
+;;; I. Original syntax determines both endpoints of every step
+
+data BootstrapHeadStep :: Term n → Term n → Set
+  HeadBeta : BootstrapHeadStep (App (Lam A body) argument)
+    (instantiate n body argument)
+  HeadZeta : BootstrapHeadStep (Let A value body) (instantiate n body value)
+  HeadAscribe : BootstrapHeadStep (Ascribe term A) term
+  HeadFirst : BootstrapHeadStep (First (Pair x y T)) x
+  HeadSecond : BootstrapHeadStep (Second (Pair x y T)) y
+  HeadJRefl : BootstrapHeadStep (ElimJ A x P base x (Refl A x)) base
+  HeadFunction : BootstrapHeadStep f g →
+    BootstrapHeadStep (App f argument) (App g argument)
+  HeadFirstContext : BootstrapHeadStep p q →
+    BootstrapHeadStep (First p) (First q)
+  HeadSecondContext : BootstrapHeadStep p q →
+    BootstrapHeadStep (Second p) (Second q)
+  HeadJPath : BootstrapHeadStep p q →
+    BootstrapHeadStep (ElimJ A x P base y p) (ElimJ A x P base y q)
+
+
+data SomeBootstrapHead :: Term n → Set
+  BootstrapHeadFound : (target : Term n) → BootstrapHeadStep source target →
+    SomeBootstrapHead source
+
+
+;;; II. The first applicable head rule, with explicit reflexivity guards
+
+head-candidate : (source : Term n) → Maybe (SomeBootstrapHead source)
+head-candidate (App (Lam A body) argument) =
+  Just (BootstrapHeadFound (instantiate n body argument) HeadBeta)
+head-candidate (App function argument) =
+  head-candidate function
+    | Nothing → Nothing
+    | Just (BootstrapHeadFound next proof) →
+        Just (BootstrapHeadFound (App next argument) (HeadFunction proof))
+head-candidate (Let A value body) =
+  Just (BootstrapHeadFound (instantiate n body value) HeadZeta)
+head-candidate (Ascribe term A) = Just (BootstrapHeadFound term HeadAscribe)
+head-candidate (First (Pair x y T)) = Just (BootstrapHeadFound x HeadFirst)
+head-candidate (First pair) =
+  head-candidate pair
+    | Nothing → Nothing
+    | Just (BootstrapHeadFound next proof) →
+        Just (BootstrapHeadFound (First next) (HeadFirstContext proof))
+head-candidate (Second (Pair x y T)) = Just (BootstrapHeadFound y HeadSecond)
+head-candidate (Second pair) =
+  head-candidate pair
+    | Nothing → Nothing
+    | Just (BootstrapHeadFound next proof) →
+        Just (BootstrapHeadFound (Second next) (HeadSecondContext proof))
+head-candidate (ElimJ A x P base y (Refl B z)) =
+  same-scoped A B
+    | Nothing → Nothing
+    | Just refl →
+        same-scoped x y
+          | Nothing → Nothing
+          | Just refl →
+              same-scoped x z
+                | Nothing → Nothing
+                | Just refl → Just (BootstrapHeadFound base HeadJRefl)
+head-candidate (ElimJ A x P base y path) =
+  head-candidate path
+    | Nothing → Nothing
+    | Just (BootstrapHeadFound next proof) →
+        Just (BootstrapHeadFound (ElimJ A x P base y next) (HeadJPath proof))
+head-candidate _ = Nothing
+
+
+;;; III. A finite trace and a terminal observation are separate evidence
+
+data BootstrapHeadTrace :: Term n → Term n → Set
+  HeadDone : BootstrapHeadTrace term term
+  HeadTake : BootstrapHeadStep source middle → BootstrapHeadTrace middle target →
+    BootstrapHeadTrace source target
+
+
+data BootstrapHeadNormal :: Term n → Set
+  NoOrdinaryHeadStep : head-candidate term ≡ Nothing → BootstrapHeadNormal term
+
+
+data BootstrapNormalization :: Term n → Set
+  BootstrapNormalFound : (target : Term n) → BootstrapHeadTrace source target →
+    BootstrapHeadNormal target → BootstrapNormalization source
+
+
+bootstrap-normal-target : BootstrapNormalization source → Term n
+bootstrap-normal-target (BootstrapNormalFound target _ _) = target
+
+
+data BootstrapHeadError :: Set
+  BootstrapFuelExhausted : BootstrapHeadError
+  BootstrapWrongEndpoint : BootstrapHeadError
+  BootstrapAtStep : Nat → BootstrapHeadError → BootstrapHeadError
+
+
+normalize-bootstrap-head : (fuel : Nat) → (source : Term n) →
+  Either BootstrapHeadError (BootstrapNormalization source)
+normalize-bootstrap-head Z _ = Left BootstrapFuelExhausted
+normalize-bootstrap-head (S fuel) source =
+  head-candidate source
+    | Nothing → Right (BootstrapNormalFound source HeadDone (NoOrdinaryHeadStep refl))
+    | Just (BootstrapHeadFound next first) →
+        normalize-bootstrap-head fuel next
+          | Left err → Left (BootstrapAtStep 1 err)
+          | Right (BootstrapNormalFound target rest normal) →
+              Right (BootstrapNormalFound target (HeadTake first rest) normal)
+
+
+normalize-exact-bootstrap-head : (fuel : Nat) → (source target : Term n) →
+  Either BootstrapHeadError (BootstrapNormalization source)
+normalize-exact-bootstrap-head fuel source target =
+  normalize-bootstrap-head fuel source
+    | Left err → Left err
+    | Right result →
+        same-scoped (bootstrap-normal-target result) target
+          | Nothing → Left BootstrapWrongEndpoint
+          | Just refl → Right result

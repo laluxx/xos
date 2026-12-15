@@ -1,0 +1,285 @@
+;;; Theorem.mon --- Identity-typed finite-map and machine-step theorem bridge
+
+:author Laluxx
+:version 0.18.0
+:keywords constructive correctness separation proof relevance canonical semantics
+
+;;; Commentary:
+
+| The previous modules implement three DIFFERENT kinds of fact:
+|  - closed definitional equalities, such as projection of a state update;
+|  - concrete, replayable certificates for particular states;
+|  - universally quantified premises required for local forward simulation.
+|
+| They are deliberately not interchangeable. The theorem composition
+| in this file only consumes identity-typed proof terms. A Boolean check
+| may reject malformed certificates, but cannot manufacture a theorem.
+|
+| CompCert's load_store_same and load_store_other results justify the
+| same-owner/different-owner split. Its register allocation validator
+| likewise relies on concrete location agreement and independent
+| validation, not a declaration that the allocator's output is correct.
+|
+| We retain the existing semantics and proof types:
+|     MachineState, ConcreteState, Refines, CoupledTrace.
+| There is no alternative simulation relation with weaker obligations.
+|
+| For a full universal CFG theorem still required:
+|   (A) read-over-write on arbitrary unique partial finite maps;
+|   (B) completeness of the Word64 circuit's 64-bit induction;
+|   (C) universal semantics correspondence for each x86-64 opcode;
+|   (D) selector and branch correctness against the source CFG;
+|   (E) a kernel type-check of all Monad proof terms.
+|
+| This module documents the requirements in the types. It does not add
+| axioms, postulates or sample-based coercions to evade them.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.Proof
+import Compiler.Semantics.Word.X64.Local.Arithmetic
+import Compiler.Semantics.Word.X64.Local.Universal
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.FiniteMap
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Alias
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Byte
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Word
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Frame
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Theorem where
+
+
+;;; I. Reusable, genuinely closed state-projection laws
+
+reg-write-preserves-memory :
+  (state : ConcreteState) → (r : GPR) → (w : Word64) →
+  concrete-memory
+    (MachineWords
+      (replace-concrete-register r w (concrete-registers state))
+      (concrete-memory state) (concrete-flags state))
+  ≡ concrete-memory state
+reg-write-preserves-memory = register-write-keeps-memory
+
+reg-write-preserves-flags :
+  (state : ConcreteState) → (r : GPR) → (w : Word64) →
+  concrete-flags
+    (MachineWords
+      (replace-concrete-register r w (concrete-registers state))
+      (concrete-memory state) (concrete-flags state))
+  ≡ concrete-flags state
+reg-write-preserves-flags = register-write-keeps-flags
+
+mem-write-preserves-registers :
+  (state : ConcreteState) → (m : Memory) → (w : Word64) →
+  concrete-registers
+    (MachineWords (concrete-registers state)
+      (replace-concrete-memory m w (concrete-memory state))
+      (concrete-flags state))
+  ≡ concrete-registers state
+mem-write-preserves-registers = memory-write-keeps-registers
+
+mem-write-preserves-flags :
+  (state : ConcreteState) → (m : Memory) → (w : Word64) →
+  concrete-flags
+    (MachineWords (concrete-registers state)
+      (replace-concrete-memory m w (concrete-memory state))
+      (concrete-flags state))
+  ≡ concrete-flags state
+mem-write-preserves-flags = memory-write-keeps-flags
+
+flag-write-preserves-registers :
+  (state : ConcreteState) → (flags : FlagKnowledge) →
+  concrete-registers (update-concrete-flags flags state) ≡
+    concrete-registers state
+flag-write-preserves-registers = flags-write-keeps-registers
+
+flag-write-preserves-memory :
+  (state : ConcreteState) → (flags : FlagKnowledge) →
+  concrete-memory (update-concrete-flags flags state) ≡
+    concrete-memory state
+flag-write-preserves-memory = flags-write-keeps-memory
+
+
+;;; II. Register-map postconditions cannot be fabricated from strings
+
+read-written-register :
+  {key : GPR} {value : Word64} {before after : ConcreteState} →
+  RegisterMapLaw key value before after →
+  lookup-concrete-register key (concrete-registers after) ≡ Just value
+read-written-register = map-register-observation
+
+read-written-memory :
+  {key : Memory} {value : Word64} {before after : ConcreteState} →
+  MemoryMapLaw key value before after →
+  lookup-concrete-memory key (concrete-memory after) ≡ Just value
+read-written-memory = map-memory-observation
+
+register-law-keeps-memory :
+  {key : GPR} {value : Word64} {before after : ConcreteState} →
+  RegisterMapLaw key value before after →
+  concrete-memory after ≡ concrete-memory before
+register-law-keeps-memory (RegMapLaw _ memorySame _ _) = memorySame
+
+register-law-keeps-flags :
+  {key : GPR} {value : Word64} {before after : ConcreteState} →
+  RegisterMapLaw key value before after →
+  concrete-flags after ≡ concrete-flags before
+register-law-keeps-flags (RegMapLaw _ _ flagsSame _) = flagsSame
+
+memory-law-keeps-registers :
+  {key : Memory} {value : Word64} {before after : ConcreteState} →
+  MemoryMapLaw key value before after →
+  concrete-registers after ≡ concrete-registers before
+memory-law-keeps-registers (MemMapLaw _ same _ _) = same
+
+memory-law-keeps-flags :
+  {key : Memory} {value : Word64} {before after : ConcreteState} →
+  MemoryMapLaw key value before after →
+  concrete-flags after ≡ concrete-flags before
+memory-law-keeps-flags (MemMapLaw _ _ same _) = same
+
+
+;;; III. Byte refinement requires BOTH upper and lower equations
+
+byte-law-upper :
+  {old : Word64} {truth : Bool} → BytePreservation old truth →
+  word-upper56 (set-low-byte-value old truth) ≡ word-upper56 old
+byte-law-upper = byte-upper-proof
+
+byte-law-lower :
+  {old : Word64} {truth : Bool} → BytePreservation old truth →
+  word-low8 (set-low-byte-value old truth) ≡
+    word-unsigned (word-of-bool truth)
+byte-law-lower = byte-lower-proof
+
+byte-law-from-universal :
+  UniversalByteUpper → UniversalByteLower →
+  (old : Word64) → (truth : Bool) → BytePreservation old truth
+byte-law-from-universal = universal-byte-assembly
+
+byte-boolean-zero-false :
+  set-low-byte-value word-zero False ≡ word-zero
+byte-boolean-zero-false = set-low-zero-false
+
+byte-boolean-zero-true :
+  set-low-byte-value word-zero True ≡ word-one
+byte-boolean-zero-true = set-low-zero-true
+
+
+;;; IV. A complete universal arithmetic premise is not a Boolean success
+
+universal-written-value :
+  {instruction : Instruction} →
+  UniversalWordStep instruction →
+  (before after : ConcreteState) →
+  valid-concrete-state? before ≡ True →
+  concrete-step instruction before ≡ Right after →
+  (expected : DataExpectation) →
+  expected-write instruction before ≡ Right expected →
+  check-expected-value expected after ≡ Right ()
+universal-written-value = universal-result-conservation
+
+
+;;; V. Strong abstract/concrete trace composition is reused unchanged
+
+combine-coupled-executions :
+  {rho : Valuation} {first second : List Instruction} →
+  {S M T : MachineState} {C N D : ConcreteState} →
+  CoupledTrace rho first S C M N →
+  CoupledTrace rho second M N T D →
+  CoupledTrace rho (first ++ second) S C T D
+combine-coupled-executions = compose-coupled
+
+preserve-empty-coupled :
+  {rho : Valuation} {S : MachineState} {C : ConcreteState} →
+  Refines rho S C → CoupledTrace rho [] S C S C
+preserve-empty-coupled proof = CoupledDone proof
+
+
+;;; VI. Exact finite-trace equality is separate from environment semantics
+
+data ExactLocalRelation (rho : Valuation) (instruction : Instruction)
+  (S M : MachineState) (C D : ConcreteState) :: Set
+  ExactMachineSquare :
+    Refines rho S C →
+    step-native instruction S ≡ Right M →
+    concrete-step instruction C ≡ Right D →
+    Refines rho M D →
+    ExactLocalRelation rho instruction S M C D
+
+exact-local-to-coupled :
+  {rho : Valuation} {instruction : Instruction}
+  {S M : MachineState} {C D : ConcreteState} →
+  ExactLocalRelation rho instruction S M C D →
+  CoupledTrace rho [instruction] S C M D
+exact-local-to-coupled (ExactMachineSquare before symbolic concrete after) =
+  CoupledStep _ before symbolic concrete after (CoupledDone after)
+
+
+;;; VII. The independent replayed certificate stays a concrete result
+
+recheck-word-evidence : CheckedWordStep → Either WordStepFault CheckedWordStep
+recheck-word-evidence = readback-word-step
+
+recheck-frame-evidence : FrameTrace → Either FrameFault FrameTrace
+recheck-frame-evidence = readback-frame-trace
+
+recheck-register-evidence : RegisterUpdateLaw →
+                            Either MapLawFault RegisterUpdateLaw
+recheck-register-evidence = readback-register-law
+
+recheck-memory-evidence : MemoryUpdateLaw →
+                          Either MapLawFault MemoryUpdateLaw
+recheck-memory-evidence = readback-memory-law
+
+recheck-byte-evidence : ByteUpdate → Either ByteFault ByteUpdate
+recheck-byte-evidence = readback-byte-update
+
+
+;;; VIII. Conditional universal theorem packaging, without any axiom
+
+data MachineLawKit :: Set
+  AllMachineLaws :
+    ((instruction : Instruction) → UniversalWordStep instruction) →
+    UniversalByteUpper → UniversalByteLower →
+    MachineLawKit
+
+machine-law-word : MachineLawKit →
+  (instruction : Instruction) → UniversalWordStep instruction
+machine-law-word (AllMachineLaws law _ _) = law
+
+machine-law-upper : MachineLawKit → UniversalByteUpper
+machine-law-upper (AllMachineLaws _ upper _) = upper
+
+machine-law-lower : MachineLawKit → UniversalByteLower
+machine-law-lower (AllMachineLaws _ _ lower) = lower
+
+machine-law-byte : MachineLawKit →
+  (old : Word64) → (truth : Bool) → BytePreservation old truth
+machine-law-byte kit old truth =
+  universal-byte-assembly (machine-law-upper kit) (machine-law-lower kit)
+    old truth
+
+
+;;; IX. Scope of the result
+
+| No inhabitant of MachineLawKit is produced by the executable cycle.
+| The symbolic machine uses Meaning terms, while concrete arithmetic
+| uses Word64. A universal bridge also requires semantic correctness of
+| the original ISA selection against its source operation. Merely proving
+| machine-step internal consistency cannot discharge that requirement.
+|
+| The closed projection lemmas are nontrivial reusable building blocks,
+| but the generic load-store-other and bitvector induction remain open
+| obligations until a Monad kernel accepts the proof terms for them.

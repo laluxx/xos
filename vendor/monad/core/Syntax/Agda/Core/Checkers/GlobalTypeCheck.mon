@@ -1,0 +1,214 @@
+;;; GlobalTypeCheck.mon --- Signature-indexed bidirectional dependent checking
+
+:author Laluxx
+:version 0.2.0
+:keywords agda-core globals self-hosted checker conversion delta
+
+;;; Commentary:
+
+ Operational extension of the Cycle 65 bidirectional checker to a global
+ signature prefix. All type formation, application codomain instantiation,
+ and equality reduction use the SAME scoped Term/CMSubstitution machinery.
+ A Global is checked by nominal lookup rather than forged type annotations.
+ This implementation generalizes the original closed-fragment checker;
+ Cycle 67 should factor the closed and global checkers into one signature-
+ parameterized implementation once Monad's implicit module arguments land.
+ A successful result remains a typing observation until reconstructed as a
+ derivation; it MUST NOT be converted into HasType by a trusted cast.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Unit
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Reduce
+import Syntax.Agda.Core.Reduce.Signature
+import Syntax.Agda.Core.Rules.Conversion
+import Syntax.Agda.Core.Checkers.TypeCheck
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Checkers.Derivations
+
+module Syntax.Agda.Core.Checkers.GlobalTypeCheck where
+
+
+;;; I. Signature-relative conversion and type-head exposure
+
+head-type-in : (fuel : Nat) → Signature k → (n : Nat) → Term n → Either TypeError (Term n)
+head-type-in fuel Σ n A =
+  whnf-in fuel Σ n A
+    | Right result → Right result
+    | Left e       → Left (from-reduction e)
+
+expect-conversion-in : (fuel : Nat) → Signature k → (n : Nat) → Term n → Term n → Either TypeError Builtin.Unit.Unit
+expect-conversion-in fuel Σ n A B =
+  convert-in fuel Σ n A B
+    | Left e      → Left (from-reduction e)
+    | Right True  → Right Builtin.Unit.tt
+    | Right False → Left TypeMismatch
+
+
+;;; II. Mutually recursive signature-indexed judgments
+
+
+mutual
+  infer-sort-in : (fuel : Nat) → Signature k → (n : Nat) → Context n → Term n → Either TypeError Level
+  infer-sort-in fuel Σ n Γ A = do
+    ty ← infer-in fuel Σ n Γ A
+    head ← head-type-in fuel Σ n ty
+    head
+      | U ℓ →
+          closed-level? ℓ
+            | True  → Right ℓ
+            | False → Left UnsolvedUniverse
+      _ → Left NotAType
+
+  check-in : (fuel : Nat) → Signature k → (n : Nat) → Context n → Term n → Term n → Either TypeError Builtin.Unit.Unit
+  check-in fuel Σ n Γ (Lam annotation body) expected = do
+    expected′ ← head-type-in fuel Σ n expected
+    expected′
+      | Pi A B → do
+          _ ← infer-sort-in fuel Σ n Γ annotation
+          _ ← expect-conversion-in fuel Σ n annotation A
+          check-in fuel Σ (S n) (Extend Γ A) body B
+      _ → Left NotAFunction
+  check-in fuel Σ n Γ (Pair a b indicated) expected = do
+    expected′ ← head-type-in fuel Σ n expected
+    expected′
+      | Sigma A B → do
+          _ ← expect-conversion-in fuel Σ n indicated expected
+          _ ← check-in fuel Σ n Γ a A
+          check-in fuel Σ n Γ b (instantiate n B a)
+      _ → Left NotAPair
+  check-in fuel Σ n Γ term expected = do
+    actual ← infer-in fuel Σ n Γ term
+    expect-conversion-in fuel Σ n actual expected
+
+  infer-in : (fuel : Nat) → Signature k → (n : Nat) → Context n → Term n → Either TypeError (Term n)
+  infer-in fuel Σ n Γ (V i) = Right (lookup-type n Γ i)
+  infer-in fuel Σ n Γ (Global id) =
+    global-type Σ n id
+      | Right A → Right A
+      | Left _  → Left UnknownGlobal
+
+  infer-in fuel Σ n Γ (U level) =
+    closed-level? level
+      | True  → Right (U (DCSuccessor level))
+      | False → Left UnsolvedUniverse
+  infer-in fuel Σ n Γ (Pi A B) = do
+    ℓ ← infer-sort-in fuel Σ n Γ A
+    k ← infer-sort-in fuel Σ (S n) (Extend Γ A) B
+    Right (U (DCMaximum ℓ k))
+  infer-in fuel Σ n Γ (Sigma A B) = do
+    ℓ ← infer-sort-in fuel Σ n Γ A
+    k ← infer-sort-in fuel Σ (S n) (Extend Γ A) B
+    Right (U (DCMaximum ℓ k))
+  infer-in _ Σ _ _ (Lam _ _) = Left CannotInfer
+  infer-in fuel Σ n Γ (App f x) = do
+    function-type ← infer-in fuel Σ n Γ f
+    head ← head-type-in fuel Σ n function-type
+    head
+      | Pi A B → do
+          _ ← check-in fuel Σ n Γ x A
+          Right (instantiate n B x)
+      _ → Left NotAFunction
+  infer-in fuel Σ n Γ (Pair a b indicated) = do
+    head ← head-type-in fuel Σ n indicated
+    head
+      | Sigma A B → do
+          _ ← infer-sort-in fuel Σ n Γ indicated
+          _ ← check-in fuel Σ n Γ a A
+          _ ← check-in fuel Σ n Γ b (instantiate n B a)
+          Right indicated
+      _ → Left NotAPair
+  infer-in fuel Σ n Γ (First pair) = do
+    pair-type ← infer-in fuel Σ n Γ pair
+    head ← head-type-in fuel Σ n pair-type
+    head
+      | Sigma A _ → Right A
+      _         → Left NotAPair
+  infer-in fuel Σ n Γ (Second pair) = do
+    pair-type ← infer-in fuel Σ n Γ pair
+    head ← head-type-in fuel Σ n pair-type
+    head
+      | Sigma _ B → Right (instantiate n B (First pair))
+      _         → Left NotAPair
+  infer-in _ Σ _ _ Unit = Right (U DCZero)
+  infer-in _ Σ _ _ Trivial = Right Unit
+  infer-in fuel Σ n Γ (Equal A a b) = do
+    ℓ ← infer-sort-in fuel Σ n Γ A
+    _ ← check-in fuel Σ n Γ a A
+    _ ← check-in fuel Σ n Γ b A
+    Right (U ℓ)
+  infer-in fuel Σ n Γ (Refl A a) = do
+    _ ← infer-sort-in fuel Σ n Γ A
+    _ ← check-in fuel Σ n Γ a A
+    Right (Equal A a a)
+  infer-in fuel Σ n Γ (ElimJ A anchor motive base target path) = do
+    _ ← infer-sort-in fuel Σ n Γ A
+    _ ← check-in fuel Σ n Γ anchor A
+    _ ← check-in fuel Σ n Γ target A
+    _ ← check-in fuel Σ n Γ path (Equal A anchor target)
+    let Ay = weaken n A
+        xy = weaken n anchor
+        Γy = Extend Γ A
+        Γyp = Extend Γy (Equal Ay xy (V FZ))
+    _ ← infer-sort-in fuel Σ (S (S n)) Γyp motive
+    _ ← check-in fuel Σ n Γ base
+          (instantiate-twice n motive anchor (Refl A anchor))
+    Right (instantiate-twice n motive target path)
+  infer-in fuel Σ n Γ (Let A value body) = do
+    _ ← infer-sort-in fuel Σ n Γ A
+    _ ← check-in fuel Σ n Γ value A
+    B ← infer-in fuel Σ (S n) (Extend Γ A) body
+    Right (instantiate n B value)
+  infer-in _ _ _ _ (Con _ _) = Left UncertifiedInductive
+  infer-in _ _ _ _ (Record _ _) = Left UncertifiedInductive
+  infer-in _ _ _ _ (Proj _ _) = Left UncertifiedInductive
+  infer-in _ _ _ _ (Case _ _ _) = Left UncertifiedInductive
+  infer-in fuel Σ n Γ (Ascribe term A) = do
+    _ ← infer-sort-in fuel Σ n Γ A
+    _ ← check-in fuel Σ n Γ term A
+    Right A
+
+
+
+
+;;; III. Validate the telescope in the SAME signature prefix
+
+check-context-in : (fuel : Nat) → Signature k → (n : Nat) → Context n → Either TypeError Builtin.Unit.Unit
+check-context-in fuel Σ Z Empty = Right Builtin.Unit.tt
+check-context-in fuel Σ (S n) (Extend Γ A) = do
+  _ ← check-context-in fuel Σ n Γ
+  _ ← infer-sort-in fuel Σ n Γ A
+  Right Builtin.Unit.tt
+
+check-closed-in : (fuel : Nat) → Signature k → Term 0 → Term 0 → Either TypeError Builtin.Unit.Unit
+check-closed-in fuel Σ term A = do
+  _ ← check-context-in fuel Σ 0 Empty
+  check-in fuel Σ 0 Empty term A
+
+
+;;; IV. Authoritative proof-producing path (no second type theory)
+
+| The earlier infer-in/check-in functions are compatibility observations.
+| New compiler/kernel entrypoints must call THESE methods, which return
+| the canonical signature-indexed HasType derivation from Derivations.
+| An arbitrary raw signature is never accepted as a checked environment.
+
+infer-certified : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                  (Γ : Context n) → (t : Term n) →
+                  Either DerivationError (Synthesized Σ Γ t)
+infer-certified = synth-proof
+
+check-certified : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                  (Γ : Context n) → (t A : Term n) →
+                  Either DerivationError (Checked Σ Γ t A)
+check-certified = check-proof
+
+universe-certified : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                     (Γ : Context n) → (A : Term n) →
+                     Either DerivationError (SortChecked Σ Γ A)
+universe-certified = sort-proof

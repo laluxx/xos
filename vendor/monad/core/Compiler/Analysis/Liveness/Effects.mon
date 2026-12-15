@@ -1,0 +1,500 @@
+;;; Effects.mon --- Call-aware backward analysis with phi-edge semantics
+
+:author   Laluxx
+:version  0.6.0
+:keywords compiler SSA liveness effects calls phi-edge fixed-point
+
+;;; Commentary:
+
+ This phase computes the next allocator's central obligation: precisely
+ which SSA values are live immediately before and after a foreign call.
+ Ordinary instruction definitions kill their old logical name, uses are
+ added before the instruction, and a call is treated as an effectful
+ instruction that DEFINES its result and USES every argument.
+
+ A phi input is not a use at the target block. It is a use on the incoming
+ predecessor edge. A phi output is defined at target entry. Thus the
+ transfer function across predecessor b to successor s is
+
+  EdgeLive(b,s) = (LiveIn(s) - PhiDefs(s)) + PhiUses(s,b).
+
+ The least fixed point is computed monotonically over finite sets, with
+ an explicit fuel bound. Although Cycle 6 deliberately stores every SSA
+ value in a stable frame home, these precise call-live inventories are
+ retained so a later coloring/allocation pass can lift values into registers
+ without creating unrecorded caller-save obligations.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.EffectSSA
+import Compiler.Pass.Effects.Verify
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+import Compiler.Analysis.Dataflow.Graph
+import Compiler.Analysis.Dataflow.Backward
+import Compiler.Analysis.Dataflow.Certificate
+import Compiler.Analysis.Dataflow.ProgramPoint
+
+module Compiler.Analysis.Liveness.Effects where
+
+
+;;; I. Finite rows and exact sets, never approximate block-order guesses
+
+data EffectLive :: Set
+  EffectLiveAt : BlockId → List ValueId → List ValueId → EffectLive
+
+effect-live-name : EffectLive → BlockId
+effect-live-name (EffectLiveAt name _ _) = name
+
+effect-live-in : EffectLive → List ValueId
+effect-live-in (EffectLiveAt _ uses _) = uses
+
+effect-live-out : EffectLive → List ValueId
+effect-live-out (EffectLiveAt _ _ outs) = outs
+
+find-effect-live : BlockId → List EffectLive → Maybe EffectLive
+find-effect-live _ [] = Nothing
+find-effect-live name (head ∷ rest) =
+  find-effect-live-result name head rest
+    (_≡ᵇ_ (effect-live-name head) name)
+
+find-effect-live-result : BlockId → EffectLive → List EffectLive → Bool →
+                          Maybe EffectLive
+find-effect-live-result _ head _ True = Just head
+find-effect-live-result name _ rest False = find-effect-live name rest
+
+initial-effect-liveness : List EffectBlock → List EffectLive
+initial-effect-liveness [] = []
+initial-effect-liveness (head ∷ rest) =
+  (empty-effect-live head) ∷ (initial-effect-liveness rest)
+
+empty-effect-live : EffectBlock → EffectLive
+empty-effect-live block = EffectLiveAt (effect-name block) [] []
+
+
+;;; II. Transferring a single instruction, in reverse lexical order
+
+live-through-instruction : EffectInstruction → List ValueId → List ValueId
+live-through-instruction instruction later =
+  (later ∖ [effect-definition instruction]) ∪
+  effect-instruction-uses instruction
+
+live-before-instructions : List EffectInstruction →
+                           List ValueId → List ValueId
+live-before-instructions [] later = later
+live-before-instructions (head ∷ rest) later =
+  live-through-instruction head (live-before-instructions rest later)
+
+
+;;; III. Phi inputs live on the source edge, not at target entry
+
+incoming-use-from : BlockId → List (BlockId, SSAOperand) → List ValueId
+incoming-use-from _ [] = []
+incoming-use-from source [(from , value)|rest] =
+  incoming-use-result source from value rest (_≡ᵇ_ source from)
+
+incoming-use-result : BlockId → BlockId → SSAOperand →
+                      List (BlockId, SSAOperand) → Bool → List ValueId
+incoming-use-result _ _ value _ True = effect-operand-values value
+incoming-use-result source _ _ rest False = incoming-use-from source rest
+
+phi-edge-uses : BlockId → List Phi → List ValueId
+phi-edge-uses _ [] = []
+phi-edge-uses from (phi ∷ rest) =
+  incoming-use-from from (phi-inputs phi) ∪ phi-edge-uses from rest
+
+phi-edge-live : BlockId → EffectBlock → List ValueId → List ValueId
+phi-edge-live from successor liveAtEntry =
+  (liveAtEntry ∖ phi-definitions (effect-phis successor)) ∪
+  phi-edge-uses from (effect-phis successor)
+
+
+;;; IV. Successor meet for a liveness row
+
+edge-liveness : BlockId → BlockId → List EffectBlock →
+                List EffectLive → List ValueId
+edge-liveness from to graph rows =
+  find-effect-block to graph
+    | Nothing = []
+    | Just target =
+        find-effect-live to rows
+          | Nothing = []
+          | Just live =
+              phi-edge-live from target (effect-live-in live)
+
+all-successor-liveness : BlockId → List BlockId → List EffectBlock →
+                         List EffectLive → List ValueId
+all-successor-liveness _ [] _ _ = []
+all-successor-liveness from (to ∷ rest) graph rows =
+  edge-liveness from to graph rows ∪
+  all-successor-liveness from rest graph rows
+
+step-effect-liveness : List EffectBlock → List EffectBlock →
+                       List EffectLive → List EffectLive
+step-effect-liveness _ [] _ = []
+step-effect-liveness graph (block ∷ rest) old =
+  step-effect-liveness-result graph block rest old
+    (all-successor-liveness (effect-name block)
+      (effect-successors block) graph old)
+
+step-effect-liveness-result : List EffectBlock → EffectBlock →
+                             List EffectBlock → List EffectLive →
+                             List ValueId → List EffectLive
+step-effect-liveness-result graph block rest old outgoing =
+  (effect-live-row block outgoing) ∷ (step-effect-liveness graph rest old)
+
+effect-live-row : EffectBlock → List ValueId → EffectLive
+effect-live-row block outgoing =
+  EffectLiveAt (effect-name block)
+    (live-before-instructions (effect-instructions block)
+      (outgoing ∪ terminal-values (effect-terminal block)) ∖
+      phi-definitions (effect-phis block))
+    outgoing
+
+live-row=? : EffectLive → EffectLive → Bool
+live-row=? (EffectLiveAt a ins outs) (EffectLiveAt b ins2 outs2) =
+  _∧_ (_≡ᵇ_ a b) (_∧_ (set=? ins ins2) (set=? outs outs2))
+
+live-state=? : List EffectLive → List EffectLive → Bool
+live-state=? [] [] = True
+live-state=? (a ∷ as) (b ∷ bs) =
+  _∧_ (live-row=? a b) (live-state=? as bs)
+live-state=? _ _ = False
+
+
+data EffectLiveError :: Set
+  EffectLivenessBudget : EffectLiveError
+  EffectLiveMissingBlock : BlockId → EffectLiveError
+  EffectLiveInvariantBroken : BlockId → EffectLiveError
+
+;;; IVa. SSA phi transfer is an explicit edge rule in the shared engine
+
+data EffectLocal :: Set
+  LocalEffect : List ValueId → List ValueId → EffectLocal
+
+effect-local-uses : EffectLocal → List ValueId
+effect-local-uses (LocalEffect uses _) = uses
+
+effect-local-defs : EffectLocal → List ValueId
+effect-local-defs (LocalEffect _ defs) = defs
+
+effect-use-def-walk : List EffectInstruction → EffectLocal → EffectLocal
+effect-use-def-walk [] facts = facts
+effect-use-def-walk (instruction ∷ rest) (LocalEffect uses defs) =
+  effect-use-def-walk rest
+    (LocalEffect
+       (uses ∪ (effect-instruction-uses instruction ∖ defs))
+       (insertⁿ (effect-definition instruction) defs))
+
+effect-node : EffectBlock → FlowNode
+effect-node block =
+  effect-use-def-walk (effect-instructions block)
+    (LocalEffect [] (phi-definitions (effect-phis block)))
+      | LocalEffect uses defs =
+          Node (effect-name block)
+               (uses ∪ (terminal-values (effect-terminal block) ∖ defs))
+               defs (effect-successors block)
+
+effect-nodes : List EffectBlock → List FlowNode
+effect-nodes [] = []
+effect-nodes (block ∷ rest) =
+  (effect-node block) ∷ effect-nodes rest
+
+effect-edge-rule : EffectBlock → EffectBlock → FlowEdge
+effect-edge-rule from target =
+  Edge (effect-name from) (effect-name target)
+       (phi-definitions (effect-phis target))
+       (phi-edge-uses (effect-name from) (effect-phis target))
+
+effect-edges-from : EffectBlock → List BlockId → List EffectBlock →
+                    List FlowEdge
+effect-edges-from _ [] _ = []
+effect-edges-from from (to ∷ rest) blocks =
+  find-effect-block to blocks
+    | Nothing = effect-edges-from from rest blocks
+    | Just target =
+        (effect-edge-rule from target) ∷ effect-edges-from from rest blocks
+
+effect-graph-edges : List EffectBlock → List EffectBlock → List FlowEdge
+effect-graph-edges _ [] = []
+effect-graph-edges all (block ∷ rest) =
+  effect-edges-from block (effect-successors block) all ++
+  effect-graph-edges all rest
+
+effect-analysis-graph : List EffectBlock → FlowGraph
+effect-analysis-graph blocks =
+  FiniteGraph (effect-nodes blocks) (effect-graph-edges blocks blocks)
+
+effect-convert-rows : List EffectBlock → List FlowRow → List EffectLive
+effect-convert-rows [] _ = []
+effect-convert-rows (block ∷ rest) rows =
+  find-flow-row (effect-name block) rows
+    | Nothing = effect-convert-rows rest rows
+    | Just row =
+        (effect-live-from-row block row) ∷ effect-convert-rows rest rows
+
+effect-live-from-row : EffectBlock → FlowRow → EffectLive
+effect-live-from-row block row =
+  EffectLiveAt (effect-name block) (row-in row) (row-out row)
+
+solve-effect-liveness : Nat → List EffectBlock → List EffectLive →
+                        Either EffectLiveError (List EffectLive)
+solve-effect-liveness Z _ _ = Left EffectLivenessBudget
+solve-effect-liveness (S fuel) blocks _ =
+  check-flow-graph (effect-analysis-graph blocks)
+    | Left _ = Left (EffectLiveInvariantBroken 0)
+    | Right checked =
+        analyze-flow (nat-mul (S fuel) (S (length blocks))) checked
+          | Left _ = Left EffectLivenessBudget
+          | Right accepted = Right (effect-convert-rows blocks
+                                    (verified-flow-rows accepted))
+
+
+
+compute-effect-liveness : Nat → VerifiedEffects →
+                          Either EffectLiveError (List EffectLive)
+compute-effect-liveness fuel verified =
+  solve-effect-liveness fuel
+    (effect-blocks (verified-effects-source verified))
+    (initial-effect-liveness
+      (effect-blocks (verified-effects-source verified)))
+
+
+;;; V. Materialize each program point, including the *after-call* set
+
+data CallLiveness :: Set
+  CallAlive : EffectSite → ValueId → List ValueId →
+              List ValueId → CallLiveness
+
+call-live-site : CallLiveness → EffectSite
+call-live-site (CallAlive site _ _ _) = site
+
+call-live-result : CallLiveness → ValueId
+call-live-result (CallAlive _ result _ _) = result
+
+call-live-before : CallLiveness → List ValueId
+call-live-before (CallAlive _ _ before _) = before
+
+call-live-after : CallLiveness → List ValueId
+call-live-after (CallAlive _ _ _ after) = after
+
+effect-site-at : BlockId → Nat → EffectSite
+effect-site-at block index = AtEffect block index
+
+call-live-at : BlockId → Nat → ValueId → List ValueId → List ValueId →
+               CallLiveness
+call-live-at block index result before after =
+  CallAlive (effect-site-at block index) result before after
+
+annotate-calls : BlockId → Nat → List EffectInstruction →
+                 List ValueId → List CallLiveness
+annotate-calls _ _ [] _ = []
+annotate-calls block index (head ∷ rest) later =
+  annotate-call-result block index head rest later (live-before-instructions rest later)
+
+annotate-call-result : BlockId → Nat → EffectInstruction → List EffectInstruction → List ValueId → List ValueId → List CallLiveness
+annotate-call-result block index (Invoke result symbol arguments) rest later after =
+  (call-live-at block index result
+    (live-through-instruction (Invoke result symbol arguments) after)
+    after) ∷ annotate-calls block (S index) rest later
+annotate-call-result block index (Compute _ _ _) rest later _ =
+  annotate-calls block (S index) rest later
+
+call-liveness-block : EffectBlock → List EffectLive → List CallLiveness
+call-liveness-block block rows =
+  find-effect-live (effect-name block) rows
+    | Nothing = []
+    | Just row =
+        annotate-calls (effect-name block) 0
+          (effect-instructions block)
+          (effect-live-out row ∪ terminal-values (effect-terminal block))
+
+call-liveness-all : List EffectBlock → List EffectLive →
+                    List CallLiveness
+call-liveness-all blocks rows =
+  foldr (λ block rest → _++_ (call-liveness-block block rows) rest)
+    [] blocks
+
+
+;;; VI. Laws checked before a colored allocator is ever allowed
+
+call-result-not-live-before-definition? : CallLiveness → Bool
+call-result-not-live-before-definition? (CallAlive _ result before after) =
+  _∨_ (not (_∈?_ result before)) (_∈?_ result after)
+
+call-value-survives-home? : ValueId → List ValueId → Bool
+call-value-survives-home? _ [] = True
+call-value-survives-home? value (head ∷ rest) =
+  _∧_ (not (_≡ᵇ_ value head))
+    (call-value-survives-home? value rest)
+
+live-across-call : CallLiveness → (EffectSite, List ValueId)
+live-across-call (CallAlive site result before after) =
+  (site, live-across-values before after result)
+
+live-across-calls : List CallLiveness → List (EffectSite, List ValueId)
+live-across-calls calls =
+  foldr (λ call rest → (live-across-call call) ∷ rest) [] calls
+
+live-across-values : List ValueId → List ValueId → ValueId → List ValueId
+live-across-values before after result =
+  _∖_ (_∩_ before after) [result]
+
+liveness-includes-arguments? : EffectInstruction → List ValueId → Bool
+liveness-includes-arguments? instruction values =
+  _⊆?_ (effect-instruction-uses instruction) values
+
+all-effect-calls-accounted? : VerifiedEffects → List CallLiveness → Bool
+all-effect-calls-accounted? source sites =
+  _≡ᵇ_ (accepted-call-count source) (length sites)
+
+
+;;; VII. A single validated response for subsequent allocation upgrades
+
+data VerifiedEffectLiveness :: Set
+  AcceptedEffectLive : VerifiedEffects → List EffectLive →
+                       List CallLiveness → VerifiedEffectLiveness
+
+verified-call-sites : VerifiedEffectLiveness → List CallLiveness
+verified-call-sites (AcceptedEffectLive _ _ sites) = sites
+
+verified-live-blocks : VerifiedEffectLiveness → List EffectLive
+verified-live-blocks (AcceptedEffectLive _ blocks _) = blocks
+
+;;; VIIa. Use the canonical program-point engine for call-site inventories
+
+instruction-step : EffectInstruction → StepFact
+instruction-step instruction =
+  make-step-fact (effect-instruction-uses instruction)
+    [effect-definition instruction]
+
+instruction-steps : List EffectInstruction → List StepFact
+instruction-steps [] = []
+instruction-steps (head ∷ rest) =
+  (instruction-step head) ∷ instruction-steps rest
+
+effect-point-program : EffectBlock → BlockProgram
+effect-point-program block =
+  ProgramSteps (effect-name block)
+    (phi-definitions (effect-phis block))
+    (instruction-steps (effect-instructions block))
+    (terminal-values (effect-terminal block))
+
+effect-point-programs : List EffectBlock → List BlockProgram
+effect-point-programs [] = []
+effect-point-programs (block ∷ rest) =
+  (effect-point-program block) ∷ effect-point-programs rest
+
+call-sites-at-point : Nat → PointLiveness → EffectInstruction →
+                      List CallLiveness
+call-sites-at-point name point (Invoke result _ _) =
+  (call-live-at name (point-index point) result
+    (point-before point) (point-after point)) ∷ []
+call-sites-at-point _ _ _ = []
+
+call-sites-from-points : Nat → List EffectInstruction →
+                         List PointLiveness → List CallLiveness
+call-sites-from-points _ [] _ = []
+call-sites-from-points _ _ [] = []
+call-sites-from-points name (head ∷ rest) (point ∷ later) =
+  _++_ (call-sites-at-point name point head)
+    (call-sites-from-points name rest later)
+
+calls-from-checked-blocks : List VerifiedBlockPoints →
+                            List EffectBlock → List CallLiveness
+calls-from-checked-blocks _ [] = []
+calls-from-checked-blocks [] _ = []
+calls-from-checked-blocks (points ∷ more) (block ∷ rest) =
+  call-sites-from-points (effect-name block)
+    (effect-instructions block)
+    (block-point-sequence (accepted-block-points points)) ++
+    calls-from-checked-blocks more rest
+
+effect-site=? : EffectSite → EffectSite → Bool
+effect-site=? (AtEffect a i) (AtEffect b j) =
+  _∧_ (_≡ᵇ_ a b) (_≡ᵇ_ i j)
+
+effect-call-site=? : CallLiveness → CallLiveness → Bool
+effect-call-site=? left right =
+  _∧_ (effect-site=? (call-live-site left) (call-live-site right))
+    (_∧_ (_≡ᵇ_ (call-live-result left) (call-live-result right))
+      (_∧_ (set=? (call-live-before left) (call-live-before right))
+        (set=? (call-live-after left) (call-live-after right))))
+
+effect-call-sites=? : List CallLiveness → List CallLiveness → Bool
+effect-call-sites=? [] [] = True
+effect-call-sites=? (head ∷ rest) (next ∷ more) =
+  _∧_ (effect-call-site=? head next)
+      (effect-call-sites=? rest more)
+effect-call-sites=? _ _ = False
+
+verify-effect-liveness : Nat → VerifiedEffects →
+                         Either EffectLiveError VerifiedEffectLiveness
+verify-effect-liveness fuel source =
+  verify-effect-liveness-graph fuel source
+    (effect-blocks (verified-effects-source source))
+
+verify-effect-liveness-graph : Nat → VerifiedEffects → List EffectBlock →
+                               Either EffectLiveError VerifiedEffectLiveness
+verify-effect-liveness-graph fuel source blocks =
+  (match (check-flow-graph (effect-analysis-graph blocks)) with
+    | (Left _) ->
+        (Left (EffectLiveInvariantBroken
+          (effect-entry (verified-effects-source source))))
+    | (Right checked) ->
+        verify-effect-liveness-flow fuel source blocks checked)
+
+verify-effect-liveness-flow : Nat → VerifiedEffects → List EffectBlock →
+                              CheckedFlowGraph →
+                              Either EffectLiveError VerifiedEffectLiveness
+verify-effect-liveness-flow fuel source blocks checked =
+  analyze-flow (nat-mul fuel (S (length blocks))) checked
+    | Left _ = Left EffectLivenessBudget
+    | Right certified =
+        verify-effect-liveness-points source blocks certified
+
+verify-effect-liveness-points : VerifiedEffects → List EffectBlock →
+                                VerifiedFlow → 
+                                Either EffectLiveError VerifiedEffectLiveness
+verify-effect-liveness-points source blocks certified =
+  (match (analyze-program-points certified (effect-point-programs blocks)) with
+    | (Left _) ->
+        (Left (EffectLiveInvariantBroken
+          (effect-entry (verified-effects-source source))))
+    | (Right (PointProgramChecked _ checkedBlocks)) ->
+        verify-effect-liveness-artifacts source blocks
+          (effect-convert-rows blocks (verified-flow-rows certified))
+          (calls-from-checked-blocks checkedBlocks blocks))
+
+verify-effect-liveness-artifacts : VerifiedEffects → List EffectBlock →
+                                  List EffectLive → List CallLiveness →
+                                  Either EffectLiveError
+                                    VerifiedEffectLiveness
+verify-effect-liveness-artifacts source blocks rows sites =
+  verify-effect-liveness-result source rows sites
+    (_∧_ (all-effect-calls-accounted? source sites)
+      (_∧_ (live-state=? (step-effect-liveness blocks blocks rows) rows)
+        (effect-call-sites=? (call-liveness-all blocks rows) sites)))
+
+verify-effect-liveness-result : VerifiedEffects → List EffectLive →
+                               List CallLiveness → Bool →
+                               Either EffectLiveError
+                                 VerifiedEffectLiveness
+verify-effect-liveness-result source rows sites True =
+  Right (AcceptedEffectLive source rows sites)
+verify-effect-liveness-result source _ _ False =
+  Left (EffectLiveInvariantBroken
+    (effect-entry (verified-effects-source source)))

@@ -1,0 +1,353 @@
+;;; Backward.mon --- One deterministic worklist solver for backward may-analysis
+
+:author   Laluxx
+:version  0.8.0
+:keywords compiler Kildall worklist finite-lattice backward monotone
+
+;;; Commentary:
+
+ This is the sole compiler implementation of the backward liveness fixed
+ point.  All phase adapters construct a CheckedFlowGraph and consume the
+ SAME solver.  The scheduling algorithm is an ordinary finite worklist:
+
+   queue := all blocks
+   while queue nonempty:
+       b := pop(queue)
+       out' := ⋃ (Gen(b,s) ∪ (in[s] ∖ Kill(b,s)))
+       in'  := Use(b) ∪ (out' ∖ Def(b))
+       if in' changed: enqueue predecessors(b)
+       replace state(b) by (in',out').
+
+ The initial state is bottom, and the domain is a finite powerset.  The
+ transfer is monotone; thus a completed worklist computes the LEAST fixed
+ point, not an arbitrary solution of the local equations.  Deliberately
+ keep a fuel argument: a caller may cap work, in which case we return a
+ budget error rather than returning a partly solved state.
+
+ The worklist is a set of block names, not pointers into a vector.  A missing
+ block is always an error.  Predecessor scheduling is derived from the
+ checked graph's actual edges; it cannot be supplied by an analysis caller.
+
+ The independent checker in Certificate.mon replays full synchronous sweeps,
+ not this worklist schedule.  The two implementations therefore disagree
+ visibly when a faulty worklist prematurely declares convergence.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.Support.NatSet
+import Compiler.Analysis.Dataflow.Graph
+
+module Compiler.Analysis.Dataflow.Backward where
+
+
+;;; I. Immutable input/output rows
+
+data FlowRow :: Set
+  Row : Nat → List Nat → List Nat → FlowRow
+
+row-name : FlowRow → Nat
+row-name (Row name _ _) = name
+
+row-in : FlowRow → List Nat
+row-in (Row _ ins _) = ins
+
+row-out : FlowRow → List Nat
+row-out (Row _ _ outs) = outs
+
+find-flow-row : Nat → List FlowRow → Maybe FlowRow
+find-flow-row _ [] = Nothing
+find-flow-row id (head ∷ rest) =
+  (if (_≡ᵇ_ id (row-name head))
+    (Just head)
+    (find-flow-row id rest))
+
+flow-row-names : List FlowRow → List Nat
+flow-row-names [] = []
+flow-row-names (head ∷ rest) = row-name head ∷ flow-row-names rest
+
+initial-flow-rows : List FlowNode → List FlowRow
+initial-flow-rows [] = []
+initial-flow-rows (head ∷ rest) =
+  Row (node-name head) [] [] ∷ initial-flow-rows rest
+
+row-set=? : FlowRow → FlowRow → Bool
+row-set=? (Row a ins outs) (Row b more tail) =
+  and (_≡ᵇ_ a b) (and (set=? ins more) (set=? outs tail))
+
+rows-set=? : List FlowRow → List FlowRow → Bool
+rows-set=? [] [] = True
+rows-set=? (head ∷ rest) (other ∷ tail) =
+  and (row-set=? head other) (rows-set=? rest tail)
+rows-set=? _ _ = False
+
+row-state=? : Nat → List FlowRow → List FlowRow → Bool
+row-state=? name before after =
+  find-flow-row name before
+    | Nothing = False
+    | Just old =
+        find-flow-row name after
+          | Nothing = False
+          | Just new = row-set=? old new
+
+replace-flow-row : FlowRow → List FlowRow → List FlowRow
+replace-flow-row _ [] = []
+replace-flow-row replacement (head ∷ rest) =
+  (if (_≡ᵇ_ (row-name replacement) (row-name head))
+    (replacement ∷ rest)
+    (head ∷ replace-flow-row replacement rest))
+
+
+;;; II. Errors distinguish insufficient fuel from malformed state
+
+data SolverFailure :: Set
+  MissingSuccessorState : Nat → Nat → SolverFailure
+  MissingEdgeTransfer : Nat → Nat → SolverFailure
+  MissingCurrentState : Nat → SolverFailure
+  MissingScheduledBlock : Nat → SolverFailure
+  DuplicateStateName : Nat → SolverFailure
+  IncorrectStateInventory : SolverFailure
+  NonMonotoneTransfer : Nat → SolverFailure
+  WorklistFuelExhausted : Nat → SolverFailure
+
+check-row-inventory : CheckedFlowGraph → List FlowRow →
+                      Either SolverFailure ()
+check-row-inventory checked rows =
+  first-repeated (flow-row-names rows)
+    | Just repeat = Left (DuplicateStateName repeat)
+    | Nothing =
+        set=? (flow-row-names rows)
+               (flow-node-names (graph-nodes (accepted-flow-graph checked)))
+          | True = Right ()
+          | False = Left IncorrectStateInventory
+
+
+;;; III. Exact edge transfer, no implicit empty successor
+
+transfer-one-successor : Nat → Nat → FlowGraph → List FlowRow →
+                         Either SolverFailure (List Nat)
+transfer-one-successor from to graph rows =
+  find-flow-row to rows
+    | Nothing = Left (MissingSuccessorState from to)
+    | Just successor =
+        find-flow-edge from to (graph-edges graph)
+          | Nothing = Left (MissingEdgeTransfer from to)
+          | Just edge = Right (apply-flow-edge edge (row-in successor))
+
+transfer-successors : Nat → List Nat → FlowGraph → List FlowRow →
+                      Either SolverFailure (List Nat)
+transfer-successors _ [] _ _ = Right []
+transfer-successors from (to ∷ rest) graph rows =
+  transfer-one-successor from to graph rows
+    | Left err = Left err
+    | Right values =
+        transfer-successors from rest graph rows
+          | Left err = Left err
+          | Right later = Right (values ∪ later)
+
+recompute-flow-node : FlowGraph → List FlowRow → FlowNode →
+                      Either SolverFailure FlowRow
+recompute-flow-node graph rows node =
+  transfer-successors (node-name node) (node-successors node) graph rows
+    | Left err = Left err
+    | Right outgoing =
+        Right (Row (node-name node)
+          (node-uses node ∪ (outgoing ∖ node-defs node))
+          outgoing)
+
+
+;;; IV. Ancestor scheduling by the actual directed graph
+
+predecessors-of-name : Nat → List FlowNode → List Nat
+predecessors-of-name _ [] = []
+predecessors-of-name target (node ∷ rest) =
+  predecessor-name-step (node-name node)
+    (predecessors-of-name target rest)
+    (_∈?_ target (node-successors node))
+
+predecessor-name-step : Nat → List Nat → Bool → List Nat
+predecessor-name-step name predecessors True =
+  insertⁿ name predecessors
+predecessor-name-step _ predecessors False = predecessors
+
+enqueue-names : List Nat → List Nat → List Nat
+enqueue-names [] queue = queue
+enqueue-names (head ∷ rest) queue =
+  enqueue-names rest (insertⁿ head queue)
+
+
+;;; V. Worklist operations and finite ascent
+
+data FlowWork :: Set
+  Pending : List Nat → List FlowRow → Nat → FlowWork
+
+work-queue : FlowWork → List Nat
+work-queue (Pending queue _ _) = queue
+
+work-rows : FlowWork → List FlowRow
+work-rows (Pending _ rows _) = rows
+
+work-steps : FlowWork → Nat
+work-steps (Pending _ _ steps) = steps
+
+initialize-work : CheckedFlowGraph → FlowWork
+initialize-work checked =
+  initialize-work-graph (accepted-flow-graph checked)
+
+initialize-work-graph : FlowGraph → FlowWork
+initialize-work-graph graph =
+  Pending (canonicalⁿ (flow-node-names (graph-nodes graph)))
+    (initial-flow-rows (graph-nodes graph)) 0
+
+monotone-row? : FlowRow → FlowRow → Bool
+monotone-row? (Row old oldIn oldOut) (Row new newIn newOut) =
+  and (_≡ᵇ_ old new)
+    (and (_⊆?_ oldIn newIn) (_⊆?_ oldOut newOut))
+
+step-worklist : CheckedFlowGraph → FlowWork →
+                Either SolverFailure FlowWork
+step-worklist checked (Pending [] rows steps) =
+  Right (Pending [] rows steps)
+step-worklist checked (Pending (name ∷ remaining) rows steps) =
+  step-worklist-graph (accepted-flow-graph checked)
+    name remaining rows steps
+
+step-worklist-graph : FlowGraph → Nat → List Nat → List FlowRow → Nat →
+                      Either SolverFailure FlowWork
+step-worklist-graph graph name remaining rows steps =
+  step-worklist-node-result graph name remaining rows steps
+    (find-flow-node name (graph-nodes graph))
+
+step-worklist-node-result : FlowGraph → Nat → List Nat → List FlowRow →
+                           Nat → Maybe FlowNode →
+                           Either SolverFailure FlowWork
+step-worklist-node-result _ name _ _ _ Nothing =
+  Left (MissingScheduledBlock name)
+step-worklist-node-result graph name remaining rows steps (Just node) =
+  step-worklist-state-result graph name remaining rows steps node
+    (find-flow-row name rows)
+
+step-worklist-state-result : FlowGraph → Nat → List Nat → List FlowRow →
+                            Nat → FlowNode → Maybe FlowRow →
+                            Either SolverFailure FlowWork
+step-worklist-state-result _ name _ _ _ _ Nothing =
+  Left (MissingCurrentState name)
+step-worklist-state-result graph name remaining rows steps node (Just previous) =
+  step-worklist-transfer-result graph name remaining rows steps node
+    previous (recompute-flow-node graph rows node)
+
+step-worklist-transfer-result : FlowGraph → Nat → List Nat → List FlowRow →
+                               Nat → FlowNode → FlowRow →
+                               Either SolverFailure FlowRow →
+                               Either SolverFailure FlowWork
+step-worklist-transfer-result _ _ _ _ _ _ _ (Left err) = Left err
+step-worklist-transfer-result graph name remaining rows steps _ previous (Right next) =
+  step-worklist-monotone-result graph name remaining rows steps
+    previous next (monotone-row? previous next)
+
+step-worklist-monotone-result : FlowGraph → Nat → List Nat → List FlowRow →
+                               Nat → FlowRow → FlowRow → Bool →
+                               Either SolverFailure FlowWork
+step-worklist-monotone-result _ name _ _ _ _ _ False =
+  Left (NonMonotoneTransfer name)
+step-worklist-monotone-result graph name remaining rows steps previous next True =
+  finish-worklist-step graph name remaining steps previous next
+    (replace-flow-row next rows)
+
+finish-worklist-step : FlowGraph → Nat → List Nat → Nat →
+                       FlowRow → FlowRow → List FlowRow →
+                       Either SolverFailure FlowWork
+finish-worklist-step graph name remaining steps previous next updated =
+  finish-worklist-result graph name remaining steps updated
+    (set=? (row-in previous) (row-in next))
+
+finish-worklist-result : FlowGraph → Nat → List Nat → Nat →
+                        List FlowRow → Bool →
+                        Either SolverFailure FlowWork
+finish-worklist-result _ _ remaining steps updated True =
+  Right (Pending remaining updated (S steps))
+finish-worklist-result graph name remaining steps updated False =
+  Right (Pending
+    (enqueue-names
+      (predecessors-of-name name (graph-nodes graph))
+      remaining)
+    updated (S steps))
+
+
+;;; VI. Untrusted candidates and bounded solver results
+
+data FlowCandidate :: Set
+  Candidate : CheckedFlowGraph → List FlowRow → Nat → FlowCandidate
+
+candidate-graph : FlowCandidate → CheckedFlowGraph
+candidate-graph (Candidate graph _ _) = graph
+
+candidate-rows : FlowCandidate → List FlowRow
+candidate-rows (Candidate _ rows _) = rows
+
+candidate-work : FlowCandidate → Nat
+candidate-work (Candidate _ _ steps) = steps
+
+run-flow-work : Nat → CheckedFlowGraph → FlowWork →
+                Either SolverFailure FlowCandidate
+run-flow-work _ checked (Pending [] rows steps) =
+  Right (Candidate checked rows steps)
+run-flow-work Z _ (Pending _ _ steps) = Left (WorklistFuelExhausted steps)
+run-flow-work (S fuel) checked state =
+  step-worklist checked state
+    | Left err = Left err
+    | Right next = run-flow-work fuel checked next
+
+solve-backward : Nat → CheckedFlowGraph →
+                 Either SolverFailure FlowCandidate
+solve-backward fuel checked =
+  run-flow-work fuel checked (initialize-work checked)
+
+| An upper bound for a fair worklist that processes each block once
+| initially and at most once per distinct new input-set insertion on a
+| successor. The factor n allows redundant pending predecessors.
+flow-work-budget : CheckedFlowGraph → Nat
+flow-work-budget checked =
+  accepted-flow-graph checked
+    | graph =
+        nat-sum
+          (nat-product
+            (length (graph-nodes graph))
+            (S (nat-sum (flow-height checked) (length (graph-edges graph)))))
+          (S Z)
+
+solve-backward-complete : CheckedFlowGraph →
+                          Either SolverFailure FlowCandidate
+solve-backward-complete checked =
+  solve-backward (flow-work-budget checked) checked
+
+
+;;; VII. Determinism and boundedness observables
+
+candidate-stable-inventory? : FlowCandidate → Bool
+candidate-stable-inventory? (Candidate graph rows _) =
+  check-row-inventory graph rows
+    | Left _ = False
+    | Right _ = True
+
+candidate-names : FlowCandidate → List Nat
+candidate-names (Candidate _ rows _) = flow-row-names rows
+
+candidate-in : Nat → FlowCandidate → Maybe (List Nat)
+candidate-in name candidate =
+  find-flow-row name (candidate-rows candidate)
+    | Nothing = Nothing
+    | Just row = Just (row-in row)
+
+candidate-out : Nat → FlowCandidate → Maybe (List Nat)
+candidate-out name candidate =
+  find-flow-row name (candidate-rows candidate)
+    | Nothing = Nothing
+    | Just row = Just (row-out row)
+
+| These projections are not verifier certificates; checked acceptance is
+| an independent step performed by Compiler.Analysis.Dataflow.Certificate.

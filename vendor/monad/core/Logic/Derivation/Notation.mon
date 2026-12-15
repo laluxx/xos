@@ -1,0 +1,765 @@
+;;; Notation.mon --- Span-preserving Unicode rule schemas with checked elaboration
+
+:author   Laluxx
+:version  0.8.0
+:keywords inference-bar reader-syntax module-owned-grammar source-spans metavariables GADT admissibility proof-search
+
+;;; Commentary:
+
+ Abstract
+
+ A diagram is source syntax, not authority. This module defines the
+ *language-side* representation of an inference-rule declaration, validates
+ its source geometry, resolves its metavariables and recognizes a small,
+ sound elaboration fragment. The corresponding meaning is an existing
+ =SchemaFamily= from =Logic.Derivation.Admissibility=, not a new kernel rule.
+
+ Three layers must remain distinct:
+
+   =RuleDiagram=          span-preserving, potentially malformed source
+   =NotationResult=       validated and resolved surface specification
+   =SchemaFamily=         an admissible, proof-producing Monad value
+
+ The production reader must eventually lower a =reader-block schema_= into
+ these values. =Syntax.Reader= already specifies phase-owned blocks and
+ source spans, but its shipped snapshot does not provide an executable
+ registration for this diagram grammar. Merely constructing the values in
+ this module does NOT cause the production reader to recognize =schema=.
+
+ Geometry and source identity
+
+ An inference bar consists *only* of the Unicode box-drawing character
+ =─=, never ASCII hyphens. It has a nonempty, one-line half-open span whose
+ scalar width matches the captured glyph run. Every premise must precede
+ the bar and the conclusion must follow it, all in the same file. Repeated
+ premise spans, overlapping premise fragments and reversed source order
+ are rejected. Alignment is a presentation property, not a typing axiom;
+ =render-schema= produces a canonical centered display after validation.
+
+ Annotations preserve the reader's original =SourceSpan=, including column
+ positions; future diagnostics can point to the original expression rather
+ than a freshly printed diagram. Unicode scalar columns, not UTF-8 bytes,
+ are the convention at this boundary. Terminal display-cell measurement
+ remains a presentation concern for another frontend.
+
+ Binding and soundness
+
+ =ContextMeta=, =TypeMeta= and =ExpressionMeta= form a *dependent* surface
+ telescope. Every name has one sort. An expression metavariable is declared
+ at a particular context expression; using it under another context is a
+ scope error. The object-language binder =LambdaTerm= extends its context
+ before validating its body. A source judgment has no evidence until the
+ elaborator recognizes an admissible shape.
+
+ The module retains the two-shape compatibility API and exposes the
+ =validate-diagram-shape= preflight, shared by
+ =Logic.Derivation.SymbolicSearch=. =SIntegerTerm=, =SLocalTerm= and
+ =SCallTerm= let the symbolic calculus also express literals, locally
+ bound variables and application. The generalized search is not keyed
+ to a rule's textual name.
+
+ The initial closed fragment recognizes schematic Plus and Lambda rules,
+ including alpha-renamed metavariables. Their exact premises, conclusion,
+ scopes and order are checked structurally. Successful elaboration returns
+ the existing =plus-family= or =lambda-family=; these already contain
+ =RulePlan= and can only be instantiated with exact premise evidence.
+
+                    Γ ⊢ e₁ : Int       Γ ⊢ e₂ : Int
+             ────────────────────────────────────────  Plus
+                         Γ ⊢ e₁ + e₂ : Int
+
+                         Γ ▷ A ⊢ body : Int
+             ────────────────────────────────────────  Lambda
+                      Γ ⊢ λx : A. body : A → Int
+
+ This restricted recognizer is deliberately *not* arbitrary user-defined
+ inference-rule admissibility. Adding more shapes requires constructive
+ lowering to =RulePlan=, not another unchecked diagram-name switch.
+
+ A more general compiler bridge will consume the raw =Syntax= tree, preserve
+ its lexical/hygiene contexts, elaborate the symbolic context/term/type AST,
+ and route checked constructors to the same module-level functions below.
+ No promotion into ambient sealed =Proof= occurs, whether validation
+ succeeds, fails, or a later search runs out of fuel.
+
+;;; Navigation:
+
+  Notation · diagrams as first-class, span-preserving syntax
+  ├─ Symbolic contexts, terms and type expressions
+  ├─ Dependent metavariable binder descriptions
+  ├─ Source-located premises, bar and conclusion
+  ├─ Geometry, scope and kind checks
+  ├─ Recognizers for constructively admissible rules
+  ├─ Elaboration to existing =SchemaFamily= values
+  └─ Canonical Unicode display and acceptance examples
+
+;;; Code:
+
+import Data.Bool
+import Data.Eq
+import Data.Tuple
+import Sequence
+import Text.Unicode
+import Syntax.Reader
+import Logic.Derivation
+import Logic.Derivation.Schema
+import Logic.Derivation.Admissibility
+
+module Logic.Derivation.Notation where
+  :types
+    SContext SType STerm MetaBinder SJudgment RuleDiagram
+    NotationError NotationResult
+  :constructors
+    ContextName ExtendedContext IntegerType TypeName FunctionType
+    ExpressionName AddedTerm LambdaTerm SIntegerTerm SLocalTerm SCallTerm
+    ContextMeta TypeMeta ExpressionMeta
+    LocatedJudgment Diagram
+    InvalidSource InvalidBar InvalidTelescope InvalidJudgment
+    UnadmittedRule Accepted RejectedDiagram
+  :checking
+    same-context? same-type? same-term? local-type
+    declared-context? declared-type? declared-expression?
+    well-scoped-term? well-formed-judgment? valid-diagram-geometry?
+    validate-diagram-shape check-diagram
+  :elaboration
+    elaborate-diagram notation-family
+  :presentation
+    schema-reader-contract diagram-description canonical-diagram
+  :examples
+    example-plus-diagram example-lambda-diagram
+    example-plus-notation example-lambda-notation
+  :unexported
+    binder-name distinct-binders? on-same-source? before-bar?
+    after-bar? before-other? ordered-premises? ordered-premise-tail? located-valid?
+    valid-source-layout?
+    known-plus? known-plus-fields? known-lambda? known-lambda-fields?
+    resolved-binders? name-in-binders?
+    well-formed-premises? unicode-bar source-span-of-judgment
+    source-layout-valid? diagram-geometry-valid? validate-diagram-fields
+    diagram-telescope-valid? diagram-premises-valid? diagram-conclusion-valid?
+    known-rule-shape? known-diagram-shape? diagram-rule elaborate-diagram-checked
+    render-notation-error
+    context-meta-named? type-meta-named? expression-meta-scoped?
+    context-meta? type-meta? resolved-binder? judgment-matches?
+    lambda-term-matches? function-integer-type? lambda-judgment-matches?
+    notation-has-rule? notation-rejected? check-diagram-validation
+    accepted-diagram-result elaborate-diagram-after-check
+    example-plus-binders example-plus-premises example-plus-conclusion
+    example-lambda-binders example-lambda-premises example-lambda-conclusion
+
+
+;;; Sort-indexed *descriptions* of a schema (untrusted until elaborated)
+
+| These are object-language SYMBOLS, not Monad's ambient Context and Type.
+| Their use never changes the kernel's type checking or conversion rules.
+;;; I. Mathematical declarations and constructors
+
+data SContext :: Set
+  ContextName     : String → SContext
+  ExtendedContext : SContext → SType → SContext
+
+
+data SType :: Set
+  IntegerType  : SType
+  TypeName     : String → SType
+  FunctionType : SType → SType → SType
+
+
+data STerm :: Set
+  ExpressionName : String → STerm
+  AddedTerm      : STerm → STerm → STerm
+  LambdaTerm     : String → SType → STerm → STerm
+  SIntegerTerm   : Int → STerm
+  SLocalTerm     : Int → STerm
+  SCallTerm      : STerm → STerm → STerm
+
+
+| The context in an ExpressionMeta declaration is part of its sort.
+| For example, =body : Expr (Γ ▷ A)= differs from =body : Expr Γ=.
+data MetaBinder :: Set
+  ContextMeta    : String → MetaBinder
+  TypeMeta       : String → MetaBinder
+  ExpressionMeta : String → SContext → MetaBinder
+
+
+| One judgment is one immutable, source-located semantic capture. Keeping
+| =SourceSpan= from the reader avoids manufacturing positions after a macro.
+data SJudgment :: Set
+  LocatedJudgment : SContext → STerm → SType → SourceSpan → SJudgment
+
+
+| The bar span covers only the glyph run. A label is stored separately;
+| a multi-premise rule may have several ordered captures on the same row.
+data RuleDiagram :: Set
+  Diagram : String → Rule → [MetaBinder] → [SJudgment] → String → SourceSpan → SJudgment → RuleDiagram
+
+
+data NotationError :: Set
+  InvalidSource    : NotationError
+  InvalidBar       : NotationError
+  InvalidTelescope : NotationError
+  InvalidJudgment  : NotationError
+  UnadmittedRule   : NotationError
+
+
+| Accepted contains the first-class, constructively admissible family.
+| RejectedDiagram has no plan, derivation, or sealed Proof payload.
+data NotationResult :: Set
+  Accepted        : String → Rule → SchemaFamily → NotationResult
+  RejectedDiagram : NotationError → NotationResult
+
+
+;;; Structural equality: symbolic forms are compared, not stringified
+
+same-context? : SContext → SContext → Bool
+same-context? (ContextName lhs) (ContextName rhs) = (= lhs rhs)
+same-context? (ExtendedContext lhs la) (ExtendedContext rhs ra) =
+    same-context? lhs rhs and same-type? la ra
+same-context? _ _ = False
+
+
+same-type? : SType → SType → Bool
+same-type? IntegerType IntegerType = True
+same-type? (TypeName lhs) (TypeName rhs) = (= lhs rhs)
+same-type? (FunctionType a b) (FunctionType c d) =
+    same-type? a c and same-type? b d
+same-type? _ _ = False
+
+
+same-term? : STerm → STerm → Bool
+same-term? (ExpressionName lhs) (ExpressionName rhs) = (= lhs rhs)
+same-term? (AddedTerm a b) (AddedTerm c d) =
+    same-term? a c and same-term? b d
+same-term? (LambdaTerm x a e) (LambdaTerm y b f) =
+    x = y and same-type? a b and same-term? e f
+same-term? (SIntegerTerm a) (SIntegerTerm b) = (= a b)
+same-term? (SLocalTerm a) (SLocalTerm b) = (= a b)
+same-term? (SCallTerm f x) (SCallTerm g y) =
+    same-term? f g and same-term? x y
+same-term? _ _ = False
+
+
+;;; Metavariable telescope: uniqueness, kinds and dependencies
+
+binder-name : MetaBinder → String
+binder-name (ContextMeta name) = name
+binder-name (TypeMeta name) = name
+binder-name (ExpressionMeta name _) = name
+
+
+name-in-binders? : String → [MetaBinder] → Bool
+name-in-binders? _ [] = False
+name-in-binders? name [first|remaining] | name = binder-name first = True
+name-in-binders? name [_|remaining] = name-in-binders? name remaining
+
+
+distinct-binders? : [MetaBinder] → Bool
+distinct-binders? [] = True
+distinct-binders? [first|remaining] =
+    length (binder-name first) > 0 and
+    not (name-in-binders? (binder-name first) remaining) and
+      distinct-binders? remaining
+
+
+| Binders are resolved against the preceding telescope only. The current
+| binder cannot refer to itself, and a declared expression's context must
+| already be well formed before the expression is introduced.
+context-meta-named? : MetaBinder → String → Bool
+context-meta-named? (ContextMeta bound) name = (= name bound)
+context-meta-named? _ _ = False
+
+
+type-meta-named? : MetaBinder → String → Bool
+type-meta-named? (TypeMeta bound) name = (= name bound)
+type-meta-named? _ _ = False
+
+
+expression-meta-scoped? : MetaBinder → SContext → String → Bool
+expression-meta-scoped? (ExpressionMeta bound scope) gamma name =
+    (= bound name) and same-context? scope gamma
+expression-meta-scoped? _ _ _ = False
+
+
+context-meta? : MetaBinder → Bool
+context-meta? (ContextMeta _) = True
+context-meta? _ = False
+
+
+type-meta? : MetaBinder → Bool
+type-meta? (TypeMeta _) = True
+type-meta? _ = False
+
+
+judgment-matches? : SJudgment → SContext → STerm → SType → Bool
+judgment-matches? (LocatedJudgment actual-context actual-term actual-type _) context term ty =
+    same-context? actual-context context and
+      same-term? actual-term term and same-type? actual-type ty
+
+
+lambda-term-matches? : STerm → String → String → Bool
+lambda-term-matches? (LambdaTerm _ actual-domain actual-body) domain body =
+    same-type? actual-domain (TypeName domain) and
+      same-term? actual-body (ExpressionName body)
+lambda-term-matches? _ _ _ = False
+
+
+function-integer-type? : SType → String → Bool
+function-integer-type? (FunctionType actual-domain actual-result) domain =
+    same-type? actual-domain (TypeName domain) and
+      same-type? actual-result IntegerType
+function-integer-type? _ _ = False
+
+
+lambda-judgment-matches? : SJudgment → String → String → String → Bool
+lambda-judgment-matches? (LocatedJudgment context expression ty _) gamma domain body =
+    same-context? context (ContextName gamma) and
+      lambda-term-matches? expression domain body and
+      function-integer-type? ty domain
+
+
+declared-context? : [MetaBinder] → SContext → Bool
+declared-context? [] (ContextName _) = False
+declared-context? [first|rest] (ContextName name) =
+    if (context-meta-named? first name)
+      True
+      (declared-context? rest (ContextName name))
+declared-context? binders (ExtendedContext gamma ty) =
+    declared-context? binders gamma and declared-type? binders ty
+
+
+declared-type? : [MetaBinder] → SType → Bool
+declared-type? _ IntegerType = True
+declared-type? [] (TypeName _) = False
+declared-type? [first|rest] (TypeName name) =
+    if (type-meta-named? first name)
+      True
+      (declared-type? rest (TypeName name))
+declared-type? binders (FunctionType domain codomain) =
+    declared-type? binders domain and declared-type? binders codomain
+
+
+declared-expression? : [MetaBinder] → SContext → String → Bool
+declared-expression? [] _ _ = False
+declared-expression? [first|rest] gamma name =
+    if (expression-meta-scoped? first gamma name)
+      True
+      (declared-expression? rest gamma name)
+
+
+resolved-binders? : [MetaBinder] → [MetaBinder] → Bool
+resolved-binders? _ [] = True
+resolved-binders? preceding [first|remaining] = resolved-binder? preceding first remaining
+
+
+resolved-binder? : [MetaBinder] → MetaBinder → [MetaBinder] → Bool
+resolved-binder? preceding (ContextMeta name) remaining =
+    resolved-binders? (prepend (ContextMeta name) preceding) remaining
+resolved-binder? preceding (TypeMeta name) remaining =
+    resolved-binders? (prepend (TypeMeta name) preceding) remaining
+resolved-binder? preceding (ExpressionMeta name gamma) remaining =
+    if (declared-context? preceding gamma)
+      (resolved-binders? (prepend (ExpressionMeta name gamma) preceding) remaining)
+      False
+
+
+| A source object can be scoped without already being typed. This allows
+| a useful diagnostic instead of pretending every parsed diagram is valid.
+| De Bruijn indices identify local variables without name capture. The
+| zero index selects the most recently bound value; a negative index and a
+| reference beyond the available binders are ill-scoped.
+local-type : SContext → Int → SType?
+local-type _ depth | depth < 0 = nil
+local-type (ContextName _) _ = nil
+local-type (ExtendedContext _ ty) 0 = ty
+local-type (ExtendedContext gamma _) depth = local-type gamma (depth - 1)
+
+
+well-scoped-term? : [MetaBinder] → SContext → STerm → Bool
+well-scoped-term? binders gamma (ExpressionName name) =
+    declared-expression? binders gamma name
+well-scoped-term? binders gamma (AddedTerm left right) =
+    well-scoped-term? binders gamma left and
+      well-scoped-term? binders gamma right
+well-scoped-term? binders gamma (LambdaTerm _ domain body) =
+    declared-type? binders domain and
+      well-scoped-term? binders (ExtendedContext gamma domain) body
+well-scoped-term? _ _ (SIntegerTerm _) = True
+well-scoped-term? _ gamma (SLocalTerm depth) =
+    local-type gamma depth
+      | nil -> False
+      | _ -> True
+well-scoped-term? binders gamma (SCallTerm function argument) =
+    well-scoped-term? binders gamma function and
+      well-scoped-term? binders gamma argument
+
+
+well-formed-judgment? : [MetaBinder] → SJudgment → Bool
+well-formed-judgment? binders (LocatedJudgment gamma expression ty _) =
+    declared-context? binders gamma and
+      declared-type? binders ty and
+      well-scoped-term? binders gamma expression
+
+
+;;; Reader geometry: source spans remain half-open and file-local
+
+located-valid? : SJudgment → Bool
+located-valid? (LocatedJudgment _ _ _ span) = source-span-valid? span
+
+
+on-same-source? : SourceSpan → SourceSpan → Bool
+on-same-source? first second =
+    (= (source-span-file first) (source-span-file second))
+
+
+before-bar? : SourceSpan → SourceSpan → Bool
+before-bar? premise bar =
+    on-same-source? premise bar and
+      source-span-end-line premise < source-span-start-line bar
+
+
+after-bar? : SourceSpan → SourceSpan → Bool
+after-bar? bar conclusion =
+    on-same-source? bar conclusion and
+      source-span-end-line bar < source-span-start-line conclusion
+
+
+before-other? : SourceSpan → SourceSpan → Bool
+before-other? left right =
+    on-same-source? left right and
+      (source-span-end-line left < source-span-start-line right or
+        (source-span-end-line left = source-span-start-line right and
+         source-span-end-column left <= source-span-start-column right))
+
+
+| Premises may share a source line but their spans cannot overlap. A
+| head-to-tail traversal validates their original order without sorting.
+ordered-premises? : SourceSpan → [SJudgment] → Bool
+ordered-premises? _ [] = True
+ordered-premises? bar [first|remaining] =
+    ordered-premise-first? bar first remaining
+
+
+ordered-premise-first? : SourceSpan → SJudgment → [SJudgment] → Bool
+ordered-premise-first? bar (LocatedJudgment _ _ _ first) remaining =
+    source-span-valid? first and before-bar? first bar and
+      ordered-premise-tail? bar first remaining
+
+
+| Carry the previous span explicitly. No partial =head=, no destructuring
+| through =case=, and no pair of adjacent premise captures can overlap.
+ordered-premise-tail? : SourceSpan → SourceSpan → [SJudgment] → Bool
+ordered-premise-tail? _ _ [] = True
+ordered-premise-tail? bar previous [next|remaining] =
+    ordered-premise-after? bar previous next remaining
+
+
+ordered-premise-after? : SourceSpan → SourceSpan → SJudgment → [SJudgment] → Bool
+ordered-premise-after? bar previous (LocatedJudgment _ _ _ next) remaining =
+    source-span-valid? next and before-bar? next bar and
+      before-other? previous next and
+      ordered-premise-tail? bar next remaining
+
+
+unicode-bar : Int → String
+unicode-bar count | <= 0 = ""
+unicode-bar count = "─" ++ unicode-bar (count - 1)
+
+
+well-formed-premises? : [MetaBinder] → [SJudgment] → Bool
+well-formed-premises? _ [] = True
+well-formed-premises? binders [first|remaining] =
+    well-formed-judgment? binders first and
+      well-formed-premises? binders remaining
+
+
+valid-source-layout? : RuleDiagram → Bool
+valid-source-layout? (Diagram _ _ _ diagram-premises _ bar-span result-judgment) =
+    source-layout-valid? diagram-premises bar-span (source-span-of-judgment result-judgment)
+
+
+source-layout-valid? : [SJudgment] → SourceSpan → SourceSpan → Bool
+source-layout-valid? premises bar-span conclusion-span =
+    source-span-valid? bar-span and
+    length bar-span.file > 0 and
+    source-span-valid? conclusion-span and
+    after-bar? bar-span conclusion-span and
+    ordered-premises? bar-span premises
+
+
+valid-diagram-geometry? : RuleDiagram → Bool
+valid-diagram-geometry? (Diagram _ _ _ _ bar-text bar-span _) =
+    diagram-geometry-valid? bar-text bar-span
+
+
+diagram-geometry-valid? : String → SourceSpan → Bool
+diagram-geometry-valid? bar-text bar-span =
+    source-span-valid? bar-span and
+    (= (source-span-start-line bar-span) (source-span-end-line bar-span)) and
+    (= (- (source-span-end-column bar-span) (source-span-start-column bar-span))
+       (scalar-count bar-text)) and
+    scalar-count bar-text >= 3 and
+    (= bar-text (unicode-bar (scalar-count bar-text)))
+
+
+;;; Exact admissible shapes: untrusted diagrams never create a kernel rule
+
+| Plus requires two premises, IN ORDER, and the exact result =e₁+e₂=.
+| Alpha-renaming the metavariables is allowed because the check compares
+| binding occurrences, not an English rule label.
+known-plus? : [MetaBinder] → [SJudgment] → SJudgment → Bool
+known-plus? binders premises conclusion =
+    (if (= (length binders) 3)
+        (if (= (length premises) 2)
+            (known-plus-fields? (nth binders 0) (nth binders 1) (nth binders 2)
+                                (nth premises 0) (nth premises 1) conclusion)
+            False)
+        False)
+
+
+known-plus-fields? : MetaBinder → MetaBinder → MetaBinder → SJudgment →
+                             SJudgment → SJudgment → Bool
+known-plus-fields? context left right first-premise second-premise conclusion =
+    context-meta? context and
+      expression-meta-scoped? left (ContextName (binder-name context)) (binder-name left) and
+      expression-meta-scoped? right (ContextName (binder-name context)) (binder-name right) and
+      judgment-matches? first-premise (ContextName (binder-name context))
+        (ExpressionName (binder-name left)) IntegerType and
+      judgment-matches? second-premise (ContextName (binder-name context))
+        (ExpressionName (binder-name right)) IntegerType and
+      judgment-matches? conclusion (ContextName (binder-name context))
+        (AddedTerm (ExpressionName (binder-name left)) (ExpressionName (binder-name right)))
+        IntegerType
+
+
+| The single premise lives in the EXTENDED context. This rejects an
+| accidentally un-discharged binder, even if its names look identical.
+known-lambda? : [MetaBinder] → [SJudgment] → SJudgment → Bool
+known-lambda? binders premises conclusion =
+    (if (= (length binders) 3)
+        (if (= (length premises) 1)
+            (known-lambda-fields? (nth binders 0) (nth binders 1) (nth binders 2)
+                                  (nth premises 0) conclusion)
+            False)
+        False)
+
+
+known-lambda-fields? : MetaBinder → MetaBinder → MetaBinder → SJudgment → SJudgment → Bool
+known-lambda-fields? context domain body premise conclusion =
+    context-meta? context and type-meta? domain and
+      expression-meta-scoped? body
+        (ExtendedContext (ContextName (binder-name context)) (TypeName (binder-name domain)))
+        (binder-name body) and
+      judgment-matches? premise
+        (ExtendedContext (ContextName (binder-name context)) (TypeName (binder-name domain)))
+        (ExpressionName (binder-name body)) IntegerType and
+      lambda-judgment-matches? conclusion (binder-name context)
+        (binder-name domain) (binder-name body)
+| This stage is independent of any admitted rule. Structural rule search
+| consumes it, so a well-formed but unprovable diagram never becomes a rule.
+validate-diagram-shape : RuleDiagram → NotationError?
+validate-diagram-shape diagram = (validate-diagram-fields diagram)
+
+
+define (validate-diagram-fields [diagram : RuleDiagram] -> NotationError?)
+  diagram | not (valid-source-layout? diagram) -> InvalidSource
+  diagram | not (valid-diagram-geometry? diagram) -> InvalidBar
+  diagram | not (diagram-telescope-valid? diagram) -> InvalidTelescope
+  diagram | not (diagram-premises-valid? diagram) -> InvalidJudgment
+  diagram | not (diagram-conclusion-valid? diagram) -> InvalidJudgment
+  _ -> nil
+
+
+source-span-of-judgment : SJudgment → SourceSpan
+source-span-of-judgment (LocatedJudgment _ _ _ span) = span
+
+
+| Only the original two-shape compatibility API performs name-restricted
+| recognition. Its structural preflight is shared with generalized search.
+| A rule name alone never bypasses geometry, scope or telescope checks.
+check-diagram : RuleDiagram → NotationError?
+check-diagram diagram =
+    (check-diagram-validation diagram (validate-diagram-fields diagram))
+
+
+define (check-diagram-validation [diagram : RuleDiagram] [validation : NotationError?] -> NotationError?)
+  diagram nil | known-diagram-shape? diagram -> nil
+  diagram nil -> UnadmittedRule
+  _ problem -> problem
+
+
+known-rule-shape? : Rule → [MetaBinder] → [SJudgment] → SJudgment → Bool
+known-rule-shape? rule binders premises conclusion = (schema-equal? rule PlusRule and known-plus? binders premises conclusion) or (schema-equal? rule LambdaRule and known-lambda? binders premises conclusion)
+
+
+diagram-telescope-valid? : RuleDiagram → Bool
+diagram-telescope-valid? (Diagram _ _ binders _ _ _ _) =
+    distinct-binders? binders and resolved-binders? [] binders
+
+
+diagram-premises-valid? : RuleDiagram → Bool
+diagram-premises-valid? (Diagram _ _ binders captured-judgments _ _ _) =
+    well-formed-premises? binders captured-judgments
+
+
+diagram-conclusion-valid? : RuleDiagram → Bool
+diagram-conclusion-valid? (Diagram _ _ binders _ _ _ result-judgment) =
+    well-formed-judgment? binders result-judgment
+
+
+known-diagram-shape? : RuleDiagram → Bool
+known-diagram-shape? (Diagram _ rule binders captured-judgments _ _ result-judgment) =
+    known-rule-shape? rule binders captured-judgments result-judgment
+
+
+| A rejected surface diagram never manufactures a =SchemaFamily=. A rule
+| name alone has no authority: admission already checked the full shape.
+elaborate-diagram : RuleDiagram → NotationResult
+elaborate-diagram diagram =
+    elaborate-diagram-checked diagram
+      (diagram-description diagram) (diagram-rule diagram)
+
+
+elaborate-diagram-checked : RuleDiagram → String → Rule → NotationResult
+elaborate-diagram-checked diagram name rule =
+    elaborate-diagram-after-check diagram name rule (check-diagram diagram)
+
+
+elaborate-diagram-after-check : RuleDiagram → String → Rule →
+                                        NotationError? → NotationResult
+elaborate-diagram-after-check _ name rule nil = accepted-diagram-result name rule
+elaborate-diagram-after-check _ _ _ problem = RejectedDiagram problem
+
+
+accepted-diagram-result : String → Rule → NotationResult
+accepted-diagram-result name PlusRule = Accepted name PlusRule plus-family
+accepted-diagram-result name LambdaRule = Accepted name LambdaRule lambda-family
+accepted-diagram-result _ _ = RejectedDiagram UnadmittedRule
+
+
+notation-has-rule? : NotationResult → Rule → Bool
+notation-has-rule? (Accepted _ actual-rule _) expected = schema-equal? actual-rule expected
+notation-has-rule? _ _ = False
+
+
+notation-rejected? : NotationResult → Bool
+notation-rejected? (RejectedDiagram _) = True
+notation-rejected? _ = False
+
+
+notation-family : NotationResult → SchemaFamily?
+notation-family (Accepted _ _ family) = family
+notation-family (RejectedDiagram _) = nil
+
+
+| Portable description for the planned module-owned block reader. It is NOT
+| a registration with the native reader registry in the current snapshot.
+schema-reader-contract : ReaderDescription
+schema-reader-contract = reader-description "Logic.Derivation.Notation" "RuleDiagram"
+    "schema NAME where: capture judgments, a Unicode inference bar, and conclusion"
+
+
+diagram-description : RuleDiagram → String
+diagram-description (Diagram name _ _ _ _ _ _) = name
+
+
+diagram-rule : RuleDiagram → Rule
+diagram-rule (Diagram _ rule _ _ _ _ _) = rule
+
+
+| Canonical pretty-printing reuses the existing centered Unicode rule bars.
+| A failed diagram remains inspectable but cannot display as a certified
+| inference rule or produce evidence.
+canonical-diagram : NotationResult → String
+canonical-diagram (Accepted name rule _) = "schema " ++ name ++ " where\n" ++ render-schema (rule-schema rule)
+canonical-diagram (RejectedDiagram problem) = render-notation-error problem
+
+
+render-notation-error : NotationError → String
+render-notation-error InvalidSource = "Rejected: InvalidSource"
+render-notation-error InvalidBar = "Rejected: InvalidBar"
+render-notation-error InvalidTelescope = "Rejected: InvalidTelescope"
+render-notation-error InvalidJudgment = "Rejected: InvalidJudgment"
+render-notation-error UnadmittedRule = "Rejected: UnadmittedRule"
+
+
+instance Show NotationResult
+  render result -> canonical-diagram result
+
+
+;;; Fixtures: source-line spans are original one-based half-open positions
+
+| The two premise captures share one line, and the bar/conclusion each
+| occupy a later line. Coordinates use Unicode scalar, not byte, offsets.
+define [example-plus-binders :: [MetaBinder]]
+  prepend (ContextMeta "Γ")
+    (prepend (ExpressionMeta "e₁" (ContextName "Γ"))
+      (prepend (ExpressionMeta "e₂" (ContextName "Γ")) []))
+
+
+define [example-plus-premises :: [SJudgment]]
+  prepend (LocatedJudgment (ContextName "Γ") (ExpressionName "e₁") IntegerType (source-span "Rules.mon" 4 6 4 20))
+    (prepend (LocatedJudgment (ContextName "Γ") (ExpressionName "e₂") IntegerType (source-span "Rules.mon" 4 25 4 39)) [])
+
+
+define [example-plus-conclusion :: SJudgment]
+  LocatedJudgment (ContextName "Γ") (AddedTerm (ExpressionName "e₁") (ExpressionName "e₂")) IntegerType (source-span "Rules.mon" 6 11 6 34)
+
+
+define [example-plus-diagram :: RuleDiagram]
+  Diagram "plus" PlusRule example-plus-binders example-plus-premises "──────────────────────────────────────" (source-span "Rules.mon" 5 3 5 41) example-plus-conclusion
+
+
+define [example-lambda-binders :: [MetaBinder]]
+  prepend (ContextMeta "Γ")
+    (prepend (TypeMeta "A")
+      (prepend (ExpressionMeta "body" (ExtendedContext (ContextName "Γ") (TypeName "A"))) []))
+
+
+define [example-lambda-premises :: [SJudgment]]
+  prepend (LocatedJudgment (ExtendedContext (ContextName "Γ") (TypeName "A")) (ExpressionName "body") IntegerType (source-span "Rules.mon" 12 8 12 32)) []
+
+
+define [example-lambda-conclusion :: SJudgment]
+  LocatedJudgment (ContextName "Γ") (LambdaTerm "x" (TypeName "A") (ExpressionName "body")) (FunctionType (TypeName "A") IntegerType) (source-span "Rules.mon" 14 10 14 47)
+
+
+define [example-lambda-diagram :: RuleDiagram]
+  Diagram "lambda" LambdaRule example-lambda-binders example-lambda-premises "──────────────────────────────────────" (source-span "Rules.mon" 13 3 13 41) example-lambda-conclusion
+
+
+define [example-plus-notation :: NotationResult]
+  elaborate-diagram example-plus-diagram
+
+
+define [example-lambda-notation :: NotationResult]
+  elaborate-diagram example-lambda-diagram
+
+
+
+define [plus-notation-admitted? :: Bool]
+  notation-has-rule? example-plus-notation PlusRule
+
+
+define [lambda-notation-admitted? :: Bool]
+  notation-has-rule? example-lambda-notation LambdaRule
+
+class NotationLaws where
+  law plus-notation-is-constructive :: Bool
+    plus-notation-admitted?
+
+  law lambda-notation-is-constructive :: Bool
+    lambda-notation-admitted?
+
+  law no-bogus-rule-is-admitted :: Bool
+    notation-rejected? (elaborate-diagram
+      (Diagram "bogus" IntegerRule [] [] "────"
+        (source-span "Rules.mon" 1 1 1 5)
+        (LocatedJudgment (ContextName "Γ") (ExpressionName "e") IntegerType
+          (source-span "Rules.mon" 2 1 2 8))))
+
+
+tests
+  :inference-notation:
+  assert-eq plus-notation-admitted? True "Plus is only accepted by structural admissibility recognition"
+  :inference-notation:
+  assert-eq lambda-notation-admitted? True "Lambda discharges the exact extended context"

@@ -1,0 +1,340 @@
+;;; Pipeline.mon --- Canonical checked compiler entry points
+
+:author   Laluxx
+:version  0.12.0
+:keywords compiler driver phase-boundaries source-object artifact-gating
+
+;;; Commentary:
+
+ There are SEVEN explicitly distinguished entry types today:
+
+   1. Plain mutable-local source CFG: verified source -> SSA -> virtual CFG
+      -> physical allocation -> native selection -> ELF64 ET_REL.
+   2. Word-level effect SSA: checked effects and exact phi edges -> calls,
+      frames and relocation-bearing native output -> ELF64 ET_REL.
+   3. Typed runtime HIR: checked machine-word signatures, nominal block
+      arguments and independent erasure audit -> the SAME effect-SSA route.
+      This is not a claim of Agda-dependent HIR erasure or kernel admission.
+   4. Local BVL-style optimized RuntimeHIR: check source -> propose word
+      substitutions -> independently replay exact transformation -> reuse
+      the SAME effect-SSA/ELF64 backend (without claiming kernel admission).
+   5. Closed, lexically captured functional source: independently audit
+      static closure calls into RuntimeHIR, then use the Cycle 02 optimized
+      object pipeline; escaping closures are deliberately refused.
+   6. Audited first-order environment/layout phase: checked explicit code
+      labels and capture records -> checked expansion -> RuntimeHIR -> ELF64.
+   7. Kernel-anchored frontend: original kernel goals are independently
+      replayed, explicit @0 positions removed and independently audited,
+      then forwarded to the SAME canonical runtime-HIR object pipeline.
+
+ The second route does not pass through the original graph-coloring allocator.
+ They are not one graph with a hidden conversion, and an effectful result is
+ not a verified instance of the plain source-lowering path. Combining their
+ result types through a tagged sum does NOT erase that distinction.
+
+ The first six routes consume explicitly represented word-level programs.
+ The seventh submits original Core anchors to independent source replay,
+ checks the explicit proof-only erasure mask and then uses the same backend.
+ This is a restricted source-typing + erasure boundary, not a theorem that
+ an arbitrary Agda Core term means a particular native machine operation.
+ Foreign ABI and runtime primitive interpretations remain explicit obligations.
+
+ Compiler outputs are available only through a successful verification path.
+ Since these algebraic datatypes have public constructors, their checks are
+ enforced by the exported driver API, not by unforgeable language privacy.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.CFG
+import Compiler.IR.EffectSSA
+import Compiler.IR.Machine
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Driver.OptimizedRuntime
+import Compiler.Driver.Closure
+import Compiler.Driver.FirstOrder
+import Compiler.IR.BVI
+import Compiler.IR.BVIRecursive
+import Compiler.Driver.Recursive
+import Compiler.Driver.WordStage
+import Compiler.Driver.StackStage
+import Compiler.Driver.LabStage
+import Compiler.Driver.NativeLab
+import Compiler.IR.LabRecursive
+import Compiler.IR.StackRecursive
+import Compiler.IR.FirstOrder
+import Compiler.IR.Closure
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Checkers.KernelAdmission
+import Compiler.Frontend.Kernel.Source
+import Compiler.Frontend.Kernel.Driver
+import Compiler.Frontend.Kernel.Representation.World
+import Compiler.Target.X64.ABI
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Verify
+import Compiler.Pass.Effects.Object
+import Compiler.Pass.Effects.Audit
+
+module Compiler.Driver.Pipeline where
+
+
+;;; I. The source-level representation is part of the request
+
+data CompilationRequest :: Set
+  CompilePlainCFG : Nat → RegisterBank → List RegisterBinding →
+                    SourceCFG → CompilationRequest
+  CompileEffects : Nat → String → EffectCFG → CompilationRequest
+  CompileRuntimeHIR : Nat → RuntimeFunction → CompilationRequest
+  CompileOptimizedRuntime : Nat → RuntimeFunction → CompilationRequest
+  CompileClosureSource : Nat → ClosureProgram → CompilationRequest
+  CompileFirstOrderSource : Nat → ClosureProgram → FirstOrderProgram → CompilationRequest
+  CompileRecursiveScalarNative : Nat → BVIRecProgram → CompilationRequest
+  CompileKernelSource : (k n : Nat) → Signature k → Context n →
+                        List KernelRequest → Nat → RepresentationWorld n → SourceFunction n →
+                        CompilationRequest
+
+
+;;; II. Outcome is explicitly tagged by its independently checked path
+
+data CompilationResult :: Set
+  PlainObject : VerifiedObject → CompilationResult
+  EffectObject : VerifiedEffectObject → CompilationResult
+  TypedRuntimeObject : VerifiedRuntimeObject → CompilationResult
+  OptimizedTypedObject : OptimizedRuntimeObject → CompilationResult
+  ClosedFunctionalObject : VerifiedClosureObject → CompilationResult
+  FirstOrderFunctionalObject : VerifiedFirstOrderObject → CompilationResult
+  RecursiveScalarNativeObject : CheckedNativeLab → CompilationResult
+  KernelSourceObject : (k n : Nat) → (Σ : Signature k) →
+                       (Γ : Context n) → VerifiedKernelObject Σ Γ →
+                       CompilationResult
+
+
+data CompilationError :: Set
+  PlainPipelineFailed : ObjectFailure → CompilationError
+  EffectPipelineFailed : EffectCompileError → CompilationError
+  RuntimePipelineFailed : RuntimeObjectError → CompilationError
+  OptimizedPipelineFailed : OptimizedRuntimeError → CompilationError
+  ClosurePipelineFailed : ClosureCompilationError → CompilationError
+  FirstOrderPipelineFailed : FirstOrderCompilationError → CompilationError
+  RecursiveNativePipelineFailed : NativeLabFailure → CompilationError
+  KernelPipelineFailed : KernelCompilerError → CompilationError
+
+
+;;; III. A single checked entry point, no implicit route coercion
+
+compile-program : CompilationRequest →
+                  Either CompilationError CompilationResult
+compile-program (CompilePlainCFG fuel bank bindings raw) =
+  compile-to-object fuel bank bindings raw
+    | Left failure = Left (PlainPipelineFailed failure)
+    | Right object = Right (PlainObject object)
+compile-program (CompileEffects fuel symbol effectful) =
+  compile-effect-object fuel symbol effectful
+    | Left failure = Left (EffectPipelineFailed failure)
+    | Right object = Right (EffectObject object)
+compile-program (CompileRuntimeHIR fuel source) =
+  compile-runtime-object fuel source
+    | Left failure = Left (RuntimePipelineFailed failure)
+    | Right object = Right (TypedRuntimeObject object)
+compile-program (CompileOptimizedRuntime fuel source) =
+  compile-optimized-runtime fuel source
+    | Left failure = Left (OptimizedPipelineFailed failure)
+    | Right object = Right (OptimizedTypedObject object)
+compile-program (CompileClosureSource fuel source) =
+  compile-closure-object fuel source
+    | Left failure = Left (ClosurePipelineFailed failure)
+    | Right object = Right (ClosedFunctionalObject object)
+compile-program (CompileFirstOrderSource fuel original proposed) =
+  compile-first-order-object fuel original proposed
+    | Left failure = Left (FirstOrderPipelineFailed failure)
+    | Right object = Right (FirstOrderFunctionalObject object)
+compile-program (CompileRecursiveScalarNative fuel source) =
+  prepare-recursive-native fuel source
+    | Left failure = Left (RecursiveNativePipelineFailed failure)
+    | Right object = Right (RecursiveScalarNativeObject object)
+compile-program (CompileKernelSource k n Σ Γ requests fuel world source) =
+  compile-kernel-source fuel Σ Γ requests world source
+    | Left failure = Left (KernelPipelineFailed failure)
+    | Right object = Right (KernelSourceObject k n Σ Γ object)
+
+
+;;; IV. Only checked results have public byte projections
+
+compiled-bytes : CompilationResult → ByteVector
+compiled-bytes (PlainObject object) = accepted-object-file object
+compiled-bytes (EffectObject object) = accepted-effect-bytes object
+compiled-bytes (TypedRuntimeObject object) = runtime-object-bytes object
+compiled-bytes (OptimizedTypedObject object) = optimized-object-bytes object
+compiled-bytes (ClosedFunctionalObject object) = closure-object-bytes object
+compiled-bytes (FirstOrderFunctionalObject object) = first-object-bytes object
+compiled-bytes (RecursiveScalarNativeObject object) = native-lab-bytes object
+compiled-bytes (KernelSourceObject _ _ _ _ object) =
+  kernel-object-bytes object
+
+compiled-length : CompilationResult → Nat
+compiled-length result = length (compiled-bytes result)
+
+is-effectful-route? : CompilationResult → Bool
+is-effectful-route? (EffectObject _) = True
+is-effectful-route? (TypedRuntimeObject _) = True
+is-effectful-route? (OptimizedTypedObject _) = True
+is-effectful-route? (ClosedFunctionalObject _) = True
+is-effectful-route? (FirstOrderFunctionalObject _) = True
+is-effectful-route? (RecursiveScalarNativeObject _) = False
+is-effectful-route? (PlainObject _) = False
+is-effectful-route? (KernelSourceObject _ _ _ _ _) = True
+
+
+;;; V. Diagnostic-friendly acceptance probes
+
+compilation-accepts? : CompilationRequest → Bool
+compilation-accepts? request =
+  compile-program request
+    | Left _ = False
+    | Right _ = True
+
+compilation-rejects? : CompilationRequest → Bool
+compilation-rejects? request = not (compilation-accepts? request)
+
+verified-nonempty? : CompilationResult → Bool
+verified-nonempty? result = compiled-length result > 0
+
+plain-accepted? : CompilationRequest → Bool
+plain-accepted? request =
+  compile-program request
+    | Right (PlainObject _) = True
+    | _ = False
+
+effects-accepted? : CompilationRequest → Bool
+effects-accepted? request =
+  compile-program request
+    | Right (EffectObject _) = True
+    | _ = False
+
+runtime-hir-accepted? : CompilationRequest → Bool
+runtime-hir-accepted? request =
+  compile-program request
+    | Right (TypedRuntimeObject _) = True
+    | _ = False
+
+optimized-hir-accepted? : CompilationRequest → Bool
+optimized-hir-accepted? request =
+  compile-program request
+    | Right (OptimizedTypedObject _) = True
+    | _ = False
+
+
+first-order-functional-accepted? : CompilationRequest → Bool
+first-order-functional-accepted? request =
+  compile-program request
+    | Right (FirstOrderFunctionalObject _) = True
+    | _ = False
+
+closed-functional-accepted? : CompilationRequest → Bool
+closed-functional-accepted? request =
+  compile-program request
+    | Right (ClosedFunctionalObject _) = True
+    | _ = False
+
+
+;;; VI. Kernel-admitted source route: do not confuse with typed RuntimeHIR
+
+kernel-frontend-accepted? : CompilationRequest → Bool
+kernel-frontend-accepted? request =
+  compile-program request
+    | Right (KernelSourceObject _ _ _ _ _) = True
+    | _ = False
+
+| TypedRuntimeObject deliberately remains a separate result constructor:
+| word-level checking alone is never a proof of original kernel admission.
+
+
+;;; VII. Audited recursive DataLang plans are not machine-code objects
+
+| This intentionally returns a different type than CompilationResult.
+| Recursive calls are executable in the IR semantics, but machine-code
+| internal-call lowering still needs its own code/stack relation proof.
+prepare-recursive-bvi : Nat → BVIRecProgram →
+                        Either RecursiveStageError RecursiveStage
+prepare-recursive-bvi fuel source =
+  prepare-recursive-stage fuel source
+
+
+prepare-recursive-from-legacy : Nat → BVIProgram →
+                                Either RecursiveStageError RecursiveStage
+prepare-recursive-from-legacy fuel source =
+  prepare-legacy-bvi-stage fuel source
+
+
+;;; VIII. DataLang-to-WordLang remains a distinct, non-object phase
+
+| No CompilationResult constructor accepts this type. In particular,
+| interpreting WordLang calls is not native x86-64 internal-call emission.
+prepare-recursive-word : Nat → BVIRecProgram →
+                         Either WordStageError WordStage
+prepare-recursive-word fuel source =
+  prepare-recursive-word-stage fuel source
+
+
+prepare-word-after-data : Nat → RecursiveStage →
+                          Either WordStageError WordStage
+prepare-word-after-data fuel stage =
+  prepare-word-from-recursive fuel stage
+
+
+;;; IX. Canonical Word-to-Stack preservation stage, not an ELF object
+
+| A StackStage is deliberately outside CompilationResult. Frame cells are
+| word-indexed and do not yet encode the native return address or GC roots.
+prepare-recursive-stack : Nat → BVIRecProgram →
+                          Either StackStageFailure StackStage
+prepare-recursive-stack fuel source =
+  prepare-recursive-stack-stage fuel source
+
+
+prepare-stack-from-word : Nat → WordStage →
+                          Either StackStageFailure StackStage
+prepare-stack-from-word fuel source =
+  prepare-stack-after-word fuel source
+
+
+;;; X. Stack-to-Lab is checked but deliberately not an ELF object
+
+| The Lab target has qualified labels and a symbolic return-address PC.
+| A native x86-64 call/return ABI, register map and relocation encoding
+| still require separate validation before a CompilationResult exists.
+prepare-recursive-lab : Nat → BVIRecProgram →
+                        Either LabStageFailure LabStage
+prepare-recursive-lab fuel source =
+  prepare-recursive-lab-stage fuel source
+
+
+prepare-lab-from-stack : Nat → StackStage →
+                         Either LabStageFailure LabStage
+prepare-lab-from-stack fuel source =
+  prepare-lab-after-stack fuel source
+
+
+;;; XI. Restricted pure recursive programs now have real native call bytes
+
+| The native result is limited to admitted static zero-capture closures,
+| pure word operations and no more than six integer arguments. Earlier
+| LabStage remains a separate nonobject phase for unrestricted programs.
+prepare-recursive-scalar-native : Nat → BVIRecProgram →
+                                  Either NativeLabFailure CheckedNativeLab
+prepare-recursive-scalar-native fuel source =
+  prepare-recursive-native fuel source
+
+
+native-recursive-accepted? : CompilationRequest → Bool
+native-recursive-accepted? request =
+  compile-program request
+    | Right (RecursiveScalarNativeObject _) = True
+    | _ = False

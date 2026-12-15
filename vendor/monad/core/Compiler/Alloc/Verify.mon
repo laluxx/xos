@@ -1,0 +1,595 @@
+;;; Verify.mon --- Independent publication gate for physical homes and spill code
+
+:author   Laluxx
+:version  0.2.0
+:keywords compiler proof-checking register-allocation symbolic-refinement no-undef
+
+;;; Commentary:
+
+ An allocation proposal is untrusted, even when it originates from Monad's
+ own coloring algorithm.  This checker accepts a machine program only after
+ independently confirming four layers of obligations:
+
+   (I)   The verified liveness/interference evidence matches the actual CFG.
+   (II)  Each virtual has exactly one declared home, and every slot is owned.
+   (III) Live values never inhabit overlapping physical register units.
+   (IV)  Every emitted machine fragment symbolically refines its virtual
+         instruction, without unexpected clobbers, stores or primitives.
+
+ The source and target block identities, branch destinations, constructor
+ alternatives and parameter inventory must be identical.  All spill slots
+ are below the declared frame size and have distinct owners; scratch units
+ cannot overlap any persistent register home.  Every primitive evaluates
+ its operands before replacing its destination's abstract word.
+
+ This is intentionally a separate *checker* from `Color` and `Rewrite`.
+ It does not trust a cached degree, chosen physical register, reported spill
+ count, instruction schedule, or fragment's asserted destination.  The
+ symbolic replay reconstructs the semantics from raw machine instructions.
+
+ The result is a local refinement certificate for a machine-independent
+ program.  It does not assert that a concrete ISA emitter preserves these
+ semantics, that the source is an admitted Agda term, or that calling
+ conventions and garbage-collector metadata are already implemented.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.Lower.IR
+import Compiler.IR.Virtual
+import Compiler.Lower.Verify
+import Compiler.Lower.Liveness
+import Compiler.IR.Machine
+import Compiler.Alloc.Color
+import Compiler.Alloc.Rewrite
+import Compiler.Alloc.Symbolic
+
+module Compiler.Alloc.Verify where
+
+
+;;; I. Each invariant receives a distinct diagnostic
+
+data AllocationError :: Set
+  InvalidMachineBank : BankError → AllocationError
+  InvalidLivenessCertificate : LiveFailure → AllocationError
+  FalseInterferenceRelation : AllocationError
+  DuplicateVirtualHome : ValueId → AllocationError
+  MissingVirtualHome : ValueId → AllocationError
+  UnexpectedVirtualHome : ValueId → AllocationError
+  RegisterNotAllocatable : ValueId → PhysId → AllocationError
+  AliasConflict : ValueId → ValueId → AllocationError
+  DuplicateStackSlot : SlotId → AllocationError
+  StackSlotOutOfFrame : SlotId → AllocationError
+  FrameInventoryMismatch : AllocationError
+  WrongMachineEntry : AllocationError
+  WrongMachineParameters : AllocationError
+  WrongMachineFrame : AllocationError
+  MissingAllocatedBlock : BlockId → AllocationError
+  AdditionalAllocatedBlock : BlockId → AllocationError
+  DuplicateAllocatedBlock : BlockId → AllocationError
+  WrongFragmentCount : BlockId → AllocationError
+  WrongMachineSuccessors : BlockId → AllocationError
+  WrongMachineTerminator : BlockId → AllocationError
+  UnsafeSpillLoad : BlockId → SlotId → AllocationError
+  UnsafeSpillStore : BlockId → SlotId → AllocationError
+  UnsafeMachineRegisterWrite : BlockId → PhysId → AllocationError
+  BadPrimitiveCount : BlockId → AllocationError
+  IncorrectSpillStoreCount : BlockId → AllocationError
+  SymbolicRefinementFailure : BlockId → SymbolError → AllocationError
+  ForgedLivenessPoint : BlockId → AllocationError
+  WrongMachineBlockInventory : AllocationError
+
+
+;;; II. Recompute liveness and interference before looking at homes
+
+interference-set-subset? : List Interference → List Interference → Bool
+interference-set-subset? [] _ = True
+interference-set-subset? (pair ∷ rest) available =
+  and (interference-member? pair available)
+      (interference-set-subset? rest available)
+
+interference-sets=? : List Interference → List Interference → Bool
+interference-sets=? a b =
+  and (_≡ᵇ_ (length a) (length b))
+      (and (interference-set-subset? a b)
+           (interference-set-subset? b a))
+
+revalidate-analysis : InterferenceGraph →
+                      Either AllocationError InterferenceGraph
+revalidate-analysis (InterferenceReady (LivenessReady verified rows) claimed) =
+  check-liveness verified rows
+    | Left err = Left (InvalidLivenessCertificate err)
+    | Right live =
+        build-interference live
+          | Left err = Left (InvalidLivenessCertificate err)
+          | Right (InterferenceReady _ independentlyComputed)
+              | interference-sets=? claimed independentlyComputed ->
+                  Right (InterferenceReady live independentlyComputed)
+              | otherwise -> Left FalseInterferenceRelation
+
+
+;;; III. A complete one-to-one home map and a dense spill frame
+
+allocation-virtuals : InterferenceGraph → List ValueId
+allocation-virtuals graph =
+  liveness-program (graph-liveness graph)
+    | verified =
+        accepted-virtual verified
+          | VirtualCFG _ _ blocks = canonicalⁿ (all-virtual-values blocks)
+
+find-extra-home : List Home → List ValueId → Maybe ValueId
+find-extra-home [] _ = Nothing
+find-extra-home (home ∷ rest) expected
+  | not (_∈?_ (home-virtual home) expected) ->
+      Just (home-virtual home)
+find-extra-home (_ ∷ rest) expected = find-extra-home rest expected
+
+find-missing-home : List ValueId → List Home → Maybe ValueId
+find-missing-home [] _ = Nothing
+find-missing-home (value ∷ rest) homes =
+  find-home value homes
+    | Nothing = Just value
+    | Just _ = find-missing-home rest homes
+
+find-invalid-register-home : RegisterBank → List Home →
+                             Maybe (ValueId, PhysId)
+find-invalid-register-home _ [] = Nothing
+find-invalid-register-home bank (RegisterHome virtual physical ∷ rest)
+  | not (_∈?_ physical (bank-allocatable-ids bank)) ->
+      Just (virtual , physical)
+find-invalid-register-home bank (_ ∷ rest) =
+  find-invalid-register-home bank rest
+
+find-overflow-slot : Nat → List SlotId → Maybe SlotId
+find-overflow-slot _ [] = Nothing
+find-overflow-slot frame (slot ∷ rest)
+  | not (slot < frame) -> Just slot
+find-overflow-slot frame (_ ∷ rest) =
+  find-overflow-slot frame rest
+
+range-from : Nat → Nat → List Nat
+range-from Z _ = []
+range-from (S remaining) first =
+  first ∷ range-from remaining (S first)
+
+range-below : Nat → List Nat
+range-below count = range-from count Z
+
+check-home-inventory : InterferenceGraph → RegisterBank →
+                       List Home → Nat → Either AllocationError ()
+check-home-inventory graph bank homes frame =
+  first-repeated (home-virtuals homes)
+    | Just duplicate = Left (DuplicateVirtualHome duplicate)
+    | Nothing =
+        find-extra-home homes (allocation-virtuals graph)
+          | Just extra = Left (UnexpectedVirtualHome extra)
+          | Nothing =
+              find-missing-home (allocation-virtuals graph) homes
+                | Just missing = Left (MissingVirtualHome missing)
+                | Nothing =
+                    find-invalid-register-home bank homes
+                      | Just (virtual , physical) =
+                          Left (RegisterNotAllocatable virtual physical)
+                      | Nothing =
+                          first-repeated (home-slots homes)
+                            | Just duplicate = Left (DuplicateStackSlot duplicate)
+                            | Nothing =
+                                find-overflow-slot frame (home-slots homes)
+                                  | Just slot = Left (StackSlotOutOfFrame slot)
+                                  | Nothing =
+                                      set=? (home-slots homes) (range-below frame)
+                                        | True = Right ()
+                                        | False = Left FrameInventoryMismatch
+
+
+;;; IV. Alias-free live locations at EVERY program point
+
+| A conflict is an actual overlap in machine register units, not equality
+| of register names.  Stack locations never alias each other because their
+| ownership was already checked, nor do they alias registers by definition.
+
+check-pair-home : RegisterBank → List Home → ValueId → ValueId →
+                  Either AllocationError ()
+check-pair-home bank homes a b =
+  find-home a homes
+    | Nothing = Left (MissingVirtualHome a)
+    | Just first =
+        find-home b homes
+          | Nothing = Left (MissingVirtualHome b)
+          | Just second =
+              first
+                | RegisterHome _ p =
+                    second
+                      | RegisterHome _ q
+                          | physical-alias? bank p q ->
+                              Left (AliasConflict a b)
+                      | _ = Right ()
+                | _ = Right ()
+
+check-one-live : RegisterBank → List Home → ValueId → List ValueId →
+                 Either AllocationError ()
+check-one-live _ _ _ [] = Right ()
+check-one-live bank homes first (other ∷ rest) =
+  check-pair-home bank homes first other
+    | Left err = Left err
+    | Right _ = check-one-live bank homes first rest
+
+| Definition interference is stronger than a pair of live-in or live-out
+| sets: a DEAD destination can still destroy a different value that is live
+| after the instruction.  Consequently pointwise live-set tests alone are
+| insufficient.  Every independently rebuilt def-versus-live edge MUST be
+| respected even when its defined virtual is not live after the write.
+
+check-interference-edges : RegisterBank → List Home →
+                           List Interference → Either AllocationError ()
+check-interference-edges _ _ [] = Right ()
+check-interference-edges bank homes (CannotShare a b ∷ rest) =
+  check-pair-home bank homes a b
+    | Left err = Left err
+    | Right _ = check-interference-edges bank homes rest
+
+
+check-live-set : RegisterBank → List Home → List ValueId →
+                 Either AllocationError ()
+check-live-set _ _ [] = Right ()
+check-live-set bank homes (head ∷ rest) =
+  check-one-live bank homes head rest
+    | Left err = Left err
+    | Right _ = check-live-set bank homes rest
+
+| Walking backward checks the *simultaneous read point* of each VApply.
+| This is stronger than checking only the published interference pairs:
+| it catches missing edges, impossible source coalescings, and accidental
+| holes in an externally supplied liveness table.
+
+check-live-walk : RegisterBank → List Home → List ValueId →
+                  List VInstruction → Either AllocationError (List ValueId)
+check-live-walk _ _ after [] = Right after
+check-live-walk bank homes after (instruction ∷ rest) =
+  check-live-set bank homes after
+    | Left err = Left err
+    | Right _ =
+        instruction-uses instruction ∪ (after ∖ [instruction-def instruction])
+          | before =
+              check-live-set bank homes before
+                | Left err = Left err
+                | Right _ = check-live-walk bank homes before rest
+
+check-pointwise-block : RegisterBank → List Home →
+                        List LiveRow → VBlock → Either AllocationError ()
+check-pointwise-block bank homes rows (VirtualBlock id code end) =
+  find-live id rows
+    | Nothing = Left (ForgedLivenessPoint id)
+    | Just row =
+        live-out row ∪ terminator-uses end
+          | after =
+              check-live-set bank homes after
+                | Left err = Left err
+                | Right _ =
+                    check-live-walk bank homes after
+                      (reverse-instructions code)
+                        | Left err = Left err
+                        | Right before
+                            | set=? before (live-in row) -> Right ()
+                            | otherwise -> Left (ForgedLivenessPoint id)
+
+check-pointwise : RegisterBank → List Home → List LiveRow →
+                  List VBlock → Either AllocationError ()
+check-pointwise _ _ _ [] = Right ()
+check-pointwise bank homes rows (head ∷ rest) =
+  check-pointwise-block bank homes rows head
+    | Left err = Left err
+    | Right _ = check-pointwise bank homes rows rest
+
+
+;;; V. Fragment footprints: no outside memory or register side effects
+
+source-spill-slots : List Home → List VOperand → List SlotId
+source-spill-slots _ [] = []
+source-spill-slots homes (VRegister virtual ∷ rest) =
+  find-home virtual homes
+    | Just (StackHome _ slot) =
+        insertⁿ slot (source-spill-slots homes rest)
+    | _ = source-spill-slots homes rest
+source-spill-slots homes (_ ∷ rest) =
+  source-spill-slots homes rest
+
+source-slots-of-instruction : List Home → VInstruction → List SlotId
+source-slots-of-instruction homes instruction =
+  source-spill-slots homes (virtual-inputs instruction)
+
+instruction-home : List Home → VInstruction → Maybe Home
+instruction-home homes instruction =
+  find-home (instruction-destination instruction) homes
+
+write-is-authorized? : RegisterBank → Home → PhysId → Bool
+write-is-authorized? bank (RegisterHome _ dest) physical =
+  or (_≡ᵇ_ physical dest)
+     (_∈?_ physical (bank-scratch-ids bank))
+write-is-authorized? bank (StackHome _ _) physical =
+  _∈?_ physical (bank-scratch-ids bank)
+
+load-is-authorized? : RegisterBank → List SlotId →
+                      PhysId → SlotId → Bool
+load-is-authorized? bank sources physical slot =
+  and (_∈?_ physical (bank-scratch-ids bank))
+      (_∈?_ slot sources)
+
+store-is-authorized? : Home → SlotId → Bool
+store-is-authorized? (StackHome _ expected) slot = _≡ᵇ_ expected slot
+store-is-authorized? _ _ = False
+
+check-fragment-footprint : BlockId → RegisterBank → List SlotId →
+                           Home → List MachineInstruction →
+                           Either AllocationError ()
+check-fragment-footprint _ _ _ _ [] = Right ()
+check-fragment-footprint block bank sources target (head ∷ rest) =
+  head
+    | LoadSlot physical slot
+        | not (load-is-authorized? bank sources physical slot) ->
+            Left (UnsafeSpillLoad block slot)
+    | StoreSlot slot _
+        | not (store-is-authorized? target slot) ->
+            Left (UnsafeSpillStore block slot)
+    | _ =
+        check-register-writes block bank target
+          (machine-instruction-writes head)
+            | Left err = Left err
+            | Right _ =
+                check-fragment-footprint block bank sources target rest
+
+| Source slot authorization is separate from destination authorization.
+| A slot may be a source and destination when a virtual copies itself;
+| such an instruction must still execute with ordinary load/store semantics.
+
+check-register-writes : BlockId → RegisterBank → Home → List PhysId →
+                        Either AllocationError ()
+check-register-writes _ _ _ [] = Right ()
+check-register-writes block bank target (physical ∷ rest)
+  | not (write-is-authorized? bank target physical) ->
+      Left (UnsafeMachineRegisterWrite block physical)
+check-register-writes block bank target (_ ∷ rest) =
+  check-register-writes block bank target rest
+
+count-primitives : List MachineInstruction → Nat
+count-primitives [] = Z
+count-primitives (Primitive _ _ _ ∷ rest) = S (count-primitives rest)
+count-primitives (_ ∷ rest) = count-primitives rest
+
+count-slot-stores : SlotId → List MachineInstruction → Nat
+count-slot-stores _ [] = Z
+count-slot-stores wanted (StoreSlot slot _ ∷ rest)
+  | _≡ᵇ_ wanted slot -> S (count-slot-stores wanted rest)
+count-slot-stores wanted (_ ∷ rest) = count-slot-stores wanted rest
+
+expected-primitives : VInstruction → Nat
+expected-primitives (VMove _ _) = Z
+expected-primitives (VApply _ _ _) = 1
+
+check-side-effect-counts : BlockId → VInstruction → Home →
+                           List MachineInstruction →
+                           Either AllocationError ()
+check-side-effect-counts block source target fragment =
+  _≡ᵇ_ (count-primitives fragment) (expected-primitives source)
+    | False = Left (BadPrimitiveCount block)
+    | True =
+        target
+          | RegisterHome _ _ = Right ()
+          | StackHome _ slot
+              | _≡ᵇ_ (count-slot-stores slot fragment) 1 -> Right ()
+              | otherwise -> Left (IncorrectSpillStoreCount block)
+
+
+;;; VI. Independent per-instruction replay, not producer reconstruction
+
+check-one-fragment : BlockId → RegisterBank → List Home →
+                     VInstruction → List MachineInstruction →
+                     Either AllocationError ()
+check-one-fragment block bank homes source fragment =
+  instruction-home homes source
+    | Nothing = Left (MissingVirtualHome (instruction-destination source))
+    | Just target =
+        check-fragment-footprint block bank
+          (source-slots-of-instruction homes source) target fragment
+            | Left err = Left err
+            | Right _ =
+                check-side-effect-counts block source target fragment
+                  | Left err = Left err
+                  | Right _ =
+                      check-symbolic-instruction homes source fragment
+                        | Left err = Left (SymbolicRefinementFailure block err)
+                        | Right _ = Right ()
+
+check-fragments : BlockId → RegisterBank → List Home →
+                  List VInstruction → List (List MachineInstruction) →
+                  Either AllocationError ()
+check-fragments _ _ _ [] [] = Right ()
+check-fragments block bank homes (source ∷ rest) (code ∷ other) =
+  check-one-fragment block bank homes source code
+    | Left err = Left err
+    | Right _ = check-fragments block bank homes rest other
+check-fragments block _ _ _ _ = Left (WrongFragmentCount block)
+
+
+;;; VII. Terminator validation includes exact tag and edge provenance
+
+same-cases? : List (ConId, BlockId) → List (ConId, BlockId) → Bool
+same-cases? [] [] = True
+same-cases? ((tag , dest) ∷ rest) ((other , target) ∷ tail) =
+  and (_≡ᵇ_ tag other)
+      (and (_≡ᵇ_ dest target) (same-cases? rest tail))
+same-cases? _ _ = False
+
+same-terminal-shape? : VTerminator → MachineTerminator → Bool
+same-terminal-shape? (VJump target) (MachineJump actual) =
+  _≡ᵇ_ target actual
+same-terminal-shape? (VTrap tag) (MachineTrap actual) =
+  _≡ᵇ_ tag actual
+same-terminal-shape? (VBranch _ a b) (MachineBranch _ c d) =
+  and (_≡ᵇ_ a c) (_≡ᵇ_ b d)
+same-terminal-shape? (VSwitch _ cases fallback)
+                     (MachineSwitch _ arms other) =
+  and (same-cases? cases arms) (_≡ᵇ_ fallback other)
+same-terminal-shape? (VReturn _) (MachineReturn _) = True
+same-terminal-shape? _ _ = False
+
+check-preparation : BlockId → RegisterBank → List SlotId →
+                    List MachineInstruction → Either AllocationError ()
+check-preparation _ _ _ [] = Right ()
+check-preparation block bank allowed (LoadSlot physical slot ∷ rest)
+  | load-is-authorized? bank allowed physical slot =
+      check-preparation block bank allowed rest
+check-preparation block _ _ (LoadSlot _ slot ∷ _) =
+  Left (UnsafeSpillLoad block slot)
+check-preparation block _ _ (_ ∷ _) =
+  Left (WrongMachineTerminator block)
+
+check-terminator : BlockId → RegisterBank → List Home →
+                   VTerminator → List MachineInstruction → MachineTerminator →
+                   Either AllocationError ()
+check-terminator block bank homes source preparation machine =
+  same-terminal-shape? source machine
+    | False = Left (WrongMachineTerminator block)
+    | True =
+        check-preparation block bank
+          (source-spill-slots homes (terminator-inputs source)) preparation
+            | Left err = Left err
+            | Right _ =
+                check-symbolic-terminator homes source preparation machine
+                  | Left err = Left (SymbolicRefinementFailure block err)
+                  | Right _ = Right ()
+
+
+;;; VIII. Complete block/graph identity and publication
+
+check-machine-block : RegisterBank → List Home → VBlock → MachineBlock →
+                      Either AllocationError ()
+check-machine-block bank homes (VirtualBlock id code terminal)
+  (AllocatedBlock actual fragments preparation end) =
+  _≡ᵇ_ id actual
+    | False = Left (MissingAllocatedBlock id)
+    | True =
+        check-fragments id bank homes code fragments
+          | Left err = Left err
+          | Right _ =
+              check-terminator id bank homes terminal preparation end
+
+check-machine-blocks : RegisterBank → List Home →
+                       List VBlock → List MachineBlock →
+                       Either AllocationError ()
+check-machine-blocks _ _ [] _ = Right ()
+check-machine-blocks bank homes (head ∷ rest) machines =
+  find-machine-block (virtual-name head) machines
+    | Nothing = Left (MissingAllocatedBlock (virtual-name head))
+    | Just target =
+        check-machine-block bank homes head target
+          | Left err = Left err
+          | Right _ = check-machine-blocks bank homes rest machines
+
+check-machine-inventory : List VBlock → List MachineBlock →
+                          Either AllocationError ()
+check-machine-inventory source actual =
+  first-repeated (machine-names actual)
+    | Just duplicate = Left (DuplicateAllocatedBlock duplicate)
+    | Nothing =
+        and (set=? (virtual-block-names source) (machine-names actual))
+            (_≡ᵇ_ (length source) (length actual))
+            | True = Right ()
+            | False = Left WrongMachineBlockInventory
+
+
+data VerifiedMachine :: Set
+  MachineAccepted : InterferenceGraph → RegisterBank → List Home →
+                    MachineCFG → VerifiedMachine
+
+accepted-machine : VerifiedMachine → MachineCFG
+accepted-machine (MachineAccepted _ _ _ machine) = machine
+
+accepted-homes : VerifiedMachine → List Home
+accepted-homes (MachineAccepted _ _ homes _) = homes
+
+accepted-bank : VerifiedMachine → RegisterBank
+accepted-bank (MachineAccepted _ bank _ _) = bank
+
+accepted-analysis : VerifiedMachine → InterferenceGraph
+accepted-analysis (MachineAccepted graph _ _ _) = graph
+
+verify-machine : InterferenceGraph → RegisterBank → List Home → MachineCFG →
+                 Either AllocationError VerifiedMachine
+verify-machine graph bank homes machine =
+  check-bank bank
+    | Left err = Left (InvalidMachineBank err)
+    | Right validBank =
+        revalidate-analysis graph
+          | Left err = Left err
+          | Right analysis =
+              liveness-program (graph-liveness analysis)
+                | verified =
+                    accepted-virtual verified
+                      | VirtualCFG entry params blocks =
+                          machine
+                            | AllocatedCFG target paramsTarget frame output
+                                | not (_≡ᵇ_ entry target) -> Left WrongMachineEntry
+                                | not (and (set=? params paramsTarget)
+                                           (_≡ᵇ_ (length params)
+                                                (length paramsTarget))) ->
+                                    Left WrongMachineParameters
+                                | otherwise ->
+                                    check-home-inventory analysis validBank homes frame
+                                      | Left err = Left err
+                                      | Right _ =
+                                          check-interference-edges validBank homes
+                                            (graph-pairs analysis)
+                                            | Left err = Left err
+                                            | Right _ =
+                                                check-pointwise validBank homes
+                                                  (liveness-rows (graph-liveness analysis)) blocks
+                                                  | Left err = Left err
+                                                  | Right _ =
+                                                      check-machine-inventory blocks output
+                                                        | Left err = Left err
+                                                        | Right _ =
+                                                            check-machine-blocks
+                                                              validBank homes blocks output
+                                                              | Left err = Left err
+                                                              | Right _ =
+                                                                  Right (MachineAccepted analysis
+                                                                    validBank homes machine)
+
+
+;;; IX. Complete compiler entry point with explicit three-stage failures
+
+data AllocatedCompilationFailure :: Set
+  CannotAnalyzeSource : AnalysisFailure → AllocatedCompilationFailure
+  CannotColorGraph : ColoringError → AllocatedCompilationFailure
+  CannotRewriteSpills : RewriteError → AllocatedCompilationFailure
+  CannotVerifyMachine : AllocationError → AllocatedCompilationFailure
+
+compile-to-machine : Nat → RegisterBank → SourceCFG →
+                     Either AllocatedCompilationFailure VerifiedMachine
+compile-to-machine budget bank raw =
+  compile-and-analyze budget raw
+    | Left err = Left (CannotAnalyzeSource err)
+    | Right analysis =
+        propose-allocation bank analysis
+          | Left err = Left (CannotColorGraph err)
+          | Right plan =
+              propose-machine plan
+                | Left err = Left (CannotRewriteSpills err)
+                | Right (ProposedMachine _ machine) =
+                    verify-machine analysis bank (allocation-homes plan) machine
+                      | Left err = Left (CannotVerifyMachine err)
+                      | Right accepted = Right accepted
+
+| Compilation has no implicit bypass for invalid evidence or insufficient
+| scratch registers.  In particular, failure to allocate a working scratch
+| register is NOT repaired by clobbering a value that happens to be dead in
+| the current test case.  Such target-dependent optimizations require a
+| separate, independently verified lowering stage.

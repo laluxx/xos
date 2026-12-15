@@ -1,0 +1,139 @@
+;;; Call.mon --- Call-frame admission for first-order code
+
+:author Laluxx
+:version 0.35.0
+:keywords compiler environments telescopes call frames validation
+
+;;; Commentary:
+
+ A call has two sources of operands: the environment established when the
+ closure was constructed, and the arguments evaluated at the call site.
+ A layout describes their concatenation, not a physical machine stack.
+ The scope checker establishes typing; this pass records the resolved
+ declaration and its logical frame at each invocation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.Analysis.FirstOrder.Scope
+
+module Compiler.Proof.FirstOrder.Call where
+
+
+;;; Call frames
+
+
+| A call position counts all main steps, including environment declarations.
+| Capture operands are interpreted at construction, not at this position.
+| The frame is a diagnostic witness; it is not a machine ABI certificate.
+record LogicalCallFrame : Set where
+  constructor LogicalFrame
+  field
+    logical-position    : Nat
+    logical-environment : ClosureId
+    logical-code        : CodeId
+    logical-captures    : List RuntimeParameter
+    logical-arguments   : List RuntimeParameter
+    logical-result      : RuntimeBinder
+
+
+| Total logical word slots, excluding the result and any machine bookkeeping.
+frame-word-count : LogicalCallFrame → Nat
+frame-word-count frame = length (logical-captures frame) + length (logical-arguments frame)
+
+
+data CallProofError :: Set
+  CallSourceRejected : FirstOrderValidationError → CallProofError
+  CallScopeRejected  : Nat → CallProofError
+  CallEnvironmentMissing : Nat → ClosureId → CallProofError
+  CallDeclarationMissing : Nat → CodeId → CallProofError
+  CallOwnerMismatch : Nat → ClosureId → CodeId → CallProofError
+  CallFrameMismatch : Nat → CallProofError
+
+
+record AuditedCallFrames : Set where
+  constructor CallFramesChecked
+  field
+    call-frame-source : FirstOrderProgram
+    call-frames       : List LogicalCallFrame
+
+
+| Check positional arities independently of layout offsets. These arities
+| describe the actual declaration rather than a claimed environment layout.
+frame-arities-agree? : FirstOrderEnvironment → FirstOrderCode → List RuntimeAtom → Bool
+frame-arities-agree? environment code actuals =
+  nat-equal? (length (environment-values environment)) (length (first-code-captures code)) and
+  nat-equal? (length actuals) (length (first-code-arguments code))
+
+
+resolve-call-frame : FirstOrderProgram → FirstOrderScope → Nat → RuntimeBinder →
+                     CodeId → ClosureId → List RuntimeAtom →
+                     Either CallProofError LogicalCallFrame
+resolve-call-frame program scope position binder target owner actuals =
+  find-environment owner (first-scope-environments scope)
+    | Nothing = Left (CallEnvironmentMissing position owner)
+    | Just environment =
+        nat-equal? target (environment-code environment)
+          | False = Left (CallOwnerMismatch position owner target)
+          | True  =
+              find-first-code target (first-codes program)
+                | Nothing = Left (CallDeclarationMissing position target)
+                | Just code =
+                    frame-arities-agree? environment code actuals and
+                    runtime-type=? (binder-representation binder) (first-code-result code)
+                      | False = Left (CallFrameMismatch position)
+                      | True  = Right (LogicalFrame position owner target
+                          (first-code-captures code) (first-code-arguments code) binder)
+
+
+;;; Prefix traversal
+
+
+| Every recorded frame belongs to a prefix in which its environment already
+| exists. Recheck each step before extending the scope; do not resolve a
+| call against an inventory containing future environment declarations.
+collect-call-frames : FirstOrderProgram → FirstOrderScope → Nat → List FirstOrderStep →
+                      Either CallProofError (List LogicalCallFrame)
+collect-call-frames _ _ _ [] = Right []
+collect-call-frames program scope position (step ∷ rest) =
+  first-step-valid program scope step
+    | Nothing = Left (CallScopeRejected position)
+    | Just next = collect-frame-step program scope next position step rest
+
+
+collect-frame-step : FirstOrderProgram → FirstOrderScope → FirstOrderScope → Nat →
+                     FirstOrderStep → List FirstOrderStep →
+                     Either CallProofError (List LogicalCallFrame)
+collect-frame-step program before after position (InvokeFirstOrder binder code owner args) rest =
+  resolve-call-frame program before position binder code owner args
+    | Left err = Left err
+    | Right frame =
+        collect-call-frames program after (S position) rest
+          | Left err = Left err
+          | Right frames = Right (frame ∷ frames)
+collect-frame-step program _ after position _ rest =
+  collect-call-frames program after (S position) rest
+
+
+| Admission precedes collection, including unused code bodies and the main
+| return. A forged public CallFramesChecked constructor grants no authority.
+verify-first-order-calls : FirstOrderProgram → Either CallProofError AuditedCallFrames
+verify-first-order-calls program =
+  admit-first-order program
+    | Left err = Left (CallSourceRejected err)
+    | Right _ =
+        collect-call-frames program (FirstScope [] []) 0 (first-steps program)
+          | Left err = Left err
+          | Right frames = Right (CallFramesChecked program frames)
+
+
+call-frame-count : AuditedCallFrames → Nat
+call-frame-count witness = length (call-frames witness)

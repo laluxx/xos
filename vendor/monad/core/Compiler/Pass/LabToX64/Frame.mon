@@ -1,0 +1,259 @@
+;;; Frame.mon --- Physical SysV frame homes for logical LabLang words
+
+:author Laluxx
+:version 0.12.0
+:keywords x86-64 stack layout word locations aligned frames
+
+;;; Commentary:
+
+| This stage assigns every live symbolic word a stable RBP-relative home.
+| No register allocator may treat RBP, RSP, R10 or R11 as an allocated
+| source variable. Other registers are used only for call arguments and
+| RAX for the single scalar result. Physical homes are deliberately larger
+| than the exact logical continuation cutset: this is safe only because
+| independent call/return tests establish the restricted observation relation.
+|
+| Entry RSP is 8 modulo 16; PUSH RBP makes it 0 modulo 16, and reserving
+| an aligned multiple of 16 preserves alignment at every CALL. A tail
+| transfer releases the frame before jumping, retaining its caller's
+| original return address at the incoming RSP.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.WordRecursive
+import Compiler.IR.StackRecursive
+import Compiler.IR.LabRecursive
+import Compiler.X64.Object.Bytes
+
+module Compiler.Pass.LabToX64.Frame where
+
+
+;;; I. Maximum word usage is scanned, not guessed from binder count
+
+native-maximum : Nat → Nat → Nat
+native-maximum first second
+  | first < second = second
+  | otherwise = first
+
+
+native-atom-bound : WordAtom → Nat
+native-atom-bound (WParameter _ slot) = S slot
+native-atom-bound (WLocal _ slot) = S slot
+native-atom-bound (WConstant _) = 0
+
+
+native-atoms-bound : List WordAtom → Nat
+native-atoms-bound [] = 0
+native-atoms-bound (head ∷ rest) =
+  native-maximum (native-atom-bound head) (native-atoms-bound rest)
+
+
+native-binder-bound : WordBinder → Nat
+native-binder-bound (WordBoundAt _ slot _) = S slot
+
+
+native-formal-bound : WordFormal → Nat
+native-formal-bound (WordFormalAt _ slot _) = S slot
+
+
+native-formals-bound : List WordFormal → Nat
+native-formals-bound [] = 0
+native-formals-bound (head ∷ rest) =
+  native-maximum (native-formal-bound head) (native-formals-bound rest)
+
+
+native-layout-bound : List StackLocation → Nat
+native-layout-bound [] = 0
+native-layout-bound (StackAt slot _ ∷ rest) =
+  native-maximum (S slot) (native-layout-bound rest)
+
+
+native-instruction-bound : StackInstruction → Nat
+native-instruction-bound (SPrimitive binder _ args) =
+  native-maximum (native-binder-bound binder) (native-atoms-bound args)
+native-instruction-bound (SForeign binder _ args) =
+  native-maximum (native-binder-bound binder) (native-atoms-bound args)
+
+
+native-action-bound : LabAction → Nat
+native-action-bound (LSave _ _ args) = native-atoms-bound args
+native-action-bound (LExecute instruction) =
+  native-instruction-bound instruction
+native-action-bound (LCall binder _ _ args layout) =
+  native-maximum (native-binder-bound binder)
+    (native-maximum (native-atoms-bound args)
+      (native-layout-bound (stack-layout-locations layout)))
+
+
+native-transfer-bound : LabTransfer → Nat
+native-transfer-bound (LNext action _) = native-action-bound action
+native-transfer-bound (LBranchZero atom _ _) = native-atom-bound atom
+native-transfer-bound (LReturn atom) = native-atom-bound atom
+native-transfer-bound (LTail _ _ args) = native-atoms-bound args
+
+
+native-block-bound : LabBlock → Nat
+native-block-bound (LabBasic _ transfer) =
+  native-transfer-bound transfer
+
+
+native-blocks-bound : List LabBlock → Nat
+native-blocks-bound [] = 0
+native-blocks-bound (block ∷ rest) =
+  native-maximum (native-block-bound block) (native-blocks-bound rest)
+
+
+native-code-bound : LabCode → Nat
+native-code-bound code =
+  native-maximum (native-formals-bound (lab-code-captures code))
+    (native-maximum (native-formals-bound (lab-code-arguments code))
+      (native-blocks-bound (lab-code-blocks code)))
+
+
+native-main-bound : LabProgram → Nat
+native-main-bound program =
+  native-maximum (native-formals-bound (lab-program-parameters program))
+    (native-blocks-bound (lab-main-blocks program))
+
+
+;;; II. The bounded subset has a deterministic, aligned physical layout
+
+native-slot-limit : Nat
+native-slot-limit = 96
+
+
+native-slot-allowed? : Nat → Bool
+native-slot-allowed? slot = slot < native-slot-limit
+
+
+native-bound-allowed? : Nat → Bool
+native-bound-allowed? bound = bound <= native-slot-limit
+
+
+native-even-word-count : Nat → Nat
+native-even-word-count words
+  | nat-equal? (remainder-2 words) 0 = words
+  | otherwise = S words
+
+
+native-aligned-frame-bytes : Nat → Nat
+native-aligned-frame-bytes words = 8 * native-even-word-count words
+
+
+native-frame-aligned? : Nat → Bool
+native-frame-aligned? bytes =
+  nat-equal? (remainder-16 bytes) 0
+
+
+remainder-16 : Nat → Nat
+remainder-16 n =
+  divide-natural n 16
+    | Left _ = 1
+    | Right divided = remainder-of divided
+
+
+native-frame-size : List WordFormal → List LabBlock → Nat
+native-frame-size formals blocks =
+  native-aligned-frame-bytes
+    (native-maximum (native-formals-bound formals)
+      (native-blocks-bound blocks))
+
+
+native-code-frame : LabCode → Nat
+native-code-frame code =
+  native-frame-size
+    (_++_ (lab-code-captures code) (lab-code-arguments code))
+    (lab-code-blocks code)
+
+
+native-main-frame : LabProgram → Nat
+native-main-frame program =
+  native-aligned-frame-bytes (native-main-bound program)
+
+
+;;; III. Only RBP-relative accesses are supported; no SIB guessing
+
+data NativeFrameError :: Set
+  FrameWordOverflow : Nat → NativeFrameError
+  FrameDisplacementOverflow : Nat → NativeFrameError
+  FrameByteEncodingFailed : ByteError → NativeFrameError
+
+
+native-word-displacement : Nat → Either NativeFrameError ByteVector
+native-word-displacement slot
+  | not (native-slot-allowed? slot) = Left (FrameWordOverflow slot)
+  | otherwise =
+      i32 (negative-natural (8 * (S slot)))
+        | Left failure = Left (FrameByteEncodingFailed failure)
+        | Right bytes = Right bytes
+
+
+native-frame-immediate : Nat → Either NativeFrameError ByteVector
+native-frame-immediate bytes
+  | bytes >= 2147483648 = Left (FrameDisplacementOverflow bytes)
+  | otherwise =
+      i32 (pos bytes)
+        | Left failure = Left (FrameByteEncodingFailed failure)
+        | Right value = Right value
+
+
+native-frame-valid? : Nat → Nat → Bool
+native-frame-valid? bound bytes =
+  native-bound-allowed? bound and
+  native-frame-aligned? bytes and
+  nat-equal? bytes (native-aligned-frame-bytes bound)
+
+
+;;; IV. A physical slot is a total, injective function on valid names
+
+data NativeHome :: Set
+  HomeAt : WordSlot → Nat → NativeHome
+
+
+native-home : WordSlot → NativeHome
+native-home slot = HomeAt slot (8 * (S slot))
+
+
+native-home-slot : NativeHome → WordSlot
+native-home-slot (HomeAt word _) = word
+
+
+native-home-distance : NativeHome → Nat
+native-home-distance (HomeAt _ distance) = distance
+
+
+native-homes-apart? : WordSlot → WordSlot → Bool
+native-homes-apart? first second =
+  not (nat-equal? first second) and
+  not (nat-equal? (native-home-distance (native-home first))
+    (native-home-distance (native-home second)))
+
+
+native-home-contained? : WordSlot → Nat → Bool
+native-home-contained? slot bytes =
+  8 * (S slot) <= bytes
+
+
+native-code-frame-safe? : LabCode → Bool
+native-code-frame-safe? code =
+  native-bound-allowed? (native-code-bound code) and
+  native-frame-aligned? (native-code-frame code)
+
+
+native-program-frame-safe? : LabProgram → Bool
+native-program-frame-safe? program =
+  native-bound-allowed? (native-main-bound program) and
+  native-frame-aligned? (native-main-frame program) and
+  native-code-frames-safe? (lab-program-code-table program)
+
+
+native-code-frames-safe? : List LabCode → Bool
+native-code-frames-safe? [] = True
+native-code-frames-safe? (head ∷ rest) =
+  native-code-frame-safe? head and native-code-frames-safe? rest

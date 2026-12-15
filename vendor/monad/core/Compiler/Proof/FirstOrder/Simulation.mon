@@ -1,0 +1,222 @@
+;;; Simulation.mon --- First-order and flat-runtime observational agreement
+
+:author Laluxx
+:version 0.35.0
+:keywords compiler symbolic semantics call frame simulation validation
+
+;;; Commentary:
+
+ Three interpreters meet at the symbolic word observation: lexical closures,
+ explicit first-order environments, and straight-line RuntimeHIR. They do
+ not invoke a lowering producer. The agreement check complements, rather
+ than replaces, the structural source-directed translation audits.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.Analysis.FirstOrder.Scope
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Pass.Closure.RepresentAudit
+import Compiler.Pass.Closure.Audit
+import Compiler.Proof.FirstOrder.Symbolic
+import Compiler.Proof.FirstOrder.Call
+import Compiler.Proof.FirstOrder.ClosureObservation
+
+module Compiler.Proof.FirstOrder.Simulation where
+
+
+;;; Explicit environment semantics
+
+
+| The environment holds already evaluated words, but the explicit code label
+| on a call must agree with its owner. Do not silently infer a different label.
+record SavedEnvironment : Set where
+  constructor SavedWords
+  field
+    saved-owner : ClosureId
+    saved-code  : CodeId
+    saved-words : List SymbolicWord
+
+
+lookup-saved : ClosureId → List SavedEnvironment → Maybe SavedEnvironment
+lookup-saved _ [] = Nothing
+lookup-saved owner (saved ∷ rest) =
+  nat-equal? owner (saved-owner saved)
+    | True  = Just saved
+    | False = lookup-saved owner rest
+
+
+record FirstMachine : Set where
+  constructor FirstAt
+  field
+    first-words : SymbolicMachine
+    first-saved : List SavedEnvironment
+
+
+| Layout typing is checked separately by admit-first-order. The semantics
+| of an environment declaration is capture by value, not a heap operation.
+first-save : FirstOrderEnvironment → FirstMachine → Either SymbolicError FirstMachine
+first-save (MakeEnvironment owner code atoms) (FirstAt words saved) =
+  machine-atoms words atoms
+    | Left err = Left err
+    | Right values = Right (FirstAt words (SavedWords owner code values ∷ saved))
+
+
+first-return-call : RuntimeBinder → FirstMachine → SymbolicCalleeResult → FirstMachine
+first-return-call binder (FirstAt caller saved) (CalleeResult value completed) =
+  FirstAt (return-symbolic-callee binder value caller completed) saved
+
+
+first-run-code : FirstOrderCode → RuntimeBinder → List SymbolicWord → FirstMachine →
+                 Either SymbolicError FirstMachine
+first-run-code code binder values machine =
+  execute-symbolic-callee (first-code-formals code) (first-code-body code)
+    (first-code-return code) values (first-words machine)
+    | Left err = Left err
+    | Right result = Right (first-return-call binder machine result)
+
+
+first-invoke : FirstOrderProgram → RuntimeBinder → CodeId → ClosureId → List RuntimeAtom →
+               FirstMachine → Either SymbolicError FirstMachine
+first-invoke program binder code owner actuals machine =
+  lookup-saved owner (first-saved machine)
+    | Nothing = Left (SymbolicMissingEnvironment owner)
+    | Just saved =
+        nat-equal? code (saved-code saved)
+          | False = Left SymbolicCodeMismatch
+          | True  =
+              find-first-code code (first-codes program)
+                | Nothing = Left (SymbolicMissingCode code)
+                | Just body =
+                    machine-atoms (first-words machine) actuals
+                      | Left err = Left err
+                      | Right values = first-run-code body binder
+                          (_++_ (saved-words saved) values) machine
+
+
+first-observe-step : FirstOrderProgram → FirstMachine → FirstOrderStep →
+                     Either SymbolicError FirstMachine
+first-observe-step _ machine (DeclareEnvironment environment) = first-save environment machine
+first-observe-step _ (FirstAt words saved) (ExecuteWord instruction) =
+  execute-symbolic-instruction instruction words
+    | Left err = Left err
+    | Right next = Right (FirstAt next saved)
+first-observe-step program machine (InvokeFirstOrder binder code owner args) =
+  first-invoke program binder code owner args machine
+
+
+first-observe-steps : FirstOrderProgram → FirstMachine → List FirstOrderStep →
+                      Either SymbolicError FirstMachine
+first-observe-steps _ machine [] = Right machine
+first-observe-steps program machine (step ∷ rest) =
+  first-observe-step program machine step
+    | Left err = Left err
+    | Right next = first-observe-steps program next rest
+
+
+| This is the source evaluator used by the existing BVI comparison pass.
+| In particular, it never translates FirstOrderProgram to BVI to observe it.
+first-symbolic-observation : FirstOrderProgram → Either SymbolicError SymbolicObservation
+first-symbolic-observation program =
+  first-program-valid? program
+    | False = Left SymbolicMalformedBody
+    | True  =
+        first-observe-steps program (FirstAt (initial-symbolic-machine (first-parameters program)) [])
+          (first-steps program)
+          | Left err = Left err
+          | Right completed = observe-machine (first-return program) (first-words completed)
+
+
+;;; Flat target semantics
+
+
+| Closure expansion produces exactly one block with no entry parameters.
+| Reject arbitrary CFGs here: a symbolic straight-line evaluator cannot
+| certify branch behavior or divergence in a general control-flow graph.
+flat-symbolic-observation : RuntimeFunction → Either SymbolicError SymbolicObservation
+flat-symbolic-observation function =
+  runtime-hir-valid? function
+    | False = Left SymbolicMalformedBody
+    | True  =
+        runtime-blocks function
+          | [HBlock label [] body (HReturn result)] =
+              nat-equal? label (runtime-entry function)
+                | False = Left SymbolicMalformedBody
+                | True  =
+                    symbolic-run-instructions
+                      (initial-symbolic-machine (runtime-parameters function)) body
+                      | Left err = Left err
+                      | Right completed = observe-machine result completed
+          | _ = Left SymbolicMalformedBody
+
+
+;;; Composition of independently admitted observations
+
+data SimulationFailure :: Set
+  SimulationRepresentationRejected : RepresentationAuditError → SimulationFailure
+  SimulationExpansionRejected : ClosureAuditError → SimulationFailure
+  SimulationCallFramesRejected : CallProofError → SimulationFailure
+  SimulationClosureFailed : SymbolicError → SimulationFailure
+  SimulationFirstOrderFailed : SymbolicError → SimulationFailure
+  SimulationRuntimeFailed : SymbolicError → SimulationFailure
+  SimulationFirstOrderDisagrees : SimulationFailure
+  SimulationRuntimeDisagrees : SimulationFailure
+
+
+| Retain all three observations for diagnostics. This is executable symbolic
+| agreement for the admitted nonrecursive fragment, not an indexed theorem.
+record FirstOrderSimulation : Set where
+  constructor FirstOrderCompared
+  field
+    simulation-closure     : SymbolicObservation
+    simulation-first-order : SymbolicObservation
+    simulation-runtime     : SymbolicObservation
+
+
+compare-first-observations : SymbolicObservation → SymbolicObservation →
+                             SymbolicObservation → Either SimulationFailure FirstOrderSimulation
+compare-first-observations source first target =
+  symbolic-observation-equal? source first
+    | False = Left SimulationFirstOrderDisagrees
+    | True  =
+        symbolic-observation-equal? source target
+          | False = Left SimulationRuntimeDisagrees
+          | True  = Right (FirstOrderCompared source first target)
+
+
+observe-first-order-triple : ClosureProgram → FirstOrderProgram → RuntimeFunction →
+                             Either SimulationFailure FirstOrderSimulation
+observe-first-order-triple source first runtime =
+  closure-symbolic-observation source
+    | Left err = Left (SimulationClosureFailed err)
+    | Right expected =
+        first-symbolic-observation first
+          | Left err = Left (SimulationFirstOrderFailed err)
+          | Right intermediate =
+              flat-symbolic-observation runtime
+                | Left err = Left (SimulationRuntimeFailed err)
+                | Right target = compare-first-observations expected intermediate target
+
+
+| Run the structural relations before evaluating. Matching symbolic trees
+| alone must not admit changed interfaces, unused code or malformed source.
+verify-first-order-simulation : ClosureProgram → FirstOrderProgram → RuntimeFunction →
+                                Either SimulationFailure FirstOrderSimulation
+verify-first-order-simulation source first runtime =
+  verify-representation source first
+    | Left err = Left (SimulationRepresentationRejected err)
+    | Right _ =
+        verify-closure-conversion source runtime
+          | Left err = Left (SimulationExpansionRejected err)
+          | Right _ =
+              verify-first-order-calls first
+                | Left err = Left (SimulationCallFramesRejected err)
+                | Right _ = observe-first-order-triple source first runtime

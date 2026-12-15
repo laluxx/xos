@@ -1,0 +1,175 @@
+;;; Natural.mon --- Header-indexed natural loops and residual acyclicity
+
+:author   Laluxx
+:version  0.27.0
+:keywords compiler natural loops dominance backedges reducibility control flow
+
+;;; Commentary:
+
+ A dominance backedge u -> h is an edge for which h dominates u.
+ Its natural loop consists of h and the vertices from which u can be
+ reached without crossing h. Taking the union over all latches of h
+ gives one maximal natural-loop body per header. The backward closure
+ stops at h: its external predecessors are not loop members.
+
+ For a reachable graph, natural-loop bodies with distinct headers are
+ disjoint or nested. The smallest proper containing loop is the parent.
+ These regions are not a complete description of arbitrary cyclic CFGs.
+ In particular, an irreducible SCC may have several entries and no
+ dominating header. Removing every dominance backedge gives a residual
+ graph which is acyclic precisely for reducible flow graphs.
+
+ We retain a Kahn-style topological prefix and a residual vertex set.
+ The latter, if nonempty, has an internal predecessor for every vertex;
+ this certifies existence of a cycle, not that every residual vertex
+ belongs to a cycle. This distinction prevents downstream vertices from
+ being incorrectly reported as irreducible SCC members.
+
+ The producer uses the occurrence index for backward loop discovery.
+ Graph adjacency is sufficient for dominance and loop membership; edge
+ occurrence multiplicity remains important for later preheader legality.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Control.Index
+import Compiler.Analysis.Control.Dominance
+
+module Compiler.Analysis.Loop.Natural where
+
+
+;;; I. A loop row represents all latches of one header
+
+data NaturalLoop :: Set
+  LoopRegion : BlockId → List BlockId → List BlockId → NaturalLoop
+
+
+data ResidualOrder :: Set
+  ResidualGraph : List BlockId → List BlockId → ResidualOrder
+
+
+data LoopForest :: Set
+  LoopForestOf : List NaturalLoop → ResidualOrder → LoopForest
+
+
+loop-header : NaturalLoop → BlockId
+loop-header (LoopRegion header _ _) = header
+
+
+loop-latches : NaturalLoop → List BlockId
+loop-latches (LoopRegion _ latches _) = latches
+
+
+loop-members : NaturalLoop → List BlockId
+loop-members (LoopRegion _ _ members) = members
+
+
+forest-loops : LoopForest → List NaturalLoop
+forest-loops (LoopForestOf loops _) = loops
+
+
+forest-residual : LoopForest → ResidualOrder
+forest-residual (LoopForestOf _ order) = order
+
+
+reducible-forest? : LoopForest → Bool
+reducible-forest? (LoopForestOf _ (ResidualGraph _ [])) = True
+reducible-forest? _ = False
+
+
+backedge? : Dominance → TransferOccurrence → Bool
+backedge? dom edge = dominates-block? dom (occurrence-destination edge) (occurrence-source edge)
+
+
+latches-from : Dominance → List TransferOccurrence → List BlockId
+latches-from _ [] = []
+latches-from dom (edge ∷ rest) =
+  backedge? dom edge
+    | True = insertⁿ (occurrence-source edge) (latches-from dom rest)
+    | False = latches-from dom rest
+
+
+predecessor-labels : List TransferOccurrence → List BlockId
+predecessor-labels [] = []
+predecessor-labels (edge ∷ rest) =
+  insertⁿ (occurrence-source edge) (predecessor-labels rest)
+
+
+;;; II. Reverse closure with the header as a barrier
+
+| Mark vertices on enqueue. The header is already marked and is never
+| queued, so external predecessors cannot leak through the barrier.
+reverse-loop : Nat → ControlIndex → List BlockId → List BlockId → Maybe (List BlockId)
+reverse-loop _ _ [] seen = Just seen
+reverse-loop Z _ (_ ∷ _) _ = Nothing
+reverse-loop (S fuel) index (vertex ∷ pending) seen =
+  predecessor-labels (indexed-incoming vertex index) ∖ seen
+    | fresh = reverse-loop fuel index (_++_ fresh pending) (seen ∪ fresh)
+
+
+collect-loops : Nat → Dominance → ControlIndex → List BlockId → Maybe (List NaturalLoop)
+collect-loops _ _ _ [] = Just []
+collect-loops fuel dom index (header ∷ rest) =
+  latches-from dom (indexed-incoming header index)
+    | [] = collect-loops fuel dom index rest
+    | latches =
+        reverse-loop fuel index (latches ∖ [header]) (insertⁿ header latches)
+          | Nothing = Nothing
+          | Just members =
+              collect-loops fuel dom index rest
+                | Nothing = Nothing
+                | Just tail = Just (LoopRegion header latches members ∷ tail)
+
+
+;;; III. Delete backedges and peel zero-indegree vertices
+
+internal-residual-input? : Dominance → List BlockId → List TransferOccurrence → Bool
+internal-residual-input? _ _ [] = False
+internal-residual-input? dom remaining (edge ∷ rest) =
+  (_∈?_ (occurrence-source edge) remaining and not (backedge? dom edge)) or
+  internal-residual-input? dom remaining rest
+
+
+next-residual-root : Dominance → ControlIndex → List BlockId → List BlockId → Maybe BlockId
+next-residual-root _ _ _ [] = Nothing
+next-residual-root dom index remaining (candidate ∷ rest) =
+  internal-residual-input? dom remaining (indexed-incoming candidate index)
+    | True = next-residual-root dom index remaining rest
+    | False = Just candidate
+
+
+| Prefix is built in chronological order by recursion on the remaining
+| vertex count. Every chosen root has no predecessor still in the graph.
+peel-residual : Nat → Dominance → ControlIndex → List BlockId → Maybe ResidualOrder
+peel-residual _ _ _ [] = Just (ResidualGraph [] [])
+peel-residual Z _ _ (_ ∷ _) = Nothing
+peel-residual (S fuel) dom index remaining =
+  next-residual-root dom index remaining remaining
+    | Nothing = Just (ResidualGraph [] remaining)
+    | Just root =
+        peel-residual fuel dom index (remaining ∖ [root])
+          | Nothing = Nothing
+          | Just (ResidualGraph prefix residual) = Just (ResidualGraph (root ∷ prefix) residual)
+
+
+solve-natural-loops : RuntimeFunction → Dominance → Maybe LoopForest
+solve-natural-loops source dom =
+  canonicalⁿ (block-labels (runtime-blocks source))
+    | universe = solve-indexed-loops dom universe (build-control-index source)
+
+
+solve-indexed-loops : Dominance → List BlockId → ControlIndex → Maybe LoopForest
+solve-indexed-loops dom universe index =
+  collect-loops (length universe) dom index universe
+    | Nothing = Nothing
+    | Just loops =
+        peel-residual (length universe) dom index universe
+          | Nothing = Nothing
+          | Just order = Just (LoopForestOf loops order)

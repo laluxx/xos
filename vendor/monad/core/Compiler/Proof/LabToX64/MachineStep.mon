@@ -1,0 +1,413 @@
+;;; MachineStep.mon --- Restricted physical x86-64 transition semantics
+
+:author Laluxx
+:version 0.13.0
+:keywords CakeML asm_to_target x64 machine-step stack ABI
+
+;;; Commentary:
+
+| An ordinary call pushes a REAL code offset into finite memory. RET
+| reads it back; neither operation uses a magic, proof-only continuation.
+| CALL checks 16-byte alignment before its push. PUSH RBP, LEAVE and SUB
+| RSP change the physical stack pointer and saved frame-pointer cells.
+| Arithmetic delegates to the original canonical Word64 evaluator.
+| Missing registers and memory, invalid flags, underflow, and bad targets
+| cause errors. Fuel exhaustion is explicitly inconclusive, never proof.
+| This is a restricted operational model, not the full Intel ISA.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.X64Execution
+import Compiler.Semantics.Word.Canonical
+import Compiler.X64.Object.Bytes
+import Compiler.Proof.LabToX64.Decode
+
+module Compiler.Proof.LabToX64.MachineStep where
+
+
+;;; I. Finite maps with exact lookup and replacement
+
+x64-find-register : X64Register → List X64RegisterValue → Maybe Word64
+x64-find-register _ [] = Nothing
+x64-find-register name (RegisterValue key value ∷ rest)
+  | register-equal? name key = Just value
+  | otherwise = x64-find-register name rest
+
+
+x64-set-registers : X64Register → Word64 → List X64RegisterValue →
+                    List X64RegisterValue
+x64-set-registers name value [] = [RegisterValue name value]
+x64-set-registers name value (RegisterValue key previous ∷ rest)
+  | register-equal? name key = RegisterValue key value ∷ rest
+  | otherwise = RegisterValue key previous ∷
+      x64-set-registers name value rest
+
+
+x64-find-memory : Nat → List X64MemoryCell → Maybe Word64
+x64-find-memory _ [] = Nothing
+x64-find-memory address (MemoryWord at value ∷ rest)
+  | nat-equal? address at = Just value
+  | otherwise = x64-find-memory address rest
+
+
+x64-set-memory : Nat → Word64 → List X64MemoryCell → List X64MemoryCell
+x64-set-memory address value [] = [MemoryWord address value]
+x64-set-memory address value (MemoryWord at previous ∷ rest)
+  | nat-equal? address at = MemoryWord address value ∷ rest
+  | otherwise = MemoryWord at previous ∷ x64-set-memory address value rest
+
+
+x64-read-register : X64Register → X64State → Maybe Word64
+x64-read-register register state =
+  x64-find-register register (physical-registers state)
+
+
+x64-read-memory : Nat → X64State → Maybe Word64
+x64-read-memory at state = x64-find-memory at (physical-memory state)
+
+
+x64-write-register : X64Register → Word64 → X64State → X64State
+x64-write-register name value (PhysicalState pc registers memory flags status) =
+  PhysicalState pc (x64-set-registers name value registers)
+    memory flags status
+
+
+x64-write-memory : Nat → Word64 → X64State → X64State
+x64-write-memory at value (PhysicalState pc registers memory flags status) =
+  PhysicalState pc registers (x64-set-memory at value memory) flags status
+
+
+;;; II. Errors are observations, not arbitrary fallback values
+
+data X64StepFailure :: Set
+  MissingRegister : X64Register → X64StepFailure
+  MissingStackWord : Nat → X64StepFailure
+  InvalidStackPointer : Nat → X64StepFailure
+  UnalignedCall : Nat → X64StepFailure
+  InvalidFrameBytes : Nat → X64StepFailure
+  InvalidHomeOffset : Int → X64StepFailure
+  InvalidRelativeTarget : Nat → Int → X64StepFailure
+  BadInstructionPointer : Nat → X64StepFailure
+  InvalidZeroFlag : X64StepFailure
+  InvalidOperation : Operation → X64StepFailure
+  ExecutionAfterReturn : X64StepFailure
+  ExhaustedMachineFuel : X64StepFailure
+
+
+x64-required-register : X64Register → X64State →
+                        Either X64StepFailure Word64
+x64-required-register name state =
+  x64-read-register name state
+    | Nothing = Left (MissingRegister name)
+    | Just word = Right word
+
+
+x64-required-stack : Nat → X64State → Either X64StepFailure Word64
+x64-required-stack at state =
+  x64-read-memory at state
+    | Nothing = Left (MissingStackWord at)
+    | Just word = Right word
+
+
+x64-decrement-pointer : Nat → Nat → Either X64StepFailure Nat
+x64-decrement-pointer rsp bytes
+  | bytes <= rsp = Right (rsp - bytes)
+  | otherwise = Left (InvalidStackPointer rsp)
+
+
+x64-home-address : X64State → Int → Either X64StepFailure Nat
+x64-home-address state (pos _) = Left (InvalidHomeOffset (pos 0))
+x64-home-address state (negsuc magnitude) =
+  x64-required-register X64RBP state
+    | Left failure = Left failure
+    | Right rbp =
+        let offset = S magnitude in
+        let address = word-unsigned rbp in
+        x64-decrement-pointer address offset
+          | Left _ = Left (InvalidHomeOffset (negsuc magnitude))
+          | Right home = Right home
+
+
+x64-pc-target : Nat → Int → Either X64StepFailure Nat
+x64-pc-target base delta =
+  x64-relative-address base delta
+    | Nothing = Left (InvalidRelativeTarget base delta)
+    | Just target = Right target
+
+
+x64-rsp-aligned? : Nat → Bool
+x64-rsp-aligned? rsp =
+  divide-natural rsp 16
+    | Left _ = False
+    | Right division = nat-equal? 0 (remainder-of division)
+
+
+;;; III. Physical stack operations, including saved return addresses
+
+x64-push : Word64 → X64State → Either X64StepFailure X64State
+x64-push word state =
+  x64-required-register X64RSP state
+    | Left failure = Left failure
+    | Right rsp =
+        x64-decrement-pointer (word-unsigned rsp) 8
+          | Left failure = Left failure
+          | Right address =
+              let written = x64-write-memory address word state in
+              Right (x64-write-register X64RSP
+                (canonical-word address) written)
+
+
+x64-pop : X64State → Either X64StepFailure (Word64 × X64State)
+x64-pop state =
+  x64-required-register X64RSP state
+    | Left failure = Left failure
+    | Right rsp =
+        let address = word-unsigned rsp in
+        x64-required-stack address state
+          | Left failure = Left failure
+          | Right word =
+              Right (word , x64-write-register X64RSP
+                (canonical-word (address + 8)) state)
+
+
+x64-set-frame-pointer : X64State → Either X64StepFailure X64State
+x64-set-frame-pointer state =
+  x64-required-register X64RSP state
+    | Left failure = Left failure
+    | Right rsp = Right (x64-write-register X64RBP rsp state)
+
+
+x64-reserve-frame : Nat → X64State → Either X64StepFailure X64State
+x64-reserve-frame size state
+  | not (x64-rsp-aligned? size) = Left (InvalidFrameBytes size)
+  | otherwise =
+      x64-required-register X64RSP state
+        | Left failure = Left failure
+        | Right rsp =
+            x64-decrement-pointer (word-unsigned rsp) size
+              | Left failure = Left failure
+              | Right after =
+                  Right (x64-write-register X64RSP
+                    (canonical-word after) state)
+
+
+x64-leave-frame : X64State → Either X64StepFailure X64State
+x64-leave-frame state =
+  x64-required-register X64RBP state
+    | Left failure = Left failure
+    | Right rbp =
+        let restored = x64-write-register X64RSP rbp state in
+        x64-pop restored
+          | Left failure = Left failure
+          | Right (previous , after) =
+              Right (x64-write-register X64RBP previous after)
+
+
+;;; IV. Concrete register and memory instructions
+
+x64-move-register : X64Register → X64Register → X64State →
+                    Either X64StepFailure X64State
+x64-move-register destination source state =
+  x64-required-register source state
+    | Left failure = Left failure
+    | Right word = Right (x64-write-register destination word state)
+
+
+x64-load-home : X64Register → Int → X64State →
+                Either X64StepFailure X64State
+x64-load-home register displacement state =
+  x64-home-address state displacement
+    | Left failure = Left failure
+    | Right at =
+        x64-required-stack at state
+          | Left failure = Left failure
+          | Right word = Right (x64-write-register register word state)
+
+
+x64-store-home : Int → X64State → Either X64StepFailure X64State
+x64-store-home displacement state =
+  x64-home-address state displacement
+    | Left failure = Left failure
+    | Right at =
+        x64-required-register X64RAX state
+          | Left failure = Left failure
+          | Right value = Right (x64-write-memory at value state)
+
+
+x64-alu-unary : X64State → Either X64StepFailure X64State
+x64-alu-unary state =
+  x64-required-register X64RAX state
+    | Left failure = Left failure
+    | Right word = Right (x64-write-register X64RAX (negate-word word) state)
+
+
+x64-alu-binary : Operation → X64State → Either X64StepFailure X64State
+x64-alu-binary operation state =
+  x64-required-register X64RAX state
+    | Left failure = Left failure
+    | Right first =
+        x64-required-register X64R10 state
+          | Left failure = Left failure
+          | Right second =
+              evaluate-primitive-bits operation [first , second]
+                | Nothing = Left (InvalidOperation operation)
+                | Just result = Right (x64-write-register X64RAX result state)
+
+
+x64-alu-test : X64State → Either X64StepFailure X64State
+x64-alu-test state =
+  x64-required-register X64RAX state
+    | Left failure = Left failure
+    | Right word = Right (with-physical-flags
+        (FlagsZero (word-is-zero? word)) state)
+
+
+;;; V. A CALL pushes next RIP; a RET actually reads the saved RIP
+
+x64-enter-call : Nat → Int → X64State → Either X64StepFailure X64State
+x64-enter-call next displacement state =
+  x64-required-register X64RSP state
+    | Left failure = Left failure
+    | Right rsp
+      | not (x64-rsp-aligned? (word-unsigned rsp)) =
+          Left (UnalignedCall (word-unsigned rsp))
+      | otherwise =
+          x64-pc-target next displacement
+            | Left failure = Left failure
+            | Right target =
+                x64-push (canonical-word next) state
+                  | Left failure = Left failure
+                  | Right after = Right (with-physical-pc target after)
+
+
+x64-external-return-address : Nat
+x64-external-return-address = word-modulus - 1
+
+
+x64-return : X64State → Either X64StepFailure X64State
+x64-return state =
+  x64-pop state
+    | Left failure = Left failure
+    | Right (saved , after)
+      | word-unsigned saved == x64-external-return-address =
+          x64-required-register X64RAX after
+            | Left failure = Left failure
+            | Right value = Right (with-physical-status (X64Returned value) after)
+      | otherwise = Right (with-physical-pc (word-unsigned saved) after)
+
+
+;;; VI. Single-step semantics uses decoded bytes, not source Lab transfer
+
+x64-apply-op : X64Instruction → X64State →
+               Either X64StepFailure X64State
+x64-apply-op (DecodedAt _ size X64PushRBP) state =
+  x64-required-register X64RBP state
+    | Left failure = Left failure
+    | Right old = x64-push old state
+x64-apply-op (DecodedAt _ _ X64SetRBP) state = x64-set-frame-pointer state
+x64-apply-op (DecodedAt _ _ (X64Reserve bytes)) state =
+  x64-reserve-frame bytes state
+x64-apply-op (DecodedAt _ _ (X64Immediate register value)) state =
+  Right (x64-write-register register value state)
+x64-apply-op (DecodedAt _ _ (X64MoveRegister dst src)) state =
+  x64-move-register dst src state
+x64-apply-op (DecodedAt _ _ (X64LoadHome dst offset)) state =
+  x64-load-home dst offset state
+x64-apply-op (DecodedAt _ _ (X64StoreHome offset)) state =
+  x64-store-home offset state
+x64-apply-op (DecodedAt _ _ (X64Binary op)) state =
+  x64-alu-binary op state
+x64-apply-op (DecodedAt _ _ X64Negate) state = x64-alu-unary state
+x64-apply-op (DecodedAt _ _ X64TestZero) state = x64-alu-test state
+x64-apply-op (DecodedAt pc size (X64Jump delta)) state =
+  x64-pc-target (pc + size) delta
+    | Left failure = Left failure
+    | Right next = Right (with-physical-pc next state)
+x64-apply-op (DecodedAt pc size (X64JumpZero delta)) state =
+  physical-flags state
+    | FlagsUnknown = Left InvalidZeroFlag
+    | FlagsZero True =
+        x64-pc-target (pc + size) delta
+          | Left failure = Left failure
+          | Right next = Right (with-physical-pc next state)
+    | FlagsZero False = Right (with-physical-pc (pc + size) state)
+x64-apply-op (DecodedAt pc size (X64Call delta)) state =
+  x64-enter-call (pc + size) delta state
+x64-apply-op (DecodedAt _ _ X64Leave) state = x64-leave-frame state
+x64-apply-op (DecodedAt _ _ X64Ret) state = x64-return state
+
+
+x64-find-instruction : Nat → List X64Instruction → Maybe X64Instruction
+x64-find-instruction _ [] = Nothing
+x64-find-instruction pc (head ∷ rest)
+  | nat-equal? pc (instruction-pc head) = Just head
+  | otherwise = x64-find-instruction pc rest
+
+
+x64-machine-step : List X64Instruction → X64State →
+                   Either X64StepFailure X64State
+x64-machine-step decoded state =
+  physical-status state
+    | X64Returned _ = Left ExecutionAfterReturn
+    | X64Running =
+        x64-find-instruction (physical-pc state) decoded
+          | Nothing = Left (BadInstructionPointer (physical-pc state))
+          | Just instruction =
+              x64-apply-op instruction state
+                | Left failure = Left failure
+                | Right after =
+                    x64-machine-step-pc instruction after
+
+
+x64-machine-step-pc : X64Instruction → X64State →
+                      Either X64StepFailure X64State
+x64-machine-step-pc (DecodedAt _ _ (X64Jump _)) state = Right state
+x64-machine-step-pc (DecodedAt _ _ (X64Call _)) state = Right state
+x64-machine-step-pc (DecodedAt _ _ (X64Ret)) state = Right state
+x64-machine-step-pc (DecodedAt _ _ (X64JumpZero _)) state = Right state
+x64-machine-step-pc instruction state =
+  Right (with-physical-pc (instruction-next instruction) state)
+
+
+;;; VII. Run and finite-resource semantics: exhaustion is not success
+
+x64-run : Nat → List X64Instruction → X64State →
+          Either X64StepFailure X64State
+x64-run Z _ state =
+  physical-status state
+    | X64Returned _ = Right state
+    | X64Running = Left ExhaustedMachineFuel
+x64-run (S fuel) decoded state =
+  physical-status state
+    | X64Returned _ = Right state
+    | X64Running =
+        x64-machine-step decoded state
+          | Left failure = Left failure
+          | Right after = x64-run fuel decoded after
+
+
+x64-initial-stack : Nat
+x64-initial-stack = 1048584
+
+
+x64-seed-state : Nat → X64State
+x64-seed-state entry =
+  PhysicalState entry
+    [ RegisterValue X64RBP word-zero
+    , RegisterValue X64RSP (canonical-word x64-initial-stack) ]
+    [MemoryWord x64-initial-stack
+      (canonical-word x64-external-return-address)]
+    FlagsUnknown X64Running
+
+
+x64-run-entry : Nat → Nat → List X64Instruction →
+                Either X64StepFailure X64State
+x64-run-entry fuel entry decoded =
+  x64-run fuel decoded (x64-seed-state entry)

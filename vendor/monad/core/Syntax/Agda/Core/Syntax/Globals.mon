@@ -1,0 +1,143 @@
+;;; Globals.mon --- Nominal scope inventory for the self-hosted Agda kernel
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core global-scope names first-class declaration-syntax
+
+;;; Commentary:
+
+ This is the *shape* of a global language, not a trusted signature.
+ In Agda.Core.GlobalScope the scopes of definitions, datatypes, records,
+ constructors and projections are distinct and dependent upon one another.
+ Monad models those relationships as total indexed lookup operations.
+ A successful scope lookup never grants a HasType or CheckedSignature.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Either
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Module
+
+module Syntax.Agda.Core.Syntax.Globals where
+
+
+;;; I. Global names have stable identities independent of their spelling
+
+data Owner :: Set
+  RootOwner   : Owner
+  UnderModule : Nat → Owner
+  UnderData   : Nat → Owner
+  UnderRecord : Nat → Owner
+
+
+data GlobalKind :: Set
+  DefinitionKind  : GlobalKind
+  DatatypeKind    : GlobalKind
+  ConstructorKind : GlobalKind
+  RecordKind      : GlobalKind
+  ProjectionKind  : GlobalKind
+  ModuleKind      : GlobalKind
+
+
+data GlobalName :: Set
+  Named : Nat → String → GlobalKind → Owner → GlobalName
+
+name-id : GlobalName → Nat
+name-id (Named id _ _ _) = id
+
+name-spelling : GlobalName → String
+name-spelling (Named _ spelling _ _) = spelling
+
+name-kind : GlobalName → GlobalKind
+name-kind (Named _ _ kind _) = kind
+
+name-owner : GlobalName → Owner
+name-owner (Named _ _ _ owner) = owner
+
+same-kind : GlobalKind → GlobalKind → Bool
+same-kind DefinitionKind DefinitionKind = True
+same-kind DatatypeKind DatatypeKind = True
+same-kind ConstructorKind ConstructorKind = True
+same-kind RecordKind RecordKind = True
+same-kind ProjectionKind ProjectionKind = True
+same-kind ModuleKind ModuleKind = True
+same-kind _ _ = False
+
+same-owner : Owner → Owner → Bool
+same-owner RootOwner RootOwner = True
+same-owner (UnderModule x) (UnderModule y) = same-id x y
+same-owner (UnderData x) (UnderData y) = same-id x y
+same-owner (UnderRecord x) (UnderRecord y) = same-id x y
+same-owner _ _ = False
+
+
+;;; II. A registry of names, not definitions or theorem certificates
+
+data Globals :: Set
+  GlobalNil  : Globals
+  GlobalSnoc : Globals → GlobalName → Globals
+
+lookup-global : Globals → Nat → GlobalKind → Maybe GlobalName
+lookup-global GlobalNil _ _ = Nothing
+lookup-global (GlobalSnoc older entry) id kind =
+  if same-id id (name-id entry) and same-kind kind (name-kind entry)
+     then Just entry
+     else lookup-global older id kind
+
+
+data ScopeError :: Set
+  GlobalAlreadyDeclared : Nat → ScopeError
+  MissingOwner          : Nat → ScopeError
+  IncorrectOwnerKind    : Nat → ScopeError
+
+owner-valid : Globals → Owner → Either ScopeError Owner
+owner-valid _ RootOwner = Right RootOwner
+owner-valid globals (UnderModule id) =
+  lookup-global globals id ModuleKind
+    | Nothing → Left (MissingOwner id)
+    | Just entry →
+        same-kind (name-kind entry) ModuleKind
+          | True → Right (UnderModule id)
+          | False → Left (IncorrectOwnerKind id)
+owner-valid globals (UnderData id) =
+  lookup-global globals id DatatypeKind
+    | Nothing → Left (MissingOwner id)
+    | Just entry →
+        same-kind (name-kind entry) DatatypeKind
+          | True → Right (UnderData id)
+          | False → Left (IncorrectOwnerKind id)
+owner-valid globals (UnderRecord id) =
+  lookup-global globals id RecordKind
+    | Nothing → Left (MissingOwner id)
+    | Just entry →
+        same-kind (name-kind entry) RecordKind
+          | True → Right (UnderRecord id)
+          | False → Left (IncorrectOwnerKind id)
+
+register-global : Globals → GlobalName → Either ScopeError Globals
+register-global globals entry =
+  lookup-global globals (name-id entry) (name-kind entry)
+    | Just _ → Left (GlobalAlreadyDeclared (name-id entry))
+    | Nothing →
+        owner-valid globals (name-owner entry)
+          | Left err → Left err
+          | Right _ → Right (GlobalSnoc globals entry)
+
+register-many : Globals → List GlobalName → Either ScopeError Globals
+register-many globals [] = Right globals
+register-many globals (entry ∷ rest) =
+  register-many-result rest (register-global globals entry)
+
+register-many-result : List GlobalName → Either ScopeError Globals →
+                       Either ScopeError Globals
+register-many-result _ (Left err) = Left err
+register-many-result rest (Right next) = register-many next rest
+
+| A batch is pure: a failure exposes no partially registered Globals.
+| Names are not trusted typing assertions; the dependent checker must
+| separately reconstruct HasType over a CheckedSignature.

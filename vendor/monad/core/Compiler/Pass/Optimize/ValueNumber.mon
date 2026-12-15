@@ -1,0 +1,118 @@
+;;; ValueNumber.mon --- Scoped congruence and checked-word redundancy proposal
+
+:author   Laluxx
+:version  0.24.0
+:keywords compiler GVN CSE copy propagation block-local scope
+
+;;; Commentary:
+
+ The expression table separates equality from availability. Entry equations
+ describe existing block arguments, and subsequent equations describe prior
+ instructions in this block. Equality may be recognized modulo a flattened
+ copy map and the explicit commutative word fragment. A redundant instruction
+ becomes a typed Copy, preserving the original binder inventory. All later
+ operands use the available representative, allowing demand projection to
+ remove those redundant copies in a subsequent pass.
+
+ This module proposes syntax only. It cannot authorize its entry facts or
+ claim any semantic preservation result. The audit checks every substitution.
+
+;;; Code:
+
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Compiler.Analysis.Value.Domain
+
+module Compiler.Pass.Optimize.ValueNumber where
+
+
+;;; I. A table entry may be looked up only in the current lexical scope
+
+find-leader : List ValueAlias → ValueKey → List ValueEquation → Maybe RuntimeAtom
+find-leader _ _ [] = Nothing
+find-leader aliases key (Denotes name other ∷ rest) =
+  key-equal? key (representative-key aliases other)
+    | True = Just (representative aliases (LocalAtom name))
+    | False = find-leader aliases key rest
+
+
+data NumberedCode :: Set
+  Numbered : List RuntimeInstruction → List ValueAlias → NumberedCode
+
+
+prepend-numbered : RuntimeInstruction → NumberedCode → NumberedCode
+prepend-numbered instruction (Numbered rest aliases) = Numbered (instruction ∷ rest) aliases
+
+
+;;; II. Process definitions in lexical order, never looking forward
+
+number-code : List ValueEquation → List ValueAlias → List RuntimeInstruction → NumberedCode
+number-code _ aliases [] = Numbered [] aliases
+number-code equations aliases (HCall binder symbol args ∷ rest) =
+  prepend-numbered (HCall binder symbol (representatives aliases args))
+    (number-code equations aliases rest)
+number-code equations aliases (HPrimitive binder Copy [atom] ∷ rest) =
+  emit-copy equations aliases binder (representative aliases atom) rest
+number-code equations aliases (HPrimitive binder operation args ∷ rest) =
+  representatives aliases args
+    | operands = number-primitive equations aliases binder operation operands rest
+
+
+emit-copy : List ValueEquation → List ValueAlias → RuntimeBinder → RuntimeAtom →
+            List RuntimeInstruction → NumberedCode
+emit-copy equations aliases binder leader rest =
+  prepend-numbered (HPrimitive binder Copy [leader])
+    (number-code equations (remember-alias aliases binder leader) rest)
+
+
+number-primitive : List ValueEquation → List ValueAlias → RuntimeBinder → Operation →
+                   List RuntimeAtom → List RuntimeInstruction → NumberedCode
+number-primitive equations aliases binder operation args rest =
+  numberable? operation
+    | False = prepend-numbered (HPrimitive binder operation args)
+        (number-code equations aliases rest)
+    | True = choose-leader equations aliases binder operation args rest
+        (WordKey (binder-representation binder) operation args)
+
+
+choose-leader : List ValueEquation → List ValueAlias → RuntimeBinder → Operation →
+                List RuntimeAtom → List RuntimeInstruction → ValueKey → NumberedCode
+choose-leader equations aliases binder operation args rest key =
+  find-leader aliases key equations
+    | Just leader = emit-copy equations aliases binder leader rest
+    | Nothing = prepend-numbered (HPrimitive binder operation args)
+        (number-code (Denotes (binder-identity binder) key ∷ equations) aliases rest)
+
+
+;;; III. A transfer observes all its operands in the predecessor scope
+
+number-target : List ValueAlias → RuntimeTarget → RuntimeTarget
+number-target aliases (HTarget name args) = HTarget name (representatives aliases args)
+
+
+number-terminal : List ValueAlias → RuntimeTerminator → RuntimeTerminator
+number-terminal aliases (HJump target) = HJump (number-target aliases target)
+number-terminal aliases (HBranch test yes no) =
+  HBranch (representative aliases test) (number-target aliases yes) (number-target aliases no)
+number-terminal aliases (HReturn atom) = HReturn (representative aliases atom)
+number-terminal _ (HTrap reason) = HTrap reason
+
+
+number-block : List EntryEquations → RuntimeBlock → RuntimeBlock
+number-block state (HBlock name binders body terminal) =
+  number-code (entry-equations name state) [] body
+    | Numbered code aliases = HBlock name binders code (number-terminal aliases terminal)
+
+
+number-blocks : List EntryEquations → List RuntimeBlock → List RuntimeBlock
+number-blocks _ [] = []
+number-blocks state (block ∷ rest) = number-block state block ∷ number-blocks state rest
+
+
+number-runtime : List EntryEquations → RuntimeFunction → RuntimeFunction
+number-runtime state (HFunction owner entry parameters foreigns result blocks) =
+  HFunction owner entry parameters foreigns result (number-blocks state blocks)

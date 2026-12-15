@@ -1,0 +1,506 @@
+;;; Audit.mon --- Source-directed binary-shape and control-flow validation
+
+:author Laluxx
+:version 0.12.0
+:keywords CakeML asm_to_target independent byte audit source relation
+
+;;; Commentary:
+
+| The audit never imports LabToX64.Encode, Layout or the selector driver.
+| It reconstructs expected instruction bytes from the immutable LabLang
+| transfer, checks every qualified link and compares the proposed block
+| bytes exactly. This excludes fabricated, shortened or reordered
+| instructions even when a producer offers superficially valid fixups.
+| Byte equality is a finite translation certificate, not a machine-state
+| theorem; a CPU-level correspondence must be established separately.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Compiler.IR.Operation
+import Compiler.IR.WordRecursive
+import Compiler.IR.StackRecursive
+import Compiler.IR.LabRecursive
+import Compiler.IR.NativeLab
+import Compiler.Pass.LabToX64.Frame
+import Compiler.X64.Object.Bytes
+import Compiler.Proof.LabToX64.Relocation
+
+module Compiler.Proof.LabToX64.Audit where
+
+
+;;; I. A second scalar byte specification does not invoke the producer
+
+native-check-displacement : Nat → Maybe ByteVector
+native-check-displacement slot =
+  i32 (negative-natural (8 * (S slot)))
+    | Left _ = Nothing
+    | Right bytes = Just bytes
+
+
+native-check-load : WordAtom → Maybe ByteVector
+native-check-load (WConstant value) =
+  i64 value
+    | Left _ = Nothing
+    | Right bytes = Just (_++_ [72 , 184] bytes)
+native-check-load (WParameter _ slot) = native-check-load-slot slot
+native-check-load (WLocal _ slot) = native-check-load-slot slot
+
+
+native-check-load-slot : Nat → Maybe ByteVector
+native-check-load-slot slot =
+  native-check-displacement slot
+    | Nothing = Nothing
+    | Just disp = Just (_++_ [72 , 139 , 133] disp)
+
+
+native-check-right : WordAtom → Maybe ByteVector
+native-check-right (WConstant value) =
+  i64 value
+    | Left _ = Nothing
+    | Right bytes = Just (_++_ [73 , 186] bytes)
+native-check-right (WParameter _ slot) = native-check-right-slot slot
+native-check-right (WLocal _ slot) = native-check-right-slot slot
+
+
+native-check-right-slot : Nat → Maybe ByteVector
+native-check-right-slot slot =
+  native-check-displacement slot
+    | Nothing = Nothing
+    | Just disp = Just (_++_ [76 , 139 , 149] disp)
+
+
+native-check-store-slot : Nat → Maybe ByteVector
+native-check-store-slot slot =
+  native-check-displacement slot
+    | Nothing = Nothing
+    | Just disp = Just (_++_ [72 , 137 , 133] disp)
+
+
+native-check-result : WordBinder → Maybe ByteVector
+native-check-result (WordBoundAt _ slot _) = native-check-store-slot slot
+
+
+native-check-unary : Operation → Maybe ByteVector
+native-check-unary Copy = Just []
+native-check-unary Negate = Just [72 , 247 , 216]
+native-check-unary _ = Nothing
+
+
+native-check-binary : Operation → Maybe ByteVector
+ Add    = Just [76 , 1 , 208]
+ Sub    = Just [76 , 41 , 208]
+ Mul    = Just [73 , 15 , 175 , 194]
+ Equal  = Just [76 , 57 , 208 , 15 , 148 , 192 , 15 , 182 , 192]
+ Less   = Just [76 , 57 , 208 , 15 , 156 , 192 , 15 , 182 , 192]
+ BitAnd = Just [76 , 33 , 208]
+ BitOr  = Just [76 , 9 , 208]
+ BitXor = Just [76 , 49 , 208]
+ _ = Nothing
+
+
+native-check-primitive : StackInstruction → Maybe ByteVector
+native-check-primitive (SForeign _ _ _) = Nothing
+native-check-primitive (SPrimitive binder operation [atom]) =
+  native-check-load atom
+    | Nothing = Nothing
+    | Just source =
+        native-check-unary operation
+          | Nothing = Nothing
+          | Just opcode =
+              native-check-result binder
+                | Nothing = Nothing
+                | Just destination = Just (_++_ source (_++_ opcode destination))
+native-check-primitive (SPrimitive binder operation [first , second]) =
+  native-check-load first
+    | Nothing = Nothing
+    | Just lhs =
+        native-check-right second
+          | Nothing = Nothing
+          | Just rhs =
+              native-check-binary operation
+                | Nothing = Nothing
+                | Just opcode =
+                    native-check-result binder
+                      | Nothing = Nothing
+                      | Just destination =
+                          Just (_++_ lhs (_++_ rhs (_++_ opcode destination)))
+native-check-primitive _ = Nothing
+
+
+;;; II. Independent ABI argument and formal register templates
+
+native-check-arg-register : Nat → Maybe ByteVector
+native-check-arg-register 0 = Just [72 , 137 , 199]
+native-check-arg-register 1 = Just [72 , 137 , 198]
+native-check-arg-register 2 = Just [72 , 137 , 194]
+native-check-arg-register 3 = Just [72 , 137 , 193]
+native-check-arg-register 4 = Just [73 , 137 , 192]
+native-check-arg-register 5 = Just [73 , 137 , 193]
+native-check-arg-register _ = Nothing
+
+
+native-check-arguments : Nat → List WordAtom → Maybe ByteVector
+native-check-arguments _ [] = Just []
+native-check-arguments index (atom ∷ rest) =
+  native-check-load atom
+    | Nothing = Nothing
+    | Just loaded =
+        native-check-arg-register index
+          | Nothing = Nothing
+          | Just move =
+              native-check-arguments (S index) rest
+                | Nothing = Nothing
+                | Just tail = Just (_++_ loaded (_++_ move tail))
+
+
+native-check-formals : Nat → List WordFormal → Maybe ByteVector
+native-check-formals _ [] = Just []
+native-check-formals index (WordFormalAt _ slot _ ∷ rest) =
+  native-check-in-register index
+    | Nothing = Nothing
+    | Just incoming =
+        native-check-store-slot slot
+          | Nothing = Nothing
+          | Just saved =
+              native-check-formals (S index) rest
+                | Nothing = Nothing
+                | Just tail = Just (_++_ incoming (_++_ saved tail))
+
+
+native-check-prologue : Nat → Maybe ByteVector
+native-check-prologue frame =
+  i32 (pos frame)
+    | Left _ = Nothing
+    | Right size = Just (_++_ [85 , 72 , 137 , 229 , 72 , 129 , 236] size)
+
+
+;;; III. Reconstruct exactly the expected links, including their sites
+
+native-check-jmp : LabAddress → NativeFragment
+native-check-jmp address =
+  relative-fragment [233 , 0 , 0 , 0 , 0] 1 address Jump32
+
+
+native-check-call : LabAddress → NativeFragment
+native-check-call address =
+  relative-fragment [232 , 0 , 0 , 0 , 0] 1 address DirectCall32
+
+
+native-check-tail : LabAddress → NativeFragment
+native-check-tail address =
+  relative-fragment [233 , 0 , 0 , 0 , 0] 1 address TailJump32
+
+
+native-check-branch : LabAddress → NativeFragment
+native-check-branch address =
+  relative-fragment [15 , 132 , 0 , 0 , 0 , 0] 2 address ConditionalZero32
+
+
+native-check-transfer : LabProgram → LabTransfer → Maybe NativeFragment
+native-check-transfer _ (LNext (LSave _ _ []) next) =
+  Just (native-check-jmp next)
+native-check-transfer _ (LNext (LSave _ _ _) _) = Nothing
+native-check-transfer _ (LNext (LExecute instruction) next) =
+  native-check-primitive instruction
+    | Nothing = Nothing
+    | Just bytes = Just (append-fragments
+        [literal-fragment bytes , native-check-jmp next])
+native-check-transfer program (LNext (LCall binder label _ args _) next) =
+  lab-find-code label (lab-program-code-table program)
+    | Nothing = Nothing
+    | Just code =
+        native-check-arguments 0 args
+          | Nothing = Nothing
+          | Just before =
+              native-check-result binder
+                | Nothing = Nothing
+                | Just after =
+                    Just (append-fragments
+                      [ literal-fragment before , native-check-call (lab-code-entry code) ,
+                        literal-fragment after , native-check-jmp next ])
+native-check-transfer _ (LBranchZero test yes no) =
+  native-check-load test
+    | Nothing = Nothing
+    | Just before =
+        Just (append-fragments
+          [ literal-fragment (_++_ before [72 , 133 , 192]) ,
+            native-check-branch yes , native-check-jmp no ])
+native-check-transfer _ (LReturn atom) =
+  native-check-load atom
+    | Nothing = Nothing
+    | Just before = Just (literal-fragment (_++_ before [201 , 195]))
+native-check-transfer program (LTail label _ args) =
+  lab-find-code label (lab-program-code-table program)
+    | Nothing = Nothing
+    | Just code =
+        native-check-arguments 0 args
+          | Nothing = Nothing
+          | Just before = Just (append-fragments
+              [ literal-fragment (_++_ before [201]) ,
+                native-check-tail (lab-code-entry code) ])
+
+
+native-check-block : LabProgram → LabAddress → Nat → List WordFormal →
+                     LabBlock → Maybe NativeFragment
+native-check-block program entry frame formals (LabBasic address transfer) =
+  native-check-transfer program transfer
+    | Nothing = Nothing
+    | Just body
+      | not (lab-address-equal? address entry) = Just body
+      | otherwise =
+          native-check-prologue frame
+            | Nothing = Nothing
+            | Just prologue =
+                native-check-formals 0 formals
+                  | Nothing = Nothing
+                  | Just incoming = Just (append-fragments
+                      [ literal-fragment (_++_ prologue incoming) , body ])
+
+
+;;; IV. Producer output is compared byte-for-byte and link-for-link
+
+native-links-equal? : List Link32 → List Link32 → Bool
+native-links-equal? [] [] = True
+native-links-equal? (LinkAt at dest kind ∷ rest)
+                    (LinkAt offset target other ∷ tail) =
+  nat-equal? at offset and lab-address-equal? dest target and
+  native-patch-kind-equal? kind other and native-links-equal? rest tail
+native-links-equal? _ _ = False
+
+
+native-fragment-equal? : NativeFragment → NativeFragment → Bool
+native-fragment-equal? first second =
+  byte-vector=? (fragment-bytes first) (fragment-bytes second) and
+  native-links-equal? (fragment-links first) (fragment-links second)
+
+
+native-audit-block : LabProgram → LabAddress → Nat → List WordFormal →
+                     NativeBlock → Bool
+native-audit-block program entry frame formals block =
+  lab-lookup program (native-block-address block)
+    | Nothing = False
+    | Just transfer =
+        native-check-block program entry frame formals
+          (LabBasic (native-block-address block) transfer)
+          | Nothing = False
+          | Just expected =
+              native-fragment-equal? expected (native-block-fragment block)
+                and nat-equal? frame (native-block-frame-bytes block)
+
+
+native-audit-blocks : LabProgram → LabAddress → Nat → List WordFormal →
+                      List NativeBlock → Bool
+native-audit-blocks _ _ _ _ [] = True
+native-audit-blocks program entry frame formals (head ∷ rest) =
+  native-audit-block program entry frame formals head and
+  native-audit-blocks program entry frame formals rest
+
+
+native-audit-section : LabProgram → NativeSection → Bool
+native-audit-section program (CompiledSection MainSection entry frame blocks) =
+  lab-address-equal? entry (lab-main-entry program) and
+  nat-equal? frame (native-main-frame program) and
+  nat-equal? (length blocks) (length (lab-main-blocks program)) and
+  native-audit-blocks program entry frame (lab-program-parameters program) blocks
+native-audit-section program
+  (CompiledSection (FunctionSection label) entry frame blocks) =
+  lab-find-code label (lab-program-code-table program)
+    | Nothing = False
+    | Just code =
+        lab-address-equal? entry (lab-code-entry code) and
+        nat-equal? frame (native-code-frame code) and
+        nat-equal? (length blocks) (length (lab-code-blocks code)) and
+        native-audit-blocks program entry frame
+          (_++_ (lab-code-captures code) (lab-code-arguments code)) blocks
+
+
+native-audit-sections : LabProgram → List NativeSection → Bool
+native-audit-sections _ [] = True
+native-audit-sections program (head ∷ rest) =
+  native-audit-section program head and native-audit-sections program rest
+
+
+native-audit-program? : LabProgram → NativeProgram → Bool
+native-audit-program? program (NativeModule symbol sections) =
+  primStringEquality symbol "monad_entry" and
+  nat-equal? (length sections) (S (length (lab-program-code-table program))) and
+  native-audit-sections program sections
+
+
+;;; V. Section coverage and complete fixup coverage, not merely valid bytes
+
+native-count-sections : LabSection → List NativeSection → Nat
+native-count-sections _ [] = 0
+native-count-sections wanted (section ∷ rest) =
+  (if lab-section-equal? wanted (native-section-kind section) then 1 else 0)
+    + native-count-sections wanted rest
+
+
+native-code-covered? : List LabCode → List NativeSection → Bool
+native-code-covered? [] _ = True
+native-code-covered? (code ∷ rest) sections =
+  nat-equal? (native-count-sections
+    (FunctionSection (lab-code-label code)) sections) 1 and
+  native-code-covered? rest sections
+
+
+native-section-coverage? : LabProgram → NativeProgram → Bool
+native-section-coverage? program machine =
+  nat-equal? (native-count-sections MainSection
+    (native-program-sections machine)) 1 and
+  native-code-covered? (lab-program-code-table program)
+    (native-program-sections machine)
+
+
+native-patch-matches-link? : NativeImage → Nat → Link32 → NativePatch → Bool
+native-patch-matches-link? image start (LinkAt local target kind)
+                           (ResolvedLink at destination offset proofKind) =
+  native-lookup-position target (native-image-positions image)
+    | Nothing = False
+    | Just expected =
+        nat-equal? at (start + local) and
+        lab-address-equal? target destination and
+        native-patch-kind-equal? kind proofKind and
+        nat-equal? expected offset
+
+
+native-find-patch : Nat → List NativePatch → Maybe NativePatch
+native-find-patch _ [] = Nothing
+native-find-patch at (head ∷ rest)
+  | nat-equal? at (native-patch-offset head) = Just head
+  | otherwise = native-find-patch at rest
+
+
+native-links-covered? : NativeImage → Nat → List Link32 → Bool
+native-links-covered? _ _ [] = True
+native-links-covered? image start (head ∷ rest) =
+  native-find-patch (start + link-offset head) (native-image-patches image)
+    | Nothing = False
+    | Just located =
+        native-patch-matches-link? image start head located and
+        native-links-covered? image start rest
+
+
+native-block-links-covered? : NativeImage → NativeBlock → Bool
+native-block-links-covered? image block =
+  native-lookup-position (native-block-address block)
+    (native-image-positions image)
+    | Nothing = False
+    | Just start = native-links-covered? image start
+        (fragment-links (native-block-fragment block))
+
+
+native-blocks-links-covered? : NativeImage → List NativeBlock → Bool
+native-blocks-links-covered? _ [] = True
+native-blocks-links-covered? image (head ∷ rest) =
+  native-block-links-covered? image head and
+  native-blocks-links-covered? image rest
+
+
+native-sections-links-covered? : NativeImage → List NativeSection → Bool
+native-sections-links-covered? _ [] = True
+native-sections-links-covered? image (section ∷ rest) =
+  native-blocks-links-covered? image (native-section-blocks section) and
+  native-sections-links-covered? image rest
+
+
+native-count-links-blocks : List NativeBlock → Nat
+native-count-links-blocks [] = 0
+native-count-links-blocks (head ∷ rest) =
+  length (fragment-links (native-block-fragment head)) +
+  native-count-links-blocks rest
+
+
+native-count-links-sections : List NativeSection → Nat
+native-count-links-sections [] = 0
+native-count-links-sections (head ∷ rest) =
+  native-count-links-blocks (native-section-blocks head) +
+  native-count-links-sections rest
+
+
+native-image-audit? : LabProgram → NativeProgram → NativeImage → Bool
+native-image-audit? source target image =
+  native-audit-program? source target and
+  native-section-coverage? source target and
+  nat-equal? (length (native-image-positions image))
+    (lab-program-block-count source) and
+  nat-equal? (length (native-image-patches image))
+    (native-count-links-sections (native-program-sections target)) and
+  native-sections-links-covered? image (native-program-sections target) and
+  native-relocation-audit? image and
+  native-final-image-complete? target image
+
+
+;;; VI. Full image audit also fixes layout and *all* unpatched bytes
+
+native-audit-placement-blocks : NativeImage → Nat → List NativeBlock →
+                                Maybe Nat
+native-audit-placement-blocks _ next [] = Just next
+native-audit-placement-blocks image next (block ∷ rest) =
+  native-find-position (native-block-address block)
+    (native-image-positions image)
+    | Nothing = Nothing
+    | Just (PlacedBlock _ at size)
+      | not (nat-equal? at next) = Nothing
+      | not (nat-equal? size
+             (fragment-length (native-block-fragment block))) = Nothing
+      | otherwise =
+          native-audit-placement-blocks image (next + size) rest
+
+
+native-find-position : LabAddress → List NativePosition → Maybe NativePosition
+native-find-position _ [] = Nothing
+native-find-position address (placed ∷ rest)
+  | lab-address-equal? address (native-position-address placed) = Just placed
+  | otherwise = native-find-position address rest
+
+
+native-audit-placement-sections : NativeImage → Nat →
+                                  List NativeSection → Maybe Nat
+native-audit-placement-sections _ next [] = Just next
+native-audit-placement-sections image next (section ∷ rest) =
+  native-audit-placement-blocks image next (native-section-blocks section)
+    | Nothing = Nothing
+    | Just after = native-audit-placement-sections image after rest
+
+
+native-audit-raw-blocks : List NativeBlock → ByteVector
+native-audit-raw-blocks [] = []
+native-audit-raw-blocks (block ∷ rest) =
+  _++_ (fragment-bytes (native-block-fragment block))
+    (native-audit-raw-blocks rest)
+
+
+native-audit-raw-sections : List NativeSection → ByteVector
+native-audit-raw-sections [] = []
+native-audit-raw-sections (section ∷ rest) =
+  _++_ (native-audit-raw-blocks (native-section-blocks section))
+    (native-audit-raw-sections rest)
+
+
+native-erase-patches : ByteVector → List NativePatch → Maybe ByteVector
+native-erase-patches bytes [] = Just bytes
+native-erase-patches bytes (head ∷ rest) =
+  patch-range (native-patch-offset head) [0 , 0 , 0 , 0] bytes
+    | Left _ = Nothing
+    | Right changed = native-erase-patches changed rest
+
+
+native-final-image-complete? : NativeProgram → NativeImage → Bool
+native-final-image-complete? target image =
+  native-audit-placement-sections image 0 (native-program-sections target)
+    | Nothing = False
+    | Just size
+      | not (nat-equal? size (native-image-size image)) = False
+      | otherwise =
+          native-erase-patches (native-image-bytes image)
+            (native-image-patches image)
+            | Nothing = False
+            | Just original =
+                byte-vector=? original
+                  (native-audit-raw-sections (native-program-sections target))

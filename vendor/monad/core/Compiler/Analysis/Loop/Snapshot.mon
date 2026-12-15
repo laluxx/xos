@@ -1,0 +1,101 @@
+;;; Snapshot.mon --- Source-anchored dominance and loop analysis publication
+
+:author   Laluxx
+:version  0.27.0
+:keywords compiler analysis invalidation certificates immutable revision loop forest
+
+;;; Commentary:
+
+ The analysis depends on the finite control shape, not on instructions,
+ edge payloads, or branch predicates. Dominance is deliberately computed
+ over all syntactic control paths; SCCP may later eliminate some of these
+ paths and thereby invalidate the shape. Reusing a snapshot after such a
+ change requires fresh analysis.
+
+ A public snapshot can be fabricated. At a reuse boundary we first check
+ the old witness against its anchor, then require exact preservation of
+ the shape. A change in operands alone permits reuse, but a change in
+ edge occurrence ordering conservatively forces reconstruction. The new
+ snapshot is anchored to the current source, not its old payloads.
+
+ This API is intentionally independent of typed erasure admission. The
+ graph contract requires unique labels, closed targets, and reachability.
+ The optimizing driver adds the stronger runtime admission before it
+ exposes a snapshot for a final optimized function. Graph-only clients
+ may also use this API for diagnostics on syntactically valid CFGs.
+
+;;; Code:
+
+import Builtin.Bool
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Control.Dominance
+import Compiler.Analysis.Control.DominanceAudit
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Audit
+import Compiler.Pass.Optimize.Revision
+
+module Compiler.Analysis.Loop.Snapshot where
+
+
+;;; I. Separate graph admission, analysis production, and validation
+
+data LoopAnalysisError :: Set
+  LoopGraphNotAdmitted : LoopAnalysisError
+  DominanceSolverFailed : LoopAnalysisError
+  DominanceWitnessRejected : LoopAnalysisError
+  NaturalLoopSolverFailed : LoopAnalysisError
+  LoopWitnessRejected : LoopAnalysisError
+
+
+data LoopSnapshot :: Set
+  SnapshotLoops : RuntimeFunction → Dominance → LoopForest → LoopSnapshot
+
+
+loop-snapshot-source : LoopSnapshot → RuntimeFunction
+loop-snapshot-source (SnapshotLoops source _ _) = source
+
+
+loop-snapshot-dominance : LoopSnapshot → Dominance
+loop-snapshot-dominance (SnapshotLoops _ dom _) = dom
+
+
+loop-snapshot-forest : LoopSnapshot → LoopForest
+loop-snapshot-forest (SnapshotLoops _ _ forest) = forest
+
+
+loop-snapshot-agrees? : LoopSnapshot → Bool
+loop-snapshot-agrees? (SnapshotLoops source dom forest) = forest-agrees? source dom forest
+
+
+publish-natural-loops : RuntimeFunction → Dominance → Either LoopAnalysisError LoopSnapshot
+publish-natural-loops source dom =
+  dominance-agrees? source dom
+    | False = Left DominanceWitnessRejected
+    | True =
+        solve-natural-loops source dom
+          | Nothing = Left NaturalLoopSolverFailed
+          | Just forest =
+              forest-relation? source dom forest
+                | False = Left LoopWitnessRejected
+                | True = Right (SnapshotLoops source dom forest)
+
+
+capture-loops : RuntimeFunction → Either LoopAnalysisError LoopSnapshot
+capture-loops source =
+  closed-reachable-graph? source
+    | False = Left LoopGraphNotAdmitted
+    | True =
+        solve-dominance source
+          | Nothing = Left DominanceSolverFailed
+          | Just dom = publish-natural-loops source dom
+
+
+;;; II. A shape-preserving revision may retain the mathematical witness
+
+refresh-loops : RuntimeFunction → LoopSnapshot → Either LoopAnalysisError LoopSnapshot
+refresh-loops source (SnapshotLoops old dom forest) =
+  same-control-shape? old source and forest-agrees? old dom forest
+    | True = Right (SnapshotLoops source dom forest)
+    | False = capture-loops source

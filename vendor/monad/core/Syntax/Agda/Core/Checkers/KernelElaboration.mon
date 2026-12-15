@@ -1,0 +1,178 @@
+;;; KernelElaboration.mon --- Automatic syntax from one authoritative signature
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core first-class adts gadt records generated-syntax checked-literals
+
+;;; Commentary:
+
+ An admitted data declaration *is* the origin of its executable constructor
+ literal.  A formed record determines its constructor and projection names
+ and a dependent field-checking request.  The kernel never consults a second
+ source-supplied constructor table to infer arity or declared types.
+
+ Successful elaboration below is evidence of supported INTRODUCTION checks,
+ not yet a full HasType/Converts for dependent case and projection terms.
+ Indexed GADTs remain in the formation stage and cannot be executed as if
+ their constructor disjointness and dependent elimination were proved.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.IndexedFamilies
+import Syntax.Agda.Core.Syntax.GeneratedGrammar
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.RecordFormation
+import Syntax.Agda.Core.Checkers.CertifiedConstructors
+import Syntax.Agda.Core.Checkers.Derivations
+
+module Syntax.Agda.Core.Checkers.KernelElaboration where
+
+
+;;; I. Generated grammar is only a projection of the original spine
+
+kernel-grammar : KernelSignature Σ keys → GeneratedGrammar 0
+kernel-grammar (KernelRoot _) = empty-grammar
+kernel-grammar (KernelDefine previous _ _ _ _) = kernel-grammar previous
+kernel-grammar (KernelData previous (DataBody id mid name level cs) cert unique) =
+  combine-grammars (kernel-grammar previous)
+    (Grammar (DataSymbol id name ∷ generated-constructors id cs))
+kernel-grammar (KernelIndexed previous (AppliedIndexed id mid name level Δ cs)
+                  formed unique) =
+  | Formed indexed declarations generate source-name observations, but not
+  | executable constructor syntax until the missing elimination authority.
+  kernel-grammar previous
+kernel-grammar (KernelRecord previous (RecordBody id mid name constructor level fields)
+                  formed unique) =
+  combine-grammars (kernel-grammar previous)
+    (Grammar (RecordSymbol id name ∷
+      generated-record-symbols id constructor name fields))
+
+
+;;; II. Certified closed-constructor literals
+
+data KernelLiteralError :: Set
+  NoAdmittedFamily      : Nat → KernelLiteralError
+  NoAdmittedConstructor : Nat → ConstructorCheckError → KernelLiteralError
+  NotAnAdmittedRecord   : Nat → KernelLiteralError
+  WrongRecordFields     : Nat → KernelLiteralError
+  BadRecordField        : Nat → DerivationError → KernelLiteralError
+  MissingRecordField    : Nat → KernelLiteralError
+  ExtraRecordField      : Nat → KernelLiteralError
+
+| The original family, its certificate and its constructor telescopes are
+| returned together.  Neither a generated spelling nor a bare integer has
+| enough information to construct this value.
+data AdmittedDataLiteral :: KernelSignature Σ keys → Set
+  CheckedDataLiteral : LocatedKernelData kernel →
+                       CheckedConstructorCall Σ 0 →
+                       AdmittedDataLiteral kernel
+
+check-kernel-constructor : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (familyId constructorId : Nat) →
+  List (Term 0) → Either KernelLiteralError (AdmittedDataLiteral kernel)
+check-kernel-constructor fuel kernel familyId constructorId args =
+  lookup-kernel-data kernel familyId
+    | Nothing → Left (NoAdmittedFamily familyId)
+    | Just (FoundData family certificate member) →
+        check-closed-call fuel family certificate constructorId args
+          | Left err → Left (NoAdmittedConstructor constructorId err)
+          | Right call → Right (CheckedDataLiteral
+              (FoundData family certificate member) call)
+
+data-literal-term : AdmittedDataLiteral kernel → Term 0
+data-literal-term (CheckedDataLiteral _ call) = checked-call-term call
+
+data-literal-type : AdmittedDataLiteral kernel → Term 0
+data-literal-type (CheckedDataLiteral _ call) = checked-call-type call
+
+
+;;; III. Exact dependent record-field introduction
+
+| Each successor telescope is instantiated by the *preceding* checked
+| field.  A flat mapping from field names to values is insufficient.
+data CheckedRecordValues :: Signature k → Context n →
+                           RecordFields n → List (Nat, Term n) → Set
+  RecordValuesEnd  : CheckedRecordValues Σ Γ FieldEnd []
+  RecordValuesBind :
+                     HasType Σ Γ value (parameter-type parameter) →
+                     CheckedRecordValues Σ Γ
+                       (substitute-fields (single n value) rest) following →
+                     CheckedRecordValues Σ Γ
+                       (FieldBind id parameter rest) ((id, value) ∷ following)
+
+check-record-values : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                      (Γ : Context n) → (fields : RecordFields n) →
+                      (values : List (Nat, Term n)) →
+                      Either KernelLiteralError
+                        (CheckedRecordValues Σ Γ fields values)
+check-record-values _ _ _ FieldEnd [] = Right RecordValuesEnd
+check-record-values _ _ _ FieldEnd ((id, _) ∷ rest) =
+  Left (ExtraRecordField id)
+check-record-values _ _ _ (FieldBind id parameter rest) [] =
+  Left (MissingRecordField id)
+check-record-values fuel checked Γ (FieldBind id parameter rest)
+                    ((actual, value) ∷ following) =
+  equal-nat id actual
+    | Nothing → Left (WrongRecordFields actual)
+    | Just refl →
+        check-proof fuel checked Γ value (parameter-type parameter)
+          | Left err → Left (BadRecordField id err)
+          | Right (Done proof) →
+              check-record-values fuel checked Γ
+                  (substitute-fields (single n value) rest) following
+                | Left err → Left err
+                | Right checkedTail → Right (RecordValuesBind proof checkedTail)
+
+| The record's original signature membership is retained.  A successful
+| field check is not a TyRecCon proof until the corresponding canonical
+| signature typing rule and projection computation are implemented.
+data CheckedKernelRecord :: KernelSignature Σ keys → Set
+  RecordLiteral :
+                  FormedRecord Σ (RecordBody id mid name ctor level fields) →
+                  RecordMember kernel (RecordBody id mid name ctor level fields) →
+                  (values : List (Nat, Term 0)) →
+                  CheckedRecordValues Σ Empty fields values →
+                  CheckedKernelRecord kernel
+
+check-kernel-record : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → Nat →
+  List (Nat, Term 0) →
+  Either KernelLiteralError (CheckedKernelRecord kernel)
+check-kernel-record fuel kernel id values =
+  lookup-kernel-record kernel id
+    | Nothing → Left (NotAnAdmittedRecord id)
+    | Just (FoundRecord (RecordBody id mid name ctor level fields)
+                  formed member) →
+        check-record-values fuel (kernel-globals kernel) Empty fields values
+          | Left err → Left err
+          | Right checked →
+              Right (RecordLiteral formed member values checked)
+
+record-literal-term : CheckedKernelRecord kernel → Term 0
+record-literal-term (RecordLiteral {id = id} formed member values checked) =
+  Record id values
+
+
+;;; IV. Formed indexed families are deliberately not runnable certificates
+
+| Finding a staged indexed family is useful for elaboration diagnostics and
+| nominal resolution.  It cannot produce a TyCase by mere lookup.
+data IndexedKernelObservation :: KernelSignature Σ keys → Set
+  ObserveIndexed : LocatedKernelIndexed kernel → IndexedKernelObservation kernel
+
+observe-indexed : (kernel : KernelSignature Σ keys) → Nat →
+                  Maybe (IndexedKernelObservation kernel)
+observe-indexed kernel id =
+  lookup-kernel-indexed kernel id
+    | Nothing → Nothing
+    | Just found → Just (ObserveIndexed found)

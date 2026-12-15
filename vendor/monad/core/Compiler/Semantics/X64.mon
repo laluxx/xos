@@ -1,0 +1,558 @@
+;;; X64.mon --- Executable symbolic semantics of the selected AMD64 subset
+
+:author   Laluxx
+:version  0.3.0
+:keywords compiler symbolic-execution instruction-selection independent-refinement
+
+;;; Commentary:
+
+ We never validate an instruction selection pass by asking the selector to
+ rerun itself and comparing its output to itself.  This interpreter is a
+ separate definition of what each native instruction *does*.  It starts
+ with independent atoms for every abstract register, every spill slot, and
+ every parameter.  Every emitted instruction changes an explicit symbolic
+ register/memory/flag state.  The original abstract machine instruction
+ then supplies the expected observation, independent of the selected code.
+
+ This layer catches switched operands, wrong opcodes, a missing spill load,
+ an accidental memory write, a premature clobber, a SETcc executed with the
+ wrong condition codes, and a nonzero comparison that tests the wrong value.
+
+ For arithmetic the interpreter constructs *word-operation expressions*,
+ not unbounded mathematical-integer evaluations.  The equivalence asserted
+ here is between source and target opcode trees at the chosen word64
+ representation.  Formal derivation of the word64 representation from the
+ front-end's canonical Nat and Int belongs to a separate certification
+ boundary; a native selector cannot make an integer overflow disappear.
+
+ Flags are explicit.  CMP records both ordered operands; TEST x,x records
+ the old value being tested.  MOV preserves flags.  ADD, SUB, IMUL and the
+ bitwise operations destroy preexisting comparison flags.  SETcc writes
+ just one byte: it yields a canonical Boolean word only when the destination
+ already contains exactly zero.  These details are necessary for rejecting
+ plausible but unsound instruction sequences.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Eq
+import Data.Either
+import Data.Tuple
+import Compiler.IR.CFG
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Select
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Semantics.X64 where
+
+
+;;; I. Formal runtime words and their canonical equality
+
+data Meaning :: Set
+  PreviousPhysical : PhysId → Meaning
+  PreviousSlot : SlotId → Meaning
+  IncomingParameter : ParamId → Meaning
+  UninitializedParameter : ParamId → Meaning
+  UnknownArchitectural : GPR → Meaning
+  ConstantWord : Int → Meaning
+  WordApplied : Operation → List Meaning → Meaning
+  IncompleteByteWrite : Meaning → Meaning → Meaning
+
+mutual
+  meaning=? : Meaning → Meaning → Bool
+  meaning=? (PreviousPhysical a) (PreviousPhysical b) = _≡ᵇ_ a b
+  meaning=? (PreviousSlot a) (PreviousSlot b) = _≡ᵇ_ a b
+  meaning=? (IncomingParameter a) (IncomingParameter b) = _≡ᵇ_ a b
+  meaning=? (UninitializedParameter a) (UninitializedParameter b) = _≡ᵇ_ a b
+  meaning=? (UnknownArchitectural a) (UnknownArchitectural b) = register=? a b
+  meaning=? (ConstantWord a) (ConstantWord b) = eq? a b
+  meaning=? (WordApplied op xs) (WordApplied other ys) =
+    operation-equal op other and meanings=? xs ys
+  meaning=? (IncompleteByteWrite a x) (IncompleteByteWrite b y) =
+    meaning=? a b and meaning=? x y
+  meaning=? _ _ = False
+
+  meanings=? : List Meaning → List Meaning → Bool
+  meanings=? [] [] = True
+  meanings=? (a ∷ as) (b ∷ bs) = meaning=? a b and meanings=? as bs
+  meanings=? _ _ = False
+
+| Primitive structural equality is shared from Compiler.IR.Operation.
+
+
+;;; II. Flags are a first-class, volatile machine resource
+
+data SymbolicFlags :: Set
+  FlagsUnavailable : SymbolicFlags
+  ComparedWords : Meaning → Meaning → SymbolicFlags
+  TestedWord : Meaning → SymbolicFlags
+
+
+data MachineState :: Set
+  NativeState : List (GPR, Meaning) →
+                List (Memory, Meaning) → SymbolicFlags → MachineState
+
+state-registers : MachineState → List (GPR, Meaning)
+state-registers (NativeState registers _ _) = registers
+
+state-memory : MachineState → List (Memory, Meaning)
+state-memory (NativeState _ memory _) = memory
+
+state-flags : MachineState → SymbolicFlags
+state-flags (NativeState _ _ flags) = flags
+
+find-gpr : GPR → List (GPR, Meaning) → Maybe Meaning
+find-gpr _ [] = Nothing
+find-gpr target ((register , meaning) ∷ rest)
+  | register=? target register -> Just meaning
+find-gpr target (_ ∷ rest) = find-gpr target rest
+
+find-memory : Memory → List (Memory, Meaning) → Maybe Meaning
+find-memory _ [] = Nothing
+find-memory target ((address , meaning) ∷ rest)
+  | memory=? target address -> Just meaning
+find-memory target (_ ∷ rest) = find-memory target rest
+
+replace-gpr : GPR → Meaning → List (GPR, Meaning) →
+              List (GPR, Meaning)
+replace-gpr target value [] = [pair target value]
+replace-gpr target value ((register , before) ∷ rest)
+  | register=? target register -> (pair register value) ∷ rest
+replace-gpr target value (head ∷ rest) =
+  head ∷ replace-gpr target value rest
+
+replace-memory : Memory → Meaning → List (Memory, Meaning) →
+                 List (Memory, Meaning)
+replace-memory target value [] = [pair target value]
+replace-memory target value ((address , before) ∷ rest)
+  | memory=? target address -> (pair address value) ∷ rest
+replace-memory target value (head ∷ rest) =
+  head ∷ replace-memory target value rest
+
+write-gpr : GPR → Meaning → MachineState → MachineState
+write-gpr dest value (NativeState registers memory flags) =
+  NativeState (replace-gpr dest value registers) memory flags
+
+write-memory : Memory → Meaning → MachineState → MachineState
+write-memory dest value (NativeState registers memory flags) =
+  NativeState registers (replace-memory dest value memory) flags
+
+write-flags : SymbolicFlags → MachineState → MachineState
+write-flags flags (NativeState registers memory _) =
+  NativeState registers memory flags
+
+
+;;; III. Independently seeded physical state
+
+seed-architectural : List RegisterBinding → List (GPR, Meaning)
+seed-architectural bindings =
+  [ pair RAX (symbol-for-register RAX bindings)
+  , pair RCX (symbol-for-register RCX bindings)
+  , pair RDX (symbol-for-register RDX bindings)
+  , pair RBX (symbol-for-register RBX bindings)
+  , pair RSP (symbol-for-register RSP bindings)
+  , pair RBP (symbol-for-register RBP bindings)
+  , pair RSI (symbol-for-register RSI bindings)
+  , pair RDI (symbol-for-register RDI bindings)
+  , pair R8 (symbol-for-register R8 bindings)
+  , pair R9 (symbol-for-register R9 bindings)
+  , pair R10 (symbol-for-register R10 bindings)
+  , pair R11 (symbol-for-register R11 bindings)
+  , pair R12 (symbol-for-register R12 bindings)
+  , pair R13 (symbol-for-register R13 bindings)
+  , pair R14 (symbol-for-register R14 bindings)
+  , pair R15 (symbol-for-register R15 bindings)
+  ]
+
+symbol-for-register : GPR → List RegisterBinding → Meaning
+symbol-for-register register [] = UnknownArchitectural register
+symbol-for-register register (BindPhysical id candidate ∷ rest)
+  | register=? register candidate -> PreviousPhysical id
+symbol-for-register register (_ ∷ rest) =
+  symbol-for-register register rest
+
+seed-local-slots : List SlotId → List (Memory, Meaning)
+seed-local-slots [] = []
+seed-local-slots (slot ∷ rest) =
+  pair (LocalWord slot) (PreviousSlot slot) ∷ seed-local-slots rest
+
+seed-parameter-homes : List ParameterHome → List (Memory, Meaning)
+seed-parameter-homes [] = []
+seed-parameter-homes (ParameterInFrame id _ ∷ rest) =
+  pair (ParameterWord id) (IncomingParameter id) ∷ seed-parameter-homes rest
+
+initial-body-state : List RegisterBinding → FramePlan → MachineState
+initial-body-state bindings frame =
+  NativeState
+    (seed-architectural bindings)
+    (seed-local-slots (rangeⁿ (frame-spills frame)) ++
+     seed-parameter-homes (frame-parameters frame))
+    FlagsUnavailable
+
+
+;;; IV. Explicit failures instead of reading nonexistent state
+
+data StepError :: Set
+  UnreadableArchitecturalRegister : GPR → StepError
+  UnreadableMemory : Memory → StepError
+  IncorrectImmediateWidth : Int → StepError
+  IllegalInstructionForm : StepError
+  ConditionFlagsUndefined : StepError
+  InvalidConditionForSetByte : StepError
+  WrongFlagOperand : StepError
+  SymbolicMismatch : StepError
+
+read-gpr : GPR → MachineState → Either StepError Meaning
+read-gpr register state =
+  find-gpr register (state-registers state)
+    | Nothing = Left (UnreadableArchitecturalRegister register)
+    | Just value = Right value
+
+read-word-memory : Memory → MachineState → Either StepError Meaning
+read-word-memory address state =
+  find-memory address (state-memory state)
+    | Nothing = Left (UnreadableMemory address)
+    | Just value = Right value
+
+read-word-source : WordSource → MachineState → Either StepError Meaning
+read-word-source (FromGPR register) state = read-gpr register state
+read-word-source (FromMemory address) state = read-word-memory address state
+read-word-source (FromSigned32 immediate) _
+  | fits-signed32? immediate -> Right (ConstantWord immediate)
+read-word-source (FromSigned32 immediate) _ =
+  Left (IncorrectImmediateWidth immediate)
+
+
+;;; V. Arithmetic, comparison and low-byte writes
+
+meaning-of-setcc : Condition → SymbolicFlags →
+                   Either StepError Meaning
+meaning-of-setcc IfEqual (ComparedWords first second) =
+  Right (WordApplied Equal [first , second])
+meaning-of-setcc IfSignedLess (ComparedWords first second) =
+  Right (WordApplied Less [first , second])
+meaning-of-setcc IfNonzero _ = Left InvalidConditionForSetByte
+meaning-of-setcc _ _ = Left ConditionFlagsUndefined
+
+binary-step : Operation → GPR → WordSource → MachineState →
+              Either StepError MachineState
+binary-step operation destination source state =
+  read-gpr destination state
+    | Left err = Left err
+    | Right left =
+        read-word-source source state
+          | Left err = Left err
+          | Right right =
+              Right (write-flags FlagsUnavailable
+                (write-gpr destination
+                  (WordApplied operation [left , right]) state))
+
+unary-step : Operation → GPR → MachineState →
+             Either StepError MachineState
+unary-step operation destination state =
+  read-gpr destination state
+    | Left err = Left err
+    | Right source =
+        Right (write-flags FlagsUnavailable
+          (write-gpr destination (WordApplied operation [source]) state))
+
+compare-step : GPR → WordSource → MachineState →
+               Either StepError MachineState
+compare-step register right state =
+  read-gpr register state
+    | Left err = Left err
+    | Right left =
+        read-word-source right state
+          | Left err = Left err
+          | Right rhs = Right (write-flags (ComparedWords left rhs) state)
+
+test-step : GPR → GPR → MachineState →
+            Either StepError MachineState
+test-step left right state =
+  if (register=? left right)
+    (test-step-valid left state)
+    (Left WrongFlagOperand)
+
+test-step-valid : GPR → MachineState → Either StepError MachineState
+test-step-valid register state =
+  read-gpr register state
+    | Left err = Left err
+    | Right value = Right (write-flags (TestedWord value) state)
+
+set-byte-step : Condition → GPR → MachineState →
+                Either StepError MachineState
+set-byte-step condition destination state =
+  meaning-of-setcc condition (state-flags state)
+    | Left err = Left err
+    | Right truth =
+        read-gpr destination state
+          | Left err = Left err
+          | Right (ConstantWord 0) =
+              Right (write-gpr destination truth state)
+          | Right old =
+              Right (write-gpr destination
+                (IncompleteByteWrite old truth) state)
+
+
+;;; VI. The independent small-step interpreter
+
+step-native : Instruction → MachineState → Either StepError MachineState
+step-native PushFramePointer state = Right state
+step-native SetFramePointer state = Right state
+step-native (ReserveFrame _) state = Right state
+step-native ReleaseFrame state = Right state
+step-native (Move64 destination source) state =
+  read-word-source source state
+    | Left err = Left err
+    | Right value = Right (write-gpr destination value state)
+step-native (Move64ToMemory destination source) state =
+  read-gpr source state
+    | Left err = Left err
+    | Right value = Right (write-memory destination value state)
+step-native (MoveImmediate64 destination immediate) state
+  | fits-signed64? immediate ->
+      Right (write-gpr destination (ConstantWord immediate) state)
+  | otherwise -> Left (IncorrectImmediateWidth immediate)
+step-native (Add64 destination right) state =
+  binary-step Add destination right state
+step-native (Sub64 destination right) state =
+  binary-step Sub destination right state
+step-native (Multiply64 destination (FromSigned32 _)) _ =
+  Left IllegalInstructionForm
+step-native (Multiply64 destination right) state =
+  binary-step Mul destination right state
+step-native (And64 destination right) state =
+  binary-step BitAnd destination right state
+step-native (Or64 destination right) state =
+  binary-step BitOr destination right state
+step-native (Xor64 destination right) state =
+  binary-step BitXor destination right state
+step-native (Neg64 destination) state = unary-step Negate destination state
+step-native (Compare64 left right) state = compare-step left right state
+step-native (Test64 left right) state = test-step left right state
+step-native (SetLowByte condition destination) state =
+  set-byte-step condition destination state
+
+execute-native : List Instruction → MachineState →
+                 Either StepError MachineState
+execute-native [] state = Right state
+execute-native (instruction ∷ rest) state =
+  step-native instruction state
+    | Left err = Left err
+    | Right next = execute-native rest next
+
+
+;;; VII. Interpret the original machine operation in the same word domain
+
+symbol-of-machine-operand : List RegisterBinding → MachineOperand →
+                            Either StepError Meaning
+symbol-of-machine-operand bindings (ReadPhysical physical) =
+  resolve-physical physical bindings
+    | Nothing = Left IllegalInstructionForm
+    | Just _ = Right (PreviousPhysical physical)
+symbol-of-machine-operand _ (ReadParameter parameter) =
+  Right (IncomingParameter parameter)
+symbol-of-machine-operand _ (ReadImmediate immediate)
+  | fits-signed64? immediate -> Right (ConstantWord immediate)
+symbol-of-machine-operand _ (ReadImmediate immediate) =
+  Left (IncorrectImmediateWidth immediate)
+
+symbols-of-machine-operands : List RegisterBinding → List MachineOperand →
+                              Either StepError (List Meaning)
+symbols-of-machine-operands _ [] = Right []
+symbols-of-machine-operands bindings (operand ∷ rest) =
+  symbol-of-machine-operand bindings operand
+    | Left err = Left err
+    | Right first =
+        symbols-of-machine-operands bindings rest
+          | Left err = Left err
+          | Right tail = Right (first ∷ tail)
+
+expected-primitive : Operation → List Meaning → Meaning
+expected-primitive Copy (head ∷ []) = head
+expected-primitive operation operands = WordApplied operation operands
+
+expected-machine-result : List RegisterBinding → MachineInstruction →
+                          Either StepError Meaning
+expected-machine-result _ (LoadSlot _ slot) = Right (PreviousSlot slot)
+expected-machine-result bindings (StoreSlot _ physical) =
+  symbol-of-machine-operand bindings (ReadPhysical physical)
+expected-machine-result bindings (Transfer _ operand) =
+  symbol-of-machine-operand bindings operand
+expected-machine-result bindings (Primitive _ operation operands) =
+  symbols-of-machine-operands bindings operands
+    | Left err = Left err
+    | Right inputs = Right (expected-primitive operation inputs)
+
+
+;;; VIII. Observe one destination and ensure all other homes survive
+
+observed-machine-result : List RegisterBinding → MachineInstruction →
+                          MachineState → Either StepError Meaning
+observed-machine-result bindings (LoadSlot physical _) state =
+  resolve-physical physical bindings
+    | Nothing = Left IllegalInstructionForm
+    | Just register = read-gpr register state
+observed-machine-result _ (StoreSlot slot _) state =
+  read-word-memory (LocalWord slot) state
+observed-machine-result bindings (Transfer physical _) state =
+  resolve-physical physical bindings
+    | Nothing = Left IllegalInstructionForm
+    | Just register = read-gpr register state
+observed-machine-result bindings (Primitive physical _ _) state =
+  resolve-physical physical bindings
+    | Nothing = Left IllegalInstructionForm
+    | Just register = read-gpr register state
+
+machine-output-register : List RegisterBinding → MachineInstruction → Maybe GPR
+machine-output-register bindings (LoadSlot physical _) =
+  resolve-physical physical bindings
+machine-output-register bindings (Transfer physical _) =
+  resolve-physical physical bindings
+machine-output-register bindings (Primitive physical _ _) =
+  resolve-physical physical bindings
+machine-output-register _ _ = Nothing
+
+machine-output-memory : MachineInstruction → Maybe Memory
+machine-output-memory (StoreSlot slot _) = Just (LocalWord slot)
+machine-output-memory _ = Nothing
+
+allowed-register-change? : Maybe GPR → GPR → Bool
+allowed-register-change? Nothing _ = False
+allowed-register-change? (Just allowed) actual = register=? allowed actual
+
+allowed-memory-change? : Maybe Memory → Memory → Bool
+allowed-memory-change? Nothing _ = False
+allowed-memory-change? (Just allowed) actual = memory=? allowed actual
+
+unchanged-persistent-registers? : RegisterBank → List RegisterBinding →
+                                  Maybe GPR → MachineState → MachineState → Bool
+unchanged-persistent-registers? bank bindings allowed before after =
+  unchanged-register-list? (bank-allocatable-ids bank) bindings allowed before after
+
+unchanged-register-list? : List PhysId → List RegisterBinding → Maybe GPR →
+                           MachineState → MachineState → Bool
+unchanged-register-list? [] _ _ _ _ = True
+unchanged-register-list? (physical ∷ rest) bindings allowed before after =
+  resolve-physical physical bindings
+    | Nothing = False
+    | Just register =
+        _∧_ (_∨_ (allowed-register-change? allowed register)
+                (same-gpr-state? register before after))
+            (unchanged-register-list? rest bindings allowed before after)
+
+same-gpr-state? : GPR → MachineState → MachineState → Bool
+same-gpr-state? register before after =
+  (find-gpr register (state-registers before))
+    | Nothing = False
+    | Just first =
+        find-gpr register (state-registers after)
+          | Nothing = False
+          | Just second = meaning=? first second
+
+same-memory-state? : Memory → MachineState → MachineState → Bool
+same-memory-state? address before after =
+  find-memory address (state-memory before)
+    | Nothing = False
+    | Just first =
+        find-memory address (state-memory after)
+          | Nothing = False
+          | Just second = meaning=? first second
+
+unchanged-local-memory? : List SlotId → Maybe Memory →
+                          MachineState → MachineState → Bool
+unchanged-local-memory? [] _ _ _ = True
+unchanged-local-memory? (slot ∷ rest) allowed before after =
+  _∧_ (_∨_ (allowed-memory-change? allowed (LocalWord slot))
+          (same-memory-state? (LocalWord slot) before after))
+      (unchanged-local-memory? rest allowed before after)
+
+unchanged-parameter-memory? : List ParameterHome →
+                              MachineState → MachineState → Bool
+unchanged-parameter-memory? [] _ _ = True
+unchanged-parameter-memory? (ParameterInFrame id _ ∷ rest) before after =
+  _∧_ (same-memory-state? (ParameterWord id) before after)
+      (unchanged-parameter-memory? rest before after)
+
+
+;;; IX. Independent local refinement checker
+
+data RefinementFailure :: Set
+  FailedToExecute : StepError → RefinementFailure
+  FailedToInterpretSource : StepError → RefinementFailure
+  WrongInstructionResult : RefinementFailure
+  RegisterClobberOutsideDestination : RefinementFailure
+  StackClobberOutsideDestination : RefinementFailure
+  ParameterSnapshotClobbered : RefinementFailure
+
+check-instruction-refinement : RegisterBank → List RegisterBinding → FramePlan →
+                               MachineInstruction → List Instruction →
+                               Either RefinementFailure ()
+check-instruction-refinement bank bindings frame source code =
+  initial-body-state bindings frame
+    | initial =
+        execute-native code initial
+          | Left err = Left (FailedToExecute err)
+          | Right result =
+              (check-instruction-execution bank bindings frame source
+                initial result)
+
+check-instruction-execution :
+  RegisterBank → List RegisterBinding → FramePlan → MachineInstruction →
+  MachineState → MachineState → Either RefinementFailure ()
+check-instruction-execution bank bindings frame source initial result =
+  expected-machine-result bindings source
+    | Left err = Left (FailedToInterpretSource err)
+    | Right expected =
+        observed-machine-result bindings source result
+          | Left err = Left (FailedToExecute err)
+          | Right actual =
+              (check-instruction-observation bank bindings frame source
+                initial result expected actual)
+
+check-instruction-observation :
+  RegisterBank → List RegisterBinding → FramePlan → MachineInstruction →
+  MachineState → MachineState → Meaning → Meaning →
+  Either RefinementFailure ()
+check-instruction-observation bank bindings frame source initial result expected actual =
+  (if (meaning=? expected actual)
+    (check-register-preservation bank bindings frame source initial result)
+    (Left WrongInstructionResult))
+
+check-register-preservation :
+  RegisterBank → List RegisterBinding → FramePlan → MachineInstruction →
+  MachineState → MachineState → Either RefinementFailure ()
+check-register-preservation bank bindings frame source initial result =
+  (if (unchanged-persistent-registers? bank bindings
+         (machine-output-register bindings source) initial result)
+    (check-stack-preservation bank bindings frame source initial result)
+    (Left RegisterClobberOutsideDestination))
+
+check-stack-preservation :
+  RegisterBank → List RegisterBinding → FramePlan → MachineInstruction →
+  MachineState → MachineState → Either RefinementFailure ()
+check-stack-preservation bank bindings frame source initial result =
+  (if (unchanged-local-memory? (rangeⁿ (frame-spills frame))
+         (machine-output-memory source) initial result)
+    (check-parameter-preservation frame initial result)
+    (Left StackClobberOutsideDestination))
+
+check-parameter-preservation :
+  FramePlan → MachineState → MachineState →
+  Either RefinementFailure ()
+check-parameter-preservation frame initial result =
+  (if (unchanged-parameter-memory? (frame-parameters frame) initial result)
+    (Right ())
+    (Left ParameterSnapshotClobbered))

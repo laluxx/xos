@@ -1,0 +1,325 @@
+;;; Native.mon --- Observable small-step semantics of the selected CFG
+
+:author   Laluxx
+:version  0.15.0
+:keywords compiler small-step CFG machine state loops return branch fuel
+
+;;; Commentary:
+
+| This is an operational semantics of an EXISTING NativeProgram. No new
+| instruction algebra is introduced. The only operations that change words
+| are those accepted by Compiler.Semantics.Word.X64.Concrete.
+|
+| The program counter is (label,instruction-index), not a position in the
+| ELF layout. Successor selection ignores physical block order. A body
+| step is silent; a branch emits a label edge, a return emits its Word64,
+| and a trap is observable as a trap, never as a successful return.
+|
+| The frame preface is outside this interpreter. A caller supplies the
+| established post-prologue state, as in the existing native selection
+| checker; the release pseudo-operation is checked by Shape.mon and
+| omitted from the executable return-body prefix. This separates data
+| semantics from ABI frame changes without inventing RELEASE semantics.
+|
+| The step evaluator is independent of the code generator and fully total.
+| Fuel exhaustion is a separate outcome, never confused with normal exit.
+| Infinite loops require an additional productivity/coinduction argument.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.CFG.Shape
+
+module Compiler.Semantics.Word.X64.CFG.Native where
+
+
+;;; I. Observable actions, no silent conversion of an event
+
+data ControlAction :: Set
+  τ : ControlAction
+  Traverse : BlockId → BlockId → ControlAction
+  YieldWord : Word64 → ControlAction
+  RaiseCode : Nat → ControlAction
+
+same-action? : ControlAction → ControlAction → Bool
+same-action? τ τ = True
+same-action? (Traverse a b) (Traverse c d) = (a == c) and (b == d)
+same-action? (YieldWord x) (YieldWord y) = word-equal? x y
+same-action? (RaiseCode a) (RaiseCode b) = a == b
+same-action? _ _ = False
+
+same-actions? : List ControlAction → List ControlAction → Bool
+same-actions? [] [] = True
+same-actions? (a ∷ as) (b ∷ bs) = same-action? a b and same-actions? as bs
+same-actions? _ _ = False
+
+visible-actions : List ControlAction → List ControlAction
+visible-actions [] = []
+visible-actions (τ ∷ rest) = visible-actions rest
+visible-actions (event ∷ rest) = event ∷ visible-actions rest
+
+observable-trace-equal? : List ControlAction → List ControlAction → Bool
+observable-trace-equal? first second =
+  same-actions? (visible-actions first) (visible-actions second)
+
+
+;;; II. An executable PC never names a fallthrough location
+
+data NativePosition :: Set
+  AtNative : BlockId → Nat → NativePosition
+  NativeReturned : Word64 → NativePosition
+  NativeTrapped : Nat → NativePosition
+
+data NativeConfiguration :: Set
+  NativeAt : NativePosition → ConcreteState → NativeConfiguration
+
+native-pc : NativeConfiguration → NativePosition
+native-pc (NativeAt pc _) = pc
+
+native-data : NativeConfiguration → ConcreteState
+native-data (NativeAt _ data) = data
+
+native-initial : NativeProgram → ConcreteState → NativeConfiguration
+native-initial program data = NativeAt (AtNative (native-entry program) 0) data
+
+native-running? : NativeConfiguration → Bool
+native-running? (NativeAt (AtNative _ _) _) = True
+native-running? _ = False
+
+native-final? : NativeConfiguration → Bool
+native-final? config = not (native-running? config)
+
+native-pc-equal? : NativePosition → NativePosition → Bool
+native-pc-equal? (AtNative a i) (AtNative b j) =
+  (a == b) and (i == j)
+native-pc-equal? (NativeReturned a) (NativeReturned b) = word-equal? a b
+native-pc-equal? (NativeTrapped a) (NativeTrapped b) = a == b
+native-pc-equal? _ _ = False
+
+native-configuration-equal? : NativeConfiguration → NativeConfiguration → Bool
+native-configuration-equal? (NativeAt pc data) (NativeAt other state) =
+  native-pc-equal? pc other and concrete-state-equal? data state
+
+
+;;; III. Instruction indexing is structural, never wraparound
+
+instruction-at : Nat → List Instruction → Maybe Instruction
+instruction-at Z [] = Nothing
+instruction-at Z (head ∷ _) = Just head
+instruction-at (S _) [] = Nothing
+instruction-at (S n) (_ ∷ rest) = instruction-at n rest
+
+instruction-prefix : Nat → List Instruction → List Instruction
+instruction-prefix Z _ = []
+instruction-prefix (S _) [] = []
+instruction-prefix (S n) (head ∷ rest) =
+  head ∷ instruction-prefix n rest
+
+instruction-suffix : Nat → List Instruction → List Instruction
+instruction-suffix Z code = code
+instruction-suffix (S _) [] = []
+instruction-suffix (S n) (_ ∷ rest) = instruction-suffix n rest
+
+
+;;; IV. Closed terminal transition: flags cannot be fabricated
+
+data NativeStepFault :: Set
+  MissingProgramCounter : BlockId → NativeStepFault
+  BodyHasInvalidEpilogue : BlockId → NativeStepFault
+  NativeInstructionFailed : BlockId → Nat → ConcreteError → NativeStepFault
+  NativeBranchWithoutTest : BlockId → FlagError → NativeStepFault
+  NativeReturnRegisterUnavailable : BlockId → ConcreteError → NativeStepFault
+  NativeUnexpectedFinalState : NativeStepFault
+  NativeTraceCorrupt : Nat → NativeStepFault
+  NativeTraceWrongCount : NativeStepFault
+  NativeTraceWrongInitial : NativeStepFault
+  NativeTraceWrongFinal : NativeStepFault
+  NativeTraceWrongActions : NativeStepFault
+
+
+data NativeTransition :: Set
+  DidNativeStep : ControlAction → NativeConfiguration → NativeTransition
+
+step-native-terminal : BlockId → Terminal → ConcreteState →
+                       Either NativeStepFault NativeTransition
+step-native-terminal block (JumpBlock destination) state =
+  Right (DidNativeStep (Traverse block destination)
+    (NativeAt (AtNative destination 0) state))
+step-native-terminal block (BranchNonzero yes no) state =
+  decode-condition IfNonzero (concrete-flags state)
+    | Left fault = Left (NativeBranchWithoutTest block fault)
+    | Right True =
+        Right (DidNativeStep (Traverse block yes)
+          (NativeAt (AtNative yes 0) state))
+    | Right False =
+        Right (DidNativeStep (Traverse block no)
+          (NativeAt (AtNative no 0) state))
+step-native-terminal block ReturnWord state =
+  read-concrete-register RAX state
+    | Left fault = Left (NativeReturnRegisterUnavailable block fault)
+    | Right result =
+        Right (DidNativeStep (YieldWord result)
+          (NativeAt (NativeReturned result) state))
+step-native-terminal _ (RaiseTrap reason) state =
+  Right (DidNativeStep (RaiseCode reason)
+    (NativeAt (NativeTrapped reason) state))
+
+native-progress : NativeProgram → NativeConfiguration →
+                  Either NativeStepFault NativeTransition
+native-progress program (NativeAt (AtNative label index) state) =
+  find-native-cfg-block label (native-blocks program)
+    | Nothing = Left (MissingProgramCounter label)
+    | Just block =
+        body-without-epilogue block
+          | Nothing = Left (BodyHasInvalidEpilogue label)
+          | Just body =
+              instruction-at index body
+                | Just instruction =
+                    concrete-step instruction state
+                      | Left err =
+                          Left (NativeInstructionFailed label index err)
+                      | Right next =
+                          Right (DidNativeStep τ
+                            (NativeAt (AtNative label (S index)) next))
+                | Nothing
+                  | index == length body ->
+                      step-native-terminal label (native-block-end block) state
+                  | otherwise -> Left (NativeTraceCorrupt index)
+native-progress _ _ = Left NativeUnexpectedFinalState
+
+step-action : NativeTransition → ControlAction
+step-action (DidNativeStep action _) = action
+
+step-result : NativeTransition → NativeConfiguration
+step-result (DidNativeStep _ result) = result
+
+
+;;; V. Fuel is an upper bound on *small steps*, not an execution proof
+
+data NativeRun :: Set
+  NativeFinished : List ControlAction → NativeConfiguration → Nat → NativeRun
+  NativeSuspended : List ControlAction → NativeConfiguration → Nat → NativeRun
+
+data NativeRunFault :: Set
+  NativeExecutionFault : NativeStepFault → NativeRunFault
+  NativeMalformedState : NativeRunFault
+
+native-run-actions : NativeRun → List ControlAction
+native-run-actions (NativeFinished actions _ _) = actions
+native-run-actions (NativeSuspended actions _ _) = actions
+
+native-run-state : NativeRun → NativeConfiguration
+native-run-state (NativeFinished _ state _) = state
+native-run-state (NativeSuspended _ state _) = state
+
+native-run-steps : NativeRun → Nat
+native-run-steps (NativeFinished _ _ n) = n
+native-run-steps (NativeSuspended _ _ n) = n
+
+native-run-complete? : NativeRun → Bool
+native-run-complete? (NativeFinished _ _ _) = True
+native-run-complete? _ = False
+
+run-native-fuel : Nat → NativeProgram → NativeConfiguration →
+                  Either NativeRunFault NativeRun
+run-native-fuel Z _ state
+  | native-running? state -> Right (NativeSuspended [] state Z)
+  | otherwise -> Right (NativeFinished [] state Z)
+run-native-fuel (S remaining) program state
+  | not (native-running? state) = Right (NativeFinished [] state Z)
+  | otherwise =
+      native-progress program state
+        | Left fault = Left (NativeExecutionFault fault)
+        | Right transition =
+            run-native-fuel remaining program (step-result transition)
+              | Left fault = Left fault
+              | Right (NativeFinished actions final steps) =
+                  Right (NativeFinished (step-action transition ∷ actions)
+                        final (S steps))
+              | Right (NativeSuspended actions final steps) =
+                  Right (NativeSuspended (step-action transition ∷ actions)
+                        final (S steps))
+
+run-native-entry : Nat → NativeProgram → ConcreteState →
+                   Either NativeRunFault NativeRun
+run-native-entry fuel program initial
+  | not (valid-concrete-state? initial) = Left NativeMalformedState
+  | otherwise = run-native-fuel fuel program (native-initial program initial)
+
+
+;;; VI. Independent readback of a claimed finite native execution
+
+| The claim contains each actual PC and the event emitted there. We do
+| not accept an endpoint-only certificate: that would permit a forged
+| branch that joins later at the same state.
+
+data NativeWitness :: Set
+  ObservedNative : NativeConfiguration → ControlAction →
+                   NativeConfiguration → NativeWitness
+
+data NativePath :: Set
+  CheckedNativePath : NativeConfiguration → List NativeWitness →
+                      NativeConfiguration → NativePath
+
+witness-before : NativeWitness → NativeConfiguration
+witness-before (ObservedNative before _ _) = before
+
+witness-after : NativeWitness → NativeConfiguration
+witness-after (ObservedNative _ _ after) = after
+
+witness-action : NativeWitness → ControlAction
+witness-action (ObservedNative _ event _) = event
+
+replay-native-witnesses : NativeProgram → Nat → NativeConfiguration →
+                          List NativeWitness →
+                          Either NativeStepFault NativeConfiguration
+replay-native-witnesses _ _ state [] = Right state
+replay-native-witnesses program index state (claim ∷ rest)
+  | not (native-configuration-equal? state (witness-before claim)) =
+      Left (NativeTraceCorrupt index)
+  | otherwise =
+      native-progress program state
+        | Left err = Left err
+        | Right actual
+          | not (same-action? (step-action actual) (witness-action claim)) =
+              Left (NativeTraceCorrupt index)
+          | not (native-configuration-equal?
+                  (step-result actual) (witness-after claim)) =
+              Left (NativeTraceCorrupt index)
+          | otherwise =
+              replay-native-witnesses program (S index)
+                (step-result actual) rest
+
+verify-native-path : NativeProgram → NativePath →
+                     Either NativeStepFault NativePath
+verify-native-path program (CheckedNativePath initial claims final) =
+  replay-native-witnesses program Z initial claims
+    | Left fault = Left fault
+    | Right actual
+      | native-configuration-equal? actual final ->
+          Right (CheckedNativePath initial claims final)
+      | otherwise -> Left NativeTraceWrongFinal
+
+native-witness-actions : List NativeWitness → List ControlAction
+native-witness-actions [] = []
+native-witness-actions (head ∷ rest) =
+  witness-action head ∷ native-witness-actions rest
+
+native-path-visible : NativePath → List ControlAction
+native-path-visible (CheckedNativePath _ path _) =
+  visible-actions (native-witness-actions path)
+
+native-path-length : NativePath → Nat
+native-path-length (CheckedNativePath _ claims _) = length claims
+
+;;; End of Native.mon

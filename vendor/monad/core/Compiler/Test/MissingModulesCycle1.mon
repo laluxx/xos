@@ -1,0 +1,232 @@
+;;; MissingModulesCycle1.mon --- Native acceptance and adversarial probes
+
+:author Laluxx
+:version 0.1.0
+:keywords compiler selfhosting canaries independent-validation regression
+
+;;; Commentary:
+
+| These are native Monad expressions, NOT attestations that the Monad
+| compiler has already run them. Every case is directly evaluable when the
+| native compiler is available. The final aggregate deliberately includes
+| false proposals, not just happy paths.
+|
+| The tests exercise separate oracles: typed HIR checking, pure erasure,
+| independent SSA readback, canonical mathematical ALU, concrete machine
+| execution, resource footprint verification and 64-wire circuit agreement.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.CFG
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.EffectSSA
+import Compiler.Pass.Erasure.Construct
+import Compiler.Pass.Erasure.Verify
+import Compiler.Driver.RuntimeHIR
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Local.Footprint
+import Compiler.Semantics.Word.X64.Local.Arithmetic
+import Compiler.Semantics.Word.X64.Local.BitLaws
+import Compiler.Test.WordRefinement
+import Compiler.Test.X64.FiniteMapProofLaws
+
+module Compiler.Test.MissingModulesCycle1 where
+
+
+;;; I. Deterministic erasure and independent replay
+
+addition-proposes? : Bool
+addition-proposes? =
+  propose-runtime-lowering word-add-function
+    | Left _ = False
+    | Right graph = runtime-erasure-agrees? word-add-function graph
+
+addition-independent? : Bool
+addition-independent? =
+  runtime-erasure-accepted? 64 word-add-function word-add-ssa
+
+addition-forgery-rejected? : Bool
+addition-forgery-rejected? =
+  not (runtime-erasure-agrees? word-add-function word-forged-ssa)
+
+addition-forgery-checker-rejected? : Bool
+addition-forgery-checker-rejected? =
+  verify-runtime-lowering 64 word-add-function word-forged-ssa
+    | Left _ = True
+    | Right _ = False
+
+diamond-proposes? : Bool
+diamond-proposes? =
+  propose-runtime-lowering word-diamond-function
+    | Left _ = False
+    | Right graph = runtime-erasure-agrees? word-diamond-function graph
+
+diamond-independent? : Bool
+diamond-independent? =
+  runtime-erasure-accepted? 96 word-diamond-function word-diamond-ssa
+
+diamond-forgery-rejected? : Bool
+diamond-forgery-rejected? =
+  not (runtime-erasure-agrees? word-diamond-function word-diamond-forged)
+
+diamond-forgery-checker-rejected? : Bool
+diamond-forgery-checker-rejected? =
+  verify-runtime-lowering 96 word-diamond-function word-diamond-forged
+    | Left _ = True
+    | Right _ = False
+
+foreign-call-proposes? : Bool
+foreign-call-proposes? =
+  propose-runtime-lowering word-foreign-function
+    | Left _ = False
+    | Right graph = runtime-erasure-agrees? word-foreign-function graph
+
+foreign-call-independent? : Bool
+foreign-call-independent? =
+  runtime-erasure-accepted? 96 word-foreign-function word-foreign-ssa
+
+
+;;; II. Reject double-edges indistinguishable by ordinary predecessor phi
+
+ambiguous-edge-function : RuntimeFunction
+ambiguous-edge-function =
+  HFunction "ambiguous" 0
+    [RuntimeParam 0 Boolean64, RuntimeParam 1 Signed64]
+    [] Signed64
+    [ HBlock 0 [] []
+        (HBranch (ParamAtom 0)
+          (HTarget 1 [ParamAtom 1]) (HTarget 1 [LiteralAtom (pos 0)]))
+    , HBlock 1 [RuntimeBind 10 Signed64] [] (HReturn (LocalAtom 10))
+    ]
+
+ambiguous-edge-rejected? : Bool
+ambiguous-edge-rejected? =
+  propose-runtime-lowering ambiguous-edge-function
+    | Left _ = True
+    | Right _ = False
+
+
+;;; III. Word-local, exact pre/post-state canaries
+
+check-owned-entry? : Bool
+check-owned-entry? = valid-concrete-state? entry-state
+
+local-add-in-place? : Bool
+local-add-in-place? =
+  check-algebra-step (Add64 RAX (FromGPR RAX)) entry-state
+    | Left _ = False
+    | Right ticket =
+        readback-algebra ticket
+          | Left _ = False
+          | Right _ = True
+
+local-sub-in-place? : Bool
+local-sub-in-place? =
+  check-algebra-step (Sub64 RAX (FromGPR RAX)) entry-state
+    | Left _ = False
+    | Right ticket =
+        readback-algebra ticket
+          | Left _ = False
+          | Right _ = True
+
+local-setcc-byte? : Bool
+local-setcc-byte? =
+  check-algebra-step (SetLowByte IfSignedLess R10) entry-state
+    | Left _ = False
+    | Right ticket =
+        readback-algebra ticket
+          | Left _ = False
+          | Right _ = True
+
+local-memory-write? : Bool
+local-memory-write? =
+  check-algebra-step (Move64ToMemory (LocalWord 0) RAX) entry-state
+    | Left _ = False
+    | Right ticket =
+        readback-algebra ticket
+          | Left _ = False
+          | Right _ = True
+
+local-cmp-no-data-write? : Bool
+local-cmp-no-data-write? =
+  check-algebra-step (Compare64 RAX (FromGPR RBX)) entry-state
+    | Left _ = False
+    | Right _ = True
+
+local-footprint-accepted? : Bool
+local-footprint-accepted? =
+  make-footprint (Add64 RAX (FromGPR RBX)) entry-state
+    | Left _ = False
+    | Right ticket =
+        readback-footprint ticket
+          | Left _ = False
+          | Right _ = True
+
+missing-memory-rejected? : Bool
+missing-memory-rejected? =
+  expected-store (LocalWord 900) RAX entry-state
+    | Left _ = False
+    | Right expected =
+        check-expected-value expected entry-state
+          | Left _ = True
+          | Right _ = False
+
+forged-add-rejected? : Bool
+forged-add-rejected? =
+  check-algebra (Add64 RAX (FromGPR RBX)) entry-state entry-state
+    | Left _ = True
+    | Right _ = False
+
+unknown-register-rejected? : Bool
+unknown-register-rejected? =
+  check-algebra-step (Add64 R15 (FromGPR RAX)) entry-state
+    | Left _ = True
+    | Right _ = False
+
+wrong-flags-rejected? : Bool
+wrong-flags-rejected? =
+  check-algebra-step (SetLowByte IfNonzero RAX) entry-state
+    | Left _ = True
+    | Right _ = False
+
+
+;;; IV. Independent finite circuit/word canaries
+
+all-finite-bit-probes? : Bool
+all-finite-bit-probes? =
+  all-adder-rows? and bit-zero-laws? and bit-boundary-laws? and
+  check-add-pair (canonical-word 2) (canonical-word 3) and
+  check-sub-pair (canonical-word 4) (canonical-word 5) and
+  check-mul-pair (canonical-word 17) (canonical-word 19) and
+  check-and-pair (canonical-word 15) (canonical-word 5) and
+  check-signed-comparison word-all-ones word-zero
+
+
+;;; V. Full native regression aggregate, not a proof of universality
+
+all-missing-module-canaries? : Bool
+all-missing-module-canaries? =
+  addition-proposes? and addition-independent? and
+  addition-forgery-rejected? and addition-forgery-checker-rejected? and
+  diamond-proposes? and diamond-independent? and
+  diamond-forgery-rejected? and diamond-forgery-checker-rejected? and
+  foreign-call-proposes? and foreign-call-independent? and
+  ambiguous-edge-rejected? and
+  check-owned-entry? and
+  local-add-in-place? and local-sub-in-place? and local-setcc-byte? and
+  local-memory-write? and local-cmp-no-data-write? and
+  local-footprint-accepted? and
+  missing-memory-rejected? and forged-add-rejected? and
+  unknown-register-rejected? and wrong-flags-rejected? and
+  all-finite-bit-probes?

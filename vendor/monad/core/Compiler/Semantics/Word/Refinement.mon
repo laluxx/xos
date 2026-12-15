@@ -1,0 +1,323 @@
+;;; Refinement.mon --- Checkable primitive-to-word correspondence artifacts
+
+:author Laluxx
+:version 0.12.0
+:keywords compiler semantics executable refinement kernel assumptions independent-checker
+
+;;; Commentary:
+
+| A conditional refinement step has two executable endpoints:
+|
+|   (1) Canonical mathematical semantics on bounded Word64 values, and
+|   (2) a structurally different 64-wire circuit semantics.
+|
+| Both accept the SAME IR.Operation and primitive-signature, which remain
+| owned by their established modules. This module compares their outputs
+| and re-checks the type and canonical encoding of each operand/result.
+|
+| The certificate does not purport to be a proof for all Word64 inputs:
+| it records a check for one *concrete* application. The Core primitive
+| global in World.PrimitiveBridge is still an opaque source constant;
+| identifying it with the executable model is a declared interpretation
+| supplied by the host primitive implementation. No unsafe cast from
+| arbitrary Agda terms into a Word64 is introduced.
+|
+| FFI calls and pointer dereferences are outside this pure sublanguage.
+| An explicitly typed Copy of Pointer64 is valid, but no pointer address
+| may be created by integer arithmetic or taken to be memory safe.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Frontend.Kernel.Representation.World
+import Compiler.Frontend.Kernel.Representation.Registry
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+
+module Compiler.Semantics.Word.Refinement where
+
+
+;;; I. Distinguish modeling failure from disagreement
+
+data RefinementError :: Set
+  WordModelRejected : WordError → RefinementError
+  BitCircuitRejected : CircuitFault → RefinementError
+  DifferentImplementations : Operation → Word64 → Word64 → RefinementError
+  WrongNominalCoreType : RuntimeType → RefinementError
+  MissingOriginalPrimitive : Operation → RefinementError
+  UnknownOriginalPrimitive : Nat → RefinementError
+  PrimitiveSymbolMismatch : Nat → Operation → RefinementError
+  UnsupportedCorePrimitive : Operation → RefinementError
+  WrongLiteralAnchor : RuntimeType → Int → RefinementError
+  NotAnExecutableLaw : Operation → RefinementError
+  InvalidEvidenceShape : RefinementError
+
+
+;;; II. Explicit observation of every certified application
+
+| Public data constructors are not credentials. verify-step reconstructs
+| BOTH results from raw operands and ignores any supposed proof supplied
+| by the caller. Only its return value is a checked observation.
+data PrimitiveObservation :: Set
+  Applied : RuntimeType → Operation → List TypedWord →
+            TypedWord → TypedWord → PrimitiveObservation
+
+observation-kind : PrimitiveObservation → RuntimeType
+observation-kind (Applied kind _ _ _ _) = kind
+
+observation-operation : PrimitiveObservation → Operation
+observation-operation (Applied _ op _ _ _) = op
+
+observation-inputs : PrimitiveObservation → List TypedWord
+observation-inputs (Applied _ _ inputs _ _) = inputs
+
+observation-mathematical : PrimitiveObservation → TypedWord
+observation-mathematical (Applied _ _ _ canonical _) = canonical
+
+observation-circuit : PrimitiveObservation → TypedWord
+observation-circuit (Applied _ _ _ _ circuit) = circuit
+
+same-typed-word? : TypedWord → TypedWord → Bool
+same-typed-word? left right =
+  runtime-type=? (typed-kind left) (typed-kind right) and
+  word-equal? (typed-bits left) (typed-bits right)
+
+same-typed-words? : List TypedWord → List TypedWord → Bool
+same-typed-words? [] [] = True
+same-typed-words? (x ∷ xs) (y ∷ ys) =
+  same-typed-word? x y and same-typed-words? xs ys
+same-typed-words? _ _ = False
+
+same-observation? : PrimitiveObservation → PrimitiveObservation → Bool
+same-observation? (Applied ka oa ia ma ba) (Applied kb ob ib mb bb) =
+  runtime-type=? ka kb and operation-equal oa ob and
+  same-typed-words? ia ib and same-typed-word? ma mb and
+  same-typed-word? ba bb
+
+
+data CheckedPrimitive :: Set
+  CheckedStep : PrimitiveObservation → CheckedPrimitive
+
+checked-observation : CheckedPrimitive → PrimitiveObservation
+checked-observation (CheckedStep observation) = observation
+
+checked-result : CheckedPrimitive → TypedWord
+checked-result step =
+  observation-mathematical (checked-observation step)
+
+checked-operation : CheckedPrimitive → Operation
+checked-operation step =
+  observation-operation (checked-observation step)
+
+
+;;; III. Dual independent evaluation
+
+check-primitive-step : RuntimeType → Operation → List TypedWord →
+                       Either RefinementError CheckedPrimitive
+check-primitive-step resultType operation operands =
+  evaluate-word-primitive resultType operation operands
+    | Left err = Left (WordModelRejected err)
+    | Right canonical =
+        run-typed-circuit resultType operation operands
+          | Left err = Left (BitCircuitRejected err)
+          | Right circuit
+            | same-typed-word? canonical circuit ->
+                Right (CheckedStep
+                  (Applied resultType operation operands canonical circuit))
+            | otherwise ->
+                Left (DifferentImplementations operation
+                        (typed-bits canonical) (typed-bits circuit))
+
+| Readback never accepts an externally supplied positive observation as
+| proof. Recompute the entire model from its source inputs, including
+| canonical Boolean domain and exact formal types.
+verify-primitive-step : PrimitiveObservation →
+                        Either RefinementError CheckedPrimitive
+verify-primitive-step original =
+  check-primitive-step (observation-kind original)
+                       (observation-operation original)
+                       (observation-inputs original)
+    | Left err = Left err
+    | Right accepted
+      | same-observation? original (checked-observation accepted) ->
+          Right accepted
+      | otherwise -> Left InvalidEvidenceShape
+
+
+;;; IV. A registered Core global is a separate, explicit trust assumption
+
+| The checked result is conditional on WordBridge and PrimitiveBridge
+| being the primitive provider's *true* interpretation. It is not a
+| theorem about the denotation of arbitrary Term n.
+data ConditionalPrimitive :: Nat → Set
+  ConditionalStep : Nat → WordBridge → CheckedPrimitive →
+                    ConditionalPrimitive n
+
+conditional-symbol : ConditionalPrimitive n → Nat
+conditional-symbol (ConditionalStep symbol _ _) = symbol
+
+conditional-type : ConditionalPrimitive n → WordBridge
+conditional-type (ConditionalStep _ bridge _) = bridge
+
+conditional-computation : ConditionalPrimitive n → CheckedPrimitive
+conditional-computation (ConditionalStep _ _ checked) = checked
+
+| This function always revalidates the world and matches the exact
+| primitive global, canonical operation, Core result type and runtime
+| type. The output is not falsely labeled as a kernel typing derivation.
+check-registered-primitive : RepresentationWorld n → Nat →
+  Term n → RuntimeType → Operation → List TypedWord →
+  Either RefinementError (ConditionalPrimitive n)
+check-registered-primitive world symbol coreType runtime operation inputs =
+  check-world world
+    | Left _ = Left (WrongNominalCoreType runtime)
+    | Right _ =
+        find-primitive-symbol symbol (world-primitives world)
+          | Nothing = Left (UnknownOriginalPrimitive symbol)
+          | Just bridge
+            | not (operation-equal operation
+                       (primitive-bridge-operation bridge)) ->
+                Left (PrimitiveSymbolMismatch symbol operation)
+            | otherwise ->
+                check-world-type world coreType runtime
+                  | Left _ = Left (WrongNominalCoreType runtime)
+                  | Right wordBridge =
+                      check-primitive-step runtime operation inputs
+                        | Left err = Left err
+                        | Right accepted =
+                            Right (ConditionalStep symbol wordBridge accepted)
+
+
+;;; V. Typed literal reception, not unrestricted Int-to-pointer coercion
+
+| A literal's anchor is separately replayed by Cycle 11's kernel ledger.
+| Here we only check that its claimed number and nominal runtime type
+| match a registered source literal; its true Core denotation is still
+| a primitive-provider obligation.
+find-literal-exact : Int → RuntimeType → List (LiteralBridge n) →
+                     Maybe (LiteralBridge n)
+find-literal-exact _ _ [] = Nothing
+find-literal-exact number typ (head ∷ rest)
+  | number == literal-bridge-value head and
+    runtime-type=? typ (literal-bridge-runtime head) -> Just head
+find-literal-exact number typ (_ ∷ rest) =
+  find-literal-exact number typ rest
+
+registered-word-literal : RepresentationWorld n → Int → RuntimeType →
+  Either RefinementError TypedWord
+registered-word-literal world number typ =
+  find-literal-exact number typ (world-literals world)
+    | Nothing = Left (WrongLiteralAnchor typ number)
+    | Just bridge =
+        check-world-type world (literal-bridge-type bridge) typ
+          | Left _ = Left (WrongLiteralAnchor typ number)
+          | Right _ =
+              check-word-literal typ number
+                | Left err = Left (WordModelRejected err)
+                | Right word = Right word
+
+
+;;; VI. Concrete semantic relations, never synthetic kernel equalities
+
+| These are finite observations that can be probed on canonical words.
+| Their proofs as universally quantified propositions belong to a future
+| small, independently rechecked mathematical development.
+check-reflexive-equality : Word64 → Bool
+check-reflexive-equality word =
+  word-in-range? word and
+  word-equal? (word-equal-word word word) word-one
+
+check-signed-minimum : Bool
+check-signed-minimum =
+  word-signed (Word word-sign-bit) == negsuc (word-sign-bit - 1)
+
+check-unsigned-maximum : Bool
+check-unsigned-maximum =
+  word-unsigned word-all-ones == word-modulus - 1
+
+check-bool-canonicalization : Word64 → Bool
+check-bool-canonicalization word =
+  word-is-canonical-boolean? word ==
+  ((word-unsigned word == 0) or (word-unsigned word == 1))
+
+check-zero-annihilator : Word64 → Bool
+check-zero-annihilator word =
+  word-in-range? word and
+  word-is-zero? (multiply-word word word-zero)
+
+check-unit-multiplication : Word64 → Bool
+check-unit-multiplication word =
+  word-in-range? word and
+  word-equal? (multiply-word word word-one) word
+
+check-modular-wrap : Bool
+check-modular-wrap =
+  word-is-zero? (add-word word-all-ones word-one) and
+  word-equal? (negate-word (Word word-sign-bit))
+              (Word word-sign-bit)
+
+check-signed-unsigned-distinction : Bool
+check-signed-unsigned-distinction =
+  word-signed word-all-ones == negsuc 0 and
+  word-unsigned word-all-ones == word-max
+
+
+;;; VII. Program-level accounting without fake universal certificates
+
+| One checked observation for each supplied concrete instruction is useful
+| for tests and optimization certification. It does not quantify over all
+| possible program inputs or any foreign-call implementation.
+data PrimitiveScenario :: Set
+  Scenario : RuntimeType → Operation → List TypedWord → PrimitiveScenario
+
+scenario-kind : PrimitiveScenario → RuntimeType
+scenario-kind (Scenario kind _ _) = kind
+
+scenario-operation : PrimitiveScenario → Operation
+scenario-operation (Scenario _ op _) = op
+
+scenario-operands : PrimitiveScenario → List TypedWord
+scenario-operands (Scenario _ _ operands) = operands
+
+check-scenario : PrimitiveScenario → Either RefinementError CheckedPrimitive
+check-scenario scenario =
+  check-primitive-step (scenario-kind scenario)
+                       (scenario-operation scenario)
+                       (scenario-operands scenario)
+
+check-scenarios : List PrimitiveScenario →
+                  Either RefinementError (List CheckedPrimitive)
+check-scenarios [] = Right []
+check-scenarios (head ∷ rest) =
+  check-scenario head
+    | Left err = Left err
+    | Right checked =
+        check-scenarios rest
+          | Left err = Left err
+          | Right accepted = Right (checked ∷ accepted)
+
+scenarios-all-pass? : List PrimitiveScenario → Bool
+scenarios-all-pass? scenarios =
+  check-scenarios scenarios
+    | Left _ = False
+    | Right _ = True
+
+primitive-accepted? : RuntimeType → Operation → List TypedWord → Bool
+primitive-accepted? kind operation operands =
+  check-primitive-step kind operation operands
+    | Left _ = False
+    | Right _ = True
+
+primitive-rejected? : RuntimeType → Operation → List TypedWord → Bool
+primitive-rejected? kind operation operands =
+  not (primitive-accepted? kind operation operands)

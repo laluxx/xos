@@ -1,0 +1,331 @@
+;;; RuntimeHIR.mon --- Independent validation of typed runtime functions
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler validation runtime HIR word types control-flow
+
+;;; Commentary:
+
+ This validator admits only the explicitly supported x86-64 word subset.
+ It checks signatures, lexical local availability, edge arguments, control
+ flow, and the unique declarations consumed by later compiler passes.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Target.X64.Capabilities
+
+module Compiler.Analysis.Validate.RuntimeHIR where
+
+
+;;; I. One typed signature table for executable primitives
+
+data PrimitiveSignature :: Set
+  WordSignature : List RuntimeType → RuntimeType → PrimitiveSignature
+
+signature-arguments : PrimitiveSignature → List RuntimeType
+signature-arguments (WordSignature arguments _) = arguments
+
+signature-result : PrimitiveSignature → RuntimeType
+signature-result (WordSignature _ result) = result
+
+primitive-signature : RuntimeType → Operation → Maybe PrimitiveSignature
+primitive-signature Signed64 Copy =
+  Just (WordSignature [Signed64] Signed64)
+primitive-signature Unsigned64 Copy =
+  Just (WordSignature [Unsigned64] Unsigned64)
+primitive-signature Boolean64 Copy =
+  Just (WordSignature [Boolean64] Boolean64)
+primitive-signature Pointer64 Copy =
+  Just (WordSignature [Pointer64] Pointer64)
+primitive-signature Signed64 Add =
+  Just (WordSignature [Signed64, Signed64] Signed64)
+primitive-signature Signed64 Sub =
+  Just (WordSignature [Signed64, Signed64] Signed64)
+primitive-signature Signed64 Mul =
+  Just (WordSignature [Signed64, Signed64] Signed64)
+primitive-signature Signed64 Negate =
+  Just (WordSignature [Signed64] Signed64)
+primitive-signature Unsigned64 BitAnd =
+  Just (WordSignature [Unsigned64, Unsigned64] Unsigned64)
+primitive-signature Unsigned64 BitOr =
+  Just (WordSignature [Unsigned64, Unsigned64] Unsigned64)
+primitive-signature Unsigned64 BitXor =
+  Just (WordSignature [Unsigned64, Unsigned64] Unsigned64)
+primitive-signature Boolean64 Equal =
+  Just (WordSignature [Signed64, Signed64] Boolean64)
+primitive-signature Boolean64 Less =
+  Just (WordSignature [Signed64, Signed64] Boolean64)
+primitive-signature _ _ = Nothing
+
+
+;;; II. A checked value can only come from the independent validator
+
+data RuntimeError :: Set
+  RuntimeInvalidProgram : RuntimeError
+
+data CheckedRuntimeHIR :: Set
+  RuntimeHIRChecked : RuntimeFunction → CheckedRuntimeHIR
+
+checked-runtime-source : CheckedRuntimeHIR → RuntimeFunction
+checked-runtime-source (RuntimeHIRChecked source) = source
+
+data LiteralAdmissionError :: Set
+  RuntimeLiteralOutOfRange : Nat → RuntimeType → Int → LiteralAdmissionError
+
+runtime-int-fits-word? : Int → Bool
+runtime-int-fits-word? (pos magnitude) = magnitude < 9223372036854775808
+runtime-int-fits-word? (negsuc magnitude) = magnitude < 9223372036854775808
+
+runtime-int-is-zero? : Int → Bool
+runtime-int-is-zero? (pos Z) = True
+runtime-int-is-zero? _ = False
+
+runtime-int-is-one? : Int → Bool
+runtime-int-is-one? (pos (S Z)) = True
+runtime-int-is-one? _ = False
+
+literal-kind-admitted? : RuntimeType → Int → Bool
+literal-kind-admitted? Signed64 _ = True
+literal-kind-admitted? Unsigned64 _ = True
+literal-kind-admitted? Boolean64 value =
+  or (runtime-int-is-zero? value) (runtime-int-is-one? value)
+literal-kind-admitted? Pointer64 value = runtime-int-is-zero? value
+
+check-literal-as : Nat → RuntimeType → Int →
+                   Either LiteralAdmissionError Bool
+check-literal-as index representation value =
+  (if (and (runtime-int-fits-word? value)
+           (literal-kind-admitted? representation value))
+    (Right True)
+    (Left (RuntimeLiteralOutOfRange index representation value)))
+
+
+;;; III. Typed literals and lexical lookups
+
+literal-admitted? : RuntimeType → Int → Bool
+literal-admitted? representation value =
+  and (runtime-int-fits-word? value)
+    (literal-kind-admitted? representation value)
+
+runtime-parameter-has-type? : ParamId → RuntimeType → List RuntimeParameter → Bool
+runtime-parameter-has-type? _ _ [] = False
+runtime-parameter-has-type? wanted expected (parameter ∷ rest) =
+  (if (nat-equal? wanted (parameter-identity parameter))
+    (runtime-type=? expected (parameter-representation parameter))
+    (runtime-parameter-has-type? wanted expected rest))
+
+runtime-local-has-type? : LocalId → RuntimeType → List RuntimeBinder → Bool
+runtime-local-has-type? _ _ [] = False
+runtime-local-has-type? wanted expected (binder ∷ rest) =
+  (if (nat-equal? wanted (binder-identity binder))
+    (runtime-type=? expected (binder-representation binder))
+    (runtime-local-has-type? wanted expected rest))
+
+runtime-atom-has-type? : List RuntimeParameter → List RuntimeBinder → RuntimeType → RuntimeAtom → Bool
+runtime-atom-has-type? parameters _ expected (ParamAtom identity) =
+  runtime-parameter-has-type? identity expected parameters
+runtime-atom-has-type? _ locals expected (LocalAtom identity) =
+  runtime-local-has-type? identity expected locals
+runtime-atom-has-type? _ _ expected (LiteralAtom value) =
+  literal-admitted? expected value
+
+runtime-atoms-have-types? : List RuntimeParameter → List RuntimeBinder → List RuntimeType → List RuntimeAtom → Bool
+runtime-atoms-have-types? _ _ [] [] = True
+runtime-atoms-have-types? parameters locals (expected ∷ types) (atom ∷ atoms) =
+  and (runtime-atom-has-type? parameters locals expected atom)
+    (runtime-atoms-have-types? parameters locals types atoms)
+runtime-atoms-have-types? _ _ _ _ = False
+
+
+;;; IV. Instruction signatures and lexical local scope
+
+data RuntimeValidationScope :: Set
+  RuntimeScope : List RuntimeParameter → List RuntimeBinder →
+                List RuntimeForeign → RuntimeValidationScope
+
+primitive-operands-match-signature? : Maybe PrimitiveSignature → Operation → RuntimeValidationScope → List RuntimeAtom → Bool
+primitive-operands-match-signature? Nothing _ _ _ = False
+primitive-operands-match-signature? (Just signature) operation (RuntimeScope parameters locals _) operands =
+  and (word-primitive? operation)
+    (runtime-atoms-have-types? parameters locals
+      (signature-arguments signature) operands)
+
+runtime-primitive-operands-valid? : RuntimeType → Operation → List RuntimeAtom → RuntimeValidationScope → Bool
+runtime-primitive-operands-valid? result operation operands (RuntimeScope parameters locals foreigns) =
+  primitive-operands-match-signature? (primitive-signature result operation)
+    operation (RuntimeScope parameters locals foreigns) operands
+
+runtime-foreign-call-valid? : String → RuntimeType → List RuntimeAtom → RuntimeValidationScope → Bool
+runtime-foreign-call-valid? _ _ _ (RuntimeScope _ _ []) = False
+runtime-foreign-call-valid? name result operands (RuntimeScope parameters locals (foreign ∷ rest)) =
+  (if (primStringEquality name (foreign-name foreign))
+    (and (runtime-type=? result (foreign-result foreign))
+      (runtime-atoms-have-types? parameters locals
+        (foreign-arguments foreign) operands))
+    (runtime-foreign-call-valid? name result operands
+      (RuntimeScope parameters locals rest)))
+
+runtime-instruction-valid? : List RuntimeParameter → List RuntimeForeign →
+  List RuntimeBinder → RuntimeInstruction → Bool
+runtime-instruction-valid? parameters foreigns locals (HPrimitive binder operation operands) =
+  runtime-primitive-operands-valid? (binder-representation binder) operation
+    operands (RuntimeScope parameters locals foreigns)
+runtime-instruction-valid? parameters foreigns locals (HCall binder name operands) =
+  runtime-foreign-call-valid? name (binder-representation binder) operands
+    (RuntimeScope parameters locals foreigns)
+
+runtime-instructions-valid? : List RuntimeParameter → List RuntimeForeign →
+  List RuntimeBinder → List RuntimeInstruction → Bool
+runtime-instructions-valid? _ _ _ [] = True
+runtime-instructions-valid? parameters foreigns locals (instruction ∷ rest) =
+  and (runtime-instruction-valid? parameters foreigns locals instruction)
+    (runtime-instructions-valid? parameters foreigns
+      (runtime-instruction-binder instruction ∷ locals) rest)
+
+
+;;; V. Branches, returns, and simultaneous block arguments
+
+runtime-edge-valid-in-blocks? : BlockId → List RuntimeAtom →
+  List RuntimeBlock → List RuntimeParameter → List RuntimeBinder → Bool
+runtime-edge-valid-in-blocks? _ _ [] _ _ = False
+runtime-edge-valid-in-blocks? target arguments (block ∷ rest) parameters locals =
+  (if (nat-equal? target (runtime-block-name block))
+    (runtime-atoms-have-types? parameters locals
+      (binder-representations (runtime-block-parameters block)) arguments)
+    (runtime-edge-valid-in-blocks? target arguments rest parameters locals))
+
+runtime-target-valid? : List RuntimeBlock → List RuntimeParameter →
+  List RuntimeBinder → RuntimeTarget → Bool
+runtime-target-valid? blocks parameters locals (HTarget target arguments) =
+  runtime-edge-valid-in-blocks? target arguments blocks parameters locals
+
+runtime-terminator-valid? : RuntimeFunction → RuntimeBlock →
+  List RuntimeBinder → RuntimeTerminator → Bool
+runtime-terminator-valid? function block locals (HJump target) =
+  runtime-target-valid? (runtime-blocks function)
+    (runtime-parameters function) locals target
+runtime-terminator-valid? function block locals (HBranch condition yes no) =
+  and (runtime-atom-has-type? (runtime-parameters function) locals
+        Boolean64 condition)
+    (and (runtime-target-valid? (runtime-blocks function)
+          (runtime-parameters function) locals yes)
+      (runtime-target-valid? (runtime-blocks function)
+        (runtime-parameters function) locals no))
+runtime-terminator-valid? function _ locals (HReturn atom) =
+  runtime-atom-has-type? (runtime-parameters function) locals
+    (runtime-result function) atom
+runtime-terminator-valid? _ _ _ (HTrap _) = True
+
+runtime-block-valid? : RuntimeFunction → RuntimeBlock → Bool
+runtime-block-valid? function block =
+  and (runtime-instructions-valid? (runtime-parameters function)
+        (runtime-foreigns function) (runtime-block-parameters block)
+        (runtime-block-instructions block))
+    (runtime-terminator-valid? function block
+      (_++_ (runtime-block-parameters block)
+        (runtime-instruction-binders (runtime-block-instructions block)))
+      (runtime-block-terminator block))
+
+runtime-blocks-valid? : RuntimeFunction → List RuntimeBlock → Bool
+runtime-blocks-valid? _ [] = True
+runtime-blocks-valid? function (block ∷ rest) =
+  and (runtime-block-valid? function block)
+    (runtime-blocks-valid? function rest)
+
+
+;;; VI. Unique names and graph reachability
+
+runtime-natural-list-unique? : List Nat → Bool
+runtime-natural-list-unique? [] = True
+runtime-natural-list-unique? (name ∷ rest) =
+  and (not (_∈?_ name rest)) (runtime-natural-list-unique? rest)
+
+runtime-foreign-name-present? : String → List RuntimeForeign → Bool
+runtime-foreign-name-present? _ [] = False
+runtime-foreign-name-present? name (foreign ∷ rest) =
+  or (primStringEquality name (foreign-name foreign))
+    (runtime-foreign-name-present? name rest)
+
+runtime-foreign-names-unique? : List RuntimeForeign → Bool
+runtime-foreign-names-unique? [] = True
+runtime-foreign-names-unique? (foreign ∷ rest) =
+  and (not (runtime-foreign-name-present? (foreign-name foreign) rest))
+    (runtime-foreign-names-unique? rest)
+
+runtime-block-names : List RuntimeBlock → List BlockId
+runtime-block-names [] = []
+runtime-block-names (block ∷ rest) =
+  runtime-block-name block ∷ runtime-block-names rest
+
+runtime-binder-identities : List RuntimeBinder → List LocalId
+runtime-binder-identities [] = []
+runtime-binder-identities (binder ∷ rest) =
+  binder-identity binder ∷ runtime-binder-identities rest
+
+runtime-parameter-identities : List RuntimeParameter → List ParamId
+runtime-parameter-identities [] = []
+runtime-parameter-identities (parameter ∷ rest) =
+  parameter-identity parameter ∷ runtime-parameter-identities rest
+
+runtime-block-exists? : BlockId → List RuntimeBlock → Bool
+runtime-block-exists? _ [] = False
+runtime-block-exists? wanted (block ∷ rest) =
+  (if (nat-equal? wanted (runtime-block-name block))
+    True
+    (runtime-block-exists? wanted rest))
+
+runtime-identifiers-unique? : RuntimeFunction → Bool
+runtime-identifiers-unique? function =
+  and (runtime-natural-list-unique?
+        (runtime-block-names (runtime-blocks function)))
+    (and (runtime-natural-list-unique?
+          (runtime-parameter-identities (runtime-parameters function)))
+      (and (runtime-foreign-names-unique? (runtime-foreigns function))
+        (runtime-natural-list-unique?
+          (runtime-binder-identities
+            (runtime-all-binders (runtime-blocks function))))))
+
+
+| Function arguments are supplied by RuntimeParam, not by block binders.
+| Initial entry has no predecessor edge. An entry phi therefore has no
+| initial operand, even if a backedge supplies one on later iterations.
+| Reject it before erasure or optimization can hide the malformed value.
+runtime-entry-binders-empty? : RuntimeFunction → Bool
+runtime-entry-binders-empty? function =
+  find-runtime-block (runtime-entry function) (runtime-blocks function)
+    | Nothing = False
+    | Just block = runtime-no-entry-binders? (runtime-block-parameters block)
+
+
+runtime-no-entry-binders? : List RuntimeBinder → Bool
+runtime-no-entry-binders? [] = True
+runtime-no-entry-binders? (_ ∷ _) = False
+
+
+runtime-hir-valid? : RuntimeFunction → Bool
+runtime-hir-valid? function =
+  and (runtime-identifiers-unique? function)
+    (and (runtime-entry-binders-empty? function)
+      (runtime-blocks-valid? function (runtime-blocks function)))
+
+
+;;; VII. A public checked boundary for untrusted runtime HIR
+
+check-runtime-hir : RuntimeFunction → Either RuntimeError CheckedRuntimeHIR
+check-runtime-hir function =
+  (if (runtime-hir-valid? function)
+    (Right (RuntimeHIRChecked function))
+    (Left RuntimeInvalidProgram))

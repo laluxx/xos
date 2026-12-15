@@ -1,0 +1,311 @@
+;;; Resolve.mon --- Total typed name resolution for the monomorphic bootstrap fragment
+
+:author Laluxx
+:version 0.18.0
+:keywords compiler elaboration nominal resolution fixed-width source
+
+;;; Commentary:
+
+| The frontend's type names and binder names are checked before any HIR
+| construction. `Signed64` is the sole permitted runtime type in this
+| fragment. Typed source is still not checked Agda Core: an original Kernel
+| source manifest and independent kernel replay remain indispensable.
+|
+| The textual module is closed: bare names resolve only to local parameters,
+| function applications resolve to unique declarations in the SAME text
+| module, and builtin operation names may not be shadowed. There is no
+| implicit search, overload resolution, coercion, host import or unsafe
+| default for a failed lookup. These constraints make resolution stable.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.Char
+import Builtin.List
+import Data.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Text.Parse
+
+module Compiler.Bootstrap.Text.Resolve where
+
+
+;;; I. Explicit nominal judgments
+
+name-equal? : String → String → Bool
+name-equal? = primStringEquality
+
+in-names? : String → List String → Bool
+in-names? _ [] = False
+in-names? name (head ∷ rest) =
+  name-equal? name head or in-names? name rest
+
+first-repeat : List String → Maybe String
+first-repeat [] = Nothing
+first-repeat (name ∷ rest) =
+  (if (in-names? name rest) (Just name) (first-repeat rest))
+
+names-of-definitions : List TextDefinition → List String
+names-of-definitions [] = []
+names-of-definitions (definition ∷ rest) =
+  definition-name definition ∷ names-of-definitions rest
+
+lookup-declaration : String → List TextDefinition → Maybe TextDefinition
+lookup-declaration _ [] = Nothing
+lookup-declaration name (definition ∷ rest) =
+  (if (name-equal? name (definition-name definition))
+      (Just definition)
+      (lookup-declaration name rest))
+
+lookup-binder : String → List String → Nat → Maybe Nat
+lookup-binder _ [] _ = Nothing
+lookup-binder name (binder ∷ remaining) index =
+  (if (name-equal? name binder)
+      (Just index)
+      (lookup-binder name remaining (S index)))
+
+
+;;; II. Identifier checks are separate from the lexer's character classes
+
+ascii-uppercase? : Nat → Bool
+ascii-uppercase? n =
+  (and (nat-leq? 65 n) (nat-leq? n 90))
+
+ascii-lowercase? : Nat → Bool
+ascii-lowercase? n =
+  (and (nat-leq? 97 n) (nat-leq? n 122))
+
+ascii-digit? : Nat → Bool
+ascii-digit? n =
+  (and (nat-leq? 48 n) (nat-leq? n 57))
+
+char-name-start? : Nat → Bool
+char-name-start? n =
+  (or (ascii-uppercase? n)
+      (or (ascii-lowercase? n) (nat-equal? n 95)))
+
+char-name-continue? : Nat → Bool
+char-name-continue? n =
+  (or (char-name-start? n) (ascii-digit? n))
+
+| Qualified module names are intentionally not accepted as term binders.
+| This rejects a lexical `foo.bar` where the binder namespace expects `foo`.
+valid-term-name-chars? : List Char → Bool
+valid-term-name-chars? [] = True
+valid-term-name-chars? (c ∷ rest) =
+  char-name-continue? (primCharToNat c) and
+  valid-term-name-chars? rest
+
+valid-term-name? : String → Bool
+valid-term-name? name =
+  primStringToList name
+    | [] = False
+    | (c ∷ rest) = char-name-start? (primCharToNat c) and
+        valid-term-name-chars? rest
+
+valid-module-name? : String → Bool
+valid-module-name? name = valid-module-segments (primStringToList name) True
+
+valid-module-segments : List Char → Bool → Bool
+valid-module-segments [] expectStart = not expectStart
+valid-module-segments (c ∷ rest) expectStart =
+  valid-module-segment (primCharToNat c) rest expectStart
+
+valid-module-segment : Nat → List Char → Bool → Bool
+valid-module-segment code rest expectStart =
+  (if (nat-equal? code 46)
+      (and (not expectStart) (valid-module-segments rest True))
+      (if expectStart
+          (and (char-name-start? code)
+               (valid-module-segments rest False))
+          (and (char-name-continue? code)
+               (valid-module-segments rest False))))
+
+
+;;; III. Restrict all type positions; no ad hoc primitive interpretation
+
+all-signed? : List String → Bool
+all-signed? [] = True
+all-signed? (typ ∷ rest) =
+  name-equal? typ "Signed64" and all-signed? rest
+
+nonempty-types? : List String → Bool
+nonempty-types? [] = False
+nonempty-types? (_ ∷ _) = True
+
+argument-type-count : List String → Nat
+argument-type-count [] = 0
+argument-type-count (_ ∷ rest) = length rest
+
+all-arguments-distinct? : List String → Bool
+all-arguments-distinct? arguments =
+  first-repeat arguments
+    | Nothing = True
+    | Just _ = False
+
+builtin-name? : String → Bool
+builtin-name? name =
+  primitive-by-name name
+    | Nothing = False
+    | Just _ = True
+
+bad-parameter : List String → Maybe String
+bad-parameter [] = Nothing
+bad-parameter (name ∷ rest) =
+  bad-parameter-result
+    (or (not (valid-term-name? name))
+        (or (reserved-identifier? name) (builtin-name? name)))
+    name rest
+
+bad-parameter-result : Bool → String → List String → Maybe String
+bad-parameter-result True name _ = Just name
+bad-parameter-result False _ rest = bad-parameter rest
+
+
+;;; IV. All-or-nothing declaration admission into the *untrusted* AST
+
+check-one-declaration : TextDefinition → Either TextFrontendError ()
+check-one-declaration declaration =
+  check-declaration-name declaration
+    | Left error = Left error
+    | Right _ = check-declaration-types declaration
+
+check-declaration-name : TextDefinition → Either TextFrontendError ()
+check-declaration-name declaration =
+  check-declaration-name-result (definition-name declaration)
+
+check-declaration-name-result :
+  String → Either TextFrontendError ()
+check-declaration-name-result name =
+  check-declaration-name-valid?
+    (valid-term-name? name and
+     not (reserved-identifier? name) and
+     not (builtin-name? name))
+    name
+
+check-declaration-name-valid? :
+  Bool → String → Either TextFrontendError ()
+check-declaration-name-valid? True _ = Right ()
+check-declaration-name-valid? False name =
+  Left (ForbiddenSourceFeature name)
+
+check-declaration-types :
+  TextDefinition → Either TextFrontendError ()
+check-declaration-types declaration =
+  check-declaration-type-chain
+    (definition-name declaration)
+    (definition-parameters declaration)
+    (definition-type-chain declaration)
+
+check-declaration-type-chain :
+  String → List String → List String → Either TextFrontendError ()
+check-declaration-type-chain name params types =
+  check-nonempty-type-chain (nonempty-types? types) name params types
+
+check-nonempty-type-chain :
+  Bool → String → List String → List String →
+  Either TextFrontendError ()
+check-nonempty-type-chain False name _ _ =
+  Left (UnsupportedRuntimeType name)
+check-nonempty-type-chain True name params types =
+  check-signed-type-chain (all-signed? types) name params types
+
+check-signed-type-chain :
+  Bool → String → List String → List String →
+  Either TextFrontendError ()
+check-signed-type-chain False name _ _ =
+  Left (UnsupportedRuntimeType name)
+check-signed-type-chain True name params types =
+  check-declaration-arity
+    (nat-equal? (length params) (argument-type-count types))
+    name params types
+
+check-declaration-arity :
+  Bool → String → List String → List String →
+  Either TextFrontendError ()
+check-declaration-arity False name params types =
+  Left (InvalidSourceArity name
+    (argument-type-count types) (length params))
+check-declaration-arity True name params _ =
+  check-unique-declaration-parameters
+    (first-repeat params) name params
+
+check-unique-declaration-parameters :
+  Maybe String → String → List String → Either TextFrontendError ()
+check-unique-declaration-parameters (Just duplicated) name _ =
+  Left (DuplicateSourceBinder name duplicated)
+check-unique-declaration-parameters Nothing name params =
+  check-invalid-declaration-parameter (bad-parameter params)
+
+check-invalid-declaration-parameter :
+  Maybe String → Either TextFrontendError ()
+check-invalid-declaration-parameter (Just invalid) =
+  Left (ForbiddenSourceFeature invalid)
+check-invalid-declaration-parameter Nothing = Right ()
+
+check-declaration-list : List TextDefinition →
+                         Either TextFrontendError ()
+check-declaration-list [] = Right ()
+check-declaration-list (definition ∷ remaining) =
+  check-one-declaration definition
+    | Left error = Left error
+    | Right _ = check-declaration-list remaining
+
+
+data ResolvedTextModule :: Set
+  ResolvedModule : TextModule → ResolvedTextModule
+
+resolved-text : ResolvedTextModule → TextModule
+resolved-text (ResolvedModule moduleValue) = moduleValue
+
+resolve-text-module : TextModule →
+                      Either TextFrontendError ResolvedTextModule
+resolve-text-module moduleValue =
+  check-module-name-valid?
+    (valid-module-name? (module-name moduleValue))
+    moduleValue
+
+check-module-name-valid? :
+  Bool → TextModule → Either TextFrontendError ResolvedTextModule
+check-module-name-valid? False _ =
+  Left (ForbiddenSourceFeature "invalid module path")
+check-module-name-valid? True moduleValue =
+  check-definition-name-uniqueness
+    (first-repeat
+      (names-of-definitions (module-definitions moduleValue)))
+    moduleValue
+
+check-definition-name-uniqueness :
+  Maybe String → TextModule →
+  Either TextFrontendError ResolvedTextModule
+check-definition-name-uniqueness (Just repeated) _ =
+  Left (DuplicateSourceDefinition repeated)
+check-definition-name-uniqueness Nothing moduleValue =
+  check-declaration-list (module-definitions moduleValue)
+    | Left error = Left error
+    | Right _ = Right (ResolvedModule moduleValue)
+
+
+;;; V. Original symbol uniqueness, without assuming name == kernel identity
+
+contains-definition? : String → ResolvedTextModule → Bool
+contains-definition? name resolved =
+  lookup-declaration name (module-definitions (resolved-text resolved))
+    | Nothing = False
+    | Just _ = True
+
+resolved-definition-count : ResolvedTextModule → Nat
+resolved-definition-count resolved =
+  length (module-definitions (resolved-text resolved))
+
+text-declaration-arity : TextDefinition → Nat
+text-declaration-arity definition = length (definition-parameters definition)
+
+
+;;; Future extension requires resolved origin identities from ScopeGraph.
+| This restricted resolver intentionally does not assert namespace scopes,
+| Agda dependent telescope formation, imported interfaces, or definitional
+| equality. The `Signed64` spelling is a representation request only.

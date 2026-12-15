@@ -1,0 +1,267 @@
+;;; AutomaticSyntax.mon --- ADT declarations elaborate their own term literals
+
+:author Laluxx
+:version 0.1.0
+:keywords monad mutaform automatic-syntax ADT GADT dependent-record
+
+;;; Commentary:
+
+ There is no privileged parser switch saying whether a particular
+ constructor is a syntactic form. Its first-class datatype declaration
+ determines that. The grammar is generated once from the same family
+ that determines its typing telescope, runtime SCConstructor and cases.
+ This is a total elaborator: unknown/overloaded/partially instantiated
+ syntax rejects explicitly, and no unchecked term can forge HasType.
+
+ The source form is deliberately a SINGLE literal request whose arguments
+ are already canonical Term n values. There is no competing expression AST.
+ Recursive reading of arbitrary concrete tokens remains a compiler
+ integration feature, to be wired through Syntax.Agda's Unicode reader.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Builtin.Unit
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.GeneratedGrammar
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Syntax.Module
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Checkers.ConstructorElaboration
+import Syntax.Agda.Core.Checkers.RecordElaboration
+import Syntax.Agda.Core.Checkers.InductiveCoverage
+import Syntax.Agda.Core.Checkers.DependentBranches
+import Syntax.Agda.Core.Checkers.CertifiedSignature
+
+module Syntax.Agda.Core.Checkers.AutomaticSyntax where
+
+
+;;; I. Literal forms derive from declarations, not arbitrary compiler hooks
+
+| Qualified ownership is mandatory at this stage. Surface unqualified
+| opening/renaming is handled by the existing scope graph before lookup.
+data ADTLiteral :: Nat → Set
+  ConstructorCall     : Nat → Nat → List (Term n) → ADTLiteral n
+  ConstructorSpelling : Nat → String → List (Term n) → ADTLiteral n
+  RecordCall          : Nat → List (Nat, Term n) → ADTLiteral n
+  RecordFieldCall     : Nat → Nat → Term n → ADTLiteral n
+  CaseCall            : DataFamily n → Term n → Term (S n) →
+                        List (Nat, Term n) → ADTLiteral n
+
+| Compiled literals remain in the one SCExpr, indexed by their ambient
+| context. The second component is an *elaboration observation*, not an
+| internally certified HasType derivation.
+data LiteralResult :: Nat → Set
+  TypedConstructor  : Term n → Term n → LiteralResult n
+  RecordExpression  : Term n → LiteralResult n
+  ProjectExpression : Term n → LiteralResult n
+  CaseExpression    : Term n → CompleteCase n → LiteralResult n
+
+data AutoSyntaxError :: Set
+  UnknownConstructor   : Nat → AutoSyntaxError
+  AmbiguousConstructor : Nat → AutoSyntaxError
+  UnknownSpelling      : String → AutoSyntaxError
+  AmbiguousSpelling    : String → AutoSyntaxError
+  UnknownRecord        : Nat → AutoSyntaxError
+  UnknownProjection    : Nat → AutoSyntaxError
+  InvalidConstructor   : ConstructorError → AutoSyntaxError
+  InvalidRecord        : RecordError → AutoSyntaxError
+  InvalidPattern       : CoverageError → AutoSyntaxError
+  NotARecordLiteral    : AutoSyntaxError
+
+
+;;; II. Resolved constructor names and spelling views share one identity
+
+| Both ID lookup and spelling lookup end at the same ConstructorRule.
+| Duplicate spelling inside an owner is ambiguous, never first-match wins.
+data NameResolution :: Nat → Set
+  Unresolved : NameResolution n
+  Unique     : ConstructorRule n → NameResolution n
+  Ambiguous  : NameResolution n
+
+collect-spelling : Nat → String → List (GeneratedSymbol n) →
+                   NameResolution n
+collect-spelling owner name rules =
+  foldr (collect-spelling-step owner name) Unresolved rules
+
+collect-spelling-step : Nat → String → GeneratedSymbol n →
+                        NameResolution n → NameResolution n
+collect-spelling-step owner name (ConstructorSymbol rule-owner constructor)
+  later =
+  if same-id owner rule-owner and
+     primStringEquality name (constructor-name constructor)
+  then case later of
+       Unresolved → Unique (ConstructorRule rule-owner constructor)
+       _ → Ambiguous
+  else later
+collect-spelling-step _ _ _ later = later
+
+resolve-spelling : Nat → String → GeneratedGrammar n →
+                   Either AutoSyntaxError (ConstructorRule n)
+resolve-spelling owner name (Grammar rules) =
+  collect-spelling owner name rules
+    | Unresolved → Left (UnknownSpelling name)
+    | Ambiguous → Left (AmbiguousSpelling name)
+    | Unique rule → Right rule
+
+resolve-constructor : Nat → Nat → GeneratedGrammar n →
+                      Either AutoSyntaxError (ConstructorRule n)
+collect-origin : Nat → Nat → List (GeneratedSymbol n) → NameResolution n
+collect-origin owner id rules =
+  foldr (collect-origin-step owner id) Unresolved rules
+
+collect-origin-step : Nat → Nat → GeneratedSymbol n →
+                     NameResolution n → NameResolution n
+collect-origin-step owner id (ConstructorSymbol rule-owner constructor)
+  later =
+  if same-id owner rule-owner and
+     same-id id (constructor-id constructor)
+  then case later of
+       Unresolved → Unique (ConstructorRule rule-owner constructor)
+       _ → Ambiguous
+  else later
+collect-origin-step _ _ _ later = later
+
+resolve-constructor owner id (Grammar rules) =
+  collect-origin owner id rules
+    | Unresolved → Left (UnknownConstructor id)
+    | Ambiguous → Left (AmbiguousConstructor id)
+    | Unique rule → Right rule
+
+
+;;; II.A. Field syntax is generated from the same dependent record
+
+data FieldResolution :: Set
+  NoField    : FieldResolution
+  OneField   : Nat → FieldResolution
+  ManyFields : FieldResolution
+
+collect-field : Nat → String → List (GeneratedSymbol n) → FieldResolution
+collect-field _ _ [] = NoField
+collect-field owner spelling (ProjectionName parent id name ∷ tail) =
+  let later = collect-field owner spelling tail
+  in if same-id parent owner and primStringEquality spelling name then
+       case later of
+         NoField → OneField id
+         _ → ManyFields
+     else later
+collect-field owner spelling (_ ∷ tail) =
+  collect-field owner spelling tail
+
+resolve-field-spelling : Nat → String → GeneratedGrammar n →
+                         Either AutoSyntaxError Nat
+resolve-field-spelling owner spelling (Grammar rules) =
+  collect-field owner spelling rules
+    | NoField → Left (UnknownFieldSpelling spelling)
+    | ManyFields → Left (AmbiguousFieldSpelling spelling)
+    | OneField id → Right id
+
+
+;;; III. A constructor application performs dependent field checking
+
+elaborate-constructor : (fuel : Nat) → Signature k →
+  (n : Nat) → Context n → ConstructorRule n → List (Term n) →
+  Either AutoSyntaxError (LiteralResult n)
+elaborate-constructor fuel Σ n Γ (ConstructorRule owner constructor) arguments =
+  constructor-request fuel Σ n Γ constructor arguments
+    | Left err → Left (InvalidConstructor err)
+    | Right (term, result) → Right (TypedConstructor term result)
+
+| The literal is derived from the grammar of the ACTUAL family. Its
+| return index comes from substitution through the constructor telescope.
+elaborate-constructor-id : (fuel : Nat) → Signature k →
+  (n : Nat) → Context n → GeneratedGrammar n →
+  Nat → Nat → List (Term n) → Either AutoSyntaxError (LiteralResult n)
+elaborate-constructor-id fuel Σ n Γ grammar owner id arguments = do
+  rule ← resolve-constructor owner id grammar
+  elaborate-constructor fuel Σ n Γ rule arguments
+
+elaborate-constructor-name : (fuel : Nat) → Signature k →
+  (n : Nat) → Context n → GeneratedGrammar n →
+  Nat → String → List (Term n) → Either AutoSyntaxError (LiteralResult n)
+elaborate-constructor-name fuel Σ n Γ grammar owner spelling arguments = do
+  rule ← resolve-spelling owner spelling grammar
+  elaborate-constructor fuel Σ n Γ rule arguments
+
+
+;;; IV. Dependent record literal syntax is generated from RecordFields
+
+elaborate-record : (fuel : Nat) → Signature k →
+  (n : Nat) → Context n → GeneratedGrammar n → Nat →
+  List (Nat, Term n) → Either AutoSyntaxError (LiteralResult n)
+elaborate-record fuel Σ n Γ (Grammar rules) owner fields =
+  find-record-rule owner rules
+    | Nothing → Left (UnknownRecord owner)
+    | Just (RecordRule id constructor name declaration) →
+        record-request fuel Σ n Γ id declaration fields
+          | Left err → Left (InvalidRecord err)
+          | Right term → Right (RecordExpression term)
+
+| Projection from a known literal gets a checked dependent field type.
+| A general projection from a neutral receiver needs the family's
+| certified projection typing rule, and is not invented here.
+elaborate-record-field : (fuel : Nat) → Signature k →
+  (n : Nat) → Context n → GeneratedGrammar n → Nat → Nat →
+  Term n → Either AutoSyntaxError (LiteralResult n)
+elaborate-record-field fuel Σ n Γ (Grammar rules) owner field receiver =
+  find-record-rule owner rules
+    | Nothing → Left (UnknownRecord owner)
+    | Just (RecordRule id constructor name declaration) →
+        receiver
+          | Record actual values →
+              if same-id actual owner then
+                check-fields fuel Σ n Γ declaration values
+                  | Left err → Left (InvalidRecord err)
+                  | Right _ →
+                      field-type fuel Σ n Γ field declaration values
+                  | Left err → Left (InvalidRecord err)
+                  | Right A → Right (ProjectExpression (Proj field receiver))
+              else Left NotARecordLiteral
+          | _ → Left NotARecordLiteral
+
+
+;;; V. The datatype determines case constructor inventory and executable ι
+
+| This is exact constructor coverage. Indexed impossible branches require
+| proof-producing index unification and cannot be omitted by a parser.
+elaborate-case : (n : Nat) → DataFamily n → Term n → Term (S n) →
+  List (Nat, Term n) → Either AutoSyntaxError (LiteralResult n)
+elaborate-case n family scrutinee motive branches =
+  check-case-coverage family branches
+    | Left err → Left (InvalidPattern err)
+    | Right complete →
+        Right (CaseExpression (Case scrutinee motive branches) complete)
+
+| Typechecking is a separate gate: a CompleteCase certifies a finite
+| inventory but does not yet construct TyCase or establish positivity.
+| It is nevertheless executable SCExpr syntax, reduced by the existing
+| Cycle 68–70 machine after typing is independently established.
+
+
+;;; VI. One total entrypoint for generated constructor / record literals
+
+elaborate-literal : (fuel : Nat) → Signature k →
+  (n : Nat) → Context n → GeneratedGrammar n →
+  ADTLiteral n → Either AutoSyntaxError (LiteralResult n)
+elaborate-literal fuel Σ n Γ grammar (ConstructorCall owner id args) =
+  elaborate-constructor-id fuel Σ n Γ grammar owner id args
+elaborate-literal fuel Σ n Γ grammar (ConstructorSpelling owner name args) =
+  elaborate-constructor-name fuel Σ n Γ grammar owner name args
+elaborate-literal fuel Σ n Γ grammar (RecordCall owner fields) =
+  elaborate-record fuel Σ n Γ grammar owner fields
+elaborate-literal fuel Σ n Γ grammar (RecordFieldCall owner field receiver) =
+  elaborate-record-field fuel Σ n Γ grammar owner field receiver
+elaborate-literal fuel Σ n Γ grammar (RecordFieldSpelling owner name receiver) = do
+  id ← resolve-field-spelling owner name grammar
+  elaborate-record-field fuel Σ n Γ grammar owner id receiver
+elaborate-literal fuel Σ n Γ grammar (CaseCall family scrutinee motive branches) =
+  elaborate-case n family scrutinee motive branches
+
+| The CaseCall carries the originating family and can be compiled now.
+| Its checked-family authority remains an additional kernel premise.

@@ -1,0 +1,483 @@
+;;; Certificate.mon --- Independent least-fixed-point acceptance for dataflow
+
+:author   Laluxx
+:version  0.8.0
+:keywords compiler proof-carrying dataflow soundness least-fixedpoint replay
+
+;;; Commentary:
+
+ Merely checking the equations In = Use ∪ (Out ∖ Def) and
+ Out = ⋃ Edge(In successor) is insufficient: in a cyclic graph, a larger
+ fixed point can contain fabricated live variables.  An allocator might
+ then spill unnecessarily or derive false call-save obligations.
+
+ Accepting liveness requires TWO tests:
+
+   (1) Check every bit of both equations directly against the original
+       checked graph; reject missing rows and extra elements.
+   (2) Reconstruct the LEAST fixed point by synchronous Kleene iteration
+       starting at bottom.  The replay checker uses per-variable predicates,
+       not Backward.recompute-flow-node or the producer's worklist.
+
+ Finite powerset ascent ensures a least solution exists. The maximal number
+ of strict increases is at most 2 * block-count * universe-size; one more
+ synchronous sweep checks stabilization.  The replay can reject a spurious
+ solution of the equations even when the producer claims convergence.
+
+ A verified certificate is a data value passed to subsequent compiler
+ analyses; constructors are publicly visible in Monad source, so consumers
+ should call the validation API instead of inferring unforgeability.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.Support.NatSet
+import Compiler.Analysis.Dataflow.Graph
+import Compiler.Analysis.Dataflow.Backward
+
+module Compiler.Analysis.Dataflow.Certificate where
+
+
+;;; I. Diagnostics identify which independent obligation failed
+
+data CertificateFailure :: Set
+  MissingCertificateRow : Nat → CertificateFailure
+  DuplicateCertificateRow : Nat → CertificateFailure
+  WrongCertificateInventory : CertificateFailure
+  NoncanonicalCandidate : Nat → CertificateFailure
+  OutsideAnalysisUniverse : Nat → Nat → CertificateFailure
+  IncorrectIncomingSet : Nat → Nat → CertificateFailure
+  IncorrectOutgoingSet : Nat → Nat → CertificateFailure
+  NonleastFixedPoint : Nat → CertificateFailure
+  ReplayDidNotConverge : Nat → CertificateFailure
+  ReplayWasNonMonotone : Nat → CertificateFailure
+  ProducerFailure : SolverFailure → CertificateFailure
+
+
+;;; II. Inventory, canonical storage and set-domain checks
+
+row-set-universe : FlowRow → List Nat
+row-set-universe row = _∪_ (row-in row) (row-out row)
+
+first-outside : List Nat → List Nat → Maybe Nat
+first-outside [] _ = Nothing
+first-outside (value ∷ rest) universe =
+  first-outside-result value rest universe (_∈?_ value universe)
+
+first-outside-result : Nat → List Nat → List Nat → Bool → Maybe Nat
+first-outside-result value rest universe True =
+  first-outside rest universe
+first-outside-result value _ _ False = Just value
+
+check-single-candidate : List Nat → FlowRow →
+                         Either CertificateFailure ()
+check-single-candidate universe row =
+  check-candidate-domain universe row
+    (first-outside (row-set-universe row) universe)
+
+check-candidate-domain : List Nat → FlowRow → Maybe Nat →
+                        Either CertificateFailure ()
+check-candidate-domain universe row (Just value) =
+  Left (OutsideAnalysisUniverse (row-name row) value)
+check-candidate-domain universe row Nothing =
+  check-candidate-order row
+    (_∧_ (sorted? (row-in row)) (sorted? (row-out row)))
+
+check-candidate-order : FlowRow → Bool → Either CertificateFailure ()
+check-candidate-order row False =
+  Left (NoncanonicalCandidate (row-name row))
+check-candidate-order _ True = Right ()
+
+check-candidate-rows : List Nat → List FlowRow →
+                       Either CertificateFailure ()
+check-candidate-rows _ [] = Right ()
+check-candidate-rows universe (row ∷ rest) =
+  check-candidate-row-result universe rest
+    (check-single-candidate universe row)
+
+check-candidate-row-result : List Nat → List FlowRow →
+                             Either CertificateFailure () →
+                             Either CertificateFailure ()
+check-candidate-row-result _ _ (Left err) = Left err
+check-candidate-row-result universe rest (Right _) =
+  check-candidate-rows universe rest
+
+check-candidate-inventory : CheckedFlowGraph → List FlowRow →
+                            Either CertificateFailure ()
+check-candidate-inventory checked rows =
+  check-candidate-repetition checked rows
+    (first-repeated (flow-row-names rows))
+
+check-candidate-repetition : CheckedFlowGraph → List FlowRow →
+                             Maybe Nat → Either CertificateFailure ()
+check-candidate-repetition _ _ (Just name) =
+  Left (DuplicateCertificateRow name)
+check-candidate-repetition checked rows Nothing =
+  check-candidate-inventory-match checked rows
+    (set=? (flow-row-names rows)
+      (flow-node-names (graph-nodes (accepted-flow-graph checked))))
+
+check-candidate-inventory-match : CheckedFlowGraph → List FlowRow → Bool →
+                                  Either CertificateFailure ()
+check-candidate-inventory-match _ _ False = Left WrongCertificateInventory
+check-candidate-inventory-match checked rows True =
+  check-candidate-rows (flow-universe checked) rows
+
+
+;;; III. Independent bit-level semantics of edge live-out
+
+successor-bit? : Nat → Nat → List FlowRow → Bool
+successor-bit? value to rows =
+  successor-bit-result value (find-flow-row to rows)
+
+successor-bit-result : Nat → Maybe FlowRow → Bool
+successor-bit-result _ Nothing = False
+successor-bit-result value (Just successor) =
+  _∈?_ value (row-in successor)
+
+bit-on-edge? : Nat → Nat → Nat → List FlowEdge → List FlowRow → Bool
+bit-on-edge? value from to edges rows =
+  bit-on-edge-result value to rows (find-flow-edge from to edges)
+
+bit-on-edge-result : Nat → Nat → List FlowRow → Maybe FlowEdge → Bool
+bit-on-edge-result _ _ _ Nothing = False
+bit-on-edge-result value to rows (Just edge) =
+  _∨_ (_∈?_ value (edge-gens edge))
+    (_∧_ (not (_∈?_ value (edge-kills edge)))
+         (successor-bit? value to rows))
+
+bit-on-any-edge? : Nat → Nat → List Nat → List FlowEdge →
+                   List FlowRow → Bool
+bit-on-any-edge? _ _ [] _ _ = False
+bit-on-any-edge? value from (to ∷ rest) edges rows =
+  _∨_ (bit-on-edge? value from to edges rows)
+    (bit-on-any-edge? value from rest edges rows)
+
+bit-expected-out? : Nat → FlowNode → FlowGraph → List FlowRow → Bool
+bit-expected-out? value node graph rows =
+  bit-on-any-edge? value (node-name node) (node-successors node)
+                   (graph-edges graph) rows
+
+bit-expected-in? : Nat → FlowNode → FlowGraph → List FlowRow → Bool
+bit-expected-in? value node graph rows =
+  _∨_ (_∈?_ value (node-uses node))
+    (_∧_ (not (_∈?_ value (node-defs node)))
+         (bit-expected-out? value node graph rows))
+
+
+;;; IV. One-step equations: check all values, not just alleged members
+
+check-row-bits : List Nat → FlowNode → FlowGraph → FlowRow →
+                 List FlowRow → Either CertificateFailure ()
+check-row-bits [] _ _ _ _ = Right ()
+check-row-bits (value ∷ rest) node graph candidate rows =
+  check-row-out-bit value rest node graph candidate rows
+    (_∈?_ value (row-out candidate))
+    (bit-expected-out? value node graph rows)
+
+same-bool? : Bool → Bool → Bool
+same-bool? True True = True
+same-bool? False False = True
+same-bool? _ _ = False
+
+check-row-out-bit : Nat → List Nat → FlowNode → FlowGraph → FlowRow →
+                    List FlowRow → Bool → Bool →
+                    Either CertificateFailure ()
+check-row-out-bit value rest node graph candidate rows actual expected =
+  check-row-out-result value rest node graph candidate rows
+    (same-bool? actual expected)
+
+check-row-out-result : Nat → List Nat → FlowNode → FlowGraph → FlowRow →
+                       List FlowRow → Bool →
+                       Either CertificateFailure ()
+check-row-out-result value _ node _ _ _ False =
+  Left (IncorrectOutgoingSet (node-name node) value)
+check-row-out-result value rest node graph candidate rows True =
+  check-row-in-bit value rest node graph candidate rows
+    (_∈?_ value (row-in candidate))
+    (bit-expected-in? value node graph rows)
+
+check-row-in-bit : Nat → List Nat → FlowNode → FlowGraph → FlowRow →
+                   List FlowRow → Bool → Bool →
+                   Either CertificateFailure ()
+check-row-in-bit value rest node graph candidate rows actual expected =
+  check-row-in-result value rest node graph candidate rows
+    (same-bool? actual expected)
+
+check-row-in-result : Nat → List Nat → FlowNode → FlowGraph → FlowRow →
+                      List FlowRow → Bool → Either CertificateFailure ()
+check-row-in-result value _ node _ _ _ False =
+  Left (IncorrectIncomingSet (node-name node) value)
+check-row-in-result _ rest node graph candidate rows True =
+  check-row-bits rest node graph candidate rows
+
+check-node-equations : List Nat → FlowGraph → List FlowRow →
+                       List FlowNode → Either CertificateFailure ()
+check-node-equations _ _ _ [] = Right ()
+check-node-equations universe graph rows (node ∷ rest) =
+  check-node-equation-row universe graph rows node rest
+    (find-flow-row (node-name node) rows)
+
+check-node-equation-row : List Nat → FlowGraph → List FlowRow → FlowNode →
+                          List FlowNode → Maybe FlowRow →
+                          Either CertificateFailure ()
+check-node-equation-row _ _ _ node _ Nothing =
+  Left (MissingCertificateRow (node-name node))
+check-node-equation-row universe graph rows node rest (Just candidate) =
+  check-node-equation-result universe graph rows rest
+    (check-row-bits universe node graph candidate rows)
+
+check-node-equation-result : List Nat → FlowGraph → List FlowRow →
+                             List FlowNode → Either CertificateFailure () →
+                             Either CertificateFailure ()
+check-node-equation-result _ _ _ _ (Left err) = Left err
+check-node-equation-result universe graph rows rest (Right _) =
+  check-node-equations universe graph rows rest
+
+check-equations : CheckedFlowGraph → List FlowRow →
+                  Either CertificateFailure ()
+check-equations checked rows =
+  check-equation-inventory checked rows
+    (check-candidate-inventory checked rows)
+
+check-equation-inventory : CheckedFlowGraph → List FlowRow →
+                           Either CertificateFailure () →
+                           Either CertificateFailure ()
+check-equation-inventory _ _ (Left err) = Left err
+check-equation-inventory checked rows (Right _) =
+  check-equation-graph checked rows (accepted-flow-graph checked)
+
+check-equation-graph : CheckedFlowGraph → List FlowRow → FlowGraph →
+                       Either CertificateFailure ()
+check-equation-graph checked rows graph =
+  check-node-equations (flow-universe checked)
+    graph rows (graph-nodes graph)
+
+
+;;; V. Synchronous replay reconstructs the least, not any fixed point
+
+filter-expected-in : List Nat → FlowNode → FlowGraph → List FlowRow →
+                     List Nat
+filter-expected-in [] _ _ _ = []
+filter-expected-in (value ∷ rest) node graph rows =
+  filter-expected-in-result value
+    (filter-expected-in rest node graph rows)
+    (bit-expected-in? value node graph rows)
+
+filter-expected-in-result : Nat → List Nat → Bool → List Nat
+filter-expected-in-result value later True = insertⁿ value later
+filter-expected-in-result _ later False = later
+
+filter-expected-out : List Nat → FlowNode → FlowGraph → List FlowRow →
+                      List Nat
+filter-expected-out [] _ _ _ = []
+filter-expected-out (value ∷ rest) node graph rows =
+  filter-expected-out-result value
+    (filter-expected-out rest node graph rows)
+    (bit-expected-out? value node graph rows)
+
+filter-expected-out-result : Nat → List Nat → Bool → List Nat
+filter-expected-out-result value later True = insertⁿ value later
+filter-expected-out-result _ later False = later
+
+replay-row : List Nat → FlowGraph → List FlowRow → FlowNode → FlowRow
+replay-row universe graph rows node =
+  Row (node-name node)
+      (filter-expected-in universe node graph rows)
+      (filter-expected-out universe node graph rows)
+
+replay-sweep : List Nat → FlowGraph → List FlowRow → List FlowNode →
+               List FlowRow
+replay-sweep _ _ _ [] = []
+replay-sweep universe graph state (node ∷ rest) =
+  replay-row universe graph state node ∷ replay-sweep universe graph state rest
+
+replay-monotone? : List FlowRow → List FlowRow → Bool
+replay-monotone? [] [] = True
+replay-monotone? (a ∷ as) (b ∷ bs) =
+  _∧_ (monotone-row? a b) (replay-monotone? as bs)
+replay-monotone? _ _ = False
+
+row-sets-equal? : FlowRow → FlowRow → Bool
+row-sets-equal? (Row a ins outs) (Row b more tail) =
+  _∧_ (_≡ᵇ_ a b)
+    (_∧_ (set=? ins more) (set=? outs tail))
+
+row-lists-pointwise=? : List FlowRow → List FlowRow → Bool
+row-lists-pointwise=? [] [] = True
+row-lists-pointwise=? (a ∷ as) (b ∷ bs) =
+  _∧_ (row-sets-equal? a b) (row-lists-pointwise=? as bs)
+row-lists-pointwise=? _ _ = False
+
+first-differing-row : List FlowRow → List FlowRow → Nat
+first-differing-row [] _ = 0
+first-differing-row (head ∷ rest) other =
+  first-differing-match head rest other
+    (find-flow-row (row-name head) other)
+
+first-differing-match : FlowRow → List FlowRow → List FlowRow →
+                        Maybe FlowRow → Nat
+first-differing-match head _ _ Nothing = row-name head
+first-differing-match head rest other (Just row) =
+  first-differing-equal head rest other (row-sets-equal? head row)
+
+first-differing-equal : FlowRow → List FlowRow → List FlowRow → Bool → Nat
+first-differing-equal head _ _ False = row-name head
+first-differing-equal _ rest other True = first-differing-row rest other
+
+
+data ReplayOutcome :: Set
+  Replayed : List FlowRow → Nat → ReplayOutcome
+
+replay-iterations : Nat → Nat → CheckedFlowGraph → List FlowRow →
+                    Either CertificateFailure ReplayOutcome
+replay-iterations Z steps _ _ = Left (ReplayDidNotConverge steps)
+replay-iterations (S fuel) steps checked state =
+  replay-iteration-step fuel steps checked state
+    (accepted-flow-graph checked)
+
+replay-iteration-step : Nat → Nat → CheckedFlowGraph → List FlowRow →
+                        FlowGraph → Either CertificateFailure ReplayOutcome
+replay-iteration-step fuel steps checked state graph =
+  replay-iteration-monotone fuel steps checked state
+    (replay-sweep (flow-universe checked) graph state (graph-nodes graph))
+
+replay-iteration-monotone : Nat → Nat → CheckedFlowGraph → List FlowRow →
+                            List FlowRow → Either CertificateFailure ReplayOutcome
+replay-iteration-monotone fuel steps checked state next =
+  replay-iteration-stable fuel steps checked state next
+    (replay-monotone? state next)
+
+replay-iteration-stable : Nat → Nat → CheckedFlowGraph → List FlowRow →
+                          List FlowRow → Bool →
+                          Either CertificateFailure ReplayOutcome
+replay-iteration-stable _ steps _ _ _ False =
+  Left (ReplayWasNonMonotone steps)
+replay-iteration-stable fuel steps checked state next True =
+  replay-iteration-equal fuel steps checked state next
+    (row-lists-pointwise=? state next)
+
+replay-iteration-equal : Nat → Nat → CheckedFlowGraph → List FlowRow →
+                         List FlowRow → Bool →
+                         Either CertificateFailure ReplayOutcome
+replay-iteration-equal _ steps _ _ next True =
+  Right (Replayed next steps)
+replay-iteration-equal fuel steps checked _ next False =
+  replay-iterations fuel (S steps) checked next
+
+least-flow-solution : CheckedFlowGraph →
+                      Either CertificateFailure ReplayOutcome
+least-flow-solution checked =
+  replay-iterations (flow-complete-budget checked) 0 checked
+    (initial-flow-rows (graph-nodes (accepted-flow-graph checked)))
+
+
+;;; VI. Verified acceptance is a conjunction, not an assertion
+
+data VerifiedFlow :: Set
+  CertifiedFlow : CheckedFlowGraph → List FlowRow → Nat → VerifiedFlow
+
+verified-flow-graph : VerifiedFlow → CheckedFlowGraph
+verified-flow-graph (CertifiedFlow graph _ _) = graph
+
+verified-flow-rows : VerifiedFlow → List FlowRow
+verified-flow-rows (CertifiedFlow _ rows _) = rows
+
+verified-replay-rounds : VerifiedFlow → Nat
+verified-replay-rounds (CertifiedFlow _ _ steps) = steps
+
+check-least : CheckedFlowGraph → List FlowRow →
+              Either CertificateFailure VerifiedFlow
+check-least checked claimed =
+  check-least-equations checked claimed
+    (check-equations checked claimed)
+
+check-least-equations : CheckedFlowGraph → List FlowRow →
+                        Either CertificateFailure () →
+                        Either CertificateFailure VerifiedFlow
+check-least-equations _ _ (Left err) = Left err
+check-least-equations checked claimed (Right _) =
+  check-least-replay checked claimed (least-flow-solution checked)
+
+check-least-replay : CheckedFlowGraph → List FlowRow →
+                     Either CertificateFailure ReplayOutcome →
+                     Either CertificateFailure VerifiedFlow
+check-least-replay _ _ (Left err) = Left err
+check-least-replay checked claimed (Right (Replayed least rounds)) =
+  check-least-equality checked claimed least rounds
+    (rows-equal-by-name? least claimed)
+
+check-least-equality : CheckedFlowGraph → List FlowRow → List FlowRow →
+                       Nat → Bool →
+                       Either CertificateFailure VerifiedFlow
+check-least-equality checked claimed least _ False =
+  Left (NonleastFixedPoint (first-differing-row least claimed))
+check-least-equality checked _ least rounds True =
+  Right (CertifiedFlow checked least rounds)
+
+rows-equal-by-name? : List FlowRow → List FlowRow → Bool
+rows-equal-by-name? [] _ = True
+rows-equal-by-name? (head ∷ rest) others =
+  rows-equal-by-name-result head rest others
+    (find-flow-row (row-name head) others)
+
+rows-equal-by-name-result : FlowRow → List FlowRow → List FlowRow →
+                            Maybe FlowRow → Bool
+rows-equal-by-name-result _ _ _ Nothing = False
+rows-equal-by-name-result head rest others (Just matching) =
+  _∧_ (row-sets-equal? head matching)
+    (rows-equal-by-name? rest others)
+
+analyze-flow : Nat → CheckedFlowGraph →
+               Either CertificateFailure VerifiedFlow
+analyze-flow budget checked =
+  analyze-flow-result checked (solve-backward budget checked)
+
+analyze-flow-result : CheckedFlowGraph → Either SolverFailure FlowCandidate →
+                      Either CertificateFailure VerifiedFlow
+analyze-flow-result _ (Left err) = Left (ProducerFailure err)
+analyze-flow-result checked (Right candidate) =
+  check-least checked (candidate-rows candidate)
+
+analyze-flow-complete : CheckedFlowGraph →
+                        Either CertificateFailure VerifiedFlow
+analyze-flow-complete checked =
+  analyze-flow (flow-work-budget checked) checked
+
+
+;;; VII. Certified observables used by phase adapters
+
+verified-in : Nat → VerifiedFlow → Maybe (List Nat)
+verified-in name verified =
+  find-flow-row name (verified-flow-rows verified)
+    | Nothing = Nothing
+    | Just row = Just (row-in row)
+
+verified-out : Nat → VerifiedFlow → Maybe (List Nat)
+verified-out name verified =
+  find-flow-row name (verified-flow-rows verified)
+    | Nothing = Nothing
+    | Just row = Just (row-out row)
+
+verified-live-points : VerifiedFlow → Nat
+verified-live-points verified =
+  count-row-members (verified-flow-rows verified)
+
+count-row-members : List FlowRow → Nat
+count-row-members [] = 0
+count-row-members (row ∷ rest) =
+  nat-sum (length (row-in row))
+    (nat-sum (length (row-out row)) (count-row-members rest))
+
+check-accepted-equations : VerifiedFlow → Bool
+check-accepted-equations (CertifiedFlow checked rows _) =
+  check-equations checked rows
+    | Left _ = False
+    | Right _ = True
+
+| Rechecking verified-flow-rows against the original graph is mandatory
+| when a certificate crosses serialization or process boundaries.

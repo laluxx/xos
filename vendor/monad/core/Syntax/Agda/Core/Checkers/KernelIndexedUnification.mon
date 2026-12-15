@@ -1,0 +1,173 @@
+;;; KernelIndexedUnification.mon --- Native replay of dependent index solutions
+
+:author Laluxx
+:version 0.1.0
+:keywords compiler-dependent-index-solutions native-checker scoped-refinement
+
+;;; Commentary:
+
+  Compiler recipes propose retained variables and prefix-scoped actuals.
+  This checker computes their dependent target context and certifies every
+  full variable map. It then checks the ORIGINAL equation telescope before
+  instantiating even one equation. An ill-typed original cannot be rescued
+  by a convenient substitution that hides its malformed type.
+
+  Each instantiated equation is independently checked, its canonical refl
+  witness is checked at the actual requested identity type, and the map
+  extended by that witness is rechecked. Later equations therefore see the
+  actual earlier proof images, including beneath J's two motive binders.
+  Finite instance replay does not assume a universal substitution theorem.
+
+  Failure to inhabit an equation is explicitly blocked, never a contradiction.
+  This is recipe-guided solution checking, not automatic MGU search or an
+  equivalence of equation telescopes. No branch-elimination authority follows.
+  https://jesper.sikanda.be/files/unifiers-as-equivalences.pdf
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Syntax.IndexRefinements
+import Syntax.Agda.Core.Syntax.DependentEquationTelescopes
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelTypedSubstitutions
+import Syntax.Agda.Core.Rules.KernelIndexSolutions
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypedSubstitutionChecking
+
+module Syntax.Agda.Core.Checkers.KernelIndexedUnification where
+
+
+;;; I. Errors preserve the difference between invalid premises and blocked goals
+
+data IndexSolutionError :: Set
+  IndexRefinementMapRejected : TypedMapError → IndexSolutionError
+  IndexEquationTypeRejected : NativeCheckError → IndexSolutionError
+  IndexEquationLeftRejected : NativeCheckError → IndexSolutionError
+  IndexEquationRightRejected : NativeCheckError → IndexSolutionError
+  IndexOriginalEquationRejected : Nat → IndexSolutionError → IndexSolutionError
+  IndexTargetEquationRejected : Nat → IndexSolutionError → IndexSolutionError
+  IndexBlockedEquation : Nat → NativeCheckError → IndexSolutionError
+  IndexProofMapRejected : Nat → TypedMapError → IndexSolutionError
+  IndexSolutionBudgetExhausted : IndexSolutionError
+
+
+;;; II. Every retained domain and supplied image uses the actual prefix map
+
+check-index-refinement : (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (plan : IndexRefinementPlan n m) →
+  Either IndexSolutionError (SomeIndexRefinement kernel Γ plan)
+check-index-refinement fuel kernel Empty RefineEmpty =
+  check-typed-map fuel kernel Empty Empty CMEmptySubstitution
+    | Left err → Left (IndexRefinementMapRejected err)
+    | Right typed → Right
+        (IndexContextRefined Empty CMEmptySubstitution (IndexRefinementEmpty typed))
+check-index-refinement fuel kernel (Extend Γ A) (RetainIndex plan) =
+  check-index-refinement fuel kernel Γ plan
+    | Left err → Left err
+    | Right (IndexContextRefined Δ σ prefix) →
+        let target = Extend Δ (reindex σ A)
+        in let images = CMConsSubstitution (V FZ) (weaken-index-images σ)
+        in check-typed-map fuel kernel (Extend Γ A) target images
+          | Left err → Left (IndexRefinementMapRejected err)
+          | Right typed → Right
+              (IndexContextRefined target images (IndexRefinementRetain prefix typed))
+check-index-refinement fuel kernel (Extend Γ A) (InstantiateIndex plan image) =
+  check-index-refinement fuel kernel Γ plan
+    | Left err → Left err
+    | Right (IndexContextRefined Δ σ prefix) →
+        let images = CMConsSubstitution image σ
+        in check-typed-map fuel kernel (Extend Γ A) Δ images
+          | Left err → Left (IndexRefinementMapRejected err)
+          | Right typed → Right
+              (IndexContextRefined Δ images (IndexRefinementInstantiate prefix typed))
+
+
+;;; III. Native original-context equations are checked before instantiation
+
+check-kernel-index-equation : (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → KernelValidContext kernel Γ → (A lhs rhs : Term n) →
+  Either IndexSolutionError (KernelIndexEquation kernel Γ A lhs rhs)
+check-kernel-index-equation fuel kernel Γ valid A lhs rhs =
+  native-sort fuel kernel Γ valid A
+    | Left err → Left (IndexEquationTypeRejected err)
+    | Right (SortInKernel level formed) →
+        check-native fuel kernel Γ valid lhs A
+          | Left err → Left (IndexEquationLeftRejected err)
+          | Right (NativeDone left) →
+              check-native fuel kernel Γ valid rhs A
+                | Left err → Left (IndexEquationRightRejected err)
+                | Right (NativeDone right) → Right (IndexEquationTyped formed left right)
+
+
+check-kernel-index-telescope : (fuel position : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) → KernelValidContext kernel Γ →
+  (requests : DependentEquationRequests n count) →
+  Either IndexSolutionError (KernelIndexTelescope kernel Γ requests)
+check-kernel-index-telescope _ _ _ _ _ RequestsDone = Right IndexTelescopeDone
+check-kernel-index-telescope fuel position kernel Γ valid (RequestsBind A lhs rhs rest) =
+  check-kernel-index-equation fuel kernel Γ valid A lhs rhs
+    | Left err → Left (IndexOriginalEquationRejected position err)
+    | Right (IndexEquationTyped formed left right) →
+        check-kernel-index-telescope fuel (S position) kernel
+          (Extend Γ (Equal A lhs rhs)) (KernelContextExtend valid (KIdentity formed left right)) rest
+          | Left err → Left err
+          | Right tail → Right
+              (IndexTelescopeBind (IndexEquationTyped formed left right) tail)
+
+
+;;; IV. Replay actual witnesses through every later dependent proof binder
+
+instantiate-index-telescope : (fuel budget position : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) → (Δ : Context m) →
+  (σ : Sub n m) → KernelTypedMap kernel Γ Δ σ →
+  (requests : DependentEquationRequests n count) → KernelIndexTelescope kernel Γ requests →
+  Either IndexSolutionError (KernelIndexInstantiation kernel Γ Δ σ requests)
+instantiate-index-telescope _ _ _ _ _ _ _ typed RequestsDone IndexTelescopeDone =
+  Right (IndexInstantiationDone typed)
+instantiate-index-telescope _ Z _ _ _ _ _ _ (RequestsBind _ _ _ _) _ =
+  Left IndexSolutionBudgetExhausted
+instantiate-index-telescope fuel (S budget) position kernel Γ Δ σ typed
+  (RequestsBind A lhs rhs rest) (IndexTelescopeBind original checkedTail) =
+  check-kernel-index-equation fuel kernel Δ (map-target-context typed)
+    (reindex σ A) (reindex σ lhs) (reindex σ rhs)
+    | Left err → Left (IndexTargetEquationRejected position err)
+    | Right targetEquation →
+        let witness = Refl (reindex σ A) (reindex σ lhs)
+        in check-native-term fuel kernel Δ witness (reindex σ (Equal A lhs rhs))
+          | Left err → Left (IndexBlockedEquation position err)
+          | Right (NativeDone proof) →
+              let images = CMConsSubstitution witness σ
+              in check-typed-map fuel kernel (Extend Γ (Equal A lhs rhs)) Δ images
+                | Left err → Left (IndexProofMapRejected position err)
+                | Right extended →
+                    instantiate-index-telescope fuel budget (S position) kernel
+                      (Extend Γ (Equal A lhs rhs)) Δ images extended rest checkedTail
+                      | Left err → Left err
+                      | Right tail → Right (IndexInstantiationBind targetEquation proof extended tail)
+
+
+;;; V. The authoritative compiler-facing solution path
+
+check-index-solution : (fuel budget : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (plan : IndexRefinementPlan n m) →
+  (requests : DependentEquationRequests n count) →
+  Either IndexSolutionError (CheckedIndexSolution kernel Γ plan requests)
+check-index-solution fuel budget kernel Γ plan requests =
+  check-index-refinement fuel kernel Γ plan
+    | Left err → Left err
+    | Right (IndexContextRefined Δ σ refined) →
+        let typed = index-refinement-map refined
+        in check-kernel-index-telescope fuel Z kernel Γ (map-source-context typed) requests
+          | Left err → Left err
+          | Right original →
+              instantiate-index-telescope fuel budget Z kernel Γ Δ σ typed requests original
+                | Left err → Left err
+                | Right solved → Right (IndexSolutionChecked Δ σ refined original solved)
+
+;;; KernelIndexedUnification.mon ends here

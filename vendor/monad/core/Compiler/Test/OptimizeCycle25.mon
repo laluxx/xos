@@ -1,0 +1,268 @@
+;;; OptimizeCycle25.mon --- Counterexamples and canaries for CFG reduction
+
+:author   Laluxx
+:version  0.25.0
+:keywords compiler regression control flow simultaneous substitution divergence
+
+;;; Commentary:
+
+ A good control-flow test distinguishes graph equality from execution
+ equality. The optimized program may visit fewer labels while returning
+ the same word and emitting the same external event sequence. The tests
+ below challenge the semantic obligations of the local edit checker,
+ not merely the heuristic that chooses the next edit.
+
+ In particular: a permutation is simultaneous, a merged body executes
+ after its predecessor, a branch's two arms are distinguishable when
+ their payloads differ, and a silent cycle is not an unused expression.
+ All fixtures use real RuntimeHIR and its existing typed interpreter.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Control.Contract
+import Compiler.Pass.Optimize.ControlAudit
+import Compiler.Pass.Optimize.ControlPipeline
+import Compiler.Driver.RuntimeHIR
+import Compiler.Driver.OptimizedRuntime
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Execute
+
+module Compiler.Test.OptimizeCycle25 where
+
+
+;;; I. Simultaneous substitution preserves permutation and duplication
+
+swap-source : RuntimeFunction
+swap-source = HFunction "cfg_swap" 0
+  [RuntimeParam 0 Signed64, RuntimeParam 1 Signed64] [] Signed64
+  [ HBlock 8 [RuntimeBind 80 Signed64, RuntimeBind 81 Signed64] []
+      (HJump (HTarget 9 [LocalAtom 81, LocalAtom 80, LocalAtom 81]))
+  , HBlock 9 [RuntimeBind 90 Signed64, RuntimeBind 91 Signed64, RuntimeBind 92 Signed64]
+      [ HPrimitive (RuntimeBind 93 Signed64) Sub [LocalAtom 90, LocalAtom 91]
+      , HPrimitive (RuntimeBind 94 Signed64) Add [LocalAtom 93, LocalAtom 92] ]
+      (HReturn (LocalAtom 94))
+  , HBlock 0 [] [] (HJump (HTarget 8 [ParamAtom 0, ParamAtom 1])) ]
+
+
+swap-tunneled : RuntimeFunction
+swap-tunneled = HFunction "cfg_swap" 0
+  [RuntimeParam 0 Signed64, RuntimeParam 1 Signed64] [] Signed64
+  [ HBlock 9 [RuntimeBind 90 Signed64, RuntimeBind 91 Signed64, RuntimeBind 92 Signed64]
+      [ HPrimitive (RuntimeBind 93 Signed64) Sub [LocalAtom 90, LocalAtom 91]
+      , HPrimitive (RuntimeBind 94 Signed64) Add [LocalAtom 93, LocalAtom 92] ]
+      (HReturn (LocalAtom 94))
+  , HBlock 0 [] [] (HJump (HTarget 9 [ParamAtom 1, ParamAtom 0, ParamAtom 1])) ]
+
+
+swap-final : RuntimeFunction
+swap-final = HFunction "cfg_swap" 0
+  [RuntimeParam 0 Signed64, RuntimeParam 1 Signed64] [] Signed64
+  [ HBlock 0 []
+      [ HPrimitive (RuntimeBind 93 Signed64) Sub [ParamAtom 1, ParamAtom 0]
+      , HPrimitive (RuntimeBind 94 Signed64) Add [LocalAtom 93, ParamAtom 1] ]
+      (HReturn (LocalAtom 94)) ]
+
+
+swap-law : Bool
+swap-law =
+  optimize-control 256 swap-source
+    | Left _ = False
+    | Right checked = runtime-source-identical? swap-final (control-function checked) and
+        nat-equal? 2 (length (control-history checked))
+
+
+swap-edit-law : Bool
+swap-edit-law =
+  verify-control-edit 256 swap-source (Tunnel 8) swap-tunneled
+    | Left _ = False
+    | Right _ = True
+
+
+wrong-swap : RuntimeFunction
+wrong-swap = HFunction "cfg_swap" 0
+  [RuntimeParam 0 Signed64, RuntimeParam 1 Signed64] [] Signed64
+  [ HBlock 9 [RuntimeBind 90 Signed64, RuntimeBind 91 Signed64, RuntimeBind 92 Signed64]
+      [ HPrimitive (RuntimeBind 93 Signed64) Sub [LocalAtom 90, LocalAtom 91]
+      , HPrimitive (RuntimeBind 94 Signed64) Add [LocalAtom 93, LocalAtom 92] ]
+      (HReturn (LocalAtom 94))
+  , HBlock 0 [] [] (HJump (HTarget 9 [ParamAtom 0, ParamAtom 1, ParamAtom 1])) ]
+
+
+rejects-wrong-swap? : Bool
+rejects-wrong-swap? =
+  verify-control-edit 256 swap-source (Tunnel 8) wrong-swap
+    | Left ControlInvalidEdit = True
+    | _ = False
+
+
+;;; II. Predecessor-keyed phi inputs require an edge discriminator
+
+edge-source : Int → RuntimeFunction
+edge-source value = HFunction "cfg_edge" 0 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 0 [] [] (HBranch (ParamAtom 0) (HTarget 1 []) (HTarget 2 [LiteralAtom value]))
+  , HBlock 1 [] [] (HJump (HTarget 2 [LiteralAtom 7]))
+  , HBlock 2 [RuntimeBind 20 Signed64] [] (HReturn (LocalAtom 20)) ]
+
+
+same-edge-final : RuntimeFunction
+same-edge-final = HFunction "cfg_edge" 0 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 0 [] [] (HReturn (LiteralAtom 7)) ]
+
+
+same-edge-law : Bool
+same-edge-law =
+  optimize-control 256 (edge-source 7)
+    | Left _ = False
+    | Right checked = runtime-source-identical? same-edge-final (control-function checked)
+
+
+conflicting-edge-law : Bool
+conflicting-edge-law =
+  optimize-control 256 (edge-source 19)
+    | Left _ = False
+    | Right checked = runtime-source-identical? (edge-source 19) (control-function checked)
+
+
+rejects-collapsed-conflict? : Bool
+rejects-collapsed-conflict? =
+  not (control-edit-agrees? (edge-source 19) (Tunnel 1)
+    (HFunction "cfg_edge" 0 [RuntimeParam 0 Boolean64] [] Signed64
+      [ HBlock 0 [] [] (HJump (HTarget 2 [LiteralAtom 7]))
+      , HBlock 2 [RuntimeBind 20 Signed64] [] (HReturn (LocalAtom 20)) ]))
+
+
+;;; III. Fusion is lexical concatenation, never instruction speculation
+
+calls-source : RuntimeFunction
+calls-source = HFunction "cfg_calls" 0 [RuntimeParam 0 Signed64]
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 0 [] [HCall (RuntimeBind 1 Signed64) "observe_word" [ParamAtom 0]]
+      (HJump (HTarget 7 [LocalAtom 1]))
+  , HBlock 7 [RuntimeBind 70 Signed64]
+      [ HCall (RuntimeBind 71 Signed64) "observe_word" [LocalAtom 70]
+      , HPrimitive (RuntimeBind 72 Signed64) Sub [LocalAtom 71, LocalAtom 70] ]
+      (HReturn (LocalAtom 72)) ]
+
+
+calls-final : RuntimeFunction
+calls-final = HFunction "cfg_calls" 0 [RuntimeParam 0 Signed64]
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 0 []
+      [ HCall (RuntimeBind 1 Signed64) "observe_word" [ParamAtom 0]
+      , HCall (RuntimeBind 71 Signed64) "observe_word" [LocalAtom 1]
+      , HPrimitive (RuntimeBind 72 Signed64) Sub [LocalAtom 71, LocalAtom 1] ]
+      (HReturn (LocalAtom 72)) ]
+
+
+calls-law : Bool
+calls-law =
+  optimize-control 256 calls-source
+    | Left _ = False
+    | Right checked = runtime-source-identical? calls-final (control-function checked)
+
+
+rejects-dropped-call? : Bool
+rejects-dropped-call? =
+  not (control-edit-agrees? calls-source (Fuse 0 7)
+    (HFunction "cfg_calls" 0 [RuntimeParam 0 Signed64]
+      [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+      [HBlock 0 [] [HCall (RuntimeBind 1 Signed64) "observe_word" [ParamAtom 0]]
+        (HReturn (LocalAtom 1))]))
+
+
+;;; IV. A cyclic path must retain a genuine transition
+
+cycle-source : RuntimeFunction
+cycle-source = HFunction "cfg_cycle" 0 [] [] Signed64
+  [ HBlock 0 [] [] (HJump (HTarget 1 []))
+  , HBlock 1 [] [] (HJump (HTarget 2 []))
+  , HBlock 2 [] [] (HJump (HTarget 1 [])) ]
+
+
+cycle-final : RuntimeFunction
+cycle-final = HFunction "cfg_cycle" 0 [] [] Signed64
+  [ HBlock 0 [] [] (HJump (HTarget 2 []))
+  , HBlock 2 [] [] (HJump (HTarget 2 [])) ]
+
+
+cycle-law : Bool
+cycle-law =
+  optimize-control 256 cycle-source
+    | Left _ = False
+    | Right checked = runtime-source-identical? cycle-final (control-function checked)
+
+
+rejects-erased-cycle? : Bool
+rejects-erased-cycle? =
+  not (control-edit-agrees? cycle-final (Tunnel 2)
+    (HFunction "cfg_cycle" 0 [] [] Signed64
+      [HBlock 0 [] [] (HReturn (LiteralAtom 0))]))
+
+
+;;; V. Compare observations, not the number of interpreter transitions
+
+observation-agrees? : RuntimeFunction → List TypedWord → List ExternalReply → Bool
+observation-agrees? source args replies =
+  optimize-control 256 source
+    | Left _ = False
+    | Right checked =
+        execute-runtime-words 64 source args replies
+          | Left _ = False
+          | Right before =
+              execute-runtime-words 64 (control-function checked) args replies
+                | Left _ = False
+                | Right after = same-outcome? before after
+
+
+observation-law : Bool
+observation-law =
+  observation-agrees? swap-source
+    [Scalar Signed64 (word-of-int 3), Scalar Signed64 (word-of-int 11)] [] and
+  observation-agrees? (edge-source 19) [Scalar Boolean64 word-zero] [] and
+  observation-agrees? (edge-source 19) [Scalar Boolean64 word-one] [] and
+  observation-agrees? calls-source [Scalar Signed64 (word-of-int 3)]
+    [ Reply "observe_word" [Scalar Signed64 (word-of-int 3)] (Scalar Signed64 (word-of-int 11))
+    , Reply "observe_word" [Scalar Signed64 (word-of-int 11)] (Scalar Signed64 (word-of-int 19)) ]
+
+
+normal-form-law : Bool
+normal-form-law =
+  optimize-control 256 swap-final
+    | Left _ = False
+    | Right checked = runtime-source-identical? swap-final (control-function checked) and
+        nat-equal? 0 (length (control-history checked))
+
+
+native-control-probe? : Bool
+native-control-probe? =
+  compile-optimized-runtime 256 swap-source
+    | Left _ = False
+    | Right object = nat-equal? 1 (length (runtime-blocks (optimized-function object))) and
+        (length (optimized-object-bytes object) > 0)
+
+
+tests
+  :cycle25-control-normalization:
+  assert-eq swap-edit-law True "independent audit accepts positional composition"
+  assert-eq swap-law True "permutation and duplication survive fusion"
+  assert-eq rejects-wrong-swap? True "type-correct argument permutation is rejected"
+  assert-eq same-edge-law True "identical redirected arms collapse"
+  assert-eq conflicting-edge-law True "different phi payloads keep their edge identity"
+  assert-eq rejects-collapsed-conflict? True "checker reads both branch arms"
+  assert-eq calls-law True "fusion concatenates observable instructions in order"
+  assert-eq rejects-dropped-call? True "candidate cannot remove a foreign call"
+  assert-eq cycle-law True "silent cycle retains a self-loop"
+  assert-eq rejects-erased-cycle? True "self-loop cannot be tunneled away"
+  assert-eq observation-law True "typed interpreter preserves observable outcomes"
+  assert-eq normal-form-law True "normalization is idempotent"
+  assert-eq native-control-probe? True "final CFG feeds checked native emission"

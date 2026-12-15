@@ -1,0 +1,211 @@
+;;; MemoryInduction.mon --- First-hit proofs for the canonical frame map
+
+:author Laluxx
+:version 0.19.0
+:keywords finite map read overwrite stack frame nominal address independent proof
+
+;;; Commentary:
+
+| This module works directly over Concrete.lookup-concrete-memory and
+| Concrete.replace-concrete-memory. It does not allocate a second map or
+| normalize away duplicates: the actual code changes the first matching
+| key, and the proof tracks the same first-match policy.
+|
+| Unlike the sixteen-element GPR type, the memory index space contains
+| arbitrary Nat slot numbers. Hence the proof uses exact Boolean comparison
+| evidence for every encountered head, *not* a forged reflection of generic
+| host equality. Cycle 19's MemoryDecidable proves constructor equality; the
+| missing host-operator reflection is honestly kept as a separate goal.
+|
+| Structural induction on the list discharges read-after-write, absence
+| preservation and key-domain preservation with no numeric-width bound.
+| These are semantic lemmas of an ordered finite map, not observations from
+| randomized examples. Native kernel checking remains necessary.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.FiniteMap
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.KeyReflection
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.MemoryInduction where
+
+;;; I. Exact matched-head proof, conditional only on actual Boolean branches
+
+data MemoryOccurrence (wanted : Memory) :: List (Memory, Word64) → Set
+  MemoryHere :
+    {head : Memory} {old : Word64} {tail : List (Memory, Word64)} →
+    memory=? wanted head ≡ True →
+    MemoryOccurrence wanted ((head , old) ∷ tail)
+  MemoryLater :
+    {head : Memory} {old : Word64} {tail : List (Memory, Word64)} →
+    memory=? wanted head ≡ False →
+    MemoryOccurrence wanted tail →
+    MemoryOccurrence wanted ((head , old) ∷ tail)
+
+memory-read-after-write :
+  (wanted : Memory) → (value : Word64) →
+  (entries : List (Memory, Word64)) →
+  MemoryOccurrence wanted entries →
+  lookup-concrete-memory wanted
+    (replace-concrete-memory wanted value entries) ≡ Just value
+memory-read-after-write wanted value ((head , old) ∷ tail)
+                        (MemoryHere equality)
+  rewrite equality = refl
+memory-read-after-write wanted value ((head , old) ∷ tail)
+                        (MemoryLater inequality remaining)
+  rewrite inequality = memory-read-after-write wanted value tail remaining
+
+;;; II. Absence is stronger than lookup returning Nothing
+
+data MemoryAbsent (wanted : Memory) :: List (Memory, Word64) → Set
+  NoMemory : MemoryAbsent wanted []
+  NotThisMemory :
+    {head : Memory} {old : Word64} {tail : List (Memory, Word64)} →
+    memory=? wanted head ≡ False →
+    MemoryAbsent wanted tail →
+    MemoryAbsent wanted ((head , old) ∷ tail)
+
+memory-absent-lookup :
+  (wanted : Memory) → (entries : List (Memory, Word64)) →
+  MemoryAbsent wanted entries →
+  lookup-concrete-memory wanted entries ≡ Nothing
+memory-absent-lookup wanted [] NoMemory = refl
+memory-absent-lookup wanted ((head , old) ∷ tail)
+                     (NotThisMemory inequality remaining)
+  rewrite inequality = memory-absent-lookup wanted tail remaining
+
+memory-absent-update :
+  (wanted : Memory) → (value : Word64) →
+  (entries : List (Memory, Word64)) →
+  MemoryAbsent wanted entries →
+  replace-concrete-memory wanted value entries ≡ entries
+memory-absent-update wanted value [] NoMemory = refl
+memory-absent-update wanted value ((head , old) ∷ tail)
+                     (NotThisMemory inequality remaining)
+  rewrite inequality =
+    cong (λ suffix → (head , old) ∷ suffix)
+         (memory-absent-update wanted value tail remaining)
+
+;;; III. Preserve every nominal memory owner, including a written one
+
+memory-domain-induction :
+  (wanted : Memory) → (value : Word64) →
+  (entries : List (Memory, Word64)) →
+  memory-keys (replace-concrete-memory wanted value entries) ≡
+  memory-keys entries
+memory-domain-induction wanted value [] = refl
+memory-domain-induction wanted value ((head , old) ∷ tail) =
+  memory-domain-branch (memory=? wanted head)
+    wanted head value old tail refl
+
+memory-domain-branch :
+  (result : Bool) → (wanted head : Memory) → (value old : Word64) →
+  (tail : List (Memory, Word64)) →
+  memory=? wanted head ≡ result →
+  memory-keys (replace-concrete-memory wanted value
+    ((head , old) ∷ tail)) ≡ memory-keys ((head , old) ∷ tail)
+memory-domain-branch True wanted head value old tail proof =
+  memory-domain-hit wanted head value old tail proof
+memory-domain-branch False wanted head value old tail proof =
+  memory-domain-skip wanted head value old tail proof
+
+memory-domain-hit :
+  (wanted head : Memory) → (value old : Word64) →
+  (tail : List (Memory, Word64)) →
+  memory=? wanted head ≡ True →
+  memory-keys (replace-concrete-memory wanted value
+    ((head , old) ∷ tail)) ≡ memory-keys ((head , old) ∷ tail)
+memory-domain-hit wanted head value old tail equal
+  rewrite equal = refl
+
+memory-domain-skip :
+  (wanted head : Memory) → (value old : Word64) →
+  (tail : List (Memory, Word64)) →
+  memory=? wanted head ≡ False →
+  memory-keys (replace-concrete-memory wanted value
+    ((head , old) ∷ tail)) ≡ memory-keys ((head , old) ∷ tail)
+memory-domain-skip wanted head value old tail unequal
+  rewrite unequal =
+    cong (λ keys → head ∷ keys)
+         (memory-domain-induction wanted value tail)
+
+;;; IV. An executable branch inventory, tied to existing operators
+
+data MemoryBranch :: Set
+  FirstMemoryMatch : Nat → MemoryBranch
+  AbsentMemoryMatch : MemoryBranch
+
+data MemoryLawFault :: Set
+  InvalidMemoryWord : Nat → MemoryLawFault
+  MissingMemoryOwner : Memory → MemoryLawFault
+  CorruptedMemoryUpdate : Memory → MemoryLawFault
+  CorruptedMemoryDomain : MemoryLawFault
+  CorruptedRegisterState : MemoryLawFault
+  CorruptedFlagState : MemoryLawFault
+
+data MemoryReadback :: Set
+  MemoryObserved : Memory → Word64 → ConcreteState → ConcreteState →
+                   MemoryReadback
+
+memory-readback-after : MemoryReadback → ConcreteState
+memory-readback-after (MemoryObserved _ _ _ after) = after
+
+memory-readback-before : MemoryReadback → ConcreteState
+memory-readback-before (MemoryObserved _ _ before _) = before
+
+check-owned-memory-update : Memory → Word64 → ConcreteState →
+                            Either MemoryLawFault MemoryReadback
+check-owned-memory-update key value before
+  | not (word-in-range? value) =
+      Left (InvalidMemoryWord (word-magnitude value))
+  | otherwise =
+      update-concrete-memory key value before
+        | Left _ = Left (MissingMemoryOwner key)
+        | Right after =
+            lookup-concrete-memory key (concrete-memory after)
+              | Nothing = Left (MissingMemoryOwner key)
+              | Just seen
+                | not (word-equal? seen value) =
+                    Left (CorruptedMemoryUpdate key)
+                | not (same-memory-domain? before after) =
+                    Left CorruptedMemoryDomain
+                | not (register-frame-from [] (concrete-registers before)
+                                           (concrete-registers after)) =
+                    Left CorruptedRegisterState
+                | not (flag-knowledge-equal? (concrete-flags before)
+                                                   (concrete-flags after)) =
+                    Left CorruptedFlagState
+                | otherwise = Right (MemoryObserved key value before after)
+
+;;; V. Independent readback is data equality, not an identity constructor
+
+readback-owned-memory : MemoryReadback → Either MemoryLawFault MemoryReadback
+readback-owned-memory (MemoryObserved key value before claimed) =
+  check-owned-memory-update key value before
+    | Left err = Left err
+    | Right result
+      | concrete-state-equal? (memory-readback-after result) claimed ->
+          Right result
+      | otherwise -> Left (CorruptedMemoryUpdate key)
+
+;;; VI. Required separation from physical stack overlap
+
+| Memory is a nominal owner class, not a byte range. The theorem above
+| says replacing LocalWord 0 cannot change the nominal key inventory.
+| It does NOT prove that two frame offsets are physically disjoint. That
+| proof belongs to the existing ABI Frame checker, whose alignment and
+| distinct-offset premises the machine compiler must still establish.
+|
+| Nor does memory-domain-induction prove that `memory=?` reflects
+| intensional identity for arbitrary Nat indices. The read-after-write
+| statement needs only the Boolean branch witness, which is exactly what
+| the runtime's own selection criterion uses.

@@ -1,0 +1,325 @@
+;;; KernelSingletonReplayCanaries.mon --- Adversarial raw-source J replay
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core singleton raw-program proof-replay canary
+
+;;; Commentary:
+
+ These are actual Monad `tests` declarations. They do NOT count as executed
+ until the production frontend compiles and runs this exact module.
+
+ A correct claim must contain six original, appropriately scoped
+ artifacts. Merely replacing the J term with refl, changing a dependent
+ proof coordinate, or relying on an equivalent-but-uncertified textual
+ representation must fail. Every success goes through native checked
+ maps, J, and continuation transport in the original KernelSignature.
+
+ The raw program tests confirm that a failing late claim invalidates the
+ complete typed-work batch. There is no partial accept or `assume` path.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.Equality
+import Builtin.List
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelProgramGoals
+import Syntax.Agda.Core.Rules.KernelSingletonContraction
+import Syntax.Agda.Core.Rules.KernelSingletonReplay
+import Syntax.Agda.Core.Checkers.KernelSingletonReplay
+import Syntax.Agda.Core.Checkers.KernelProgramAdmission
+import Syntax.Agda.Core.Checkers.KernelProgramChecking
+import Syntax.Agda.Core.Checkers.KernelTypedHandoff
+
+module Syntax.Agda.Core.Checkers.KernelSingletonReplayCanaries where
+
+
+;;; I. One canonical full claim and explicit prior dependent parameters
+
+replay-goal-in : (Γ : Context n) → (A t : Term n) →
+  (C : Term (S (S n))) → (base : Term n) → KernelGoal n
+replay-goal-in Γ A t C base =
+  GoalSingletonReplay A t C base
+    (singleton-source Γ A t)
+    (singleton-collapse n A t)
+    (singleton-expand n)
+    (singleton-law n A t)
+    (singleton-J-witness n A t)
+    (singleton-transport n A t C base)
+
+replay-base : (n : Nat) → (A t : Term n) → Term n
+replay-base n A t =
+  let fibre = singleton-fibre n A t
+  in Refl fibre (singleton-centre n A t)
+
+replay-source : Context 2
+replay-source = singleton-source Empty Unit Trivial
+
+replay-law : Term 2
+replay-law = singleton-law 0 Unit Trivial
+
+replay-J : Term 2
+replay-J = singleton-J-witness 0 Unit Trivial
+
+replay-transport : Term 2
+replay-transport = singleton-transport 0 Unit Trivial replay-law
+  (replay-base 0 Unit Trivial)
+
+can-replay? : (fuel : Nat) → (Γ : Context n) → (A t : Term n) →
+  (C : Term (S (S n))) → (base : Term n) →
+  (source : Context (S (S n))) →
+  (collapse : Sub (S (S n)) n) → (expand : Sub n (S (S n))) →
+  (law J transported : Term (S (S n))) → Bool
+can-replay? fuel Γ A t C base source collapse expand law J transported =
+  replay-singleton-contraction fuel (KernelRoot CheckedNil) Γ A t C base
+    source collapse expand law J transported
+    | Left _ → False
+    | Right (SingletonReplayChecked _ _ _ _ _ _ _) → True
+
+can-replay-canonical? : (fuel : Nat) → (Γ : Context n) →
+  (A t : Term n) → (C : Term (S (S n))) → (base : Term n) → Bool
+can-replay-canonical? fuel Γ A t C base =
+  can-replay? fuel Γ A t C base
+    (singleton-source Γ A t) (singleton-collapse n A t)
+    (singleton-expand n) (singleton-law n A t)
+    (singleton-J-witness n A t) (singleton-transport n A t C base)
+
+
+;;; II. Incorrect image is never silently retargeted or coerced
+
+broken-collapse : Sub 2 0
+broken-collapse = CMConsSubstitution Trivial
+  (CMConsSubstitution Trivial CMEmptySubstitution)
+
+broken-expand-1 : Sub 1 3
+broken-expand-1 = CMConsSubstitution (V FZ) CMEmptySubstitution
+
+wrong-source : Context 2
+wrong-source = Extend (Extend Empty Unit) (Equal Unit Trivial Trivial)
+
+wrong-orientation : Context 2
+wrong-orientation = Extend (Extend Empty Unit) (Equal Unit Trivial (V FZ))
+
+raw-replay-accepted? : (fuel : Nat) → (goals : List (KernelGoal 0)) → Bool
+raw-replay-accepted? fuel goals =
+  inspect-kernel-work fuel SigNil Empty (Program [] goals)
+    | WorkAccepted (S Z) → True
+    | _ → False
+
+raw-replay-rejected? : (fuel : Nat) → (goals : List (KernelGoal 0)) → Bool
+raw-replay-rejected? fuel goals =
+  inspect-kernel-work fuel SigNil Empty (Program [] goals)
+    | WorkRejected _ → True
+    | _ → False
+
+canonical-raw : KernelGoal 0
+canonical-raw = replay-goal-in Empty Unit Trivial replay-law
+  (replay-base 0 Unit Trivial)
+
+wrong-law-raw : KernelGoal 0
+wrong-law-raw = GoalSingletonReplay Unit Trivial replay-law
+  (replay-base 0 Unit Trivial) replay-source
+  (singleton-collapse 0 Unit Trivial) (singleton-expand 0)
+  Unit replay-J replay-transport
+
+wrong-J-raw : KernelGoal 0
+wrong-J-raw = GoalSingletonReplay Unit Trivial replay-law
+  (replay-base 0 Unit Trivial) replay-source
+  (singleton-collapse 0 Unit Trivial) (singleton-expand 0)
+  replay-law (Refl Unit Trivial) replay-transport
+
+wrong-transport-raw : KernelGoal 0
+wrong-transport-raw = GoalSingletonReplay Unit Trivial replay-law
+  (replay-base 0 Unit Trivial) replay-source
+  (singleton-collapse 0 Unit Trivial) (singleton-expand 0)
+  replay-law replay-J Trivial
+
+
+;;; III. Same original index universe, nonempty retained telescope
+
+| The receipt is not tied to closed Unit, and the solution can be an
+| earlier variable whose type is itself a retained binder. These terms
+| deliberately use the SAME representation as the original Cycle 126
+| checker; we are exercising the new full-claim replay route instead of
+| trusting a convenient, already-built source derivation.
+
+replay-prefix : Context 2
+replay-prefix = Extend (Extend Empty (U DCZero)) (V FZ)
+
+replay-A : Term 2
+replay-A = V (FS FZ)
+
+replay-t : Term 2
+replay-t = V FZ
+
+replay-dependent-base : Term 2
+replay-dependent-base =
+  let fibre = singleton-fibre 2 replay-A replay-t
+  in Refl fibre (singleton-centre 2 replay-A replay-t)
+
+replay-dependent-goal : Term 4
+replay-dependent-goal = singleton-law 2 replay-A replay-t
+
+| A function-valued variable does not escape the required retained
+| context. Replaying it tests that two weakenings preserve the Π body.
+replay-function-prefix : Context 1
+replay-function-prefix = Extend Empty (Pi Unit (weaken 0 Unit))
+
+replay-function-A : Term 1
+replay-function-A = Pi Unit (weaken 1 Unit)
+
+replay-function-t : Term 1
+replay-function-t = V FZ
+
+replay-function-base : Term 1
+replay-function-base =
+  let fibre = singleton-fibre 1 replay-function-A replay-function-t
+  in Refl fibre (singleton-centre 1 replay-function-A replay-function-t)
+
+replay-function-goal : Term 3
+replay-function-goal = singleton-law 1 replay-function-A replay-function-t
+
+
+;;; IV. Exact reconstruction reports the FIRST dishonest claim
+
+| The implementation compares raw expression and substitution syntax
+| BEFORE typing. Matching shape without a matching binder is never proof.
+| Each branch below observes the actual error constructor of the new
+| checker, rather than merely checking that it returned Left.
+
+source-error? : Bool
+source-error? =
+  replay-singleton-contraction 4096 (KernelRoot CheckedNil) Empty
+    Unit Trivial replay-law (replay-base 0 Unit Trivial)
+    wrong-source (singleton-collapse 0 Unit Trivial) (singleton-expand 0)
+    replay-law replay-J replay-transport
+    | Left ReplaySourceMismatch → True
+    | _ → False
+
+collapse-error? : Bool
+collapse-error? =
+  replay-singleton-contraction 4096 (KernelRoot CheckedNil) Empty
+    Unit Trivial replay-law (replay-base 0 Unit Trivial)
+    replay-source broken-collapse (singleton-expand 0)
+    replay-law replay-J replay-transport
+    | Left ReplayCollapseMismatch → True
+    | _ → False
+
+law-error? : Bool
+law-error? =
+  replay-singleton-contraction 4096 (KernelRoot CheckedNil) Empty
+    Unit Trivial replay-law (replay-base 0 Unit Trivial)
+    replay-source (singleton-collapse 0 Unit Trivial) (singleton-expand 0)
+    Unit replay-J replay-transport
+    | Left ReplayLawMismatch → True
+    | _ → False
+
+J-error? : Bool
+J-error? =
+  replay-singleton-contraction 4096 (KernelRoot CheckedNil) Empty
+    Unit Trivial replay-law (replay-base 0 Unit Trivial)
+    replay-source (singleton-collapse 0 Unit Trivial) (singleton-expand 0)
+    replay-law (Refl Unit Trivial) replay-transport
+    | Left ReplayJMotiveMismatch → True
+    | _ → False
+
+transport-error? : Bool
+transport-error? =
+  replay-singleton-contraction 4096 (KernelRoot CheckedNil) Empty
+    Unit Trivial replay-law (replay-base 0 Unit Trivial)
+    replay-source (singleton-collapse 0 Unit Trivial) (singleton-expand 0)
+    replay-law replay-J Trivial
+    | Left ReplayTransportMismatch → True
+    | _ → False
+
+fuel-error? : Bool
+fuel-error? =
+  replay-singleton-contraction 0 (KernelRoot CheckedNil) Empty
+    Unit Trivial replay-law (replay-base 0 Unit Trivial)
+    replay-source (singleton-collapse 0 Unit Trivial) (singleton-expand 0)
+    replay-law replay-J replay-transport
+    | Left ReplayFuelExhausted → True
+    | _ → False
+
+| If six raw claims are correct but the original term t is ill typed,
+| the rejection must come from the ORIGINAL kernel checker. In
+| particular the raw-claim layer never supplies an alternative TyTerm.
+native-error? : Bool
+native-error? =
+  replay-singleton-contraction 4096 (KernelRoot CheckedNil) Empty
+    Unit Unit (singleton-law 0 Unit Unit) (replay-base 0 Unit Unit)
+    (singleton-source Empty Unit Unit) (singleton-collapse 0 Unit Unit)
+    (singleton-expand 0) (singleton-law 0 Unit Unit)
+    (singleton-J-witness 0 Unit Unit)
+    (singleton-transport 0 Unit Unit (singleton-law 0 Unit Unit)
+      (replay-base 0 Unit Unit))
+    | Left (ReplayNativeRejected _) → True
+    | _ → False
+
+raw-replay-two? : Bool
+raw-replay-two? =
+  inspect-kernel-work 4096 SigNil Empty
+    (Program [] [canonical-raw, canonical-raw])
+    | WorkAccepted (S (S Z)) → True
+    | _ → False
+
+| No raw witness is permitted to change the kernel or source context.
+| Replaying the same six fields at a *different* Γ must still reconstruct
+| the maps and types in that Γ, not reuse a cached proof in the old one.
+context-sensitive? : Bool
+context-sensitive? =
+  let pref = Extend Empty Unit
+  in let A = Unit
+  in let t = Trivial
+  in can-replay-canonical? 4096 pref A t
+    (singleton-law 1 A t) (replay-base 1 A t)
+
+
+;;; III. Positive and negative actual Monad assertions
+
+tests
+  assert-eq (can-replay-canonical? 4096 Empty Unit Trivial replay-law (replay-base 0 Unit Trivial)) True "correct raw claim independently rechecked"
+  assert-eq (can-replay-canonical? 4096 Empty Unit Trivial Unit Trivial) True "ordinary constant continuation replay"
+  assert-eq (can-replay-canonical? 4096 Empty Unit Unit replay-law (replay-base 0 Unit Unit)) False "bad solution rejects even structurally correct claim"
+  assert-eq (can-replay-canonical? 4096 Empty Trivial Trivial replay-law Trivial) False "unformed carrier cannot be certified"
+  assert-eq (can-replay-canonical? 4096 Empty Unit Trivial replay-law Unit) False "ill-typed dependent base rejected"
+  assert-eq (can-replay-canonical? 0 Empty Unit Trivial replay-law (replay-base 0 Unit Trivial)) False "zero fuel fails closed"
+  assert-eq (can-replay-canonical? 1 Empty Unit Trivial replay-law (replay-base 0 Unit Trivial)) False "truncated native replay grants no proof"
+  assert-eq (can-replay? 4096 Empty Unit Trivial replay-law (replay-base 0 Unit Trivial) wrong-source (singleton-collapse 0 Unit Trivial) (singleton-expand 0) replay-law replay-J replay-transport) False "fixed loop source is not two-binder contraction"
+  assert-eq (can-replay? 4096 Empty Unit Trivial replay-law (replay-base 0 Unit Trivial) wrong-orientation (singleton-collapse 0 Unit Trivial) (singleton-expand 0) replay-law replay-J replay-transport) False "path orientation is not silently reversed"
+  assert-eq (can-replay? 4096 Empty Unit Trivial replay-law (replay-base 0 Unit Trivial) replay-source broken-collapse (singleton-expand 0) replay-law replay-J replay-transport) False "wrong image p is not refl proof"
+  assert-eq (can-replay? 4096 Empty Unit Trivial replay-law (replay-base 0 Unit Trivial) replay-source (singleton-collapse 0 Unit Trivial) (singleton-expand 0) Unit replay-J replay-transport) False "wrong law rejected before native evaluation"
+  assert-eq (can-replay? 4096 Empty Unit Trivial replay-law (replay-base 0 Unit Trivial) replay-source (singleton-collapse 0 Unit Trivial) (singleton-expand 0) replay-law (Refl Unit Trivial) replay-transport) False "refl cannot replace dependent J"
+  assert-eq (can-replay? 4096 Empty Unit Trivial replay-law (replay-base 0 Unit Trivial) replay-source (singleton-collapse 0 Unit Trivial) (singleton-expand 0) replay-law replay-J Trivial) False "unchecked continuation cannot be replayed"
+  assert-eq (raw-replay-accepted? 4096 [canonical-raw]) True "public compiler raw J replay creates checked typed work"
+  assert-eq (raw-replay-rejected? 4096 [wrong-J-raw]) True "public compiler rejects fabricated J proof"
+  assert-eq (raw-replay-rejected? 4096 [wrong-law-raw]) True "public compiler rejects wrong dependent fibre"
+  assert-eq (raw-replay-rejected? 4096 [wrong-transport-raw]) True "public compiler rejects wrong continuation transport"
+  assert-eq (raw-replay-rejected? 4096 [canonical-raw, wrong-J-raw]) True "late invalid proof rejects full transaction"
+  assert-eq (raw-replay-rejected? 0 [canonical-raw]) True "zero budget rejects public work"
+  assert-eq (raw-replay-rejected? 4096 [canonical-raw, GoalTerm Unit Unit]) True "invalid trailing ordinary goal aborts checked raw work"
+
+  assert-eq (can-replay-canonical? 4096 replay-prefix replay-A replay-t replay-dependent-goal replay-dependent-base) True "dependent retained parameters independently replay"
+  assert-eq (can-replay-canonical? 4096 replay-function-prefix replay-function-A replay-function-t replay-function-goal replay-function-base) True "function-valued retained solution replay"
+  assert-eq (can-replay-canonical? 4096 replay-prefix replay-A replay-t Unit Trivial) True "dependent prefix with constant continuation"
+  assert-eq (can-replay-canonical? 0 replay-prefix replay-A replay-t replay-dependent-goal replay-dependent-base) False "dependent retained parameters reject budget zero"
+  assert-eq source-error? True "source mismatch diagnostic is first"
+  assert-eq collapse-error? True "collapse image mismatch diagnostic is first"
+  assert-eq law-error? True "wrong dependent equality law rejected before native checking"
+  assert-eq J-error? True "wrong J motive cannot claim equivalence"
+  assert-eq transport-error? True "wrong continuation transport cannot claim success"
+  assert-eq fuel-error? True "zero budget has dedicated failure not impossibility"
+  assert-eq native-error? True "replay reconstructs originals and preserves original kernel failure"
+  assert-eq raw-replay-two? True "two independently replayed raw claims create two typed work items"
+  assert-eq context-sensitive? True "context prefix is checked in the original signature"
+  assert-eq (raw-replay-rejected? 4096 [canonical-raw, wrong-transport-raw]) True "late dependent transport failure rejects entire program"
+  assert-eq (raw-replay-rejected? 4096 [wrong-law-raw, canonical-raw]) True "early dependent law failure rejects entire program"
+
+;;; KernelSingletonReplayCanaries.mon ends here

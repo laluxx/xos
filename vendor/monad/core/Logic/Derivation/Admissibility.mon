@@ -1,0 +1,381 @@
+;;; Admissibility.mon --- Dependent schema telescopes and proof-producing rule plans
+
+:author   Laluxx
+:version  0.5.0
+:keywords inference-schema metavariable-telescope admissibility dependent-GADT proof-plan substitution first-class proof-search
+
+;;; Commentary:
+
+ Abstract
+
+ A drawn inference rule is not an axiom. Its mathematical authority comes
+ from a derivation of its conclusion *under precisely its premises*. This
+ module encodes that distinction in Monad itself. A =RulePlan Π Γ e A= is a
+ typed recipe whose only open leaves are indexed members of the premise
+ telescope Π. =execute-plan= substitutes independently supplied evidence for
+ those leaves, constructing only the five existing =Derives= constructors.
+
+ No general eliminator =RuleSchema -> Proof= exists. A schema may be
+ described and displayed before its premises are proved, but neither
+ reading the Unicode bar nor selecting a rule name supplies evidence.
+
+ Premises form an indexed telescope, not a list of strings. A reference to
+ a premise is a first-class membership proof. It cannot accidentally select
+ a different context, expression, or type, even when names are repeated.
+
+                         (Γ ⊢ e : A) ∈ Π
+               ──────────────────────────────────  Premise
+                       Π ; Γ ⊢ e : A
+
+                Π ; Γ ⊢ l : Int     Π ; Γ ⊢ r : Int
+               ─────────────────────────────────────  Plus
+                         Π ; Γ ⊢ l + r : Int
+
+ The semicolon separates *rule premises* Π from an object-language typing
+ context Γ. They must not be conflated. Under a binder, Γ changes while Π
+ remains the same; a rule-plan premise may explicitly live under that
+ extended scope. This avoids silently strengthening a premise under Lambda.
+
+ Metavariables are dependent continuations
+
+ The =SchemaFamily= binder =BindContext= introduces a context metavariable.
+ =BindType= introduces a type metavariable, and =BindExpression Γ= introduces
+ an expression whose scope is exactly Γ. Their continuations are ordinary
+ Monad functions. Later binders may depend on earlier choices, making this
+ a genuinely dependent telescope rather than untyped string substitution.
+
+ =Instantiation family= is indexed by its specific family value. Each
+ constructor supplies exactly the next kind of argument. In particular,
+ an expression argument cannot be inserted under the wrong context.
+ After all metavariables have been supplied, =SupplyPremises= requires a
+ =PremiseEvidence Π= value matching the specialized premise telescope.
+
+               family ⇓ (Π, Γ, e, A, plan)
+                 ρ : PremiseEvidence Π
+               ─────────────────────────────────────  ApplySchema
+                    Γ ⊢ execute(plan,ρ) : A
+
+ A closed plan is admissible by construction: its leaves are primitive
+ rules or formally identified assumptions in Π. It is NOT an extensible
+ kernel rule. Independent certificate quotation checks the final certificate.
+ The admitted environment may contain only actual =Derives= premises, not
+ Boolean checks or unchecked claims. This is hypothetical derivation, not
+ an ambient =Proof= value.
+
+ Source notation
+
+ The future Unicode reader can elaborate a source =schema plus where= into
+ =BindContext= / =BindExpression= / =ClosedSchema= / =RPlus= / =UsePremise=.
+ Such a reader must check binding, kind, source spans, scope dependencies and
+ admissibility; it cannot treat a textual horizontal bar as permission to
+ create a new constructor. This module provides the *target language* for
+ that elaboration, not a claim that native =schema= parsing exists today.
+
+ The source module defines all semantics in Monad. Native monadc typechecking
+ of higher-order indexed GADTs, in particular =Instantiation family=, is a
+ separate acceptance gate; the current distribution has no production
+ compiler available to verify it. Reference tests cannot discharge it.
+
+;;; Navigation:
+
+  Admissibility · executable rules with justified conclusions
+  ├─ Indexed premise telescopes and membership
+  ├─ First-class open rule plans
+  ├─ Typed substitution and proof-preserving interpretation
+  ├─ Dependent metavariable schema families
+  ├─ First-class schema applications and checked evaluation
+  └─ Parametric Plus and Lambda examples
+
+;;; Code:
+
+import Data.Bool
+import Data.Eq
+import Data.Tuple
+import Text.Show
+import Logic.Derivation
+import Logic.Derivation.Indexed
+import Logic.Derivation.Judgment
+
+module Logic.Derivation.Admissibility where
+  :types
+    PremiseTel PremiseMember PremiseEvidence RulePlan
+    SchemaFamily Instantiation SchemaEvaluation
+  :constructors
+    NoPremises AddPremise FirstPremise LaterPremise
+    EvidenceNil EvidenceCons
+    UsePremise RVariable RInteger RPlus RLambda RApplication
+    BindContext BindType BindExpression ClosedSchema
+    SupplyContext SupplyType SupplyExpression SupplyPremises
+    SchemaAccepted SchemaInvalid
+  :premises
+    lookup-premise
+  :checking
+    execute-plan checked-closed
+  :schemas
+    evaluate-schema render-schema-evaluation
+  :examples
+    plus-family lambda-family plus-application lambda-application
+
+
+;;; Premise telescopes and exact membership witnesses
+
+| A premise is a *judgment*, not an expression whose type is guessed.
+| Two occurrences of the same judgment remain distinct telescope slots.
+| =FirstPremise= and =LaterPremise= identify them without consulting names.
+;;; I. Mathematical declarations and constructors
+
+data PremiseTel :: Set
+  NoPremises : PremiseTel
+  AddPremise : (gamma : Scope) → (expression : JudgedExpr gamma) →
+               (ty : Ty) → PremiseTel → PremiseTel
+
+
+data PremiseMember :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  FirstPremise : (PremiseMember (AddPremise gamma expression ty rest)
+                                 gamma expression ty)
+  LaterPremise : PremiseMember rest gamma expression ty →
+                 (PremiseMember (AddPremise other context-expression a rest)
+                                gamma expression ty)
+
+
+| The environment is a dependent spine. Every head contains a checked
+| derivation of exactly the head judgment; there is no default evidence.
+data PremiseEvidence :: PremiseTel → Set
+  EvidenceNil  : PremiseEvidence NoPremises
+  EvidenceCons : (gamma : Scope) → (expression : JudgedExpr gamma) →
+                 (ty : Ty) → Derives gamma expression ty →
+                 PremiseEvidence rest →
+                 PremiseEvidence (AddPremise gamma expression ty rest)
+
+
+lookup-premise : (tel : PremiseTel) → (gamma : Scope) →
+                         (expression : JudgedExpr gamma) → (ty : Ty) →
+                         PremiseEvidence tel →
+                         PremiseMember tel gamma expression ty →
+                         Derives gamma expression ty
+lookup-premise values member =
+    (match values with | EvidenceNil -> (error "lookup-premise: inconsistent indexed evidence") | (EvidenceCons _ _ _ proof remaining) -> (match member with | FirstPremise -> proof | (LaterPremise older) -> (match tel with | (AddPremise _ _ _ rest) -> (lookup-premise rest gamma expression ty remaining older))))
+
+;;; Open derivations: constructive admissibility witnesses
+
+| A plan with an empty Π is a closed proof. A plan with a nonempty Π is a
+| proof under precisely those assumptions. Constructor indices guarantee
+| that instantiation cannot accidentally change the claimed conclusion.
+data RulePlan :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  UsePremise   : PremiseMember tel gamma expression ty →
+                 RulePlan tel gamma expression ty
+  RVariable    : (a : Ty) → (position : Member gamma a) →
+                 RulePlan tel gamma (At a position) a
+  RInteger     : (n : Int) → RulePlan tel gamma (Constant n) TInt
+  RPlus        : (left : JudgedExpr gamma) → (right : JudgedExpr gamma) →
+                 RulePlan tel gamma left TInt → RulePlan tel gamma right TInt →
+                 RulePlan tel gamma (Sum left right) TInt
+  RLambda      : (domain : Ty) → (body : JudgedExpr (Push domain gamma)) →
+                 (codomain : Ty) → RulePlan tel (Push domain gamma) body codomain →
+                 RulePlan tel gamma (Binder domain body) (Arrow domain codomain)
+  RApplication : (function : JudgedExpr gamma) →
+                 (argument : JudgedExpr gamma) →
+                 (domain : Ty) → (codomain : Ty) →
+                 RulePlan tel gamma function (Arrow domain codomain) →
+                 RulePlan tel gamma argument domain →
+                 RulePlan tel gamma (Call function argument) codomain
+
+
+| Evidence substitution is the only interpreter of an open proof plan.
+| The *result* is an ordinary existing =Derives Γ e A= certificate. Every
+| branch reuses a trusted constructor, including the binder-scope extension.
+execute-plan : (tel : PremiseTel) → (gamma : Scope) →
+                       (expression : JudgedExpr gamma) → (ty : Ty) →
+                       PremiseEvidence tel → RulePlan tel gamma expression ty →
+                       Derives gamma expression ty
+execute-plan tel gamma expression ty values (UsePremise member) =
+    lookup-premise tel gamma expression ty values member
+execute-plan _ _ _ _ _ (RVariable a position) = DVariable a position
+execute-plan _ _ _ _ _ (RInteger n) = DInteger n
+execute-plan tel gamma _ _ values (RPlus left right lhs rhs) =
+    DPlus left right
+      (execute-plan tel gamma left TInt values lhs)
+      (execute-plan tel gamma right TInt values rhs)
+execute-plan tel gamma _ _ values (RLambda domain body codomain premise) =
+    DLambda domain body codomain
+      (execute-plan tel (Push domain gamma) body codomain values premise)
+execute-plan tel gamma _ _ values (RApplication function argument domain codomain f x) =
+    DApplication function argument domain codomain
+      (execute-plan tel gamma function (Arrow domain codomain) values f)
+      (execute-plan tel gamma argument domain values x)
+
+;;; Dependent metavariable telescope and typed schema application
+
+| Metabinders use functions, rather than text substitution. A later
+| BindExpression may refer to the Scope supplied by an earlier BindContext
+| and a type introduced by BindType. HOAS captures are not printable ASTs;
+| native source spans and hygienic renaming belong to the future reader.
+data SchemaFamily :: Set
+  BindContext    : String → (Scope → SchemaFamily) → SchemaFamily
+  BindType       : String → (Ty → SchemaFamily) → SchemaFamily
+  BindExpression : (gamma : Scope) → String →
+                   (JudgedExpr gamma → SchemaFamily) → SchemaFamily
+  ClosedSchema   : (tel : PremiseTel) → (gamma : Scope) →
+                   (expression : JudgedExpr gamma) → (ty : Ty) →
+                   RulePlan tel gamma expression ty → SchemaFamily
+
+
+| Instantiations are proof-relevant: each argument advances precisely one
+| binder. At the leaf, premise evidence has the specialized telescope type.
+| These dependent indices require higher-order normalization in monadc.
+data Instantiation :: (family : SchemaFamily) → Set
+  SupplyContext    : {label : String} →
+                     {continuation : Scope → SchemaFamily} →
+                     (gamma : Scope) →
+                     Instantiation (continuation gamma) →
+                     Instantiation (BindContext label continuation)
+  SupplyType       : {label : String} →
+                     {continuation : Ty → SchemaFamily} →
+                     (ty : Ty) → Instantiation (continuation ty) →
+                     Instantiation (BindType label continuation)
+  SupplyExpression : {scope : Scope} {label : String} →
+                     {continuation : JudgedExpr scope → SchemaFamily} →
+                     (expression : JudgedExpr scope) →
+                     Instantiation (continuation expression) →
+                     Instantiation (BindExpression scope label continuation)
+  SupplyPremises   : {telescope : PremiseTel} {scope : Scope} →
+                     {term : JudgedExpr scope} {result : Ty} →
+                     {rule : RulePlan telescope scope term result} →
+                     PremiseEvidence telescope →
+                     Instantiation
+                       (ClosedSchema telescope scope term result rule)
+
+
+| The result contains both the indexed witness and the independently
+| reconstructed ordinary certificate. =SchemaInvalid= only records a failed
+| checker; it is NOT a refutation of a proposition or of admissibility.
+data SchemaEvaluation :: Set
+  SchemaAccepted : (gamma : Scope) → (expression : JudgedExpr gamma) →
+                   (ty : Ty) → Derives gamma expression ty →
+                   Derivation → SchemaEvaluation
+  SchemaInvalid  : SchemaEvaluation
+
+
+checked-closed : (tel : PremiseTel) → (gamma : Scope) →
+                         (expression : JudgedExpr gamma) → (ty : Ty) →
+                         RulePlan tel gamma expression ty →
+                         PremiseEvidence tel → SchemaEvaluation
+checked-closed tel gamma expression ty plan evidence =
+    def candidate (execute-plan tel gamma expression ty evidence plan)
+    checked-evidence gamma expression ty candidate
+      | nil -> SchemaInvalid
+      | certificate -> SchemaAccepted gamma expression ty candidate certificate
+
+
+evaluate-schema : (family : SchemaFamily) → Instantiation family →
+                          SchemaEvaluation
+evaluate-schema family instantiation =
+    instantiation
+      | SupplyContext gamma remaining ->
+          family
+            | BindContext _ next -> evaluate-schema (next gamma) remaining
+      | SupplyType ty remaining ->
+          family
+            | BindType _ next -> evaluate-schema (next ty) remaining
+      | SupplyExpression expression remaining ->
+          family
+            | BindExpression _ _ next ->
+                evaluate-schema (next expression) remaining
+      | SupplyPremises evidence ->
+          family
+            | ClosedSchema tel gamma expression ty plan ->
+                checked-closed tel gamma expression ty plan evidence
+
+render-schema-evaluation : SchemaEvaluation → String
+render-schema-evaluation (SchemaAccepted _ _ _ _ certificate) = render-derivation certificate
+render-schema-evaluation SchemaInvalid = "Rejected: InvalidCertificate"
+
+
+instance Show SchemaEvaluation
+  render result -> render-schema-evaluation result
+
+
+;;; Reusable schema families: metavariables are genuinely dependent
+
+| An instance of the Plus rule does not require a special trusted Plus
+| schema constructor. The two open hypotheses are mapped to exact slots,
+| and =RPlus= composes them into the desired conclusion.
+plus-family : SchemaFamily
+plus-family =
+  BindContext "Γ"
+    (lambda (gamma)
+      (BindExpression gamma "e₁"
+        (lambda (left)
+          (BindExpression gamma "e₂"
+            (lambda (right)
+              (ClosedSchema
+                (AddPremise gamma left TInt
+                  (AddPremise gamma right TInt NoPremises))
+                gamma (Sum left right) TInt
+                (RPlus left right
+                  (UsePremise FirstPremise)
+                  (UsePremise (LaterPremise FirstPremise)))))))))
+
+
+| This schema is not simply another Plus. It discharges an object-language
+| binder, and therefore the premise lives under Γ ▷ A, not Γ.
+lambda-family : SchemaFamily
+lambda-family =
+  BindContext "Γ"
+    (lambda (gamma)
+      (BindType "A"
+        (lambda (domain)
+          (BindExpression (Push domain gamma) "body"
+            (lambda (body)
+              (ClosedSchema
+                (AddPremise (Push domain gamma) body TInt NoPremises)
+                gamma (Binder domain body) (Arrow domain TInt)
+                (RLambda domain body TInt
+                  (UsePremise FirstPremise))))))))
+
+
+;;; Examples: concrete applications of first-class schema values
+
+| These objects are typed applications of the actual schema families.
+| There is no independent untyped list of arguments to reinterpret.
+plus-application : Instantiation plus-family
+plus-application = SupplyContext Empty (SupplyExpression (Constant (Int 1)) (SupplyExpression (Constant (Int 3)) (SupplyPremises (EvidenceCons Empty (Constant (Int 1)) TInt (DInteger (Int 1)) (EvidenceCons Empty (Constant (Int 3)) TInt (DInteger (Int 3)) EvidenceNil)))))
+
+
+lambda-application : Instantiation lambda-family
+lambda-application = SupplyContext Empty (SupplyType TInt (SupplyExpression (Sum (At TInt Here) (Constant (Int 3))) (SupplyPremises (EvidenceCons (Push TInt Empty) (Sum (At TInt Here) (Constant (Int 3))) TInt (DPlus (At TInt Here) (Constant (Int 3)) (DVariable TInt Here) (DInteger (Int 3))) EvidenceNil))))
+
+
+plus-evaluation-tree : String
+plus-evaluation-tree = render-schema-evaluation (evaluate-schema plus-family plus-application)
+
+
+lambda-evaluation-tree : String
+lambda-evaluation-tree = render-schema-evaluation (evaluate-schema lambda-family lambda-application)
+
+
+class AdmissibilityLaws where
+  law plus-schema-is-checked :: Bool
+    evaluate-schema plus-family plus-application
+      | SchemaAccepted _ _ _ _ _ -> True
+      | SchemaInvalid -> False
+
+  law lambda-schema-is-checked :: Bool
+    evaluate-schema lambda-family lambda-application
+      | SchemaAccepted _ _ _ _ _ -> True
+      | SchemaInvalid -> False
+
+  law schema-rules-not-axioms :: Bool
+    evaluate-schema plus-family plus-application
+      | SchemaAccepted _ _ _ _ certificate ->
+        check-derivation
+          (Typing empty-context (TPlus (TInteger 1) (TInteger 3)) TInt)
+          certificate
+      | SchemaInvalid -> False
+
+
+tests
+  :admissibility:
+  assert-eq plus-evaluation-tree "Derivation\n└── Plus\n    ├── IntegerLiteral\n    │   └── 1 : Int\n    └── IntegerLiteral\n        └── 3 : Int\n" "An open Plus schema only elaborates when both premises are supplied"
+  :admissibility:
+  assert-eq lambda-evaluation-tree "Derivation\n└── Lambda\n    └── Plus\n        ├── Variable\n        │   └── v0 : Int\n        └── IntegerLiteral\n            └── 3 : Int\n" "A lambda schema discharges only its own binder and checks its premise"

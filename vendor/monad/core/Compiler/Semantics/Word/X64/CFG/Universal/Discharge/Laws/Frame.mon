@@ -1,0 +1,339 @@
+;;; Frame.mon --- Compositional resource separation for machine traces
+
+:author Laluxx
+:version 0.18.0
+:keywords frame property trace composition read write sets separation logic
+
+;;; Commentary:
+
+| A one-instruction frame check is insufficient for a compiler pass:
+| subsequent instructions can overwrite data that the source never
+| intended to modify. The relevant global condition is the union of
+| all write footprints, not the last instruction's write set.
+|
+| For instruction lists P and Q, if writes(P) and writes(Q) are the
+| computed write inventories, then:
+|
+|   writes(P ++ Q) = writes(P) union writes(Q)
+|
+| with union understood extensionally (order and duplicates irrelevant).
+| A location outside both inventories is preserved by their composition,
+| provided each local step obeys its original footprint. This is the
+| frame rule adapted to deterministic sequential execution.
+|
+| The executable check never assumes a resource to be disjoint based on
+| nominal labels alone when physical stack-frame overlap could exist.
+| Such overlap must be excluded by the already-existing ABI frame checker.
+| Register low-byte writes contribute their OWNER GPR to the write set,
+| not an imaginary independent byte register.
+|
+| Unlike a Boolean path validator, a universal trace theorem needs a
+| step witness carrying exact identity-type equations. Both interfaces
+| are kept separate here, with no empirical-to-universal conversion.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Local.Footprint
+import Compiler.Semantics.Word.X64.Local.Arithmetic
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.FiniteMap
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Alias
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Word
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Frame where
+
+
+;;; I. Resource inventories are derived from the existing access profile
+
+data Writes :: Set
+  ResourceWrites : List GPR → List Memory → Writes
+
+written-registers : Writes → List GPR
+written-registers (ResourceWrites registers _) = registers
+
+written-memory : Writes → List Memory
+written-memory (ResourceWrites _ memory) = memory
+
+no-writes : Writes
+no-writes = ResourceWrites [] []
+
+append-writes : Writes → Writes → Writes
+append-writes (ResourceWrites r m) (ResourceWrites s n) =
+  ResourceWrites (r ++ s) (m ++ n)
+
+profile-writes : AccessProfile → Writes
+profile-writes profile =
+  ResourceWrites (profile-write-registers profile)
+                 (profile-write-memory profile)
+
+trace-writes : List Instruction → Either Instruction Writes
+trace-writes [] = Right no-writes
+trace-writes (instruction ∷ rest) =
+  profile-of instruction
+    | Nothing = Left instruction
+    | Just profile =
+        trace-writes rest
+          | Left invalid = Left invalid
+          | Right remainder =
+              Right (append-writes (profile-writes profile) remainder)
+
+writes-register? : GPR → Writes → Bool
+writes-register? register writes =
+  register-in? register (written-registers writes)
+
+writes-memory? : Memory → Writes → Bool
+writes-memory? address writes =
+  memory-in? address (written-memory writes)
+
+no-register-overlap? : Writes → Writes → Bool
+no-register-overlap? first second =
+  register-set-disjoint? (written-registers first)
+                         (written-registers second)
+
+no-memory-overlap? : Writes → Writes → Bool
+no-memory-overlap? first second =
+  memory-set-disjoint? (written-memory first)
+                       (written-memory second)
+
+read-write-disjoint? : AccessProfile → Writes → Bool
+read-write-disjoint? reader writer =
+  register-set-disjoint? (profile-read-registers reader)
+                         (written-registers writer) and
+  memory-set-disjoint? (profile-read-memory reader)
+                       (written-memory writer)
+
+
+;;; II. An extensional union property, not list-identity equality
+
+register-union-law? : GPR → Writes → Writes → Bool
+register-union-law? key first second =
+  writes-register? key (append-writes first second) ==
+  (writes-register? key first or writes-register? key second)
+
+memory-union-law? : Memory → Writes → Writes → Bool
+memory-union-law? key first second =
+  writes-memory? key (append-writes first second) ==
+  (writes-memory? key first or writes-memory? key second)
+
+write-inventory-included? : Writes → Writes → Bool
+write-inventory-included? smaller larger =
+  register-list-included? (written-registers smaller)
+                          (written-registers larger) and
+  memory-list-included? (written-memory smaller)
+                        (written-memory larger)
+
+register-list-included? : List GPR → List GPR → Bool
+register-list-included? [] _ = True
+register-list-included? (key ∷ rest) other =
+  register-in? key other and register-list-included? rest other
+
+memory-list-included? : List Memory → List Memory → Bool
+memory-list-included? [] _ = True
+memory-list-included? (key ∷ rest) other =
+  memory-in? key other and memory-list-included? rest other
+
+writes-equivalent? : Writes → Writes → Bool
+writes-equivalent? first second =
+  write-inventory-included? first second and
+  write-inventory-included? second first
+
+
+;;; III. Every unchanged value is checked against the original entry
+
+register-unmodified-on : Writes → ConcreteState → ConcreteState → Bool
+register-unmodified-on writes before after =
+  same-register-domain? before after and
+  register-frame-from (written-registers writes)
+    (concrete-registers before) (concrete-registers after)
+
+memory-unmodified-on : Writes → ConcreteState → ConcreteState → Bool
+memory-unmodified-on writes before after =
+  same-memory-domain? before after and
+  memory-frame-from (written-memory writes)
+    (concrete-memory before) (concrete-memory after)
+
+frame-preserved-under : Writes → ConcreteState → ConcreteState → Bool
+frame-preserved-under writes before after =
+  register-unmodified-on writes before after and
+  memory-unmodified-on writes before after
+
+frame-preserves-single-register? :
+  GPR → Writes → ConcreteState → ConcreteState → Bool
+frame-preserves-single-register? key writes before after
+  | writes-register? key writes -> False
+  | otherwise ->
+      read-concrete-register key before
+        | Left _ = False
+        | Right initial =
+            read-concrete-register key after
+              | Left _ = False
+              | Right final = word-equal? initial final
+
+frame-preserves-single-memory? :
+  Memory → Writes → ConcreteState → ConcreteState → Bool
+frame-preserves-single-memory? key writes before after
+  | writes-memory? key writes -> False
+  | otherwise ->
+      read-concrete-memory key before
+        | Left _ = False
+        | Right initial =
+            read-concrete-memory key after
+              | Left _ = False
+              | Right final = word-equal? initial final
+
+
+;;; IV. All intermediate states must be independently reproducible
+
+data FrameTrace :: Set
+  FrameTraceDone : ConcreteState → FrameTrace
+  FrameTraceNext : Instruction → AccessProfile →
+                   ConcreteState → ConcreteState → FrameTrace → FrameTrace
+
+frame-trace-first : FrameTrace → ConcreteState
+frame-trace-first (FrameTraceDone state) = state
+frame-trace-first (FrameTraceNext _ _ before _ _) = before
+
+frame-trace-final : FrameTrace → ConcreteState
+frame-trace-final (FrameTraceDone state) = state
+frame-trace-final (FrameTraceNext _ _ _ _ next) = frame-trace-final next
+
+frame-trace-code : FrameTrace → List Instruction
+frame-trace-code (FrameTraceDone _) = []
+frame-trace-code (FrameTraceNext instruction _ _ _ next) =
+  instruction ∷ frame-trace-code next
+
+frame-trace-inventory : FrameTrace → Writes
+frame-trace-inventory (FrameTraceDone _) = no-writes
+frame-trace-inventory (FrameTraceNext _ profile _ _ next) =
+  append-writes (profile-writes profile) (frame-trace-inventory next)
+
+
+data FrameFault :: Set
+  FrameInvalidEntry : FrameFault
+  FrameExecutionFailure : Instruction → ConcreteError → FrameFault
+  FrameMissingFootprint : Instruction → FrameFault
+  FrameFootprintViolation : FootprintError → FrameFault
+  FrameLocalAlgebraViolation : AlgebraError → FrameFault
+  FrameIncorrectOverallPreservation : FrameFault
+  FrameWrongInitialState : FrameFault
+  FrameWrongFinalState : FrameFault
+  FrameWrongInstruction : FrameFault
+  FrameWrongProfile : FrameFault
+  FrameForgedIntermediate : FrameFault
+
+make-frame-trace : List Instruction → ConcreteState →
+                   Either FrameFault FrameTrace
+make-frame-trace [] state
+  | well-owned-state? state = Right (FrameTraceDone state)
+make-frame-trace [] _ = Left FrameInvalidEntry
+make-frame-trace (instruction ∷ rest) state
+  | not (well-owned-state? state) = Left FrameInvalidEntry
+  | otherwise =
+      concrete-step instruction state
+        | Left err = Left (FrameExecutionFailure instruction err)
+        | Right after =
+            check-footprint instruction state after
+              | Left err = Left (FrameFootprintViolation err)
+              | Right profile =
+                  check-algebra instruction state after
+                    | Left err = Left (FrameLocalAlgebraViolation err)
+                    | Right _ =
+                        make-frame-trace rest after
+                          | Left err = Left err
+                          | Right next =
+                              Right (FrameTraceNext instruction profile
+                                state after next)
+
+
+;;; V. Exact serialised trace readback, not an endpoint comparison
+
+readback-frame-trace : FrameTrace → Either FrameFault FrameTrace
+readback-frame-trace claimed =
+  make-frame-trace (frame-trace-code claimed) (frame-trace-first claimed)
+    | Left err = Left err
+    | Right replay
+      | frame-trace-same? claimed replay -> Right replay
+      | otherwise -> Left FrameForgedIntermediate
+
+frame-trace-same? : FrameTrace → FrameTrace → Bool
+frame-trace-same? (FrameTraceDone a) (FrameTraceDone b) =
+  concrete-state-equal? a b
+frame-trace-same?
+  (FrameTraceNext i p before after next)
+  (FrameTraceNext j q old new rest) =
+    instruction=? i j and
+    profile-equal? p q and
+    concrete-state-equal? before old and
+    concrete-state-equal? after new and
+    frame-trace-same? next rest
+frame-trace-same? _ _ = False
+
+
+;;; VI. Global frame law after all local steps and exact readback
+
+check-frame-global : FrameTrace → Either FrameFault Writes
+check-frame-global claimed =
+  readback-frame-trace claimed
+    | Left err = Left err
+    | Right replay =
+        frame-trace-inventory replay
+          | inventory
+            | frame-preserved-under inventory
+                (frame-trace-first replay) (frame-trace-final replay) ->
+                Right inventory
+            | otherwise -> Left FrameIncorrectOverallPreservation
+
+check-frame-code : List Instruction → ConcreteState →
+                   Either FrameFault Writes
+check-frame-code code state =
+  make-frame-trace code state
+    | Left err = Left err
+    | Right trace = check-frame-global trace
+
+
+;;; VII. Proof algebra, with exact step premises exposed
+
+data ExactFramePath (code : List Instruction)
+                    (before after : ConcreteState) :: Set
+  FrameEmpty : ExactFramePath [] before before
+  FrameStep : (instruction : Instruction) →
+    {rest : List Instruction} {middle : ConcreteState} →
+    concrete-step instruction before ≡ Right middle →
+    ExactFramePath rest middle after →
+    ExactFramePath (instruction ∷ rest) before after
+
+frame-path-head :
+  {instruction : Instruction} {rest : List Instruction}
+  {before after : ConcreteState} →
+  ExactFramePath (instruction ∷ rest) before after →
+  (middle : ConcreteState) → Bool
+frame-path-head (FrameStep _ _ _) _ = True
+
+| The proof above intentionally does NOT assert the global frame theorem.
+| To obtain it one still needs a write-set lemma for each step and the
+| extensional union property over the existing list representation.
+
+
+;;; VIII. Empty program/frame is an unconditional theorem
+
+empty-code-preserves-state :
+  (state : ConcreteState) →
+  concrete-run [] state ≡ Right state
+empty-code-preserves-state _ = refl
+
+empty-code-has-no-writes :
+  trace-writes [] ≡ Right no-writes
+empty-code-has-no-writes = refl
+
+empty-frame-proof :
+  (state : ConcreteState) → ExactFramePath [] state state
+empty-frame-proof _ = FrameEmpty

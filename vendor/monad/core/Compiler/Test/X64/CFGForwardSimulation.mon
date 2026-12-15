@@ -1,0 +1,282 @@
+;;; CFGForwardSimulation.mon --- CFG refinement and loop canaries
+
+:author   Laluxx
+:version  0.15.0
+:keywords executable canaries CFG loops branch flags trap readback
+
+;;; Commentary:
+
+| These fixtures instantiate the actual MachineCFG and NativeProgram
+| structures, including cyclic edges and nominal labels that do not
+| coincide with the order of blocks in the archive. Nothing here creates
+| a second compiler IR or an alternative arithmetic implementation.
+|
+| Positive checks: a loop can traverse the same edge repeatedly without
+| being reported as terminating; a diamond selects the correct branch;
+| return and trap are distinct observations; a return's release pseudo-op
+| is validated by the exit shape rather than executed as an ALU step.
+|
+| Negative checks: changed branch polarity, stale flags, missing target,
+| repeated labels, altered return words, forged control-flow results,
+| and incomplete traces incorrectly presented as a full proof.
+|
+| Monad canaries are unexecuted until monadc exists. Reference-model tests
+| supplied with this cycle are independent of their execution.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.CFG.Shape
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Proof
+
+module Compiler.Test.X64.CFGForwardSimulation where
+
+
+;;; I. No payload outside the canonical machine semantics
+
+empty-symbolic : MachineState
+empty-symbolic = NativeState [] [] FlagsUnavailable
+
+empty-target : ConcreteState
+empty-target = MachineWords [(RAX , word-zero)] [] UntrackedFlags
+
+true-target : ConcreteState
+true-target = MachineWords [(RAX , word-one)] [] UntrackedFlags
+
+empty-valuation : Valuation
+empty-valuation = InterpretAtoms [] [] [] []
+
+empty-frame : FramePlan
+empty-frame = NativeFrame 0 [] 0
+
+empty-bindings : List RegisterBinding
+empty-bindings = []
+
+
+;;; II. A cyclic CFG: no implicit end-of-file fallthrough
+
+loop-source : MachineCFG
+loop-source = AllocatedCFG 7 [] 0
+  [AllocatedBlock 7 [] [] (MachineJump 7)]
+
+loop-target : NativeProgram
+loop-target = NativeCFG 7 [] empty-frame []
+  [NativeBasicBlock 7 [] [] (JumpBlock 7)]
+
+loop-shape-ok? : Bool
+loop-shape-ok? = well-shaped? loop-source loop-target
+
+loop-prefix : Either BridgeFault CheckedCFGTrace
+loop-prefix =
+  check-cfg-execution 16 empty-valuation empty-bindings
+    loop-source loop-target empty-symbolic empty-target
+
+loop-is-not-termination : Bool
+loop-is-not-termination =
+  loop-prefix
+    | Left _ = False
+    | Right accepted =
+        length (cfg-squares accepted) == 16 and
+        not (cfg-trace-complete? accepted) and
+        loop-traversals? (cfg-observations accepted)
+
+loop-traversals? : List ControlAction → Bool
+loop-traversals? [] = True
+loop-traversals? (Traverse 7 7 ∷ rest) = loop-traversals? rest
+loop-traversals? _ = False
+
+
+;;; III. A return must be preceded by exactly one frame teardown
+
+return-source : MachineCFG
+return-source = AllocatedCFG 3 [] 0
+  [AllocatedBlock 3 [] [] (MachineReturn (ReadImmediate 7))]
+
+return-target : NativeProgram
+return-target = NativeCFG 3 [] empty-frame []
+  [NativeBasicBlock 3 [] [MoveImmediate64 RAX 7 , ReleaseFrame] ReturnWord]
+
+return-ok? : Bool
+return-ok? =
+  check-cfg-execution 2 empty-valuation empty-bindings
+    return-source return-target empty-symbolic empty-target
+    | Left _ = False
+    | Right accepted =
+        cfg-trace-complete? accepted and
+        same-actions? (cfg-observations accepted)
+                      [YieldWord (word-of-int 7)]
+
+return-wrong-target : NativeProgram
+return-wrong-target = NativeCFG 3 [] empty-frame []
+  [NativeBasicBlock 3 [] [MoveImmediate64 RAX 8 , ReleaseFrame] ReturnWord]
+
+return-corruption-rejected? : Bool
+return-corruption-rejected? =
+  check-cfg-execution 2 empty-valuation empty-bindings
+    return-source return-wrong-target empty-symbolic empty-target
+    | Left _ = True
+    | Right _ = False
+
+return-no-release : NativeProgram
+return-no-release = NativeCFG 3 [] empty-frame []
+  [NativeBasicBlock 3 [] [MoveImmediate64 RAX 7] ReturnWord]
+
+return-frame-corruption-rejected? : Bool
+return-frame-corruption-rejected? =
+  well-shaped? return-source return-no-release == False
+
+
+;;; IV. A trap is not a return and does not require RAX
+
+trap-source : MachineCFG
+trap-source = AllocatedCFG 2 [] 0
+  [AllocatedBlock 2 [] [] (MachineTrap 77)]
+
+trap-target : NativeProgram
+trap-target = NativeCFG 2 [] empty-frame []
+  [NativeBasicBlock 2 [] [] (RaiseTrap 77)]
+
+trap-ok? : Bool
+trap-ok? =
+  check-cfg-execution 2 empty-valuation empty-bindings
+    trap-source trap-target empty-symbolic empty-target
+    | Left _ = False
+    | Right accepted =
+        cfg-trace-complete? accepted and
+        same-actions? (cfg-observations accepted) [RaiseCode 77]
+
+trap-forged-return : NativeProgram
+trap-forged-return = NativeCFG 2 [] empty-frame []
+  [NativeBasicBlock 2 [] [MoveImmediate64 RAX 77 , ReleaseFrame] ReturnWord]
+
+trap-to-return-rejected? : Bool
+trap-to-return-rejected? =
+  well-shaped? trap-source trap-forged-return == False
+
+
+;;; V. A nontrivial branch, with its entry block NOT first
+
+branch-source : MachineCFG
+branch-source = AllocatedCFG 19 [] 0
+  [ AllocatedBlock 2 [] [] (MachineTrap 2)
+  , AllocatedBlock 3 [] [] (MachineTrap 3)
+  , AllocatedBlock 19 [] []
+      (MachineBranch (ReadImmediate 1) 2 3)
+  ]
+
+branch-target : NativeProgram
+branch-target = NativeCFG 19 [] empty-frame []
+  [ NativeBasicBlock 2 [] [] (RaiseTrap 2)
+  , NativeBasicBlock 3 [] [] (RaiseTrap 3)
+  , NativeBasicBlock 19 [] [Test64 RAX RAX] (BranchNonzero 2 3)
+  ]
+
+branch-true-ok? : Bool
+branch-true-ok? =
+  check-cfg-execution 3 empty-valuation empty-bindings
+    branch-source branch-target empty-symbolic true-target
+    | Left _ = False
+    | Right trace =
+        cfg-trace-complete? trace and
+        same-actions? (cfg-observations trace)
+           [Traverse 19 2 , RaiseCode 2]
+
+branch-swapped : NativeProgram
+branch-swapped = NativeCFG 19 [] empty-frame []
+  [ NativeBasicBlock 2 [] [] (RaiseTrap 2)
+  , NativeBasicBlock 3 [] [] (RaiseTrap 3)
+  , NativeBasicBlock 19 [] [Test64 RAX RAX] (BranchNonzero 3 2)
+  ]
+
+rejects-branch-polarity-corruption : Bool
+rejects-branch-polarity-corruption =
+  well-shaped? branch-source branch-swapped == False
+
+branch-stale : NativeProgram
+branch-stale = NativeCFG 19 [] empty-frame []
+  [ NativeBasicBlock 2 [] [] (RaiseTrap 2)
+  , NativeBasicBlock 3 [] [] (RaiseTrap 3)
+  , NativeBasicBlock 19 [] [] (BranchNonzero 2 3)
+  ]
+
+rejects-stale-branch-flags : Bool
+rejects-stale-branch-flags =
+  well-shaped? branch-source branch-stale == False
+
+
+;;; VI. Malformed structure is rejected regardless of reachability
+
+missing-destination : NativeProgram
+missing-destination = NativeCFG 7 [] empty-frame []
+  [NativeBasicBlock 7 [] [] (JumpBlock 999)]
+
+rejects-missing-successor : Bool
+rejects-missing-successor =
+  well-shaped? loop-source missing-destination == False
+
+duplicated-blocks : NativeProgram
+duplicated-blocks = NativeCFG 7 [] empty-frame []
+  [ NativeBasicBlock 7 [] [] (JumpBlock 7)
+  , NativeBasicBlock 7 [] [] (JumpBlock 7)
+  ]
+
+rejects-repeated-labels : Bool
+rejects-repeated-labels =
+  well-shaped? loop-source duplicated-blocks == False
+
+
+;;; VII. A claimed equality of endpoints cannot bypass edge readback
+
+fake-native-path : NativePath
+fake-native-path =
+  CheckedNativePath
+    (NativeAt (AtNative 7 0) empty-target)
+    [ObservedNative
+      (NativeAt (AtNative 7 0) empty-target)
+      (Traverse 7 999)
+      (NativeAt (AtNative 999 0) empty-target)]
+    (NativeAt (AtNative 999 0) empty-target)
+
+rejects-forged-path : Bool
+rejects-forged-path =
+  verify-native-path loop-target fake-native-path
+    | Left _ = True
+    | Right _ = False
+
+
+;;; VIII. Keep empirical canaries separate from the constructive theorem
+
+all-positive-canaries : Bool
+all-positive-canaries =
+  loop-shape-ok? and loop-is-not-termination and
+  return-ok? and trap-ok? and branch-true-ok?
+
+all-adversarial-canaries : Bool
+all-adversarial-canaries =
+  return-corruption-rejected? and
+  return-frame-corruption-rejected? and
+  trap-to-return-rejected? and
+  rejects-branch-polarity-corruption and
+  rejects-stale-branch-flags and
+  rejects-missing-successor and
+  rejects-repeated-labels and
+  rejects-forged-path
+
+;;; End of CFGForwardSimulation.mon

@@ -1,0 +1,166 @@
+;;; KernelConversionReplay.mon --- Independent reconstruction of typed case proofs
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core kernel-recheck compiler-integration proof-replay
+
+;;; Commentary:
+
+ The compiler must not accept serialized proof objects by trusting their
+ constructors, or simply by reading a source-generated success flag.
+ This module re-runs the existing Monad checkers on a raw case request:
+ it looks up the original family, validates the canonical scrutinee,
+ checks motive and complete branches, computes one typed iota step,
+ then checks the requested source, target and type for exact equality.
+
+ The result is an indexed derivation whose premises can be inspected
+ without extending the trusted AST. Only successful reconstruction confers
+ authority. A byte stream decoder is intentionally NOT part of the kernel;
+ serialization and untrusted syntax parsing remain compiler integration.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.ClosedCaseElimination
+import Syntax.Agda.Core.Rules.KernelConversion
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelConversionReplay where
+
+
+;;; I. Replayed conversion certificates have immutable endpoints
+
+| A certified replay preserves both typing witnesses and proof-relevant
+| definitional conversion, each indexed by the exact requested goals.
+data ReplayedKernelIota :: KernelSignature Σ keys → Context n →
+                           Term n → Term n → Term n → Set
+  ReplayedIota :
+    (case : ClosedEliminator kernel Γ) →
+    KernelHasType kernel Γ source A →
+    KernelHasType kernel Γ target A →
+    KernelConverts kernel Γ source target →
+    ReplayedKernelIota kernel Γ source target A
+
+| Recover the ORIGINAL case certificate, including nominal family membership.
+| A client may not substitute a source-chosen family tag for this provenance.
+replayed-case : ReplayedKernelIota kernel Γ source target A →
+                ClosedEliminator kernel Γ
+replayed-case (ReplayedIota checked _ _ _) = checked
+
+
+replay-source-proof :
+  ReplayedKernelIota kernel Γ source target A →
+  KernelHasType kernel Γ source A
+replay-source-proof (ReplayedIota _ proof _ _) = proof
+
+replay-target-proof :
+  ReplayedKernelIota kernel Γ source target A →
+  KernelHasType kernel Γ target A
+replay-target-proof (ReplayedIota _ _ proof _) = proof
+
+replay-conversion-proof :
+  ReplayedKernelIota kernel Γ source target A →
+  KernelConverts kernel Γ source target
+replay-conversion-proof (ReplayedIota _ _ _ proof) = proof
+
+
+data KernelReplayError :: Set
+  ReplayCaseRejected       : ClosedEliminationError → KernelReplayError
+  ReplayIotaRejected       : KernelConversionError → KernelReplayError
+  ReplaySourceMismatch     : KernelReplayError
+  ReplayTargetMismatch     : KernelReplayError
+  ReplayTypeMismatch       : KernelReplayError
+
+
+;;; II. No input can supply its own CheckedConstructorBranch
+
+| The four raw case fields are re-elaborated against the ORIGINAL
+| immutable kernel. In particular a crafted alternative mentioning
+| another family's constructor is not sufficient to produce a witness.
+replay-raw-iota : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (family : Nat) → (scrutinee : Term n) →
+  (P : Term (S n)) → (arms : List (Nat, Term n)) →
+  (expected-source expected-target expected-type : Term n) →
+  Either KernelReplayError
+    (ReplayedKernelIota kernel Γ expected-source expected-target expected-type)
+replay-raw-iota fuel kernel Γ family scrutinee P arms source target A =
+  check-closed-eliminator fuel kernel Γ family scrutinee P arms
+    | Left err → Left (ReplayCaseRejected err)
+    | Right checked →
+        check-typed-iota-conversion fuel kernel Γ checked
+          | Left err → Left (ReplayIotaRejected err)
+          | Right (SameTypedTerm found-source found-target found-type
+                      typed-source typed-target conversion) →
+              same-scoped source found-source
+                | Nothing → Left ReplaySourceMismatch
+                | Just refl →
+                    same-scoped target found-target
+                      | Nothing → Left ReplayTargetMismatch
+                      | Just refl →
+                          same-scoped A found-type
+                            | Nothing → Left ReplayTypeMismatch
+                            | Just refl →
+                                Right (ReplayedIota checked
+                                  typed-source typed-target conversion)
+
+
+;;; III. The replay's requested type is not inferred from a string
+
+| If a caller does not already know the result type, the kernel can
+| provide the exact computed one as an existential, still replaying all
+| original branch and motive premises and producing typed endpoints.
+data SomeReplayedIota :: KernelSignature Σ keys → Context n → Set
+  ReplayedExistential : (source target A : Term n) →
+                        ReplayedKernelIota kernel Γ source target A →
+                        SomeReplayedIota kernel Γ
+
+replay-inferred-iota : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (family : Nat) → (scrutinee : Term n) →
+  (P : Term (S n)) → (arms : List (Nat, Term n)) →
+  Either KernelReplayError (SomeReplayedIota kernel Γ)
+replay-inferred-iota fuel kernel Γ family scrutinee P arms =
+  check-closed-eliminator fuel kernel Γ family scrutinee P arms
+    | Left err → Left (ReplayCaseRejected err)
+    | Right checked →
+        check-typed-iota-conversion fuel kernel Γ checked
+          | Left err → Left (ReplayIotaRejected err)
+          | Right (SameTypedTerm source target A typed-source typed-target conv) →
+              Right (ReplayedExistential source target A
+                (ReplayedIota checked typed-source typed-target conv))
+
+replayed-source : SomeReplayedIota kernel Γ → Term n
+replayed-source (ReplayedExistential source _ _ _) = source
+
+replayed-target : SomeReplayedIota kernel Γ → Term n
+replayed-target (ReplayedExistential _ target _ _) = target
+
+replayed-type : SomeReplayedIota kernel Γ → Term n
+replayed-type (ReplayedExistential _ _ A _) = A
+
+
+;;; IV. Only checked replay outputs may be promoted to typing evidence
+
+| This wrapper is useful at the native interface: an independent kernel
+| invocation reconstructs the same typed redex and the same typed reduct.
+| It does NOT accept a Python-model result or a source test as authority.
+data RecheckedKernelStep :: KernelSignature Σ keys → Context n → Set
+  RecheckedStep : (source target A : Term n) →
+                  ReplayedKernelIota kernel Γ source target A →
+                  RecheckedKernelStep kernel Γ
+
+recheck-to-step : SomeReplayedIota kernel Γ → RecheckedKernelStep kernel Γ
+recheck-to-step (ReplayedExistential source target A proof) =
+  RecheckedStep source target A proof
+
+| Non-constructor scrutinees, invalid motives, missing/duplicate branches,
+| foreign nominal origins, invalid dependent fields and exhausted fuel
+| remain distinguishable failures in the delegated authoritative checkers.

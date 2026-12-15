@@ -1,0 +1,284 @@
+;;; Decode.mon --- Independent x86-64 decoder for the selected scalar subset
+
+:author Laluxx
+:version 0.13.0
+:keywords CakeML x64 target decode instruction boundary rel32
+
+;;; Commentary:
+
+| Unlike the selector's byte templates, this decoder reads an existing
+| executable byte stream. It recognizes only admitted instructions and
+| fails closed on unsupported opcodes, truncated immediates, or prefixes.
+| Instruction boundaries are recovered from bytes, never from a producer's
+| promised lengths. A whole image is covered by nonoverlapping decoded
+| blocks. Branch destinations must begin at a decoded block boundary.
+| Machine-step soundness is separate from syntactic decoding soundness.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Compiler.IR.Operation
+import Compiler.IR.NativeLab
+import Compiler.IR.X64Execution
+import Compiler.X64.Object.Bytes
+
+module Compiler.Proof.LabToX64.Decode where
+
+
+;;; I. Byte windows, signed fields, and absolute target addresses
+
+x64-prefix-at? : Nat → ByteVector → ByteVector → Bool
+x64-prefix-at? at prefix bytes =
+  byte-vector=? (take-octets (length prefix) (drop-octets at bytes)) prefix
+
+
+x64-read-u : Nat → Nat → ByteVector → Maybe Nat
+x64-read-u at width bytes =
+  read-range at width bytes
+    | Left _ = Nothing
+    | Right field = Just (read-unsigned field)
+
+
+x64-read-i32 : Nat → ByteVector → Maybe Int
+x64-read-i32 at bytes =
+  x64-read-u at 4 bytes
+    | Nothing = Nothing
+    | Just number
+      | number < signed-upper 4 = Just (pos number)
+      | otherwise = Just (negative-natural (power-256 4 - number))
+
+
+x64-relative-address : Nat → Int → Maybe Nat
+x64-relative-address base (pos n) = Just (base + n)
+x64-relative-address base (negsuc n)
+  | S n <= base = Just (base - S n)
+  | otherwise = Nothing
+
+
+x64-rip-target : X64Instruction → Maybe Nat
+x64-rip-target (DecodedAt pc size (X64Jump displacement)) =
+  x64-relative-address (pc + size) displacement
+x64-rip-target (DecodedAt pc size (X64JumpZero displacement)) =
+  x64-relative-address (pc + size) displacement
+x64-rip-target (DecodedAt pc size (X64Call displacement)) =
+  x64-relative-address (pc + size) displacement
+x64-rip-target _ = Nothing
+
+
+;;; II. Exact register transfer forms, excluding ambiguous REX encodings
+
+x64-register-move : Nat → ByteVector → Maybe X64Op
+x64-register-move at bytes
+  | x64-prefix-at? at [72 , 137 , 199] bytes =
+      Just (X64MoveRegister X64RDI X64RAX)
+  | x64-prefix-at? at [72 , 137 , 198] bytes =
+      Just (X64MoveRegister X64RSI X64RAX)
+  | x64-prefix-at? at [72 , 137 , 194] bytes =
+      Just (X64MoveRegister X64RDX X64RAX)
+  | x64-prefix-at? at [72 , 137 , 193] bytes =
+      Just (X64MoveRegister X64RCX X64RAX)
+  | x64-prefix-at? at [73 , 137 , 192] bytes =
+      Just (X64MoveRegister X64R8 X64RAX)
+  | x64-prefix-at? at [73 , 137 , 193] bytes =
+      Just (X64MoveRegister X64R9 X64RAX)
+  | x64-prefix-at? at [72 , 137 , 248] bytes =
+      Just (X64MoveRegister X64RAX X64RDI)
+  | x64-prefix-at? at [72 , 137 , 240] bytes =
+      Just (X64MoveRegister X64RAX X64RSI)
+  | x64-prefix-at? at [72 , 137 , 208] bytes =
+      Just (X64MoveRegister X64RAX X64RDX)
+  | x64-prefix-at? at [72 , 137 , 200] bytes =
+      Just (X64MoveRegister X64RAX X64RCX)
+  | x64-prefix-at? at [76 , 137 , 192] bytes =
+      Just (X64MoveRegister X64RAX X64R8)
+  | x64-prefix-at? at [76 , 137 , 200] bytes =
+      Just (X64MoveRegister X64RAX X64R9)
+  | otherwise = Nothing
+
+
+;;; III. ALU templates are decoded separately from their representation
+
+x64-binary-at : Nat → ByteVector → Maybe X64Op
+x64-binary-at at bytes
+  | x64-prefix-at? at [76 , 1 , 208] bytes = Just (X64Binary Add)
+  | x64-prefix-at? at [76 , 41 , 208] bytes = Just (X64Binary Sub)
+  | x64-prefix-at? at [73 , 15 , 175 , 194] bytes = Just (X64Binary Mul)
+  | x64-prefix-at? at [76 , 33 , 208] bytes = Just (X64Binary BitAnd)
+  | x64-prefix-at? at [76 , 9 , 208] bytes = Just (X64Binary BitOr)
+  | x64-prefix-at? at [76 , 49 , 208] bytes = Just (X64Binary BitXor)
+  | x64-prefix-at? at
+      [76 , 57 , 208 , 15 , 148 , 192 , 15 , 182 , 192] bytes =
+      Just (X64Binary Equal)
+  | otherwise = Nothing
+
+
+x64-binary-width : Operation → Nat
+x64-binary-width Mul = 4
+x64-binary-width Equal = 9
+x64-binary-width _ = 3
+
+
+;;; IV. Restricted instruction decoder reads arbitrary absolute offsets
+
+x64-decode-at : Nat → ByteVector → Maybe X64Instruction
+x64-decode-at pc bytes
+  | x64-prefix-at? pc [85] bytes = Just (DecodedAt pc 1 X64PushRBP)
+  | x64-prefix-at? pc [201] bytes = Just (DecodedAt pc 1 X64Leave)
+  | x64-prefix-at? pc [195] bytes = Just (DecodedAt pc 1 X64Ret)
+  | x64-prefix-at? pc [72 , 137 , 229] bytes =
+      Just (DecodedAt pc 3 X64SetRBP)
+  | x64-prefix-at? pc [72 , 247 , 216] bytes =
+      Just (DecodedAt pc 3 X64Negate)
+  | x64-prefix-at? pc [72 , 133 , 192] bytes =
+      Just (DecodedAt pc 3 X64TestZero)
+  | x64-prefix-at? pc [72 , 129 , 236] bytes =
+      x64-read-u (pc + 3) 4 bytes
+        | Nothing = Nothing
+        | Just size = Just (DecodedAt pc 7 (X64Reserve size))
+  | x64-prefix-at? pc [72 , 184] bytes =
+      x64-read-u (pc + 2) 8 bytes
+        | Nothing = Nothing
+        | Just value = Just (DecodedAt pc 10
+            (X64Immediate X64RAX (canonical-word value)))
+  | x64-prefix-at? pc [73 , 186] bytes =
+      x64-read-u (pc + 2) 8 bytes
+        | Nothing = Nothing
+        | Just value = Just (DecodedAt pc 10
+            (X64Immediate X64R10 (canonical-word value)))
+  | x64-prefix-at? pc [72 , 139 , 133] bytes =
+      x64-read-i32 (pc + 3) bytes
+        | Nothing = Nothing
+        | Just disp = Just (DecodedAt pc 7 (X64LoadHome X64RAX disp))
+  | x64-prefix-at? pc [76 , 139 , 149] bytes =
+      x64-read-i32 (pc + 3) bytes
+        | Nothing = Nothing
+        | Just disp = Just (DecodedAt pc 7 (X64LoadHome X64R10 disp))
+  | x64-prefix-at? pc [72 , 137 , 133] bytes =
+      x64-read-i32 (pc + 3) bytes
+        | Nothing = Nothing
+        | Just disp = Just (DecodedAt pc 7 (X64StoreHome disp))
+  | x64-prefix-at? pc [15 , 132] bytes =
+      x64-read-i32 (pc + 2) bytes
+        | Nothing = Nothing
+        | Just disp = Just (DecodedAt pc 6 (X64JumpZero disp))
+  | x64-prefix-at? pc [232] bytes =
+      x64-read-i32 (pc + 1) bytes
+        | Nothing = Nothing
+        | Just disp = Just (DecodedAt pc 5 (X64Call disp))
+  | x64-prefix-at? pc [233] bytes =
+      x64-read-i32 (pc + 1) bytes
+        | Nothing = Nothing
+        | Just disp = Just (DecodedAt pc 5 (X64Jump disp))
+  | otherwise = x64-decode-simple pc bytes
+
+
+x64-decode-simple : Nat → ByteVector → Maybe X64Instruction
+x64-decode-simple pc bytes =
+  x64-register-move pc bytes
+    | Just move = Just (DecodedAt pc 3 move)
+    | Nothing =
+        x64-binary-at pc bytes
+          | Just (X64Binary operation) =
+              Just (DecodedAt pc (x64-binary-width operation)
+                (X64Binary operation))
+          | _ = Nothing
+
+
+;;; V. A complete decoding partitions the executable text without gaps
+
+x64-decode-until : Nat → Nat → Nat → ByteVector →
+                   Maybe (List X64Instruction)
+x64-decode-until Z cursor end bytes = Nothing
+x64-decode-until (S fuel) cursor end bytes
+  | nat-equal? cursor end = Just []
+  | cursor > end = Nothing
+  | otherwise =
+      x64-decode-at cursor bytes
+        | Nothing = Nothing
+        | Just instruction
+          | instruction-next instruction > end = Nothing
+          | otherwise =
+              x64-decode-until fuel (instruction-next instruction) end bytes
+                | Nothing = Nothing
+                | Just rest = Just (instruction ∷ rest)
+
+
+x64-decode-span : Nat → Nat → ByteVector →
+                  Maybe (List X64Instruction)
+x64-decode-span start size bytes =
+  x64-decode-until (S size) start (start + size) bytes
+
+
+x64-decode-position : NativePosition → ByteVector →
+                      Maybe (List X64Instruction)
+x64-decode-position (PlacedBlock _ start size) bytes =
+  x64-decode-span start size bytes
+
+
+x64-decode-positions : List NativePosition → ByteVector →
+                       Maybe (List X64Instruction)
+x64-decode-positions [] _ = Just []
+x64-decode-positions (head ∷ rest) bytes =
+  x64-decode-position head bytes
+    | Nothing = Nothing
+    | Just first =
+        x64-decode-positions rest bytes
+          | Nothing = Nothing
+          | Just later = Just (_++_ first later)
+
+
+x64-decode-image : NativeImage → Maybe (List X64Instruction)
+x64-decode-image image =
+  x64-decode-positions (native-image-positions image)
+    (native-image-bytes image)
+
+
+;;; VI. Every relative transfer has a concrete, decoded landing boundary
+
+x64-has-instruction : Nat → List X64Instruction → Bool
+x64-has-instruction _ [] = False
+x64-has-instruction at (first ∷ rest) =
+  nat-equal? at (instruction-pc first) or
+  x64-has-instruction at rest
+
+
+x64-target-boundary? : X64Instruction → List X64Instruction → Bool
+x64-target-boundary? instruction decoded =
+  instruction-op instruction
+    | X64Jump _ = x64-target-exists? instruction decoded
+    | X64JumpZero _ = x64-target-exists? instruction decoded
+    | X64Call _ = x64-target-exists? instruction decoded
+    | _ = True
+
+
+x64-target-exists? : X64Instruction → List X64Instruction → Bool
+x64-target-exists? instruction decoded =
+  x64-rip-target instruction
+    | Nothing = False
+    | Just address = x64-has-instruction address decoded
+
+
+x64-all-targets-boundaries? : List X64Instruction → Bool
+x64-all-targets-boundaries? [] = True
+x64-all-targets-boundaries? (head ∷ rest) =
+  x64-target-boundary? head (head ∷ rest) and
+  x64-all-targets-boundaries-in? rest (head ∷ rest)
+
+
+x64-all-targets-boundaries-in? : List X64Instruction →
+                                 List X64Instruction → Bool
+x64-all-targets-boundaries-in? [] _ = True
+x64-all-targets-boundaries-in? (head ∷ rest) all =
+  x64-target-boundary? head all and
+  x64-all-targets-boundaries-in? rest all
+
+
+x64-image-decoded? : NativeImage → Bool
+x64-image-decoded? image =
+  x64-decode-image image
+    | Nothing = False
+    | Just decoded = x64-all-targets-boundaries? decoded

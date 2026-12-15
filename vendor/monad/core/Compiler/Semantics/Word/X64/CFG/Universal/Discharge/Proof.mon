@@ -1,0 +1,371 @@
+;;; Proof.mon --- Typed local laws connected to the existing simulation calculus
+
+:author Laluxx
+:version 0.17.0
+:keywords dependent typing preservation simulation compositional correctness
+
+;;; Commentary:
+
+| There are three different levels of evidence; conflating them would be
+| a correctness bug:
+|
+|   (A) CheckedLocal: a replayed, concrete, valuation-indexed example;
+|   (B) CoupledTrace: an identity-typed proof of an exact finite execution;
+|   (C) UniversalInstruction: a total function proving a local result for
+|       *every* related state and *every* valuation.
+|
+| (A) never coerces to (C). (B) is built only by supplying operational
+| identities and the denotation relation; (C) may then produce (B) for
+| any source execution by the theorem already proved in Local.Universal.
+|
+| At the CFG boundary, `ExactBlockSquare` additionally requires exact
+| ORIGINAL source and selected-target block lookups, both terminal
+| evaluations, one shared visible event and related successors. Those
+| obligations are not furnished by a body-only instruction theorem.
+|
+| The mathematical insight is a factorization:
+|
+|    universal instruction semantics
+|                 × original-machine selection refinement
+|                 × terminal correctness
+|           ⇒ a commuting source/target block square.
+|
+| A proof of each factor would imply Cycle 16's arbitrary-prefix theorem.
+| This file gives reusable constructors/lemmas for assembling such proofs
+| without silently postulating any factor. The construction is conditional
+| until a kernel checks the primitive word lemmas, finite map update laws,
+| and concrete machine decoding assumptions.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.Proof
+import Compiler.Semantics.Word.X64.Local.Universal
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Shape
+import Compiler.Semantics.Word.X64.CFG.Proof
+import Compiler.Semantics.Word.X64.CFG.Universal.Theorem
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Proof where
+
+
+;;; I. A single local microstep with no Boolean proof constructor
+
+data LocalDerivation (rho : Valuation)
+     (instruction : Instruction)
+     (S M : MachineState) (C D : ConcreteState) :: Set
+  ExactLocalDerivation :
+    Refines rho S C →
+    step-native instruction S ≡ Right M →
+    concrete-step instruction C ≡ Right D →
+    Refines rho M D →
+    LocalDerivation rho instruction S M C D
+
+one-step-coupled :
+  {rho : Valuation} {instruction : Instruction}
+  {S M : MachineState} {C D : ConcreteState} →
+  LocalDerivation rho instruction S M C D →
+  CoupledTrace rho [instruction] S C M D
+one-step-coupled (ExactLocalDerivation before symbolic concrete after) =
+  CoupledStep _ before symbolic concrete after (CoupledDone after)
+
+local-derivation-initial :
+  {rho : Valuation} {instruction : Instruction}
+  {S M : MachineState} {C D : ConcreteState} →
+  LocalDerivation rho instruction S M C D → Refines rho S C
+local-derivation-initial (ExactLocalDerivation before _ _ _) = before
+
+local-derivation-final :
+  {rho : Valuation} {instruction : Instruction}
+  {S M : MachineState} {C D : ConcreteState} →
+  LocalDerivation rho instruction S M C D → Refines rho M D
+local-derivation-final (ExactLocalDerivation _ _ _ after) = after
+
+local-derivation-symbolic :
+  {rho : Valuation} {instruction : Instruction}
+  {S M : MachineState} {C D : ConcreteState} →
+  LocalDerivation rho instruction S M C D →
+  step-native instruction S ≡ Right M
+local-derivation-symbolic (ExactLocalDerivation _ proof _ _) = proof
+
+local-derivation-concrete :
+  {rho : Valuation} {instruction : Instruction}
+  {S M : MachineState} {C D : ConcreteState} →
+  LocalDerivation rho instruction S M C D →
+  concrete-step instruction C ≡ Right D
+local-derivation-concrete (ExactLocalDerivation _ _ proof _) = proof
+
+
+;;; II. Exact concatenation is inherited from the canonical theorem
+
+compose-local-paths :
+  {rho : Valuation} {xs ys : List Instruction}
+  {S M T : MachineState} {C N D : ConcreteState} →
+  CoupledTrace rho xs S C M N →
+  CoupledTrace rho ys M N T D →
+  CoupledTrace rho (xs ++ ys) S C T D
+compose-local-paths = compose-coupled
+
+close-local-path :
+  {rho : Valuation} {S : MachineState} {C : ConcreteState} →
+  Refines rho S C → CoupledTrace rho [] S C S C
+close-local-path relation = CoupledDone relation
+
+local-path-final-denotes :
+  {rho : Valuation} {xs : List Instruction}
+  {S T : MachineState} {C D : ConcreteState} →
+  CoupledTrace rho xs S C T D → denote-state rho T ≡ Right D
+local-path-final-denotes path = coupled-final-denotation path
+
+local-path-symbolic-run :
+  {rho : Valuation} {xs : List Instruction}
+  {S T : MachineState} {C D : ConcreteState} →
+  CoupledTrace rho xs S C T D → execute-native xs S ≡ Right T
+local-path-symbolic-run path = coupled-symbolic-execution path
+
+local-path-concrete-run :
+  {rho : Valuation} {xs : List Instruction}
+  {S T : MachineState} {C D : ConcreteState} →
+  CoupledTrace rho xs S C T D → concrete-run xs C ≡ Right D
+local-path-concrete-run path = coupled-concrete-execution path
+
+
+;;; III. Laws are indexed by the original selected block body
+
+data UniversalSelectedBody (block : NativeBlock) :: Set
+  SelectedBodyLaw : (instructions : List Instruction) →
+    body-without-epilogue block ≡ Just instructions →
+    UniversalProgram instructions → UniversalSelectedBody block
+
+selected-body-list : {block : NativeBlock} →
+  UniversalSelectedBody block → List Instruction
+selected-body-list (SelectedBodyLaw code _ _) = code
+
+selected-body-laws : {block : NativeBlock} →
+  (body : UniversalSelectedBody block) →
+  UniversalProgram (selected-body-list body)
+selected-body-laws (SelectedBodyLaw _ _ rules) = rules
+
+selected-body-shape : {block : NativeBlock} →
+  (body : UniversalSelectedBody block) →
+  body-without-epilogue block ≡ Just (selected-body-list body)
+selected-body-shape (SelectedBodyLaw _ shape _) = shape
+
+
+;;; IV. Discharge a selected body from a universal per-instruction proof
+
+data SelectedBodyCompletion (rho : Valuation)
+   (block : NativeBlock) (S T : MachineState) (C : ConcreteState) :: Set
+  SelectedCompletion :
+    (D : ConcreteState) →
+    (instructions : List Instruction) →
+    body-without-epilogue block ≡ Just instructions →
+    CoupledTrace rho instructions S C T D →
+    SelectedBodyCompletion rho block S T C
+
+selected-completion-concrete :
+  {rho : Valuation} {block : NativeBlock}
+  {S T : MachineState} {C : ConcreteState} →
+  SelectedBodyCompletion rho block S T C → ConcreteState
+selected-completion-concrete (SelectedCompletion result _ _ _) = result
+
+selected-completion-target-related :
+  {rho : Valuation} {block : NativeBlock}
+  {S T : MachineState} {C : ConcreteState} →
+  (completion : SelectedBodyCompletion rho block S T C) →
+  Refines rho T (selected-completion-concrete completion)
+selected-completion-target-related (SelectedCompletion _ _ _ path) =
+  coupled-final-related path
+
+complete-selected-body :
+  {rho : Valuation} {block : NativeBlock}
+  {S T : MachineState} {C : ConcreteState} →
+  Refines rho S C →
+  (body : UniversalSelectedBody block) →
+  SymbolicExecution (selected-body-list body) S T →
+  SelectedBodyCompletion rho block S T C
+complete-selected-body related (SelectedBodyLaw code shape laws) source =
+  derive-universal related laws source
+    | Completed result path = SelectedCompletion result code shape path
+
+
+;;; V. A universal proof for SELECTED instructions is not a source proof
+
+| The original allocated instruction may represent one primitive while
+| its selected fragment contains multiple MOV, arithmetic, and SETcc
+| instructions. Even universal correctness of those ISA instructions
+| does not imply that the chosen source primitive equals their composition.
+| The selector's correspondence remains a separate, mandatory obligation.
+
+data SelectionAgreement (rho : Valuation)
+     (bindings : List RegisterBinding)
+     (source : MachineBlock) (target : NativeBlock) :: Set
+  OriginalSelectionAgreement :
+    ((S : AbstractConfiguration) →
+     (T : NativeConfiguration) →
+     RelatedFrontier rho S T →
+     (S' : AbstractConfiguration) →
+     (event : ControlAction) →
+     execute-abstract-block rho bindings source (abstract-data S) ≡
+       Right (AbstractBlockDone S' event) →
+     (T' : NativeConfiguration) →
+     execute-native-block target (native-data T) ≡
+       Right (NativeBlockDone T' event) →
+     RelatedFrontier rho S' T') →
+    SelectionAgreement rho bindings source target
+
+
+;;; VI. Closed constructors for exact local squares, never from tickets
+
+make-exact-square :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {sourceBlock : MachineBlock} {targetBlock : NativeBlock}
+  {S S' : AbstractConfiguration} {T T' : NativeConfiguration}
+  {event : ControlAction} →
+  (label : BlockId) →
+  abstract-position S ≡ AtAbstract label 0 →
+  native-pc T ≡ AtNative label 0 →
+  find-machine-block label (machine-blocks machine) ≡ Just sourceBlock →
+  find-native-cfg-block label (native-blocks native) ≡ Just targetBlock →
+  check-block-pair sourceBlock targetBlock ≡ Right () →
+  RelatedFrontier rho S T →
+  execute-abstract-block rho bindings sourceBlock (abstract-data S) ≡
+    Right (AbstractBlockDone S' event) →
+  execute-native-block targetBlock (native-data T) ≡
+    Right (NativeBlockDone T' event) →
+  RelatedFrontier rho S' T' →
+  BlockCommutes rho bindings machine native sourceBlock targetBlock S S' T T' event
+make-exact-square label pcS pcT lookupS lookupT shape before src dst after =
+  ExactBlockSquare label pcS pcT lookupS lookupT shape before src dst after
+
+
+;;; VII. A whole CFG theorem still requires a universal SOURCE-step law
+
+| Universality here means forall source configurations and all related
+| native configurations, not 'every block in the finite inventory was
+| tested on some input'.  Such a rule can be constructed when the selector
+| and terminal lemmas are discharged, but is intentionally absent now.
+
+universal-cfg-from-law :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram} →
+  ((S S' : AbstractConfiguration) →
+   (T : NativeConfiguration) →
+   (event : ControlAction) →
+   SourceBlockStep rho bindings machine S event S' →
+   RelatedFrontier rho S T →
+   MatchedBlockStep rho bindings machine native S S' T event) →
+  UniversalCFGStep rho bindings machine native
+universal-cfg-from-law coverage = CoversAllSourceSteps coverage
+
+mapped-prefix-from-law :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {n : Nat} {S : AbstractConfiguration} →
+  UniversalCFGStep rho bindings machine native →
+  SourcePrefix rho bindings machine n S →
+  (T : NativeConfiguration) → RelatedFrontier rho S T →
+  MappedPrefix rho bindings machine native n S T
+mapped-prefix-from-law = map-source-prefix
+
+
+;;; VIII. Closed frame lemmas by constructor reduction (no trust axioms)
+
+| These are closed, universally quantified *definitional* theorems. Unlike
+| a sample certificate they do not inspect any input valuation. Every
+| branch reduces to refl after matching the existing MachineState or
+| ConcreteState constructor. They discharge the non-aliasing resource
+| projection for changing only flags, and the unaffected top-level
+| field projections of symbolic register/memory updates. They do not
+| discharge the harder finite-map read-over-write theorem or Word64 ALU.
+
+symbolic-register-write-keeps-memory :
+  (r : GPR) → (value : Meaning) → (s : MachineState) →
+  state-memory (write-gpr r value s) ≡ state-memory s
+symbolic-register-write-keeps-memory _ _ (NativeState _ _ _) = refl
+
+symbolic-register-write-keeps-flags :
+  (r : GPR) → (value : Meaning) → (s : MachineState) →
+  state-flags (write-gpr r value s) ≡ state-flags s
+symbolic-register-write-keeps-flags _ _ (NativeState _ _ _) = refl
+
+symbolic-memory-write-keeps-registers :
+  (m : Memory) → (value : Meaning) → (s : MachineState) →
+  state-registers (write-memory m value s) ≡ state-registers s
+symbolic-memory-write-keeps-registers _ _ (NativeState _ _ _) = refl
+
+symbolic-memory-write-keeps-flags :
+  (m : Memory) → (value : Meaning) → (s : MachineState) →
+  state-flags (write-memory m value s) ≡ state-flags s
+symbolic-memory-write-keeps-flags _ _ (NativeState _ _ _) = refl
+
+symbolic-flags-write-keeps-registers :
+  (flags : SymbolicFlags) → (s : MachineState) →
+  state-registers (write-flags flags s) ≡ state-registers s
+symbolic-flags-write-keeps-registers _ (NativeState _ _ _) = refl
+
+symbolic-flags-write-keeps-memory :
+  (flags : SymbolicFlags) → (s : MachineState) →
+  state-memory (write-flags flags s) ≡ state-memory s
+symbolic-flags-write-keeps-memory _ (NativeState _ _ _) = refl
+
+concrete-flags-write-keeps-registers :
+  (flags : FlagKnowledge) → (s : ConcreteState) →
+  concrete-registers (update-concrete-flags flags s) ≡
+    concrete-registers s
+concrete-flags-write-keeps-registers _ (MachineWords _ _ _) = refl
+
+concrete-flags-write-keeps-memory :
+  (flags : FlagKnowledge) → (s : ConcreteState) →
+  concrete-memory (update-concrete-flags flags s) ≡ concrete-memory s
+concrete-flags-write-keeps-memory _ (MachineWords _ _ _) = refl
+
+concrete-flags-write-reads-back :
+  (flags : FlagKnowledge) → (s : ConcreteState) →
+  concrete-flags (update-concrete-flags flags s) ≡ flags
+concrete-flags-write-reads-back _ (MachineWords _ _ _) = refl
+
+symbolic-flags-write-reads-back :
+  (flags : SymbolicFlags) → (s : MachineState) →
+  state-flags (write-flags flags s) ≡ flags
+symbolic-flags-write-reads-back _ (NativeState _ _ _) = refl
+
+
+;;; IX. The finite Boolean truth table has a closed proof
+
+flag-xor-commutes : (a b : Bool) →
+                    bool-xor a b ≡ bool-xor b a
+flag-xor-commutes True True = refl
+flag-xor-commutes True False = refl
+flag-xor-commutes False True = refl
+flag-xor-commutes False False = refl
+
+flag-xor-involutive : (a : Bool) → bool-xor a a ≡ False
+flag-xor-involutive True = refl
+flag-xor-involutive False = refl
+
+flag-xor-false-right : (a : Bool) → bool-xor a False ≡ a
+flag-xor-false-right True = refl
+flag-xor-false-right False = refl
+
+| These theorems are deliberately modest: no theorem in this file claims
+| that CMP and signed Int order agree without the necessary 64-bit lemma.
+| That lemma is a distinct obligation at the canonical word boundary.
+
+;;; End of Proof.mon

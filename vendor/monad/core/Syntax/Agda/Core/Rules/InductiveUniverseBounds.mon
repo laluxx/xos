@@ -1,0 +1,149 @@
+;;; InductiveUniverseBounds.mon --- Original-proof universe bounds for datatypes
+
+:author Laluxx
+:version 0.1.0
+:keywords strict-positivity predicativity constructor-telescopes closed-order
+
+;;; Commentary:
+
+  Positivity and sorting are independent obligations. A type-valued field
+  =A : U zero= has sort =U (suc zero)=; it cannot live in a datatype at
+  level zero. The new family's own level determines recursive field sorts.
+  Function fields compute the maximum of domain and recursive codomain.
+
+  Bounds are derived by traversing ORIGINAL =FieldFormation= proofs. They
+  do not replace those proofs, reinterpret a telescope or cast typing via
+  cumulativity. Both source and target closed levels retain their numerical
+  evaluation derivations through =ClosedLevelBelow=.
+
+  Primary correspondence: Agda's strict constructor argument criterion and
+  predicative level maxima, not a proof of general inductive soundness.
+  https://agda.readthedocs.io/en/latest/language/data-types.html#strict-positivity
+  https://agda.readthedocs.io/en/latest/language/universe-levels.html
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Equality
+import Data.Maybe
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Logic.Derivation.DependentCore
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.LevelSemantics
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Rules.InductiveFormation
+
+module Syntax.Agda.Core.Rules.InductiveUniverseBounds where
+
+
+;;; I. Sort reconstruction is indexed by the actual field proof
+
+data InductiveFieldLevel :: FieldFormation Σ family Γ fieldType → Level → Level → Set
+  OrdinaryFieldLevel : (fieldLevel : Level) →
+    (absent : NoSelf family fieldType) →
+    (typed : HasType Σ Γ fieldType (U fieldLevel)) →
+    InductiveFieldLevel (RegularField fieldLevel absent typed) level fieldLevel
+  RecursiveFieldLevel : InductiveFieldLevel RecursiveField level level
+  FunctionFieldLevel : (domainLevel : Level) →
+    (absent : NoSelf family fieldType) →
+    (typed : HasType Σ Γ fieldType (U domainLevel)) →
+    InductiveFieldLevel rest level k →
+    InductiveFieldLevel (FunctionField domainLevel absent typed rest) level
+      (DCMaximum domainLevel k)
+
+
+data SomeInductiveFieldLevel :: FieldFormation Σ family Γ fieldType → Level → Set
+  InductiveFieldSorted : (actual : Level) →
+    InductiveFieldLevel proof level actual → SomeInductiveFieldLevel proof level
+
+
+inductive-field-level : (level : Level) →
+  (proof : FieldFormation Σ family Γ fieldType) →
+  SomeInductiveFieldLevel proof level
+inductive-field-level level (RegularField fieldLevel absent typed) =
+  InductiveFieldSorted fieldLevel (OrdinaryFieldLevel fieldLevel absent typed)
+inductive-field-level level RecursiveField =
+  InductiveFieldSorted level RecursiveFieldLevel
+inductive-field-level level (FunctionField domainLevel absent typed rest) =
+  inductive-field-level level rest
+    | InductiveFieldSorted k proof →
+        InductiveFieldSorted (DCMaximum domainLevel k)
+          (FunctionFieldLevel domainLevel absent typed proof)
+
+
+;;; II. The bound never changes the field's original sorting derivation
+
+data BoundedInductiveField :: FieldFormation Σ family Γ fieldType → Level → Set
+  InductiveFieldBound : (actual : Level) →
+    InductiveFieldLevel proof level actual → ClosedLevelBelow actual level →
+    BoundedInductiveField proof level
+
+
+data BoundedConstructorFormation :: ConstructorFormation Σ family Γ c → Level → Set
+  BoundedReturn : BoundedConstructorFormation (FormReturn returned) level
+  BoundedTake : (parameter : Parameter n) →
+    parameter-quantity parameter ≡ Many →
+    BoundedInductiveField first level → BoundedConstructorFormation rest level →
+    BoundedConstructorFormation (FormTake parameter first rest) level
+
+
+data BoundedConstructorFormations :: ConstructorFormations Σ family Γ cs → Level → Set
+  BoundedFormsNil : BoundedConstructorFormations FormsNil level
+  BoundedFormsCons : (constructor : Constructor n) →
+    BoundedConstructorFormation first level →
+    BoundedConstructorFormations rest level →
+    BoundedConstructorFormations (FormsCons constructor first rest) level
+
+
+data InductiveBoundError :: Set
+  FieldAboveFamilyUniverse : Level → Level → InductiveBoundError
+  BoundUnsupportedQuantity : InductiveBoundError
+  BoundUnsupportedFamilyShape : InductiveBoundError
+  BoundAtConstructor : Nat → InductiveBoundError → InductiveBoundError
+
+
+bound-inductive-field : (level : Level) →
+  (fieldFormation : FieldFormation Σ family Γ fieldType) →
+  Either InductiveBoundError
+    (BoundedInductiveField fieldFormation level)
+bound-inductive-field level fieldFormation =
+  inductive-field-level level fieldFormation
+    | InductiveFieldSorted actual proof →
+        closed-level-below actual level
+          | Nothing → Left (FieldAboveFamilyUniverse actual level)
+          | Just bounded → Right (InductiveFieldBound actual proof bounded)
+
+
+bound-constructor-formation : (level : Level) →
+  (proof : ConstructorFormation Σ family Γ c) →
+  Either InductiveBoundError (BoundedConstructorFormation proof level)
+bound-constructor-formation level (FormReturn returned) = Right BoundedReturn
+bound-constructor-formation level (FormTake parameter first rest) =
+  parameter-quantity parameter
+    | Many →
+        bound-inductive-field level first
+          | Left err → Left err
+          | Right bounded-field →
+              bound-constructor-formation level rest
+                | Left err → Left err
+                | Right tail →
+                    Right (BoundedTake parameter refl bounded-field tail)
+    | _ → Left BoundUnsupportedQuantity
+
+
+bound-constructor-formations : (level : Level) →
+  (forms : ConstructorFormations Σ family Γ cs) →
+  Either InductiveBoundError (BoundedConstructorFormations forms level)
+bound-constructor-formations level FormsNil = Right BoundedFormsNil
+bound-constructor-formations level (FormsCons constructor first rest) =
+  bound-constructor-formation level first
+    | Left err →
+        Left (BoundAtConstructor (constructor-id constructor) err)
+    | Right head →
+        bound-constructor-formations level rest
+          | Left err → Left err
+          | Right tail → Right (BoundedFormsCons constructor head tail)

@@ -1,0 +1,182 @@
+;;; ProofRelevantUnifier.mon --- Typed, fuel-bounded dependent unification
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core unification-indexed-patterns dependent-context-morphisms
+
+;;; Commentary:
+
+ Agda's LHS unifier works with a variable telescope and an equation
+ telescope, producing positive, negative or stuck outcomes. Positive
+ success needs an equivalence of dependent equation telescopes; a first
+ order substitution alone cannot witness this equivalence.
+
+ This executable strategy checks all equations, removes constructive
+ reflexivities, and proposes typed flexible solutions without committing
+ them. It never substitutes a proposal into later dependent equations.
+ Constructor-head previews are not converted to absurdity certificates.
+
+ The algorithm is total on every finite input, with explicit typechecking
+ fuel. An unsupported equation remains present in the residual system.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.IndexConstraints
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.IndexUnification
+import Syntax.Agda.Core.Rules.CheckedIndexEquations
+import Syntax.Agda.Core.Rules.EquationRefinement
+import Syntax.Agda.Core.Rules.ConstructorSeparation
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Syntax.DependentEquationTelescopes
+import Syntax.Agda.Core.Checkers.DependentEquationUnifier
+import Syntax.Agda.Core.Rules.ContextEquivalences
+
+module Syntax.Agda.Core.Checkers.ProofRelevantUnifier where
+
+
+;;; I. A checked suggestion retains its original, unsolved equation
+
+data SuggestedStep :: Signature k → Context n → Set
+  ReflexivityStep  : ReflexiveEquation Σ Γ → SuggestedStep Σ Γ
+  FlexibleStep     : (A : Term n) → (i : Fin n) → (rhs : Term n) →
+                     WellTypedEquation Σ Γ A (V i) rhs →
+                     TypedFlexibleSolution Σ Γ i rhs →
+                     SuggestedStep Σ Γ
+  NeedsUnification : SomeEquation Σ Γ → SuggestedStep Σ Γ
+
+| Checking a flexible candidate is NOT solving the equation. In particular,
+| later index types may depend on the flex variable.
+try-flexible : (fuel : Nat) → (valid : CheckedSignature Σ) →
+               (Γ : Context n) → (equation : SomeEquation Σ Γ) →
+               SuggestedStep Σ Γ
+try-flexible fuel valid Γ (MakeEquation A (V i) rhs p) =
+  solve-flexible fuel valid Γ i rhs
+    | Right candidate → FlexibleStep A i rhs p candidate
+    | Left _ → NeedsUnification (MakeEquation A (V i) rhs p)
+try-flexible _ _ _ equation = NeedsUnification equation
+
+
+;;; II. Deterministic, proof-preserving strategy on the equation telescope
+
+data UnifierTrace :: Signature k → Context n → Set
+  UnifierDone : UnifierTrace Σ Γ
+  UnifierNext : SuggestedStep Σ Γ → UnifierTrace Σ Γ →
+                UnifierTrace Σ Γ
+
+suggest-step : (fuel : Nat) → (valid : CheckedSignature Σ) →
+               (Γ : Context n) → SomeEquation Σ Γ →
+               SuggestedStep Σ Γ
+suggest-step fuel valid Γ (MakeEquation A lhs rhs premise) =
+  same-scoped lhs rhs
+    | Just refl →
+        premise
+          | EquationTyping _ typed _ →
+              ReflexivityStep (Reflexive A lhs typed)
+    | Nothing → try-flexible fuel valid Γ (MakeEquation A lhs rhs premise)
+
+suggest-telescope : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                    (Γ : Context n) → EquationTelescope Σ Γ →
+                    UnifierTrace Σ Γ
+suggest-telescope _ _ _ NoEquations = UnifierDone
+suggest-telescope fuel valid Γ (MoreEquations eq rest) =
+  UnifierNext (suggest-step fuel valid Γ eq)
+              (suggest-telescope fuel valid Γ rest)
+
+
+;;; III. The distinction between solved, proposed and blocked is structural
+
+data UnifierStatus :: Set
+  AllReflexive : UnifierStatus
+  HasProposals : UnifierStatus
+  Stuck        : UnifierStatus
+
+combine-status : UnifierStatus → UnifierStatus → UnifierStatus
+combine-status Stuck _ = Stuck
+combine-status _ Stuck = Stuck
+combine-status HasProposals _ = HasProposals
+combine-status _ HasProposals = HasProposals
+combine-status AllReflexive AllReflexive = AllReflexive
+
+unifier-status : UnifierTrace Σ Γ → UnifierStatus
+unifier-status UnifierDone = AllReflexive
+unifier-status (UnifierNext (ReflexivityStep _) rest) =
+  unifier-status rest
+unifier-status (UnifierNext (FlexibleStep _ _ _ _ _) rest) =
+  combine-status HasProposals (unifier-status rest)
+unifier-status (UnifierNext (NeedsUnification _) rest) =
+  combine-status Stuck (unifier-status rest)
+
+
+;;; IV. Only a completely reflexive trace yields positive success
+
+data ReflexiveUnifier :: UnifierTrace Σ Γ → Set
+  UnifierReflDone : ReflexiveUnifier UnifierDone
+  UnifierReflStep : ReflexiveUnifier rest →
+                   ReflexiveUnifier (UnifierNext (ReflexivityStep witness) rest)
+
+certify-unifier : (trace : UnifierTrace Σ Γ) →
+                  Maybe (ReflexiveUnifier trace)
+certify-unifier UnifierDone = Just UnifierReflDone
+certify-unifier (UnifierNext (ReflexivityStep _) rest) =
+  certify-unifier rest
+    | Just evidence → Just (UnifierReflStep evidence)
+    | Nothing → Nothing
+certify-unifier (UnifierNext (FlexibleStep _ _ _ _ _) _) = Nothing
+certify-unifier (UnifierNext (NeedsUnification _) _) = Nothing
+
+
+data TypedUnifierResult :: Signature k → Context n → Set
+  UnifierSolved     : (trace : UnifierTrace Σ Γ) →
+                      ReflexiveUnifier trace → TypedUnifierResult Σ Γ
+  UnifierIncomplete : (trace : UnifierTrace Σ Γ) →
+                      UnifierStatus → TypedUnifierResult Σ Γ
+
+unify-typed : (fuel : Nat) → (valid : CheckedSignature Σ) →
+              (Γ : Context n) → List (EquationRequest n) →
+              Either EquationError (TypedUnifierResult Σ Γ)
+unify-typed fuel valid Γ requests = do
+  equations ← check-equations fuel valid Γ requests
+  let trace = suggest-telescope fuel valid Γ equations
+  certify-unifier trace
+    | Just proof → Right (UnifierSolved trace proof)
+    | Nothing → Right (UnifierIncomplete trace (unifier-status trace))
+
+| The caller cannot reinterpret UnifierIncomplete as positive unification
+| or as a certified impossibility. Higher-dimensional injectivity is a
+| future rule requiring a checked equation-telescope equivalence.
+
+
+;;; V. Dependent elaboration and certified, typed unification are separate
+
+| Legacy unify-typed accepts a flat worklist and returns UnifierSolved
+| when all expressions are structurally reflexive. This status is only
+| a *flat worklist observation*: it must never be used to eliminate the
+| equality-proof binders of a genuine dependent telescope.
+|
+| The new entrypoint checks every equation under preceding proof binders.
+| It never returns a context equivalence from reflexivity alone.
+dependent-unifier : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                    (Γ : Context n) → ValidContext Σ Γ →
+                    (requests : DependentEquationRequests n m) →
+                    Either DependentEquationError
+                      (DependentUnifierResult Σ Γ requests)
+dependent-unifier = unify-dependent-requests
+
+| A context change can be published only if a separate proof is passed.
+| Unlike CheckedWitness, this constructor cannot be forged from a trace.
+data CertifiedUnifierChange :: Signature k → Context n → Context m → Set
+  CertifiedChange : CertifiedContextEquivalence Σ Γ Δ →
+                    CertifiedUnifierChange Σ Γ Δ
+
+certify-unifier-change : CertifiedContextEquivalence Σ Γ Δ →
+                        CertifiedUnifierChange Σ Γ Δ
+certify-unifier-change = CertifiedChange

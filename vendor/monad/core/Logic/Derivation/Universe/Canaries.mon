@@ -1,0 +1,473 @@
+;;; Canaries.mon --- Executable universe solver laws and adversarial batches
+
+:author   Laluxx
+:version  0.1.0
+:keywords Agda universe constraint solving max-plus regression self-host
+
+;;; Commentary:
+
+  The examples exercise a complete pipeline, not isolated toy arithmetic:
+
+      raw constraints → Horn stratification → least candidate
+        → exact rigid replay → dependent syntax closing → fresh replay.
+
+  Every expected failure carries an explicit reason.  In particular,
+  blocked disjunctive goals are not classified as inconsistent merely
+  because this partial solver does not choose a disjunct.
+
+  These are executable Monad conformance candidates.  The native compiler
+  must run them before they can count as native acceptance evidence.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Logic.Derivation.DependentCore
+import Logic.Derivation.LevelConstraints
+import Logic.Derivation.Universe.Polynomial
+import Logic.Derivation.Universe.Constraints
+import Logic.Derivation.Universe.Solver
+import Logic.Derivation.Universe.Elaboration
+import Logic.Derivation.Universe.Transactions
+
+module Logic.Derivation.Universe.Canaries where
+
+
+;;; I. Universes used by the conformance programs
+
+ℓ : DCLevel
+ℓ = DCParameter "ℓ"
+
+
+κ : DCLevel
+κ = DCParameter "κ"
+
+
+α : DCLevel
+α = DCMeta 0
+
+
+β : DCLevel
+β = DCMeta 1
+
+
+γ : DCLevel
+γ = DCMeta 2
+
+
+δ : DCLevel
+δ = DCMeta 3
+
+
+_∨_ : DCLevel → DCLevel → DCLevel
+x ∨ y = DCMaximum x y
+
+
+↑ : DCLevel → DCLevel
+↑ = DCSuccessor
+
+
+↑² : DCLevel → DCLevel
+↑² x = ↑ (↑ x)
+
+
+↑³ : DCLevel → DCLevel
+↑³ x = ↑ (↑² x)
+
+
+_≼_ : DCLevel → DCLevel → LevelConstraint
+x ≼ y = BelowLevel x y
+
+
+_≐_ : DCLevel → DCLevel → LevelConstraint
+x ≐ y = SameLevel x y
+
+
+at : Nat → LevelConstraint → SourcedConstraint
+at i c = Stated (SourceConstraint i) c
+
+
+;;; II. Fully satisfiable stratified constraint systems
+
+| The least solution is ?0 = ℓ+2, ?1 = ℓ+3, ?2 = ℓ+3.
+example-chain : List SourcedConstraint
+example-chain =
+  [at 1 (↑² ℓ ≼ α),
+   at 2 (↑ α ≼ β),
+   at 3 (β ≼ γ),
+   at 4 (γ ≼ ↑³ ℓ)]
+
+
+| Both rigid names are preserved.  κ is NOT unified with ℓ.
+example-supremum : List SourcedConstraint
+example-supremum =
+  [at 10 (↑² ℓ ≼ α),
+   at 11 ((α ∨ κ) ≼ β),
+   at 12 (β ≼ (↑² ℓ ∨ κ))]
+
+
+| Equality is expanded into two independently checked inequalities.
+example-equality : List SourcedConstraint
+example-equality =
+  [at 20 (α ≐ (↑ ℓ ∨ DCZero))]
+
+
+| A sort level may depend on several earlier solved metavariables.
+example-diamond : List SourcedConstraint
+example-diamond =
+  [at 30 (ℓ ≼ α),
+   at 31 (κ ≼ β),
+   at 32 ((↑ α ∨ β) ≼ γ),
+   at 33 (γ ≼ (↑ ℓ ∨ κ))]
+
+
+| An entirely unconstrained meta occurring in a supplied constraint is
+| assigned 0, but the resulting constraint still has to be replayed.
+example-zero : List SourcedConstraint
+example-zero =
+  [at 40 (DCZero ≼ α)]
+
+
+;;; III. Rigid contradiction, conservative blocking and malformed input
+
+| suc ℓ ≤ ℓ is false for every assignment of the rigid parameter ℓ.
+example-impossible : List SourcedConstraint
+example-impossible = [at 50 (↑ ℓ ≼ ℓ)]
+
+
+| This has solutions, e.g. ?0 = ℓ, but its RHS is a MAX of two metas.
+| The partial Horn solver must return Blocked, not claim UNSAT.
+example-disjunctive : List SourcedConstraint
+example-disjunctive =
+  [at 51 (ℓ ≼ (α ∨ β))]
+
+
+| A positive self cycle is not accepted.  The current solver conservatively
+| blocks cyclic lower systems rather than pretending to prove inconsistency.
+example-positive-cycle : List SourcedConstraint
+example-positive-cycle =
+  [at 52 (↑ α ≼ α)]
+
+
+| Even a zero self-cycle is conservatively blocked by stratification.
+example-zero-cycle : List SourcedConstraint
+example-zero-cycle =
+  [at 53 (α ≐ α)]
+
+
+| A badly encoded rigid name is rejected during source normalization.
+example-invalid-name : List SourcedConstraint
+example-invalid-name =
+  [at 54 (DCParameter "" ≼ α)]
+
+
+| A lower-bound chain whose candidate violates an upper guard can be
+| blocked even if a more elaborate global solution might exist.
+example-guard-failure : List SourcedConstraint
+example-guard-failure =
+  [at 55 (ℓ ≼ α),
+   at 56 (α ≼ DCZero)]
+
+
+;;; IV. Expected outcomes and independent replay after solving
+
+data Expected :: Set
+  ShouldAccept : Expected
+  ShouldBlock : Expected
+  ShouldRefuteRigid : Expected
+
+
+data UniverseExample :: Set
+  TestUniverse : Nat → Expected → List SourcedConstraint → UniverseExample
+
+
+data ExampleResult :: Set
+  CasePassed : Nat → ExampleResult
+  CaseFailed : Nat → ExampleResult
+
+
+universe-examples : List UniverseExample
+universe-examples =
+  [ TestUniverse 1 ShouldAccept example-chain
+  , TestUniverse 2 ShouldAccept example-supremum
+  , TestUniverse 3 ShouldAccept example-equality
+  , TestUniverse 4 ShouldAccept example-diamond
+  , TestUniverse 5 ShouldAccept example-zero
+  , TestUniverse 6 ShouldRefuteRigid example-impossible
+  , TestUniverse 7 ShouldBlock example-disjunctive
+  , TestUniverse 8 ShouldBlock example-positive-cycle
+  , TestUniverse 9 ShouldBlock example-zero-cycle
+  , TestUniverse 10 ShouldBlock example-invalid-name
+  , TestUniverse 11 ShouldBlock example-guard-failure
+  ]
+
+
+matches-expected? : Expected → UniverseOutcome → Bool
+matches-expected? ShouldAccept (UniversesAccepted _ _ _) = True
+matches-expected? ShouldBlock (UniversesBlocked _) = True
+matches-expected? ShouldRefuteRigid (UniversesImpossible _) = True
+matches-expected? _ _ = False
+
+
+run-universe-example : Nat → UniverseExample → ExampleResult
+run-universe-example fuel (TestUniverse id expected input) =
+  solve-universes fuel input
+    | result =
+        if matches-expected? expected result and independently-replayed? fuel input result
+          then CasePassed id
+          else CaseFailed id
+
+
+independently-replayed? : Nat → List SourcedConstraint → UniverseOutcome → Bool
+independently-replayed? fuel constraints (UniversesAccepted env _ _) =
+  recheck-candidate fuel constraints env
+    | UniversesAccepted _ _ _ = True
+    | _ = False
+independently-replayed? _ _ (UniversesBlocked _) = True
+independently-replayed? _ _ (UniversesImpossible _) = True
+
+
+run-universe-examples : Nat → List ExampleResult
+run-universe-examples fuel = map (run-universe-example fuel) universe-examples
+
+
+all-passed? : List ExampleResult → Bool
+all-passed? [] = True
+all-passed? (CasePassed _ :: rest) = all-passed? rest
+all-passed? (CaseFailed _ :: _) = False
+
+
+failure-identifiers : List ExampleResult → List Nat
+failure-identifiers [] = []
+failure-identifiers (CasePassed _ :: rest) = failure-identifiers rest
+failure-identifiers (CaseFailed id :: rest) = id :: failure-identifiers rest
+
+
+;;; V. Exact expected assignments for the nontrivial chain
+
+expect-chain : Nat → Bool
+expect-chain fuel =
+  solve-universes fuel example-chain
+    | UniversesAccepted (Ground env) _ _ =
+        lookup-ground 0 env
+          | Nothing = False
+          | Just a → lookup-ground 1 env
+              | Nothing = False
+              | Just b → lookup-ground 2 env
+                  | Nothing = False
+                  | Just c =
+                      polynomial-same? a (shiftᵘ 2 (rigidᵘ "ℓ")) and
+                      polynomial-same? b (shiftᵘ 3 (rigidᵘ "ℓ")) and
+                      polynomial-same? c (shiftᵘ 3 (rigidᵘ "ℓ"))
+    | _ = False
+
+
+expect-diamond : Nat → Bool
+expect-diamond fuel =
+  solve-universes fuel example-diamond
+    | UniversesAccepted (Ground env) _ _ =
+        lookup-ground 2 env
+          | Nothing = False
+          | Just actual =
+              polynomial-same? actual
+                (shiftᵘ 1 (rigidᵘ "ℓ") ⊔ rigidᵘ "κ")
+    | _ = False
+
+
+;;; VI. Universe closing traverses the whole dependent syntax
+
+| The raw expression is purposefully not claimed to be well-typed.
+| This test checks only that universe metas are closed in ALL positions,
+| including both binders of the dependent J motive.
+example-dependent-source : SourceCandidate
+example-dependent-source =
+  Source 120 DeclaredBody
+    (DCPi "A" (DCSort α)
+      (DCSigma "w" (DCSort β)
+        (DCJ (DCSort α) (DCVar "w") "y" "p"
+          (DCIdentity (DCSort β) (DCVar "y") (DCVar "w"))
+          (DCReflexivity (DCSort β) (DCVar "w"))
+          (DCVar "w")
+          (DCReflexivity (DCSort β) (DCVar "w")))))
+
+
+example-annotated-source : SourceCandidate
+example-annotated-source =
+  Source 121 ExpectedType
+    (DCAnnotation
+      (DCPair DCStar DCStar
+        (DCSigma "x" (DCSort α) (DCSort γ)))
+      (DCSort γ))
+
+
+example-source-batch : List SourceCandidate
+example-source-batch = [example-dependent-source, example-annotated-source]
+
+
+example-source-constraints : List SourcedConstraint
+example-source-constraints =
+  [at 122 (ℓ ≼ α), at 123 (↑ α ≼ β), at 124 (β ≼ γ)]
+
+
+close-dependent-examples? : Nat → Bool
+close-dependent-examples? fuel =
+  elaborate-source fuel RequireExplicitConstraints
+    example-source-constraints example-source-batch
+    | Left _ = False
+    | Right accepted =
+        recheck-elaboration fuel example-source-batch accepted
+
+
+;;; VII. Explicit policy for a source-only metavariable
+
+unconstrained-source : List SourceCandidate
+unconstrained-source = [Source 130 ExpectedType (DCSort (DCMeta 19))]
+
+
+strict-default-blocks? : Nat → Bool
+strict-default-blocks? fuel =
+  elaborate-source fuel RequireExplicitConstraints [] unconstrained-source
+    | Left (UnknownSourceMetas [19]) = True
+    | _ = False
+
+
+explicit-default-works? : Nat → Bool
+explicit-default-works? fuel =
+  elaborate-source fuel DefaultUnconstrainedToZero [] unconstrained-source
+    | Left _ = False
+    | Right result = recheck-elaboration fuel unconstrained-source result
+
+
+;;; VIII. Stale universe solutions cannot survive a stronger constraint
+
+stale-ledger : UniverseLedger
+stale-ledger = Ledger 1 RequireExplicitConstraints
+  [at 140 (DCZero ≼ α)] [Source 140 InferredType (DCSort α)]
+
+
+stale-edit : UniverseEdit
+stale-edit = AppendConstraint (at 141 (ℓ ≼ α))
+
+
+stale-candidate-blocked? : Nat → Bool
+stale-candidate-blocked? fuel =
+  propose fuel stale-ledger
+    | Left _ = False
+    | Right old →
+        accept-proposal fuel (apply-edit stale-edit stale-ledger) old
+          | Left (IncorrectRevision _ _) = True
+          | _ = False
+
+
+rollback-preserves-source? : Nat → Bool
+rollback-preserves-source? fuel =
+  transact-one fuel stale-ledger
+    (AppendConstraint (at 142 (↑ ℓ ≼ ℓ)))
+      | RolledBack original _ =
+          same-ledger-content? stale-ledger original
+      | Applied _ _ = False
+
+
+;;; IX. Universal top-level observational suite
+
+| Revisions can coincide after branching. A proposal from one source
+| ledger must not authorize a different ledger merely at the same count.
+same-revision-ledger-rejected? : Nat → Bool
+same-revision-ledger-rejected? fuel =
+  propose fuel stale-ledger
+    | Left _ = False
+    | Right old =
+        accept-proposal fuel
+          (Ledger 1 RequireExplicitConstraints
+            [at 140 (DCZero ≼ α), at 141 (ℓ ≼ α)]
+            [Source 140 InferredType (DCSort α)]) old
+          | Left ConstraintLedgerChanged = True
+          | _ = False
+
+
+strict-policy-proposal-rejected? : Nat → Bool
+strict-policy-proposal-rejected? fuel =
+  propose fuel (Ledger 1 DefaultUnconstrainedToZero [] unconstrained-source)
+    | Left _ = False
+    | Right defaulted =
+        accept-proposal fuel
+          (Ledger 1 RequireExplicitConstraints [] unconstrained-source) defaulted
+          | Left (ValidationFailure (UnknownSourceMetas [19])) = True
+          | _ = False
+
+
+forged-empty-ledger-rejected? : Nat → Bool
+forged-empty-ledger-rejected? fuel =
+  accept-proposal fuel
+    (Ledger 1 RequireExplicitConstraints [at 151 (↑ ℓ ≼ ℓ)] [])
+    (Proposed 1 (SourceElaborated (Ground []) [] []))
+    | Left ConstraintLedgerChanged = True
+    | _ = False
+
+
+current-proposal-accepted? : Nat → Bool
+current-proposal-accepted? fuel =
+  propose fuel stale-ledger
+    | Left _ = False
+    | Right current → accept-proposal fuel stale-ledger current
+        | Right _ = True
+        | _ = False
+
+
+origin-change-rejected? : Nat → Bool
+origin-change-rejected? fuel =
+  propose fuel stale-ledger
+    | Left _ = False
+    | Right old =
+        accept-proposal fuel
+          (Ledger 1 RequireExplicitConstraints [at 999 (DCZero ≼ α)]
+            [Source 140 InferredType (DCSort α)]) old
+          | Left ConstraintLedgerChanged = True
+          | _ = False
+
+
+forged-closed-source-rejected? : Nat → Bool
+forged-closed-source-rejected? fuel =
+  propose fuel stale-ledger
+    | Left _ = False
+    | Right (Proposed revision (SourceElaborated env ledger _)) =
+        accept-proposal fuel stale-ledger
+          (Proposed revision (SourceElaborated env ledger
+            [ClosedSource 140 InferredType (DCSort (↑ DCZero))]))
+          | Left ReplayRejected = True
+          | _ = False
+
+| A host compiling this module must evaluate the actual Monad definitions.
+| Success of an external Python model is not a substitute for this result.
+run-all-universe-canaries : Nat → Bool
+run-all-universe-canaries fuel =
+  all-passed? (run-universe-examples fuel) and
+  expect-chain fuel and
+  expect-diamond fuel and
+  close-dependent-examples? fuel and
+  strict-default-blocks? fuel and
+  explicit-default-works? fuel and
+  stale-candidate-blocked? fuel and
+  rollback-preserves-source? fuel and
+  same-revision-ledger-rejected? fuel and
+  strict-policy-proposal-rejected? fuel and
+  forged-empty-ledger-rejected? fuel and
+  current-proposal-accepted? fuel and
+  origin-change-rejected? fuel and
+  forged-closed-source-rejected? fuel
+
+
+failed-universe-canaries : Nat → List Nat
+failed-universe-canaries fuel =
+  failure-identifiers (run-universe-examples fuel)
+
+
+tests
+  assert-eq (same-revision-ledger-rejected? 256) True "same revision does not identify the constraint ledger"
+  assert-eq (strict-policy-proposal-rejected? 256) True "strict policy cannot inherit foreign defaulting"
+  assert-eq (forged-empty-ledger-rejected? 256) True "proposal cannot erase a contradictory ledger"
+  assert-eq (current-proposal-accepted? 256) True "unchanged current proposal still replays"
+  assert-eq (origin-change-rejected? 256) True "source origins belong to the replay request"
+  assert-eq (forged-closed-source-rejected? 256) True "closed source is independently reconstructed"
+  assert-eq (run-all-universe-canaries 256) True "original universe suite and transaction adversaries"

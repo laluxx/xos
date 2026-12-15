@@ -1,0 +1,232 @@
+;;; KernelTelescopeProgram.mon --- Atomic replay of aligned dependent telescopes
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core atomic-admission telescope self-hosting compiler-worklist
+
+;;; Commentary:
+
+ One source-to-proof transaction checks (1) the original global signature,
+ (2) requested declarations, (3) the original local context, (4) every
+ dependent telescope binder, and (5) all terminal family/term obligations.
+
+ Each later obligation is checked using the SAME verified KernelSignature
+ and the SAME previously constructed alignment. A failed final goal does
+ not expose a partially certified batch. Nothing here commits definitions
+ to the production compiler, but the result is an appropriate proof-indexed
+ handoff for the production HIR worklist once integrated.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelTelescopeAlignment
+import Syntax.Agda.Core.Checkers.CertifiedSignature
+import Syntax.Agda.Core.Checkers.KernelAdmission
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelTelescopeAlignmentChecking
+
+module Syntax.Agda.Core.Checkers.KernelTelescopeProgram where
+
+
+;;; I. Intrinsically scoped compiler goals after ALL telescope binders
+
+| The original telescope, rather than the request's printed names,
+| determines the scope m of every terminal goal.
+data KernelTelescopeGoal :: Nat → Set
+  GoalTelescopeFamily : (B C : Term m) → KernelTelescopeGoal m
+  GoalTelescopeTerm : (T t u : Term m) → KernelTelescopeGoal m
+
+| The output retains the exact requested endpoints as proof indices.
+data CheckedTelescopeGoal ::
+  KernelSignature Σ keys → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) → KernelTelescopeGoal m → Set
+  HasTelescopeFamily :
+    KernelTelescopeFamily kernel Γ raw B C →
+    CheckedTelescopeGoal kernel Γ raw (GoalTelescopeFamily B C)
+  HasTelescopeTerm :
+    KernelTelescopeTerm kernel Γ raw T t u →
+    CheckedTelescopeGoal kernel Γ raw (GoalTelescopeTerm T t u)
+
+
+;;; II. A whole list of typed goals is committed or rejected together
+
+data CheckedTelescopeGoals ::
+  KernelSignature Σ keys → Context n →
+  (raw : KernelRawTelescope n m) → List (KernelTelescopeGoal m) → Set
+  TelescopeGoalsDone : CheckedTelescopeGoals kernel Γ raw []
+  TelescopeGoalsCons :
+    CheckedTelescopeGoal kernel Γ raw goal →
+    CheckedTelescopeGoals kernel Γ raw tail →
+    CheckedTelescopeGoals kernel Γ raw (goal ∷ tail)
+
+checked-telescope-goal-count :
+  CheckedTelescopeGoals kernel Γ raw goals → Nat
+checked-telescope-goal-count TelescopeGoalsDone = Z
+checked-telescope-goal-count (TelescopeGoalsCons _ tail) =
+  S (checked-telescope-goal-count tail)
+
+
+data TelescopeGoalError :: Set
+  TelescopeGoalBadFamily : TelescopeFamilyError → TelescopeGoalError
+  TelescopeGoalBadTerm : TelescopeTermError → TelescopeGoalError
+  TelescopeGoalAt : Nat → TelescopeGoalError → TelescopeGoalError
+
+| This is a checked operation. It NEVER accepts the goal certificate as
+| input, and never reuses a proof formed under a different telescope.
+check-telescope-goal :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) →
+  KernelAlignedTelescope kernel Γ raw →
+  (goal : KernelTelescopeGoal m) →
+  Either TelescopeGoalError (CheckedTelescopeGoal kernel Γ raw goal)
+check-telescope-goal comparisonFuel headBudget checkFuel kernel Γ
+    raw aligned (GoalTelescopeFamily B C) =
+  check-telescope-family-with comparisonFuel headBudget checkFuel
+    kernel Γ raw aligned B C
+    | Left err → Left (TelescopeGoalBadFamily err)
+    | Right proof → Right (HasTelescopeFamily proof)
+check-telescope-goal comparisonFuel headBudget checkFuel kernel Γ
+    raw aligned (GoalTelescopeTerm T t u) =
+  check-telescope-term-with comparisonFuel headBudget checkFuel
+    kernel Γ raw aligned T t u
+    | Left err → Left (TelescopeGoalBadTerm err)
+    | Right proof → Right (HasTelescopeTerm proof)
+
+check-telescope-goals-from :
+  (position comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) →
+  KernelAlignedTelescope kernel Γ raw →
+  (goals : List (KernelTelescopeGoal m)) →
+  Either TelescopeGoalError (CheckedTelescopeGoals kernel Γ raw goals)
+check-telescope-goals-from _ _ _ _ _ _ _ _ [] =
+  Right TelescopeGoalsDone
+check-telescope-goals-from position comparisonFuel headBudget checkFuel
+    kernel Γ raw aligned (goal ∷ rest) =
+  check-telescope-goal comparisonFuel headBudget checkFuel
+    kernel Γ raw aligned goal
+    | Left err → Left (TelescopeGoalAt position err)
+    | Right head →
+        check-telescope-goals-from (S position) comparisonFuel
+          headBudget checkFuel kernel Γ raw aligned rest
+          | Left err → Left err
+          | Right tail → Right (TelescopeGoalsCons head tail)
+
+
+;;; III. Original source syntax and the verified transaction
+
+| No caller may supply a KernelSignature or a proof of telescope equality
+| in place of the raw declarations, telescope and term goals.
+data KernelTelescopeProgram :: Nat → Nat → Set
+  TelescopeProgram :
+    List KernelRequest → KernelRawTelescope n m →
+    List (KernelTelescopeGoal m) → KernelTelescopeProgram n m
+
+raw-program-requests : KernelTelescopeProgram n m → List KernelRequest
+raw-program-requests (TelescopeProgram requests _ _) = requests
+
+raw-program-telescope : KernelTelescopeProgram n m → KernelRawTelescope n m
+raw-program-telescope (TelescopeProgram _ raw _) = raw
+
+raw-program-goal-count : KernelTelescopeProgram n m → Nat
+raw-program-goal-count (TelescopeProgram _ _ goals) = length goals
+
+| Type indices ensure that the published evidence belongs to exactly the
+| original raw telescope, not merely a telescope of the same length.
+data VerifiedTelescopeProgram ::
+  Signature k → Context n → KernelTelescopeProgram n m → Set
+  TelescopeProgramCommitted :
+    (keys : List Nat) →
+    (kernel : KernelSignature Σ keys) →
+    KernelValidContext kernel Γ →
+    (alignment : KernelAlignedTelescope kernel Γ raw) →
+    CheckedTelescopeGoals kernel Γ raw goals →
+    VerifiedTelescopeProgram Σ Γ (TelescopeProgram requests raw goals)
+
+verified-binder-count :
+  VerifiedTelescopeProgram Σ Γ (TelescopeProgram requests raw goals) → Nat
+verified-binder-count (TelescopeProgramCommitted _ _ _ alignment _) =
+  alignment-depth alignment
+
+verified-goal-count :
+  VerifiedTelescopeProgram Σ Γ (TelescopeProgram requests raw goals) → Nat
+verified-goal-count (TelescopeProgramCommitted _ _ _ _ checked) =
+  checked-telescope-goal-count checked
+
+verified-declaration-count :
+  VerifiedTelescopeProgram Σ Γ (TelescopeProgram requests raw goals) → Nat
+verified-declaration-count (TelescopeProgramCommitted keys _ _ _ _) =
+  length keys
+
+
+;;; IV. Replay from an original untrusted global signature
+
+data TelescopeProgramError :: Set
+  TelescopeGlobalRejected : CertificationError → TelescopeProgramError
+  TelescopeAdmissionRejected : KernelAdmissionError → TelescopeProgramError
+  TelescopeOriginalContextRejected : NativeCheckError → TelescopeProgramError
+  TelescopeBindersRejected : TelescopeAlignmentError → TelescopeProgramError
+  TelescopeGoalsRejected : TelescopeGoalError → TelescopeProgramError
+
+replay-raw-telescope-program :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (Σ : Signature k) → (Γ : Context n) →
+  (program : KernelTelescopeProgram n m) →
+  Either TelescopeProgramError (VerifiedTelescopeProgram Σ Γ program)
+replay-raw-telescope-program comparisonFuel headBudget checkFuel Σ Γ
+    (TelescopeProgram requests raw goals) =
+  certify checkFuel Σ
+    | Left err → Left (TelescopeGlobalRejected err)
+    | Right certified →
+        admit-kernel-batch checkFuel (start-kernel certified) requests
+          | Left err → Left (TelescopeAdmissionRejected err)
+          | Right (Transaction keys kernel) →
+              check-native-context checkFuel kernel Γ
+                | Left err → Left (TelescopeOriginalContextRejected err)
+                | Right validΓ →
+                    check-telescope-alignment comparisonFuel headBudget
+                      checkFuel kernel Γ raw
+                      | Left err → Left (TelescopeBindersRejected err)
+                      | Right aligned →
+                          check-telescope-goals-from Z comparisonFuel
+                            headBudget checkFuel kernel Γ raw aligned goals
+                            | Left err → Left (TelescopeGoalsRejected err)
+                            | Right accepted →
+                                Right (TelescopeProgramCommitted keys
+                                  kernel validΓ aligned accepted)
+
+
+;;; V. A non-authoritative report for diagnostics
+
+data TelescopeProgramReport :: Set
+  TelescopeProgramAccepted : Nat → Nat → Nat → TelescopeProgramReport
+  TelescopeProgramRejected : TelescopeProgramError → TelescopeProgramReport
+
+inspect-telescope-program :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (Σ : Signature k) → (Γ : Context n) →
+  KernelTelescopeProgram n m → TelescopeProgramReport
+inspect-telescope-program comparisonFuel headBudget checkFuel Σ Γ program =
+  replay-raw-telescope-program comparisonFuel headBudget checkFuel
+    Σ Γ program
+    | Left err → TelescopeProgramRejected err
+    | Right proof → TelescopeProgramAccepted
+        (verified-declaration-count proof)
+        (verified-binder-count proof)
+        (verified-goal-count proof)
+
+
+;;; VI. The missing theorem is deliberately NOT smuggled into the program
+
+| Nothing turns TelescopeProgramAccepted into KernelHasType or KernelConverts.
+| A production transaction must recheck the original proof against its
+| authoritative signature, then record the verified HIR object. Supporting
+| context-morphism equivalence and hereditary substitution remain separate
+| kernel obligations, not unchecked shortcuts around this replay.

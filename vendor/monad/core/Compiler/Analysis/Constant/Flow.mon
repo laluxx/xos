@@ -1,0 +1,204 @@
+;;; Flow.mon --- Conditional equations over typed SSA block arguments
+
+:author   Laluxx
+:version  0.23.0
+:keywords compiler executable edges SSA abstract transfer semantics
+
+;;; Commentary:
+
+ RuntimeHIR is already a nominal SSA language. Each destination binder is
+ the result of a phi, and each source edge contributes its positional
+ argument. Original erasure admission rules out duplicate source/target
+ pairs. Consequently the ordered pair is a sufficient edge identity.
+
+ A transfer reads one immutable input state. It contributes definitions,
+ executable edges and incoming phi facts to an accumulated output state.
+ No transfer retracts an edge or replaces an old fact without joining it.
+ In particular a loop that changes a condition from exact to varying
+ discovers additional edges instead of forgetting its earlier iteration.
+
+ The finite equations are shared by the worklist and the synchronous
+ validator. They are the semantic specification, not a solver schedule.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Constant.Domain
+
+module Compiler.Analysis.Constant.Flow where
+
+
+;;; I. A product lattice: facts, executable blocks and executable edges
+
+data ConstantEdge :: Set
+  FlowEdge : BlockId → BlockId → ConstantEdge
+
+
+edge-equal? : ConstantEdge → ConstantEdge → Bool
+edge-equal? (FlowEdge a b) (FlowEdge c d) = nat-equal? a c and nat-equal? b d
+
+
+edge-present? : ConstantEdge → List ConstantEdge → Bool
+edge-present? _ [] = False
+edge-present? edge (other ∷ rest) = edge-equal? edge other or edge-present? edge rest
+
+
+insert-edge : ConstantEdge → List ConstantEdge → List ConstantEdge
+insert-edge edge edges =
+  edge-present? edge edges
+    | True = edges
+    | False = edge ∷ edges
+
+
+edges-contained? : List ConstantEdge → List ConstantEdge → Bool
+edges-contained? [] _ = True
+edges-contained? (edge ∷ rest) edges =
+  edge-present? edge edges and edges-contained? rest edges
+
+
+data ConstantState :: Set
+  FlowState : List ConstantEntry → List BlockId → List ConstantEdge → ConstantState
+
+
+flow-facts : ConstantState → List ConstantEntry
+flow-facts (FlowState facts _ _) = facts
+
+
+flow-blocks : ConstantState → List BlockId
+flow-blocks (FlowState _ blocks _) = blocks
+
+
+flow-edges : ConstantState → List ConstantEdge
+flow-edges (FlowState _ _ edges) = edges
+
+
+initial-flow : RuntimeFunction → ConstantState
+initial-flow source = FlowState [] [runtime-entry source] []
+
+
+flow-equal? : ConstantState → ConstantState → Bool
+flow-equal? a b =
+  facts-equal? (flow-facts a) (flow-facts b) and
+  set=? (flow-blocks a) (flow-blocks b) and
+  edges-contained? (flow-edges a) (flow-edges b) and
+  edges-contained? (flow-edges b) (flow-edges a)
+
+
+raise-value : ValueId → ConstantFact → ConstantState → ConstantState
+raise-value name fact (FlowState facts blocks edges) =
+  FlowState (raise-fact name fact facts) blocks edges
+
+
+mark-edge : BlockId → BlockId → ConstantState → ConstantState
+mark-edge from target (FlowState facts blocks edges) =
+  FlowState facts (insertⁿ target blocks) (insert-edge (FlowEdge from target) edges)
+
+
+;;; II. Positional incoming equations read the predecessor snapshot
+
+contribute-arguments : List ConstantEntry → List RuntimeBinder → List RuntimeAtom →
+                       ConstantState → ConstantState
+contribute-arguments before (binder ∷ binders) (atom ∷ atoms) state =
+  contribute-arguments before binders atoms
+    (raise-value (binder-identity binder) (atom-fact before atom) state)
+contribute-arguments _ _ _ state = state
+
+
+contribute-target : List RuntimeBlock → List ConstantEntry → BlockId →
+                    RuntimeTarget → ConstantState → ConstantState
+contribute-target blocks before from (HTarget target arguments) state =
+  find-runtime-block target blocks
+    | Nothing = state
+    | Just block =
+        contribute-arguments before (runtime-block-parameters block) arguments
+          (mark-edge from target state)
+
+
+;;; III. Only a proved Boolean may restrict an outgoing edge
+
+feasible-targets : List ConstantEntry → RuntimeTerminator → List RuntimeTarget
+feasible-targets _ (HJump target) = [target]
+feasible-targets facts (HBranch test yes no) =
+  atom-fact facts test
+    | Absent = []
+    | Exact (pos Z) = [no]
+    | Exact (pos (S Z)) = [yes]
+    | _ = [yes, no]
+feasible-targets _ _ = []
+
+
+contribute-targets : List RuntimeBlock → List ConstantEntry → BlockId →
+                     List RuntimeTarget → ConstantState → ConstantState
+contribute-targets _ _ _ [] state = state
+contribute-targets blocks before from (target ∷ rest) state =
+  contribute-targets blocks before from rest
+    (contribute-target blocks before from target state)
+
+
+contribute-instructions : List ConstantEntry → List RuntimeInstruction →
+                          ConstantState → ConstantState
+contribute-instructions _ [] state = state
+contribute-instructions before (instruction ∷ rest) state =
+  contribute-instructions before rest
+    (raise-value (binder-identity (runtime-instruction-binder instruction))
+      (instruction-fact before instruction) state)
+
+
+transfer-block : List RuntimeBlock → ConstantState → RuntimeBlock →
+                 ConstantState → ConstantState
+transfer-block blocks before (HBlock name _ code terminal) output =
+  (_∈?_ name (flow-blocks before))
+    | False = output
+    | True =
+        contribute-targets blocks (flow-facts before) name
+          (feasible-targets (flow-facts before) terminal)
+          (contribute-instructions (flow-facts before) code output)
+
+
+;;; IV. A finite-height bound, independent of nominal identifier magnitude
+
+| Each fact rises at most twice, each block and each edge at most once.
+| Two edges per original block is an upper bound on this HIR's edge count.
+flow-height : RuntimeFunction → Nat
+flow-height source =
+  flow-height-counts (length (runtime-all-binders (runtime-blocks source)))
+    (length (runtime-blocks source))
+
+
+flow-height-counts : Nat → Nat → Nat
+flow-height-counts values blocks =
+  nat-add (nat-add values values) (nat-add blocks (nat-add blocks blocks))
+
+
+;;; V. No unresolved executable definition can authorize a rewrite
+
+binders-present? : List ConstantEntry → List RuntimeBinder → Bool
+binders-present? _ [] = True
+binders-present? facts (binder ∷ rest) =
+  fact-present? (lookup-fact (binder-identity binder) facts) and
+  binders-present? facts rest
+
+
+terminal-present? : List ConstantEntry → RuntimeTerminator → Bool
+terminal-present? facts (HBranch test _ _) = fact-present? (atom-fact facts test)
+terminal-present? _ _ = True
+
+
+flow-resolved? : ConstantState → List RuntimeBlock → Bool
+flow-resolved? _ [] = True
+flow-resolved? state (block ∷ rest) =
+  (_∈?_ (runtime-block-name block) (flow-blocks state))
+    | False = flow-resolved? state rest
+    | True =
+        binders-present? (flow-facts state) (runtime-block-binders block) and
+        terminal-present? (flow-facts state) (runtime-block-terminator block) and
+        flow-resolved? state rest

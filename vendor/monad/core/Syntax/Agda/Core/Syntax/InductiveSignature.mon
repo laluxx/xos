@@ -1,0 +1,180 @@
+;;; InductiveSignature.mon --- Checked inductive entries in the global world
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core certified-signatures nominal-constructor-origin inductive-world
+
+;;; Commentary:
+
+ A checked world extends the very same ordinary certified global signature
+ with inductive entries. It does not maintain another registry of definitions.
+ The index of the world records ALL occupied nominal identifiers, including
+ family, generated module and constructor identities. A namespace view may
+ rename these objects but cannot alter the certificate or their identities.
+
+ The closed non-indexed certification fragment is executable. Parameterized
+ and indexed families remain first-class declarations but do not acquire a
+ kernel certificate without their remaining index-typing obligations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Data.Maybe
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.SignatureMembership
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Rules.InductiveFormation
+import Syntax.Agda.Core.Rules.InductiveUniverseBounds
+import Syntax.Agda.Core.Checkers.FamilyAdmission
+
+module Syntax.Agda.Core.Syntax.InductiveSignature where
+
+
+;;; I. Finite, constructively checked nominal sets
+
+constructor-keys : List (Constructor n) → List Nat
+constructor-keys [] = []
+constructor-keys (constructor ∷ rest) =
+  constructor-id constructor ∷ constructor-keys rest
+
+family-keys : DataFamily n → List Nat
+family-keys (DataBind _ rest) = family-keys rest
+family-keys (DataBody id mid _ _ constructors) =
+  id ∷ mid ∷ constructor-keys constructors
+
+| The absence proof cannot be obtained from a string or from a Boolean
+| cast. It is built from apartness for every actual occupant.
+data NotIn :: Nat → List Nat → Set
+  NotNil  : NotIn id []
+  NotNext : Apart id head → NotIn id tail → NotIn id (head ∷ tail)
+
+not-in : (id : Nat) → (keys : List Nat) → Maybe (NotIn id keys)
+not-in id [] = Just NotNil
+not-in id (head ∷ tail) =
+  flatMap (apart-nat id head)
+    (λ distinct →
+      flatMap (not-in id tail)
+        (λ rest → Just (NotNext distinct rest)))
+
+| Unique is constructively established even among the keys of ONE family.
+| For example, a constructor cannot use the family or module identifier.
+data UniqueKeys :: List Nat → Set
+  NoKeys  : UniqueKeys []
+  KeyCons : NotIn id tail → UniqueKeys tail → UniqueKeys (id ∷ tail)
+
+unique-keys : (keys : List Nat) → Maybe (UniqueKeys keys)
+unique-keys [] = Just NoKeys
+unique-keys (id ∷ tail) =
+  flatMap (not-in id tail)
+    (λ first →
+      flatMap (unique-keys tail)
+        (λ rest → Just (KeyCons first rest)))
+
+| Each newly introduced key is distinct from EVERY name already published
+| in the same world. That property survives transactional extension.
+data DisjointKeys :: List Nat → List Nat → Set
+  DisjointNil  : DisjointKeys [] used
+  DisjointCons : NotIn id used → DisjointKeys rest used →
+                 DisjointKeys (id ∷ rest) used
+
+disjoint-keys : (fresh : List Nat) → (used : List Nat) →
+                Maybe (DisjointKeys fresh used)
+disjoint-keys [] used = Just DisjointNil
+disjoint-keys (id ∷ rest) used =
+  flatMap (not-in id used)
+    (λ first →
+      flatMap (disjoint-keys rest used)
+        (λ later → Just (DisjointCons first later)))
+
+| Names occupied by ordinary definitions are protected too. A fresh
+| inductive constructor cannot impersonate an earlier Global definition.
+data FreshOrdinary :: Signature k → List Nat → Set
+  OrdinaryNil  : FreshOrdinary Σ []
+  OrdinaryCons : Fresh Σ id → FreshOrdinary Σ rest →
+                 FreshOrdinary Σ (id ∷ rest)
+
+fresh-ordinary : (checked : CheckedSignature Σ) → (keys : List Nat) →
+                 Maybe (FreshOrdinary Σ keys)
+fresh-ordinary _ [] = Just OrdinaryNil
+fresh-ordinary checked (id ∷ rest) =
+  flatMap (fresh-checked checked id)
+    (λ first →
+      flatMap (fresh-ordinary checked rest)
+        (λ later → Just (OrdinaryCons first later)))
+
+
+;;; II. Certified introduction rules for the supported kernel fragment
+
+| Every certificate is indexed by the ACTUAL immutable source family.
+| Constructor types and functional recursive fields are checked by a
+| family-specific judgment; bounded receipts retain every actual field sort. The ordinary signature stays checked by the
+| existing CheckedSignature, so no source flag can introduce axioms.
+data CertifiedInductive :: Signature k → DataFamily 0 → Set
+  CertifiedClosed :
+                    (valid : CheckedSignature Σ) →
+                    ClosedLevel level →
+                    (safe : StagedFamily (DataBody id mid name level cs)) →
+                    (forms : ConstructorFormations Σ id Empty cs) →
+                    BoundedConstructorFormations forms level →
+                    (unique : UniqueKeys (family-keys (DataBody id mid name level cs))) →
+                    (fresh : FreshOrdinary Σ (family-keys (DataBody id mid name level cs))) →
+                    CertifiedInductive Σ (DataBody id mid name level cs)
+
+| This certifies the *syntactic introduction fragment* of a family. It
+| does not yet provide a HasType typing derivation for Con/Case: those
+| require the joint inductive typing rules and subject-reduction theorem.
+| The accepted family cannot smuggle an arbitrary definition into Σ.
+
+
+;;; III. Signature-indexed, immutable inductive extensions
+
+| The second index is the exact list of occupied inductive origins.
+| It is not trusted just because an enclosing parser claims it is current.
+data InductiveWorld :: Signature k → List Nat → Set
+  WorldEmpty : CheckedSignature Σ → InductiveWorld Σ []
+  WorldAdd   : (prefix : InductiveWorld Σ occupied) →
+               (family : DataFamily 0) →
+               CertifiedInductive Σ family →
+               DisjointKeys (family-keys family) occupied →
+               InductiveWorld Σ (family-keys family ++ occupied)
+
+| Lookup evidence is a position in the ORIGINAL immutable world.
+data InductiveMember :: InductiveWorld Σ keys → DataFamily 0 → Set
+  Here  : InductiveMember (WorldAdd prefix family cert fresh) family
+  There : InductiveMember prefix family →
+          InductiveMember (WorldAdd prefix other cert fresh) family
+
+| The certificate is carried with each lookup. An external caller never
+| supplies a separate purported proof for a named constructor.
+data LocatedFamily :: InductiveWorld Σ keys → Set
+  Located : (family : DataFamily 0) → CertifiedInductive Σ family →
+            InductiveMember world family → LocatedFamily world
+
+lookup-family : (world : InductiveWorld Σ keys) → Nat →
+                Maybe (LocatedFamily world)
+lookup-family (WorldEmpty _) _ = Nothing
+lookup-family (WorldAdd prefix family cert fresh) id =
+  equal-nat id (family-id family)
+    | Just refl → Just (Located family cert Here)
+    | Nothing →
+        lookup-family prefix id
+          | Nothing → Nothing
+          | Just (Located older certificate membership) →
+              Just (Located older certificate (There membership))
+
+world-occupied : InductiveWorld Σ keys → List Nat
+world-occupied (WorldEmpty _) = []
+world-occupied (WorldAdd prefix family cert distinct) =
+  _++_ (family-keys family) (world-occupied prefix)
+
+world-signature : InductiveWorld Σ keys → CheckedSignature Σ
+world-signature (WorldEmpty checked) = checked
+world-signature (WorldAdd previous _ _ _) = world-signature previous
+
+| The source-level language may still present a type and its generated
+| module under the same SPELLING. IDs remain globally disjoint here.

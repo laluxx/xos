@@ -1,0 +1,45 @@
+"""A pinned optional builder works without altering the host's Nix services."""
+import os
+import unittest
+from unittest.mock import patch
+
+from xos.backend import nix_command
+from xos.config import ROOT
+
+
+class ContainerTests(unittest.TestCase):
+    def test_container_is_explicit_and_pinned(self):
+        with patch.dict(os.environ, {"XOS_BUILDER": "container"}):
+            command = nix_command()
+        self.assertEqual(command[:3], ["docker", "run", "--rm"])
+        self.assertTrue(any("nixos/nix@sha256:" in arg for arg in command))
+        self.assertNotIn("--privileged", command)
+        self.assertNotIn("/var/run/docker.sock", " ".join(command))
+        self.assertIn("readonly", " ".join(command))
+
+    def test_native_is_default(self):
+        with patch.dict(os.environ, {"XOS_BUILDER": "native"}):
+            self.assertEqual(nix_command()[0], "nix")
+
+    def test_unknown_builder_rejected(self):
+        with patch.dict(os.environ, {"XOS_BUILDER": "unknown"}):
+            with self.assertRaises(ValueError):
+                nix_command()
+
+    def test_auto_falls_back_when_native_store_is_unavailable(self):
+        import subprocess
+        from xos.backend import selected_builder
+        with patch.dict(os.environ, {"XOS_BUILDER": "auto"}), patch("xos.backend.shutil.which", return_value="tool"):
+            with patch("xos.backend.subprocess.run", side_effect=[subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]):
+                self.assertEqual(selected_builder(), "container")
+
+    def test_auto_prefers_a_working_native_store(self):
+        import subprocess
+        from xos.backend import selected_builder
+        with patch.dict(os.environ, {"XOS_BUILDER": "auto"}), patch("xos.backend.shutil.which", return_value="tool"):
+            with patch("xos.backend.subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
+                self.assertEqual(selected_builder(), "native")
+
+
+if __name__ == "__main__":
+    unittest.main()

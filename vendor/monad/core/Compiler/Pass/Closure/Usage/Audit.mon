@@ -1,0 +1,213 @@
+;;; Audit.mon --- Independent strict strengthening relation
+
+:author   Laluxx
+:version  0.34.0
+:keywords compiler closure translation validation subtelescope strictness
+
+;;; Commentary:
+
+ The candidate need not be minimal. We check that its body is an ordered
+ subsequence, that omitted instructions are total and effect-free, and
+ that retained definitions are closed under their original dependencies.
+ Fresh lexical admission establishes the last property independently of
+ demand discovery. The checker does not import Demand's backward scan or
+ Projection's masks. It derives positional selections from actual formals.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Builtin.String
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.Analysis.Closure.Scope
+import Compiler.Analysis.Demand.Graph
+import Compiler.Driver.RuntimeHIR
+
+module Compiler.Pass.Closure.Usage.Audit where
+
+
+| An omitted instruction must have no observable evaluation of its own.
+| The shared total-word contract is the semantic assumption of this pass.
+may-omit? : RuntimeInstruction → Bool
+may-omit? (HCall _ _ _) = False
+may-omit? (HPrimitive _ op _) = removable-word? op
+
+
+| Matching identity alone is insufficient: the operation, representation
+| and all operands must be exactly those of the source instruction.
+| A skipped definition cannot be used by the candidate (fresh admission).
+body-subsequence? : List RuntimeInstruction → List RuntimeInstruction → Bool
+body-subsequence? [] [] = True
+body-subsequence? [] (_ ∷ _) = False
+body-subsequence? (i ∷ is) [] = may-omit? i and body-subsequence? is []
+body-subsequence? (i ∷ is) (j ∷ js) =
+  same-runtime-instruction? i j
+    | True  = body-subsequence? is js
+    | False = may-omit? i and body-subsequence? is (j ∷ js)
+
+
+same-formal? : RuntimeParameter → RuntimeParameter → Bool
+same-formal? a b =
+  nat-equal? (parameter-identity a) (parameter-identity b) and
+  runtime-type=? (parameter-representation a) (parameter-representation b)
+
+
+| Every retained formal must be an original formal in original order.
+| Source admission guarantees identities are unique, making the matching
+| of a retained formal to its original slot unambiguous.
+telescope-subsequence? : List RuntimeParameter → List RuntimeParameter → Bool
+telescope-subsequence? [] [] = True
+telescope-subsequence? [] (_ ∷ _) = False
+telescope-subsequence? (_ ∷ ps) [] = telescope-subsequence? ps []
+telescope-subsequence? (p ∷ ps) (q ∷ qs) =
+  same-formal? p q
+    | True  = telescope-subsequence? ps qs
+    | False = telescope-subsequence? ps (q ∷ qs)
+
+
+| Walk the original telescope and original actuals together, checking
+| that each retained slot denotes exactly the original operand. No
+| evaluation or substitution of a caller's atom takes place here.
+actuals-agree? : List RuntimeParameter → List RuntimeParameter →
+                 List RuntimeAtom → List RuntimeAtom → Bool
+actuals-agree? [] [] [] [] = True
+actuals-agree? (p ∷ ps) [] (_ ∷ xs) [] = actuals-agree? ps [] xs []
+actuals-agree? (p ∷ ps) (q ∷ qs) (x ∷ xs) ys =
+  same-formal? p q
+    | False = actuals-agree? ps (q ∷ qs) xs ys
+    | True  =
+        ys
+          | [] = False
+          | y ∷ tail = same-runtime-atom? x y and actuals-agree? ps qs xs tail
+actuals-agree? _ _ _ _ = False
+
+
+code-agrees? : ClosureCode → ClosureCode → Bool
+code-agrees? a b =
+  nat-equal? (code-id a) (code-id b) and
+  telescope-subsequence? (code-captures a) (code-captures b) and
+  telescope-subsequence? (code-arguments a) (code-arguments b) and
+  runtime-type=? (code-result a) (code-result b) and
+  body-subsequence? (code-instructions a) (code-instructions b) and
+  same-runtime-atom? (code-return a) (code-return b)
+
+
+codes-agree? : List ClosureCode → List ClosureCode → Bool
+codes-agree? [] [] = True
+codes-agree? (a ∷ as) (b ∷ bs) = code-agrees? a b and codes-agree? as bs
+codes-agree? _ _ = False
+
+
+| Retain original construction events as the authority on invocation
+| identity. A forged candidate cannot change the code associated with a
+| closure even if both declarations happen to have identical signatures.
+record AuditEnvironment : Set where
+  constructor AuditEnv
+  field
+    original-codes  : List ClosureCode
+    candidate-codes : List ClosureCode
+    original-bound  : List BoundClosure
+
+
+capture-agrees? : AuditEnvironment → CodeId → List RuntimeAtom → List RuntimeAtom → Bool
+capture-agrees? env code xs ys =
+  find-code code (original-codes env)
+    | Nothing = False
+    | Just a =
+        find-code code (candidate-codes env)
+          | Nothing = False
+          | Just b = actuals-agree? (code-captures a) (code-captures b) xs ys
+
+
+arguments-agree? : AuditEnvironment → CodeId → List RuntimeAtom → List RuntimeAtom → Bool
+arguments-agree? env code xs ys =
+  find-code code (original-codes env)
+    | Nothing = False
+    | Just a =
+        find-code code (candidate-codes env)
+          | Nothing = False
+          | Just b = actuals-agree? (code-arguments a) (code-arguments b) xs ys
+
+
+| Compare the caller in lockstep. Caller computations are never erased
+| here, even if their results occur solely in discarded actual slots.
+steps-agree? : AuditEnvironment → List ClosureStep → List ClosureStep → Bool
+steps-agree? _ [] [] = True
+steps-agree? env (SClosure owner code xs ∷ as) (SClosure other label ys ∷ bs) =
+  nat-equal? owner other and nat-equal? code label and capture-agrees? env code xs ys and
+  steps-agree? (AuditEnv (original-codes env) (candidate-codes env)
+    (CapturedClosure owner code xs ∷ original-bound env)) as bs
+steps-agree? env (SInvoke binder owner xs ∷ as) (SInvoke result other ys ∷ bs) =
+  find-bound owner (original-bound env)
+    | Nothing = False
+    | Just bound =
+        same-runtime-binder? binder result and nat-equal? owner other and
+        arguments-agree? env (bound-code bound) xs ys and steps-agree? env as bs
+steps-agree? env (SPrimitive binder op xs ∷ as) (SPrimitive result other ys ∷ bs) =
+  same-runtime-instruction? (HPrimitive binder op xs) (HPrimitive result other ys) and
+  steps-agree? env as bs
+steps-agree? env (SForeign binder symbol xs ∷ as) (SForeign result other ys ∷ bs) =
+  same-runtime-instruction? (HCall binder symbol xs) (HCall result other ys) and
+  steps-agree? env as bs
+steps-agree? _ _ _ = False
+
+
+| Exported function and foreign ABI signatures are not strengthened.
+| Only private, statically resolved closure code telescopes are changed.
+interface-agrees? : ClosureProgram → ClosureProgram → Bool
+interface-agrees? a b =
+  primStringEquality (closure-owner a) (closure-owner b) and
+  same-runtime-parameters? (closure-parameters a) (closure-parameters b) and
+  same-runtime-foreigns? (closure-foreigns a) (closure-foreigns b) and
+  runtime-type=? (closure-result a) (closure-result b) and
+  same-runtime-atom? (closure-return a) (closure-return b)
+
+
+data UsageAuditError :: Set
+  UsageAuditOriginalInvalid : UsageAuditError
+  UsageAuditCandidateInvalid : UsageAuditError
+  UsageInterfaceMismatch : UsageAuditError
+  UsageCodeMismatch : UsageAuditError
+  UsageTransferMismatch : UsageAuditError
+
+
+| Public construction conveys no authority. Every consumer accepting an
+| external candidate must call audit-usage from the original syntax.
+record AuditedUsage : Set where
+  constructor UsageAccepted
+  field
+    usage-original : ClosureProgram
+    usage-target   : ClosureProgram
+
+
+| Admission precedes semantic comparison, so a deleted ill-typed body or
+| an invalid unused actual cannot be laundered by this transformation.
+audit-usage : ClosureProgram → ClosureProgram → Either UsageAuditError AuditedUsage
+audit-usage original candidate =
+  closure-program-valid? original
+    | False = Left UsageAuditOriginalInvalid
+    | True  =
+        closure-program-valid? candidate
+          | False = Left UsageAuditCandidateInvalid
+          | True  = audit-admitted-usage original candidate
+
+
+audit-admitted-usage : ClosureProgram → ClosureProgram → Either UsageAuditError AuditedUsage
+audit-admitted-usage original candidate =
+  interface-agrees? original candidate
+    | False = Left UsageInterfaceMismatch
+    | True  =
+        codes-agree? (closure-definitions original) (closure-definitions candidate)
+          | False = Left UsageCodeMismatch
+          | True  =
+              steps-agree? (AuditEnv (closure-definitions original)
+                (closure-definitions candidate) []) (closure-steps original)
+                (closure-steps candidate)
+                | False = Left UsageTransferMismatch
+                | True  = Right (UsageAccepted original candidate)

@@ -1,0 +1,268 @@
+;;; KernelBootstrapConformance.mon --- An executable, fail-closed bootstrap criterion
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core bootstrap native-acceptance proof-replay closure
+
+;;; Commentary:
+
+ Self-hosting is a property of an EXECUTING compiler, not of a directory of
+ theorem-shaped declarations. This module defines a finite, Monad-owned
+ acceptance criterion for the first native kernel milestone. The same raw
+ KernelProgram is independently submitted to two existing entrypoints:
+
+    raw source ──replay──> VerifiedKernelProgram
+          └────handoff──> CheckedKernelWork
+
+ Neither request carries a proof. Both operations must recertify the global
+ signature and reconstruct the admitted inductive signature. In particular,
+ the handoff may not be manufactured by passing an externally supplied
+ successful Boolean or a deserialized proof constructor.
+
+ The test suite accepts only total successful batches of the expected size,
+ or a rejection in the EXPECTED phase of source admission. An out-of-fuel
+ rejection is not automatically a successful negative test: the caller must
+ provision adequate fuel and ensure the tested error arose in the expected
+ admission phase. For the first native gate, a nonmatching phase is a failure.
+
+ The summary is an OBSERVATION that a native host may print after it has
+ compiled and evaluated the Monad module. It does not create KernelHasType,
+ KernelConverts, or any other proof. Native compilation and execution remain
+ necessary before the summary can count as bootstrap evidence.
+
+ This is deliberately NOT a second typechecker, syntax representation,
+ evaluator, kernel signature, or signature registry.
+
+;;; Code:
+
+import Builtin.Bool
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Checkers.KernelProgramAdmission
+import Syntax.Agda.Core.Checkers.KernelProgramReplay
+import Syntax.Agda.Core.Checkers.KernelTypedHandoff
+
+module Syntax.Agda.Core.Checkers.KernelBootstrapConformance where
+
+
+;;; I. The bootstrap contract names a phase, not a guessed error message
+
+| Every negative case must identify the phase in which admission must fail.
+| A missing compiler feature cannot be excused by labelling every error an
+| expected rejection; a failure in the wrong phase fails the conformance run.
+data BootstrapPhase :: Set
+  GlobalPhase      : BootstrapPhase
+  DeclarationPhase : BootstrapPhase
+  ContextPhase     : BootstrapPhase
+  GoalPhase        : BootstrapPhase
+
+same-bootstrap-phase : BootstrapPhase → BootstrapPhase → Bool
+same-bootstrap-phase GlobalPhase GlobalPhase           = True
+same-bootstrap-phase DeclarationPhase DeclarationPhase = True
+same-bootstrap-phase ContextPhase ContextPhase         = True
+same-bootstrap-phase GoalPhase GoalPhase               = True
+same-bootstrap-phase _ _                               = False
+
+rejection-phase : ProgramReplayError → BootstrapPhase
+rejection-phase (GlobalSignatureRejected _) = GlobalPhase
+rejection-phase (ProgramBodyRejected (DeclarationFailed _)) =
+  DeclarationPhase
+rejection-phase (ProgramBodyRejected (ContextFailed _)) =
+  ContextPhase
+rejection-phase (ProgramBodyRejected (GoalFailed _)) =
+  GoalPhase
+
+
+;;; II. A case contains only RAW source and an independently stated expectation
+
+| Case identifiers are stable for native diagnostics; they are not globals.
+| ExpectedGood does not carry any proof that its program will be accepted.
+| ExpectedBad fixes the phase to prevent rejection by a *different* error.
+data BootstrapExpectation :: Set
+  ExpectedGood : BootstrapExpectation
+  ExpectedBad  : BootstrapPhase → BootstrapExpectation
+
+data BootstrapCase :: Set
+  BootstrapCaseOf : Nat → BootstrapExpectation → KernelProgram 0 →
+                    BootstrapCase
+
+bootstrap-case-number : BootstrapCase → Nat
+bootstrap-case-number (BootstrapCaseOf number _ _) = number
+
+bootstrap-case-source : BootstrapCase → KernelProgram 0
+bootstrap-case-source (BootstrapCaseOf _ _ program) = program
+
+bootstrap-case-expectation : BootstrapCase → BootstrapExpectation
+bootstrap-case-expectation (BootstrapCaseOf _ expectation _) = expectation
+
+
+;;; III. Results make every possible disagreement visible
+
+| A passing positive requires both a genuine VerifiedKernelProgram and a
+| checked compiler worklist of the same cardinality as the ORIGINAL goal
+| list. A numeric report alone is never admitted as a typed compiler value.
+|
+| A negative passes only after RAW replay produces the requested phase.
+| The second path is still called and must reject in the very same phase.
+| We do not confuse a mismatch with a successful conservative rejection.
+data BootstrapFailure :: Set
+  UnexpectedRejection : BootstrapPhase → BootstrapFailure
+  UnexpectedAcceptance : BootstrapFailure
+  IncorrectRejectionPhase : BootstrapPhase → BootstrapPhase → BootstrapFailure
+  HandoffRejectedAcceptedProgram : BootstrapPhase → BootstrapFailure
+  HandoffAcceptedRejectedProgram : BootstrapFailure
+  HandoffDisagreedOnFailure : BootstrapPhase → BootstrapPhase → BootstrapFailure
+  WrongVerifiedGoalCount : Nat → Nat → BootstrapFailure
+  WrongHandoffGoalCount : Nat → Nat → BootstrapFailure
+  InternalReplayMismatch : BootstrapFailure
+
+data BootstrapVerdict :: Set
+  GoodCase : Nat → Nat → BootstrapVerdict
+  RejectedCase : Nat → BootstrapPhase → BootstrapVerdict
+  BadCase : Nat → BootstrapFailure → BootstrapVerdict
+
+verdict-number : BootstrapVerdict → Nat
+verdict-number (GoodCase number _) = number
+verdict-number (RejectedCase number _) = number
+verdict-number (BadCase number _) = number
+
+verdict-passed : BootstrapVerdict → Bool
+verdict-passed (GoodCase _ _)     = True
+verdict-passed (RejectedCase _ _) = True
+verdict-passed (BadCase _ _)      = False
+
+same-bootstrap-nat : Nat → Nat → Bool
+same-bootstrap-nat Z Z         = True
+same-bootstrap-nat (S a) (S b) = same-bootstrap-nat a b
+same-bootstrap-nat _ _         = False
+
+
+;;; IV. Two raw-source runs; accepted work has proof-relevant provenance
+
+| The first path checks the raw ordinary signature, declaration prefix,
+| local context and all goals. The second path does the same before
+| constructing the heterogeneous typed compiler worklist.
+|
+| Both paths are Monad-owned. They are NOT two independently implemented
+| typecheckers; this gate tests compiler-facing closure and consistency,
+| whereas independent semantics and soundness require separate evidence.
+run-bootstrap-case : Nat → BootstrapCase → BootstrapVerdict
+run-bootstrap-case fuel (BootstrapCaseOf number expected program) =
+  replay-raw-kernel-program fuel SigNil Empty program
+    | Left source-error →
+        evaluate-bootstrap-rejection fuel number expected program
+          (rejection-phase source-error)
+    | Right source-proof →
+        evaluate-bootstrap-acceptance fuel number expected program
+          source-proof
+
+| Rejecting a program at the wrong phase cannot pass a negative case.
+| Replaying a rejected program through the HIR handoff must not publish
+| any work. Phase disagreement remains an observable integration failure.
+evaluate-bootstrap-rejection : Nat → Nat → BootstrapExpectation →
+  KernelProgram 0 → BootstrapPhase → BootstrapVerdict
+evaluate-bootstrap-rejection fuel number expected program source-phase =
+  replay-to-kernel-work fuel SigNil Empty program
+    | Right _ → BadCase number HandoffAcceptedRejectedProgram
+    | Left handoff-error →
+        let handoff-phase = rejection-phase handoff-error
+        same-bootstrap-phase source-phase handoff-phase
+          | False → BadCase number
+              (HandoffDisagreedOnFailure source-phase handoff-phase)
+          | True →
+              expected
+                | ExpectedGood →
+                    BadCase number (UnexpectedRejection source-phase)
+                | ExpectedBad desired →
+                    same-bootstrap-phase desired source-phase
+                      | True → RejectedCase number desired
+                      | False → BadCase number
+                          (IncorrectRejectionPhase desired source-phase)
+
+| This result can only be reached with a genuine source-proof returned by
+| replay-raw-kernel-program. Handoff replays the same raw source AGAIN.
+| If a compiler optimizer changes this call into unchecked publication,
+| the native negative fixtures and independent compiler tests must catch it.
+evaluate-bootstrap-acceptance : Nat → Nat → BootstrapExpectation →
+  (program : KernelProgram 0) → VerifiedKernelProgram SigNil Empty →
+  BootstrapVerdict
+evaluate-bootstrap-acceptance fuel number expected program source-proof =
+  expected
+    | ExpectedBad _ → BadCase number UnexpectedAcceptance
+    | ExpectedGood →
+        let requested = length (program-goals program)
+        let reconstructed = committed-goal-count source-proof
+        same-bootstrap-nat requested reconstructed
+          | False → BadCase number
+              (WrongVerifiedGoalCount requested reconstructed)
+          | True →
+              replay-to-kernel-work fuel SigNil Empty program
+                | Left err → BadCase number
+                    (HandoffRejectedAcceptedProgram (rejection-phase err))
+                | Right (AdmittedWork _ _ _ _ _ _ work) →
+                    let emitted = work-count work
+                    same-bootstrap-nat requested emitted
+                      | True → GoodCase number emitted
+                      | False → BadCase number
+                          (WrongHandoffGoalCount requested emitted)
+
+
+;;; V. A suite always runs ALL cases and retains the first failing case
+
+| A failure never returns a partial VerifiedKernelProgram to the caller.
+| The full results remain inspectable; a host may print each case's number.
+run-bootstrap-suite : Nat → List BootstrapCase → List BootstrapVerdict
+run-bootstrap-suite _ [] = []
+run-bootstrap-suite fuel (test ∷ tests) =
+  run-bootstrap-case fuel test ∷ run-bootstrap-suite fuel tests
+
+| Kept separate from proof objects: this is merely a finite test outcome.
+data BootstrapSummary :: Set
+  BootstrapSucceeded : Nat → BootstrapSummary
+  BootstrapFailed : Nat → Nat → Nat → BootstrapSummary
+
+count-passing : List BootstrapVerdict → Nat
+count-passing [] = Z
+count-passing (result ∷ rest) =
+  verdict-passed result
+    | True  → S (count-passing rest)
+    | False → count-passing rest
+
+first-failing : List BootstrapVerdict → Maybe Nat
+first-failing [] = Nothing
+first-failing (result ∷ rest) =
+  verdict-passed result
+    | True  → first-failing rest
+    | False → Just (verdict-number result)
+
+summarize-bootstrap : List BootstrapVerdict → BootstrapSummary
+summarize-bootstrap results =
+  first-failing results
+    | Nothing → BootstrapSucceeded (length results)
+    | Just failed → BootstrapFailed
+        (count-passing results) (length results) failed
+
+bootstrap-complete : BootstrapSummary → Bool
+bootstrap-complete (BootstrapSucceeded _) = True
+bootstrap-complete (BootstrapFailed _ _ _) = False
+
+
+;;; VI. Bootstrap and verified kernel soundness are separate theorems
+
+| BOOTSTRAP EXECUTION OBLIGATION:
+|   a real monadc executable must compile this module and ALL transitive
+|   imports, run the suite, and return the observed results to the host.
+|
+| KERNEL CORRECTNESS OBLIGATION:
+|   native result construction and computation must implement the stated
+|   inductive judgments; observational agreement is not a formal proof.
+|
+| STAGE-2 OBLIGATION:
+|   the compiler must consume the Monad-owned judgments during its own
+|   compilation, rather than treating this code as an unused demo.
+|
+| No branch of this module asserts any of those obligations as a theorem.

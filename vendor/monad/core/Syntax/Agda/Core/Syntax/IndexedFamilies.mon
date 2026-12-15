@@ -1,0 +1,182 @@
+;;; IndexedFamilies.mon --- First-class indexed inductive signatures
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core indexed-GADT telescopes nominal-identity mutaform
+
+;;; Commentary:
+
+ An indexed family is a dependent module-like parameter telescope followed
+ by an INDEX telescope and the original constructor declarations. Parameters
+ are fixed when a family is applied; indices are independently instantiated
+ by each constructor. Their distinction is preserved in the types.
+
+ These objects are canonical Monad values. Their interpretation introduces
+ no second term language, no generated numeric identities, and no opaque
+ datatype primitive. Mere construction is not inductive admission.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Maybe
+import Logic.Derivation.ContextMorphisms
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Globals
+import Syntax.Agda.Core.Rules.InductiveFormation
+
+module Syntax.Agda.Core.Syntax.IndexedFamilies where
+
+
+;;; I. Parameters bind; indices classify; constructors introduce
+
+data IndexedFamily :: Nat → Set
+  IndexedBody : Nat → Nat → String → Level →
+                IndexTelescope n → List (Constructor n) → IndexedFamily n
+  IndexedBind : Parameter n → IndexedFamily (S n) → IndexedFamily n
+
+indexed-id : IndexedFamily n → Nat
+indexed-id (IndexedBody id _ _ _ _ _) = id
+indexed-id (IndexedBind _ tail) = indexed-id tail
+
+indexed-module-id : IndexedFamily n → Nat
+indexed-module-id (IndexedBody _ module _ _ _ _) = module
+indexed-module-id (IndexedBind _ tail) = indexed-module-id tail
+
+indexed-name : IndexedFamily n → String
+indexed-name (IndexedBody _ _ name _ _ _) = name
+indexed-name (IndexedBind _ tail) = indexed-name tail
+
+indexed-parameter-count : IndexedFamily n → Nat
+indexed-parameter-count (IndexedBody _ _ _ _ _ _) = Z
+indexed-parameter-count (IndexedBind _ tail) = S (indexed-parameter-count tail)
+
+indexed-index-count : IndexedFamily n → Nat
+indexed-index-count (IndexedBody _ _ _ _ indices _) = index-count indices
+indexed-index-count (IndexedBind _ tail) = indexed-index-count tail
+
+rename-indexed-family : Ren n m → IndexedFamily n → IndexedFamily m
+rename-indexed-family ρ (IndexedBody id mid name level Δ cs) =
+  (IndexedBody id mid name level (rename-indices ρ Δ)
+    (rename-constructors ρ cs))
+rename-indexed-family ρ (IndexedBind p rest) =
+  IndexedBind (rename-parameter ρ p)
+    (rename-indexed-family (lift-renaming ρ) rest)
+
+substitute-indexed-family : Sub n m → IndexedFamily n → IndexedFamily m
+substitute-indexed-family σ (IndexedBody id mid name level Δ cs) =
+  (IndexedBody id mid name level (substitute-indices σ Δ)
+    (substitute-constructors σ cs))
+substitute-indexed-family σ (IndexedBind p rest) =
+  IndexedBind (substitute-parameter σ p)
+    (substitute-indexed-family (lift σ) rest)
+
+| One application removes precisely the outermost parameter. It does not
+| remove an index, specialize a constructor result or create a fresh family.
+apply-indexed-parameter : (n : Nat) → IndexedFamily n → Term n →
+                          Maybe (IndexedFamily n)
+apply-indexed-parameter n (IndexedBind _ tail) term =
+  Just (substitute-indexed-family (single n term) tail)
+apply-indexed-parameter _ (IndexedBody _ _ _ _ _ _) _ = Nothing
+
+
+;;; II. The original constructor inventory determines generated syntax
+
+indexed-names : IndexedFamily n → List GlobalName
+indexed-names (IndexedBind _ _) = []
+indexed-names (IndexedBody family mid name _ Δ cs) =
+  ((Named family name DatatypeKind RootOwner) ∷
+    ((Named mid name ModuleKind RootOwner) ∷
+      (constructor-names family cs)))
+
+indexed-constructor-ids : IndexedFamily n → List Nat
+indexed-constructor-ids (IndexedBind _ tail) = indexed-constructor-ids tail
+indexed-constructor-ids (IndexedBody _ _ _ _ _ cs) = constructor-identifiers cs
+
+indexed-keys : IndexedFamily n → List Nat
+indexed-keys family =
+  (indexed-id family) ∷ (indexed-module-id family) ∷
+  (indexed-constructor-ids family)
+
+| A parameterized family has no concrete index telescope until parameters
+| are instantiated. Its symbolic value is still first-class and typed.
+data AppliedIndexedFamily :: Nat → Set
+  AppliedIndexed : Nat → Nat → String → Level →
+                   IndexTelescope n → List (Constructor n) →
+                   AppliedIndexedFamily n
+
+applied-indexed : IndexedFamily n → Maybe (AppliedIndexedFamily n)
+applied-indexed (IndexedBind _ _) = Nothing
+applied-indexed (IndexedBody id mid name level Δ cs) =
+  Just (AppliedIndexed id mid name level Δ cs)
+
+applied-family-id : AppliedIndexedFamily n → Nat
+applied-family-id (AppliedIndexed id _ _ _ _ _) = id
+
+applied-indices : AppliedIndexedFamily n → IndexTelescope n
+applied-indices (AppliedIndexed _ _ _ _ Δ _) = Δ
+
+applied-constructors : AppliedIndexedFamily n → List (Constructor n)
+applied-constructors (AppliedIndexed _ _ _ _ _ cs) = cs
+
+| Constructor membership is resolved from the precise instantiated family,
+| never a mutable grammar or a name invented by source elaboration.
+find-indexed-constructor : Nat → List (Constructor n) →
+                           Maybe (Constructor n)
+find-indexed-constructor _ [] = Nothing
+find-indexed-constructor id (candidate ∷ rest) =
+  if (nat-equal? id (constructor-id candidate))
+  then Just candidate
+  else find-indexed-constructor id rest
+
+
+find-applied-constructor : Nat → AppliedIndexedFamily n →
+                           Maybe (Constructor n)
+find-applied-constructor id (AppliedIndexed _ _ _ _ _ cs) =
+  (find-indexed-constructor id cs)
+
+
+;;; III. Return applications expose the exact order of indices
+
+data IndexArity :: Nat → Set
+  EmptyArity : IndexArity Z
+  MoreArity  : IndexArity k → IndexArity (S k)
+
+index-arity : IndexTelescope n → Nat
+index-arity = index-count
+
+
+indexed-test-constructors : List (Constructor Z)
+indexed-test-constructors =
+  [ (Returns 30 "ExampleCtor" (Global 10)) ]
+
+
+indexed-constructor-id-or-missing : Maybe (Constructor n) → Int
+indexed-constructor-id-or-missing Nothing = 999
+indexed-constructor-id-or-missing (Just constructor) =
+  nat-to-int (constructor-id constructor)
+
+
+tests
+  assert-eq (index-arity IndicesEnd) Z
+    "an empty index telescope has zero indices"
+  assert-eq
+    (indexed-constructor-id-or-missing
+      (find-indexed-constructor 30 indexed-test-constructors))
+    30
+    "constructor lookup returns the matching declaration"
+  assert-eq
+    (indexed-constructor-id-or-missing
+      (find-indexed-constructor 31 indexed-test-constructors))
+    999
+    "constructor lookup rejects an absent identifier"
+
+
+| A first-class indexed family may have zero constructors (Empty), an
+| arbitrary constructor telescope, or dependent indices. We do not add
+| privileged syntax cases for Vec, Fin, equality or natural numbers.

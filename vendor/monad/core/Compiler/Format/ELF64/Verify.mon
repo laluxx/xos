@@ -1,0 +1,859 @@
+;;; Verify.mon --- Independently parse and admit x86 ELF64 object bytes
+
+:author   Laluxx
+:version  0.4.0
+:keywords compiler object-checker readback elf64 rel32 refinement
+
+;;; Commentary:
+
+ Encoded bytes are untrusted, even if they were produced by our writer.
+ The verifier does not treat a writer's offsets, string lengths, object
+ metadata or claim to be ET_REL as a proof. It parses the serialized ELF
+ header and each section header from the *actual bytes*, checks the ELF
+ machine, class, endianness, counts, field alignment, bounds, symbol
+ ordering and relocation records. It then compares each named local
+ branch's observed signed displacement with the nominal CFG edge.
+
+ The object format verifier is independent of the instruction encoder in
+ the following important sense: it never calls `encode-instruction`, nor
+ does it use an instruction's asserted length to decode a field. It reads
+ the reserved branch-hole addresses, interprets signed disp32 bytes and
+ checks that the CPU would land exactly at the expected label. The
+ generator and checker intentionally share only the immutable ISA type,
+ the ELF standard constants and the checked byte reader.
+
+ A checker for the complete x86 instruction stream, including prefix
+ legality and opcode semantics, remains a separate native backend
+ obligation. Here the object certificate combines the previously admitted
+ `VerifiedNative` with explicitly checked byte-layout and ELF invariants.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Verify
+import Compiler.Target.X64.Assembly
+import Compiler.Support.Bytes
+import Compiler.Target.X64.Layout
+import Compiler.Format.ELF64.Write
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Format.ELF64.Verify where
+
+
+;;; I. Independent signed displacement interpretation
+
+signed-le : Nat → ByteVector → Maybe Int
+signed-le Z _ = Nothing
+signed-le width bytes
+  | not (nat-equal? (length bytes) width) -> Nothing
+signed-le width bytes =
+  signed-le-after-bytes bytes
+    (read-at (nat-sub width 1) bytes)
+    (read-unsigned bytes)
+
+signed-le-after-bytes : ByteVector → Maybe Nat → Nat → Maybe Int
+signed-le-after-bytes _ Nothing _ = Nothing
+signed-le-after-bytes bytes (Just sign-byte) number
+  | nat-less? sign-byte 128 -> Just (pos number)
+  | otherwise -> Just (negsuc (read-unsigned (complement-octets bytes)))
+
+read-signed32-at : Nat → ByteVector → Maybe Int
+read-signed32-at offset bytes =
+  read-range offset 4 bytes
+    | Left _ = Nothing
+    | Right field = signed-le 4 field
+
+read-u-at : Nat → Nat → ByteVector → Maybe Nat
+read-u-at at width bytes =
+  read-range at width bytes
+    | Left _ = Nothing
+    | Right window = Just (read-unsigned window)
+
+read-u16-at : Nat → ByteVector → Maybe Nat
+read-u16-at at bytes = read-u-at at 2 bytes
+
+read-u32-at : Nat → ByteVector → Maybe Nat
+read-u32-at at bytes = read-u-at at 4 bytes
+
+read-u64-at : Nat → ByteVector → Maybe Nat
+read-u64-at at bytes = read-u-at at 8 bytes
+
+field-is : Nat → Nat → Nat → ByteVector → Bool
+field-is at width expected bytes =
+  read-u-at at width bytes
+    | Nothing = False
+    | Just actual = nat-equal? actual expected
+
+integer-equal? : Int → Int → Bool
+integer-equal? (pos left) (pos right) = nat-equal? left right
+integer-equal? (negsuc left) (negsuc right) = nat-equal? left right
+integer-equal? _ _ = False
+
+byte-is-at? : Nat → Nat → ByteVector → Bool
+byte-is-at? at expected bytes =
+  read-at at bytes
+    | Nothing = False
+    | Just actual = nat-equal? actual expected
+
+
+;;; II. Recheck every nominal edge against actual CPU displacements
+
+data BranchOpcode :: Set
+  JumpOpcode : BranchOpcode
+  ConditionalOpcode : BranchOpcode
+
+data VerifiedBranch :: Set
+  BranchVerified : Nat → BlockId → Int → BranchOpcode → VerifiedBranch
+
+data BranchFailure :: Set
+  BranchOutsideText : Nat → BranchFailure
+  BranchNotAnOpcode : Nat → BranchFailure
+  BranchUndefinedLabel : BlockId → BranchFailure
+  BranchWrongDisplacement : Nat → BlockId → BranchFailure
+  BranchWrongTarget : Nat → BranchFailure
+  BranchSitesOverlap : Nat → BranchFailure
+  BranchTooManySites : Nat → BranchFailure
+  BranchMissingSite : Nat → BranchFailure
+  BranchLabelsInconsistent : BlockId → BranchFailure
+  BranchExtentInvalid : BlockId → BranchFailure
+
+branch-opcode-at : Nat → ByteVector → Maybe BranchOpcode
+branch-opcode-at Z _ = Nothing
+branch-opcode-at offset bytes
+  | byte-is-at? (nat-sub offset 1) 233 bytes -> Just JumpOpcode
+  | byte-is-at? (nat-sub offset 1) 133 bytes ->
+      branch-opcode-after-prefix offset bytes
+  | otherwise -> Nothing
+
+branch-opcode-after-prefix : Nat → ByteVector → Maybe BranchOpcode
+branch-opcode-after-prefix offset bytes
+  | nat-less? offset 2 -> Nothing
+  | byte-is-at? (nat-sub offset 2) 15 bytes -> Just ConditionalOpcode
+  | otherwise -> Nothing
+
+verify-branch-displacement : Nat → BlockId → BranchOpcode → Int → Int →
+                             Either BranchFailure VerifiedBranch
+verify-branch-displacement offset target opcode actual expected
+  | not (integer-equal? actual expected) ->
+      Left (BranchWrongDisplacement offset target)
+  | otherwise -> Right (BranchVerified offset target actual opcode)
+
+verify-one-branch : ByteVector → List LabelAddress → BranchPatch →
+                    Either BranchFailure VerifiedBranch
+verify-one-branch bytes labels (PatchPC32 offset target) =
+  read-signed32-at offset bytes
+    | Nothing = Left (BranchOutsideText offset)
+    | Just actual =
+        branch-opcode-at offset bytes
+          | Nothing = Left (BranchNotAnOpcode offset)
+          | Just opcode =
+              find-label target labels
+                | Nothing = Left (BranchUndefinedLabel target)
+                | Just landing =
+                    verify-branch-displacement offset target opcode actual
+                      (signed-difference landing (nat-add offset 4))
+
+verify-branches : ByteVector → List LabelAddress → List BranchPatch →
+                  Either BranchFailure (List VerifiedBranch)
+verify-branches _ _ [] = Right []
+verify-branches bytes labels (head ∷ rest) =
+  verify-one-branch bytes labels head
+    | Left err = Left err
+    | Right verified =
+        verify-branches bytes labels rest
+          | Left err = Left err
+          | Right tail = Right (verified ∷ tail)
+
+
+;;; III. Check the CFG terminal shape independently of its laid-out bytes
+
+nominal-blocks : List NativeBlock → List BlockId
+nominal-blocks [] = []
+nominal-blocks (head ∷ rest) = native-block-id head ∷ nominal-blocks rest
+
+patch-at-target? : Nat → BlockId → List BranchPatch → Bool
+patch-at-target? _ _ [] = False
+patch-at-target? at target (PatchPC32 site name ∷ rest) =
+  (nat-equal? at site and (nat-equal? target name)) or
+  (patch-at-target? at target rest)
+
+block-terminal-sites-correct? : BlockExtent → Terminal → List BranchPatch → Bool
+block-terminal-sites-correct? extent (JumpBlock target) patches =
+  patch-at-target? (nat-sub (extent-end extent) 4) target patches
+block-terminal-sites-correct? extent (BranchNonzero yes no) patches =
+  patch-at-target? (nat-sub (extent-end extent) 9) yes patches and
+  patch-at-target? (nat-sub (extent-end extent) 4) no patches
+block-terminal-sites-correct? _ ReturnWord _ = True
+block-terminal-sites-correct? _ (RaiseTrap _) _ = True
+
+block-terminal-bytes-correct? : BlockExtent → Terminal → ByteVector → Bool
+block-terminal-bytes-correct? extent (JumpBlock _) bytes =
+  byte-is-at? (nat-sub (extent-end extent) 5) 233 bytes
+block-terminal-bytes-correct? extent (BranchNonzero _ _) bytes =
+  byte-is-at? (nat-sub (extent-end extent) 11) 15 bytes and
+  (byte-is-at? (nat-sub (extent-end extent) 10) 133 bytes) and
+  (byte-is-at? (nat-sub (extent-end extent) 5) 233 bytes)
+block-terminal-bytes-correct? extent ReturnWord bytes =
+  byte-is-at? (nat-sub (extent-end extent) 1) 195 bytes
+block-terminal-bytes-correct? extent (RaiseTrap _) bytes =
+  read-range (nat-sub (extent-end extent) 2) 2 bytes
+    | Left _ = False
+    | Right window = byte-vector=? window [15 , 11]
+
+verify-block-edges : List NativeBlock → List BlockExtent →
+                     List BranchPatch → ByteVector → Bool
+verify-block-edges [] _ _ _ = True
+verify-block-edges (head ∷ rest) extents patches bytes =
+  find-extent (native-block-id head) extents
+    | Nothing = False
+    | Just extent =
+        block-terminal-sites-correct? extent (native-block-end head) patches and
+        (block-terminal-bytes-correct? extent (native-block-end head) bytes) and
+        (verify-block-edges rest extents patches bytes)
+
+count-terminal-holes : List NativeBlock → Nat
+count-terminal-holes [] = 0
+count-terminal-holes (head ∷ rest) =
+  nat-add (terminal-hole-count (native-block-end head))
+          (count-terminal-holes rest)
+
+
+;;; IV. A structural code-layout admission independent of ELF
+
+verify-text-layout : NativeProgram → LaidOutText → Either BranchFailure LaidOutText
+verify-text-layout native laid =
+  verify-text-layout-bytes native laid (text-bytes laid)
+
+verify-text-layout-bytes : NativeProgram → LaidOutText → ByteVector →
+                           Either BranchFailure LaidOutText
+verify-text-layout-bytes native laid bytes
+  | not (valid-octets? bytes) -> Left (BranchOutsideText (length bytes))
+  | not (nat-equal? (length (text-patches laid))
+      (S (count-terminal-holes (native-blocks native)))) ->
+      Left (BranchTooManySites (length (text-patches laid)))
+  | not (all-extents-valid? (length bytes) (text-extents laid)) ->
+      Left (BranchExtentInvalid (native-entry native))
+  | not (all-patch-destinations-valid? (text-labels laid) (text-patches laid)) ->
+      Left (BranchUndefinedLabel (native-entry native))
+  | not (verify-block-edges (native-blocks native)
+          (text-extents laid) (text-patches laid) bytes) ->
+      Left (BranchMissingSite (text-entry-address laid))
+  | otherwise ->
+      find-overlapping-patch (text-patches laid)
+        | Just at = Left (BranchSitesOverlap at)
+        | Nothing =
+            verify-branches bytes (text-labels laid) (text-patches laid)
+              | Left err = Left err
+              | Right _ =
+                  find-label (native-entry native) (text-labels laid)
+                    | Nothing = Left (BranchUndefinedLabel (native-entry native))
+                    | Just actual
+                      | not (nat-equal? actual (text-entry-address laid)) ->
+                          Left (BranchLabelsInconsistent (native-entry native))
+                      | otherwise -> Right laid
+
+
+;;; V. ELF readback: section headers from file bytes, never writer metadata
+
+data SectionRead :: Set
+  SectionReadback : Nat → Nat → Nat → Nat → Nat →
+                    Nat → Nat → Nat → Nat → Nat → SectionRead
+
+data ELFReadFailure :: Set
+  FileTooShort : Nat → ELFReadFailure
+  IncorrectMagic : ELFReadFailure
+  WrongMachineOrClass : ELFReadFailure
+  WrongELFHeaderSizes : ELFReadFailure
+  SectionHeaderOutsideFile : Nat → ELFReadFailure
+  SectionDataOutsideFile : Nat → ELFReadFailure
+  IncorrectSectionType : Nat → ELFReadFailure
+  IncorrectSectionLinks : Nat → ELFReadFailure
+  IncorrectSectionAlignment : Nat → ELFReadFailure
+  IncorrectSectionOrdering : Nat → ELFReadFailure
+  IncorrectSymbolCount : Nat → ELFReadFailure
+  IncorrectRelocationCount : Nat → ELFReadFailure
+  RelocationRecordMismatch : Nat → ELFReadFailure
+  SymbolRecordMismatch : Nat → ELFReadFailure
+  ELFTextMismatch : ELFReadFailure
+  MissingNullSection : ELFReadFailure
+
+section-name-offset : SectionRead → Nat
+section-name-offset (SectionReadback x _ _ _ _ _ _ _ _ _) = x
+
+section-kind : SectionRead → Nat
+section-kind (SectionReadback _ x _ _ _ _ _ _ _ _) = x
+
+section-flags : SectionRead → Nat
+section-flags (SectionReadback _ _ x _ _ _ _ _ _ _) = x
+
+section-address : SectionRead → Nat
+section-address (SectionReadback _ _ _ x _ _ _ _ _ _) = x
+
+section-offset : SectionRead → Nat
+section-offset (SectionReadback _ _ _ _ x _ _ _ _ _) = x
+
+section-size : SectionRead → Nat
+section-size (SectionReadback _ _ _ _ _ x _ _ _ _) = x
+
+section-link : SectionRead → Nat
+section-link (SectionReadback _ _ _ _ _ _ x _ _ _) = x
+
+section-info : SectionRead → Nat
+section-info (SectionReadback _ _ _ _ _ _ _ x _ _) = x
+
+section-align : SectionRead → Nat
+section-align (SectionReadback _ _ _ _ _ _ _ _ x _) = x
+
+section-entry-size : SectionRead → Nat
+section-entry-size (SectionReadback _ _ _ _ _ _ _ _ _ x) = x
+
+| This pure reader structurally pattern matches all ten fields.
+read-section : Nat → ByteVector → Maybe SectionRead
+read-section sectionIndex file =
+  read-u64-at 40 file
+    | Nothing = Nothing
+    | Just tableBase =
+        read-range (nat-add tableBase (nat-mul sectionIndex 64)) 64 file
+          | Left _ = Nothing
+          | Right bytes = Just
+              (SectionReadback
+                (read-unsigned (take-octets 4 bytes))
+                (read-unsigned (take-octets 4 (drop-octets 4 bytes)))
+                (read-unsigned (take-octets 8 (drop-octets 8 bytes)))
+                (read-unsigned (take-octets 8 (drop-octets 16 bytes)))
+                (read-unsigned (take-octets 8 (drop-octets 24 bytes)))
+                (read-unsigned (take-octets 8 (drop-octets 32 bytes)))
+                (read-unsigned (take-octets 4 (drop-octets 40 bytes)))
+                (read-unsigned (take-octets 4 (drop-octets 44 bytes)))
+                (read-unsigned (take-octets 8 (drop-octets 48 bytes)))
+                (read-unsigned (take-octets 8 (drop-octets 56 bytes))))
+
+section-is-bounded? : SectionRead → ByteVector → Bool
+section-is-bounded? section file =
+  nat-leq? (nat-add (section-offset section) (section-size section))
+          (length file)
+
+section-is-aligned? : SectionRead → Bool
+section-is-aligned? section =
+  aligned? (section-offset section) (section-align section)
+
+extract-section : SectionRead → ByteVector → Maybe ByteVector
+extract-section section file =
+  read-range (section-offset section) (section-size section) file
+    | Left _ = Nothing
+    | Right bytes = Just bytes
+
+
+;;; VI. ABI-required sections and their link/info/entry-size policies
+
+correct-text-section? : SectionRead → Bool
+correct-text-section? section =
+  nat-equal? (section-kind section) 1 and
+  (nat-equal? (section-flags section) 6) and
+  (nat-equal? (section-align section) 16) and
+  (nat-equal? (section-link section) 0) and
+  (nat-equal? (section-info section) 0) and
+  (nat-equal? (section-entry-size section) 0)
+
+correct-rela-section? : SectionRead → Bool
+correct-rela-section? section =
+  nat-equal? (section-kind section) 4 and
+  (nat-equal? (section-flags section) 0) and
+  (nat-equal? (section-align section) 8) and
+  (nat-equal? (section-link section) 3) and
+  (nat-equal? (section-info section) 1) and
+  (nat-equal? (section-entry-size section) 24) and
+  (aligned? (section-size section) 24)
+
+correct-symbol-section? : SectionRead → Bool
+correct-symbol-section? section =
+  nat-equal? (section-kind section) 2 and
+  (nat-equal? (section-flags section) 0) and
+  (nat-equal? (section-align section) 8) and
+  (nat-equal? (section-link section) 4) and
+  (nat-equal? (section-info section) 2) and
+  (nat-equal? (section-entry-size section) 24) and
+  (aligned? (section-size section) 24)
+
+correct-string-section? : SectionRead → Bool
+correct-string-section? section =
+  nat-equal? (section-kind section) 3 and
+  (nat-equal? (section-flags section) 0) and
+  (nat-equal? (section-align section) 1) and
+  (nat-equal? (section-entry-size section) 0)
+
+section-ends-before? : SectionRead → SectionRead → Bool
+section-ends-before? left right =
+  nat-leq? (nat-add (section-offset left) (section-size left))
+          (section-offset right)
+
+
+;;; VII. Symbol and relocation records must inhabit the actual tables
+
+valid-null-symbol? : SectionRead → ByteVector → Bool
+valid-null-symbol? symbols file =
+  read-range (section-offset symbols) 24 file
+    | Left _ = False
+    | Right bytes = byte-vector=? bytes (zero-bytes 24)
+
+valid-local-text-symbol? : SectionRead → ByteVector → Bool
+valid-local-text-symbol? symbols file =
+  nat-add (section-offset symbols) 24
+    | at =
+        field-is (nat-add at 0) 4 0 file and
+        (field-is (nat-add at 4) 1 3 file) and
+        (field-is (nat-add at 5) 1 0 file) and
+        (field-is (nat-add at 6) 2 1 file) and
+        (field-is (nat-add at 8) 8 0 file) and
+        (field-is (nat-add at 16) 8 0 file)
+
+valid-global-function-symbol? : SectionRead → SectionRead → ByteVector → Bool
+valid-global-function-symbol? symbols text file =
+  nat-add (section-offset symbols) 48
+    | at =
+        field-is (nat-add at 4) 1 18 file and
+        (field-is (nat-add at 5) 1 0 file) and
+        (field-is (nat-add at 6) 2 1 file) and
+        (field-is (nat-add at 8) 8 0 file) and
+        (field-is (nat-add at 16) 8 (section-size text) file)
+
+valid-undefined-symbols : Nat → Nat → ByteVector → Bool
+valid-undefined-symbols Z _ _ = True
+valid-undefined-symbols (S remaining) at file =
+  field-is (nat-add at 4) 1 16 file and
+  (field-is (nat-add at 5) 1 0 file) and
+  (field-is (nat-add at 6) 2 0 file) and
+  (field-is (nat-add at 8) 8 0 file) and
+  (field-is (nat-add at 16) 8 0 file) and
+  (valid-undefined-symbols remaining (nat-add at 24) file)
+
+valid-rela-site? : ByteVector → Nat → Nat → Bool
+valid-rela-site? text offset typeCode
+  | nat-equal? typeCode elf-r-x86-64-64 ->
+      nat-leq? (nat-add offset 8) (length text)
+  | relocation-is-pc-relative? typeCode ->
+      nat-leq? (nat-add offset 4) (length text)
+  | otherwise -> False
+
+relocation-is-pc-relative? : Nat → Bool
+relocation-is-pc-relative? typeCode =
+  (nat-equal? typeCode elf-r-x86-64-pc32) or
+  (nat-equal? typeCode elf-r-x86-64-plt32)
+
+valid-rela-records : Nat → Nat → Nat → ByteVector → ByteVector → Bool
+valid-rela-records Z _ _ _ _ = True
+valid-rela-records (S remaining) cursor externCount file text =
+  read-u64-at cursor file
+    | Nothing = False
+    | Just offset =
+        valid-rela-record-type remaining cursor offset externCount file text
+
+valid-rela-record-type : Nat → Nat → Nat → Nat → ByteVector → ByteVector → Bool
+valid-rela-record-type remaining cursor offset externCount file text =
+  read-u32-at (nat-add cursor 8) file
+    | Nothing = False
+    | Just typeCode =
+        valid-rela-record-symbol remaining cursor offset externCount file text
+          typeCode
+
+valid-rela-record-symbol : Nat → Nat → Nat → Nat → ByteVector → ByteVector →
+                           Nat → Bool
+valid-rela-record-symbol remaining cursor offset externCount file text typeCode =
+  read-u32-at (nat-add cursor 12) file
+    | Nothing = False
+    | Just symbolIndex =
+        nat-leq? 3 symbolIndex and
+        nat-less? symbolIndex (nat-add 3 externCount) and
+        (valid-rela-site? text offset typeCode) and
+        (valid-rela-records remaining (nat-add cursor 24) externCount file text)
+
+
+;;; VII-b. Re-read symbol names and explicit RELA addends
+
+| The symbol names are checked at their actual st_name offsets, not
+| by reusing the writer's stored name-to-index mapping.
+name-is-at : ByteVector → Nat → String → Bool
+name-is-at strings offset name =
+  nul-terminated-name name
+    | Left _ = False
+    | Right wanted =
+        read-range offset (length wanted) strings
+          | Left _ = False
+          | Right actual = byte-vector=? actual wanted
+
+function-name-correct? : ByteVector → SectionRead →
+                         SectionRead → String → Bool
+function-name-correct? file symbols strings function =
+  extract-section strings file
+    | Nothing = False
+    | Just stringBytes =
+        function-name-at-table file symbols stringBytes function
+
+function-name-at-table : ByteVector → SectionRead → ByteVector →
+                         String → Bool
+function-name-at-table file symbols strings function =
+  (field-is (nat-add (section-offset symbols) 48) 4 1 file) and
+  (name-is-at strings 1 function)
+
+external-names-correct? : Nat → Nat → ByteVector → ByteVector →
+                          List String → Bool
+external-names-correct? _ _ _ _ [] = True
+external-names-correct? at stringOffset file strings (name ∷ rest) =
+  nul-terminated-name name
+    | Left _ = False
+    | Right encoded =
+        external-name-fields-correct? at stringOffset file strings name
+          (nat-add at 24)
+          (nat-add stringOffset (length encoded))
+          rest
+
+external-name-fields-correct? : Nat → Nat → ByteVector → ByteVector →
+                                String → Nat → Nat → List String → Bool
+external-name-fields-correct? at stringOffset file strings name nextAt
+                              nextStringOffset rest =
+  (field-is at 4 stringOffset file) and
+  (name-is-at strings stringOffset name) and
+  (external-names-correct? nextAt nextStringOffset file strings rest)
+
+symbol-names-correct? : ByteVector → SectionRead → SectionRead →
+                        String → List String → Bool
+symbol-names-correct? file symbols strings function imports =
+  extract-section strings file
+    | Nothing = False
+    | Just bytes =
+        symbol-names-in-strings file symbols strings bytes function imports
+
+symbol-names-in-strings : ByteVector → SectionRead → SectionRead →
+                         ByteVector → String → List String → Bool
+symbol-names-in-strings file symbols strings bytes function imports =
+  nul-terminated-name function
+    | Left _ = False
+    | Right encoded =
+        symbol-name-tables-correct? file symbols strings bytes function imports
+          (S (length encoded))
+
+symbol-name-tables-correct? : ByteVector → SectionRead → SectionRead →
+                              ByteVector → String → List String → Nat → Bool
+symbol-name-tables-correct? file symbols strings bytes function imports
+                             firstExternalNameOffset =
+  (function-name-correct? file symbols strings function) and
+  (external-names-correct? (nat-add (section-offset symbols) 72)
+    firstExternalNameOffset file bytes imports)
+
+find-import-position : String → List String → Nat → Maybe Nat
+find-import-position _ [] _ = Nothing
+find-import-position wanted (name ∷ rest) index
+  | name-equal? wanted name -> Just index
+find-import-position wanted (_ ∷ rest) index =
+  find-import-position wanted rest (S index)
+
+references-match-actual : Nat → List String → ByteVector →
+                          List ExternalRelocation → Bool
+references-match-actual _ _ _ [] = True
+references-match-actual at imports file (ReferenceAt site name kind addend ∷ rest) =
+  find-import-position name imports 3
+    | Nothing = False
+    | Just symbol =
+        read-range (nat-add at 16) 8 file
+          | Left _ = False
+          | Right rawAddend =
+              signed-le 8 rawAddend
+                | Nothing = False
+                | Just actualAddend =
+                    field-is at 8 site file and
+                    (field-is (nat-add at 8) 4 (relocation-code kind) file) and
+                    (field-is (nat-add at 12) 4 symbol file) and
+                    (integer-equal? actualAddend addend) and
+                    (references-match-actual (nat-add at 24) imports file rest)
+
+first-byte-is-zero? : ByteVector → Bool
+first-byte-is-zero? strings =
+  read-at 0 strings
+    | Nothing = False
+    | Just value = nat-equal? value 0
+
+section-names-correct? : SectionRead → ByteVector → Bool
+section-names-correct? names file =
+  extract-section names file
+    | Nothing = False
+    | Just strings =
+        first-byte-is-zero? strings and
+        (name-is-at strings 1 ".text") and
+        (name-is-at strings 7 ".rela.text") and
+        (name-is-at strings 18 ".symtab") and
+        (name-is-at strings 26 ".strtab") and
+        (name-is-at strings 34 ".shstrtab")
+
+| Check section-name offsets in the exact ordered section table.
+section-name-indices-correct? : ByteVector → Bool
+section-name-indices-correct? file =
+  read-section 1 file
+    | Nothing = False
+    | Just text =
+        read-section 2 file
+          | Nothing = False
+          | Just rela =
+              read-section 3 file
+                | Nothing = False
+                | Just sym =
+                    read-section 4 file
+                      | Nothing = False
+                      | Just str =
+                          read-section 5 file
+                            | Nothing = False
+                            | Just shstr =
+                                nat-equal? (section-name-offset text) 1 and
+                                (nat-equal? (section-name-offset rela) 7) and
+                                (nat-equal? (section-name-offset sym) 18) and
+                                (nat-equal? (section-name-offset str) 26) and
+                                (nat-equal? (section-name-offset shstr) 34)
+
+
+;;; VII-c. All fixed ELF header fields and the null section are canonical
+
+header-preamble-correct? : ByteVector → Bool
+header-preamble-correct? file =
+  byte-vector=? (take-octets 16 file) elf-ident and
+  field-is 16 2 1 file and
+  field-is 18 2 62 file and
+  field-is 20 4 1 file and
+  field-is 24 8 0 file and
+  field-is 32 8 0 file and
+  field-is 48 4 0 file and
+  field-is 52 2 64 file and
+  field-is 54 2 0 file and
+  field-is 56 2 0 file and
+  field-is 58 2 64 file and
+  field-is 60 2 6 file and
+  field-is 62 2 5 file
+
+null-section-correct? : ByteVector → Bool
+null-section-correct? file =
+  read-u64-at 40 file
+    | Nothing = False
+    | Just tableAt =
+        read-range tableAt 64 file
+          | Left _ = False
+          | Right nullBytes =
+              byte-vector=? nullBytes (zero-bytes 64)
+
+section-headers-after-content? : ByteVector → SectionRead → Bool
+section-headers-after-content? file last =
+  read-u64-at 40 file
+    | Nothing = False
+    | Just tableAt =
+        nat-leq? (nat-add (section-offset last) (section-size last)) tableAt
+
+
+;;; VIII. Object file admission, reconstructing section table from bytes
+
+readback-elf : ELFObject → List String → Either ELFReadFailure ELFObject
+readback-elf object imports =
+  readback-elf-file object imports (elf-file-bytes object)
+
+readback-elf-file : ELFObject → List String → ByteVector →
+                    Either ELFReadFailure ELFObject
+readback-elf-file object imports file
+  | nat-less? (length file) 64 -> Left (FileTooShort (length file))
+  | not (elf-is-magic? file) -> Left IncorrectMagic
+  | not (elf-is-relocatable-x64? file) -> Left WrongMachineOrClass
+  | not (header-preamble-correct? file) -> Left WrongELFHeaderSizes
+  | not (null-section-correct? file) -> Left MissingNullSection
+  | not (elf-total-file-size? file) -> Left WrongELFHeaderSizes
+  | otherwise -> readback-null-section object imports file
+
+readback-null-section : ELFObject → List String → ByteVector →
+                        Either ELFReadFailure ELFObject
+readback-null-section object imports file =
+  read-section 0 file
+    | Nothing = Left (SectionHeaderOutsideFile 0)
+    | Just nullSection = readback-after-null-section
+        object imports file nullSection
+
+readback-after-null-section : ELFObject → List String → ByteVector →
+                              SectionRead → Either ELFReadFailure ELFObject
+readback-after-null-section object imports file nullSection
+  | not (nat-equal? (section-kind nullSection) 0) -> Left MissingNullSection
+readback-after-null-section object imports file _ =
+  read-section 1 file
+    | Nothing = Left (SectionHeaderOutsideFile 1)
+    | Just text = readback-after-text-section object imports file text
+
+readback-after-text-section : ELFObject → List String → ByteVector →
+                              SectionRead → Either ELFReadFailure ELFObject
+readback-after-text-section object imports file text =
+  read-section 2 file
+    | Nothing = Left (SectionHeaderOutsideFile 2)
+    | Just rela = readback-after-rela-section object imports file text rela
+
+readback-after-rela-section : ELFObject → List String → ByteVector →
+                              SectionRead → SectionRead →
+                              Either ELFReadFailure ELFObject
+readback-after-rela-section object imports file text rela =
+  read-section 3 file
+    | Nothing = Left (SectionHeaderOutsideFile 3)
+    | Just symbols =
+        readback-after-symbol-section object imports file text rela symbols
+
+readback-after-symbol-section : ELFObject → List String → ByteVector →
+                                SectionRead → SectionRead → SectionRead →
+                                Either ELFReadFailure ELFObject
+readback-after-symbol-section object imports file text rela symbols =
+  read-section 4 file
+    | Nothing = Left (SectionHeaderOutsideFile 4)
+    | Just strings =
+        readback-after-string-section object imports file text rela symbols
+          strings
+
+readback-after-string-section : ELFObject → List String → ByteVector →
+                                SectionRead → SectionRead → SectionRead →
+                                SectionRead → Either ELFReadFailure ELFObject
+readback-after-string-section object imports file text rela symbols strings =
+  read-section 5 file
+    | Nothing = Left (SectionHeaderOutsideFile 5)
+    | Just sectionStrings =
+        check-readback-sections object imports file text rela symbols strings
+          sectionStrings
+
+check-readback-sections : ELFObject → List String → ByteVector →
+                          SectionRead → SectionRead → SectionRead →
+                          SectionRead → SectionRead → Either ELFReadFailure ELFObject
+check-readback-sections object imports file text rela symbols strings sectionStrings
+  | not (correct-text-section? text) -> Left (IncorrectSectionType 1)
+  | not (correct-rela-section? rela) -> Left (IncorrectSectionLinks 2)
+  | not (correct-symbol-section? symbols) -> Left (IncorrectSectionLinks 3)
+  | not (correct-string-section? strings) -> Left (IncorrectSectionType 4)
+  | not (correct-string-section? sectionStrings) -> Left (IncorrectSectionType 5)
+  | not (section-is-aligned? text) -> Left (IncorrectSectionAlignment 1)
+  | not (section-is-aligned? rela) -> Left (IncorrectSectionAlignment 2)
+  | not (section-is-aligned? symbols) -> Left (IncorrectSectionAlignment 3)
+  | not (section-is-bounded? text file) -> Left (SectionDataOutsideFile 1)
+  | not (section-is-bounded? rela file) -> Left (SectionDataOutsideFile 2)
+  | not (section-is-bounded? symbols file) -> Left (SectionDataOutsideFile 3)
+  | not (section-is-bounded? strings file) -> Left (SectionDataOutsideFile 4)
+  | not (section-is-bounded? sectionStrings file) -> Left (SectionDataOutsideFile 5)
+  | not (section-names-correct? sectionStrings file) -> Left (IncorrectSectionType 5)
+  | not (section-name-indices-correct? file) -> Left (IncorrectSectionType 5)
+  | not (section-ends-before? text rela) -> Left (IncorrectSectionOrdering 1)
+  | not (section-ends-before? rela symbols) -> Left (IncorrectSectionOrdering 2)
+  | not (section-ends-before? symbols strings) -> Left (IncorrectSectionOrdering 3)
+  | not (section-ends-before? strings sectionStrings) -> Left (IncorrectSectionOrdering 4)
+  | not (section-headers-after-content? file sectionStrings) -> Left (IncorrectSectionOrdering 5)
+  | not (nat-equal? (section-size symbols)
+      (nat-mul (nat-add 3 (length imports)) 24)) ->
+      Left (IncorrectSymbolCount (section-size symbols))
+  | not (nat-equal? (section-size rela)
+      (nat-mul (length (elf-relocations object)) 24)) ->
+      Left (IncorrectRelocationCount (section-size rela))
+  | not (valid-null-symbol? symbols file) -> Left (SymbolRecordMismatch 0)
+  | not (valid-local-text-symbol? symbols file) -> Left (SymbolRecordMismatch 1)
+  | not (valid-global-function-symbol? symbols text file) ->
+      Left (SymbolRecordMismatch 2)
+  | not (symbol-names-correct? file symbols strings
+      (elf-function-symbol object) imports) -> Left (SymbolRecordMismatch 2)
+  | not (valid-undefined-symbols (length imports)
+      (nat-add (section-offset symbols) 72) file) ->
+      Left (SymbolRecordMismatch 3)
+  | otherwise ->
+      extract-section text file
+        | Nothing = Left (SectionDataOutsideFile 1)
+        | Just textBytes
+          | not (byte-vector=? textBytes (elf-text-bytes object)) ->
+              Left ELFTextMismatch
+          | not (valid-rela-records (length (elf-relocations object))
+                  (section-offset rela) (length imports) file textBytes) ->
+              Left (RelocationRecordMismatch 0)
+          | not (references-match-actual (section-offset rela) imports file
+                   (elf-relocations object)) -> Left (RelocationRecordMismatch 0)
+          | otherwise -> Right object
+
+
+;;; IX. Exact acceptance of all native branch fixups and ELF structure
+
+data ObjectFailure :: Set
+  ObjectNativeRejected : NativeCompilationFailure → ObjectFailure
+  ObjectLayoutRejected : LayoutError → ObjectFailure
+  ObjectBranchRejected : BranchFailure → ObjectFailure
+  ObjectELFRejected : ELFError → ObjectFailure
+  ObjectReadbackRejected : ELFReadFailure → ObjectFailure
+
+data VerifiedObject :: Set
+  ObjectAccepted : VerifiedNative → LaidOutText → ELFObject → VerifiedObject
+
+accepted-object-file : VerifiedObject → ByteVector
+accepted-object-file (ObjectAccepted _ _ elf) = elf-file-bytes elf
+
+accepted-object-text : VerifiedObject → ByteVector
+accepted-object-text (ObjectAccepted _ text _) = text-bytes text
+
+accepted-object-native : VerifiedObject → VerifiedNative
+accepted-object-native (ObjectAccepted certificate _ _) = certificate
+
+encode-verified-object : VerifiedNative → Either ObjectFailure VerifiedObject
+encode-verified-object certificate =
+  layout-verified-native certificate
+    | Left err = Left (ObjectLayoutRejected err)
+    | Right laid =
+        verify-text-layout (accepted-native certificate) laid
+          | Left err = Left (ObjectBranchRejected err)
+          | Right checked =
+              show-function (native-entry (accepted-native certificate))
+                | functionName =
+                    write-elf64-relocatable functionName
+                      (text-bytes checked) [] []
+                      | Left err = Left (ObjectELFRejected err)
+                      | Right object =
+                          readback-elf object []
+                            | Left err = Left (ObjectReadbackRejected err)
+                            | Right accepted =
+                                Right (ObjectAccepted certificate checked accepted)
+
+compile-to-object : Nat → RegisterBank → List RegisterBinding → SourceCFG →
+                    Either ObjectFailure VerifiedObject
+compile-to-object fuel bank binding source =
+  compile-to-native fuel bank binding source
+    | Left err = Left (ObjectNativeRejected err)
+    | Right accepted = encode-verified-object accepted
+
+
+;;; X. Useful checked observations for binary and adversarial canaries
+
+contains-exact-text? : ELFObject → ByteVector → Bool
+contains-exact-text? object expected =
+  byte-vector=? (elf-text-bytes object) expected
+
+readback-accepts? : ELFObject → List String → Bool
+readback-accepts? object imports =
+  readback-elf object imports
+    | Left _ = False
+    | Right _ = True
+
+readback-rejects? : ELFObject → List String → Bool
+readback-rejects? object imports = not (readback-accepts? object imports)
+
+branch-refinement-accepts? : NativeProgram → LaidOutText → Bool
+branch-refinement-accepts? native text =
+  verify-text-layout native text
+    | Left _ = False
+    | Right _ = True
+
+branch-refinement-rejects? : NativeProgram → LaidOutText → Bool
+branch-refinement-rejects? native text =
+  not (branch-refinement-accepts? native text)

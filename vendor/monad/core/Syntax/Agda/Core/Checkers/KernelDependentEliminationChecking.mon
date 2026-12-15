@@ -1,0 +1,203 @@
+;;; KernelDependentEliminationChecking.mon --- Replay every dependent type view
+
+:author Laluxx
+:version 0.1.0
+:keywords dependent-spines Sigma original-annotation exact-endpoints
+
+;;; Commentary:
+
+  Each application proves three type-view conversions and the instantiated
+  fibre conversion. No theorem about substitution is assumed in their place.
+  The finite spine consumes its retained common prefix proof, so an earlier
+  dependent result determines the next function view.
+
+  Σ replay uses First pair in both fibres. A pair entry preserves its original
+  annotation; conversion changes its typing derivation, not the raw term.
+  No equality between differently annotated pair expressions is asserted.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelDefinitionalEquality
+import Syntax.Agda.Core.Rules.KernelDependentElimination
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelDependentEliminationChecking where
+
+
+;;; I. Failure identifies the rejected premise
+
+data DependentEliminationError :: Set
+  EliminationFuelExhausted : DependentEliminationError
+  EliminationSource : NativeCheckError → DependentEliminationError
+  EliminationTypeView : DefinitionError → DependentEliminationError
+  EliminationDomain : DefinitionError → DependentEliminationError
+  EliminationFunction : DefinitionError → DependentEliminationError
+  EliminationArgument : NativeCheckError → DependentEliminationError
+  EliminationFibre : DefinitionError → DependentEliminationError
+  EliminationSigma : DefinitionError → DependentEliminationError
+  EliminationPair : NativeCheckError → DependentEliminationError
+  EliminationTail : DependentEliminationError → DependentEliminationError
+  EliminationWrongTerm : DependentEliminationError
+  EliminationWrongType : DependentEliminationError
+
+
+;;; II. One checked prefix, one original argument, both result fibres
+
+check-dependent-application-from : (fuel budget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (f Tin a A : Term n) → (B : Term (S n)) →
+  (D : Term n) → (C : Term (S n)) → (ℓ k : Level) →
+  KernelHasType kernel Γ f Tin →
+  Either DependentEliminationError
+    (CheckedApplicationTransport kernel Γ f Tin a A B D C ℓ k)
+check-dependent-application-from Z _ _ _ _ _ _ _ _ _ _ _ _ _ _ =
+  Left EliminationFuelExhausted
+check-dependent-application-from (S fuel) budget checkFuel kernel Γ
+    f Tin a A B D C ℓ k originalFunction =
+  check-kernel-definitional fuel budget checkFuel kernel Γ
+    Tin (Pi A B) (U (DCMaximum ℓ k))
+    | Left err → Left (EliminationTypeView err)
+    | Right typeView →
+        check-kernel-definitional fuel budget checkFuel kernel Γ A D (U ℓ)
+          | Left err → Left (EliminationDomain err)
+          | Right domains →
+              check-kernel-definitional fuel budget checkFuel kernel Γ
+                (Pi A B) (Pi D C) (U (DCMaximum ℓ k))
+                | Left err → Left (EliminationFunction err)
+                | Right functions →
+                    check-native-term checkFuel kernel Γ a A
+                      | Left err → Left (EliminationArgument err)
+                      | Right (NativeDone originalArgument) →
+                          check-kernel-definitional fuel budget checkFuel kernel Γ
+                            (instantiate n B a) (instantiate n C a) (U k)
+                            | Left err → Left (EliminationFibre err)
+                            | Right fibres →
+                                let originalView = KKernelConversion originalFunction
+                                      (checked-definition-target typeView)
+                                      (checked-definition-conversion typeView)
+                                    commonView = KKernelConversion originalView
+                                      (checked-definition-target functions)
+                                      (checked-definition-conversion functions)
+                                    commonArgument = KKernelConversion originalArgument
+                                      (checked-definition-target domains)
+                                      (checked-definition-conversion domains)
+                                    original = KApplication originalView originalArgument
+                                    common = KApplication commonView commonArgument
+                                    returned = KKernelConversion common
+                                      (checked-definition-source fibres)
+                                      (KCSymmetric (checked-definition-conversion fibres))
+                                in Right (ApplicationTransportChecked typeView domains
+                                  functions fibres originalFunction originalArgument
+                                  original common returned)
+
+
+;;; III. Spine recursion carries the common typing of the actual prefix
+
+check-dependent-spine-from : (fuel budget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (prefix Tin : Term n) → (views : List (ApplicationView n)) →
+  KernelHasType kernel Γ prefix Tin →
+  Either DependentEliminationError (SomeDependentSpine kernel Γ prefix Tin views)
+check-dependent-spine-from Z _ _ _ _ _ _ _ _ = Left EliminationFuelExhausted
+check-dependent-spine-from (S fuel) _ _ _ _ prefix Tin [] original =
+  Right (SpineFound prefix Tin (SpineDone original))
+check-dependent-spine-from (S fuel) budget checkFuel kernel Γ prefix Tin
+    [ApplyView argument A D B C ℓ k | rest] original =
+  check-dependent-application-from fuel budget checkFuel kernel Γ
+    prefix Tin argument A B D C ℓ k original
+    | Left err → Left err
+    | Right checked →
+        check-dependent-spine-from fuel budget checkFuel kernel Γ
+          (App prefix argument) (instantiate n C argument) rest
+          (application-common checked)
+          | Left err → Left (EliminationTail err)
+          | Right (SpineFound result resultType tail) →
+              Right (SpineFound result resultType (SpineTake checked tail))
+
+
+check-dependent-spine : (fuel budget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (prefix Tin : Term n) → (views : List (ApplicationView n)) →
+  Either DependentEliminationError (SomeDependentSpine kernel Γ prefix Tin views)
+check-dependent-spine fuel budget checkFuel kernel Γ prefix Tin views =
+  check-native-term checkFuel kernel Γ prefix Tin
+    | Left err → Left (EliminationSource err)
+    | Right (NativeDone original) →
+        check-dependent-spine-from fuel budget checkFuel kernel Γ prefix Tin views original
+
+
+replay-exact-dependent-spine : (fuel budget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (prefix Tin : Term n) → (views : List (ApplicationView n)) →
+  (expected expectedType : Term n) → Either DependentEliminationError
+    (CheckedDependentSpine kernel Γ prefix Tin views expected expectedType)
+replay-exact-dependent-spine fuel budget checkFuel kernel Γ
+    prefix Tin views expected expectedType =
+  check-dependent-spine fuel budget checkFuel kernel Γ prefix Tin views
+    | Left err → Left err
+    | Right (SpineFound result resultType proof) →
+        same-scoped result expected
+          | Nothing → Left EliminationWrongTerm
+          | Just refl →
+              same-scoped resultType expectedType
+                | Nothing → Left EliminationWrongType
+                | Just refl → Right proof
+
+
+;;; IV. Σ projection transport keeps the original pair expression
+
+check-sigma-projection-transport : (fuel budget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (pair A : Term n) → (B : Term (S n)) →
+  (D : Term n) → (C : Term (S n)) → (ℓ k : Level) →
+  Either DependentEliminationError
+    (CheckedSigmaProjectionTransport kernel Γ pair A B D C ℓ k)
+check-sigma-projection-transport Z _ _ _ _ _ _ _ _ _ _ _ = Left EliminationFuelExhausted
+check-sigma-projection-transport (S fuel) budget checkFuel kernel Γ pair A B D C ℓ k =
+  check-native-term checkFuel kernel Γ pair (Sigma A B)
+    | Left err → Left (EliminationPair err)
+    | Right (NativeDone originalPair) →
+        check-kernel-definitional fuel budget checkFuel kernel Γ
+          (Sigma A B) (Sigma D C) (U (DCMaximum ℓ k))
+          | Left err → Left (EliminationSigma err)
+          | Right families →
+              check-kernel-definitional fuel budget checkFuel kernel Γ
+                (instantiate n B (First pair)) (instantiate n C (First pair)) (U k)
+                | Left err → Left (EliminationFibre err)
+                | Right fibres →
+                    let commonPair = KKernelConversion originalPair
+                          (checked-definition-target families)
+                          (checked-definition-conversion families)
+                        firstOriginal = KFirstProjection originalPair
+                        firstCommon = KFirstProjection commonPair
+                        secondOriginal = KSecondProjection originalPair
+                        secondCommon = KSecondProjection commonPair
+                        returned = KKernelConversion secondCommon
+                          (checked-definition-source fibres)
+                          (KCSymmetric (checked-definition-conversion fibres))
+                    in Right (SigmaProjectionTransportChecked families fibres
+                      originalPair commonPair firstOriginal firstCommon
+                      secondOriginal secondCommon returned)
+
+
+check-transported-sigma-pair : (fuel budget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (x y A : Term n) → (B : Term (S n)) →
+  (D : Term n) → (C : Term (S n)) → (ℓ k : Level) →
+  Either DependentEliminationError
+    (CheckedSigmaProjectionTransport kernel Γ (Pair x y (Sigma A B)) A B D C ℓ k)
+check-transported-sigma-pair fuel budget checkFuel kernel Γ x y A B D C ℓ k =
+  check-sigma-projection-transport fuel budget checkFuel kernel Γ
+    (Pair x y (Sigma A B)) A B D C ℓ k
+
+;;; KernelDependentEliminationChecking.mon ends here

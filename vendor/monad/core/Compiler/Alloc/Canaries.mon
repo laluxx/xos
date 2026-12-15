@@ -1,0 +1,493 @@
+;;; Canaries.mon --- Adversarial acceptance programs for compiler cycles 1 and 2
+
+:author   Laluxx
+:version  0.2.0
+:keywords compiler executable-laws allocation-spilling corrupt-machine-code
+
+;;; Commentary:
+
+ These are executable Monad programs, not proofs added as postulates.
+ The positive suite uses previously admitted SSA canary graphs, lowers
+ them through φ destruction and liveness, colors interference, emits
+ machine instructions, and independently verifies the complete result.
+
+ The negative suite constructs invalid banks, forged physical homes,
+ changed primitive opcodes, wrong spill slots, missing frame ownership,
+ and corrupted branch discriminants.  Each negative test must be REJECTED,
+ not simply terminate or run out of fuel.  Forcing every virtual register
+ to spill exercises the most error-prone path: loads, stores, scratch
+ allocation and terminator materialization.
+
+ Test case numbers belong to the canary suite, not to stable compiler
+ diagnostic IDs.  The symbolic observations contain the original virtual
+ atoms and therefore do not depend on a chosen concrete machine word.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.SSA.Canaries
+import Compiler.Lower.IR
+import Compiler.Lower.Verify
+import Compiler.Lower.Liveness
+import Compiler.Lower.Canaries
+import Compiler.IR.Virtual
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.Machine
+import Compiler.Alloc.Color
+import Compiler.Alloc.Rewrite
+import Compiler.Alloc.Symbolic
+import Compiler.Alloc.Verify
+
+module Compiler.Alloc.Canaries where
+
+
+;;; I. Concrete finite *abstract* register banks
+
+| The names here are test-register identifiers, not ABI numbers.  Unit
+| inventories are disjoint except in the explicitly malicious profiles.
+
+sample-word-bank : RegisterBank
+sample-word-bank =
+  WordBank
+    [ RegisterView 1 [1]
+    , RegisterView 2 [2]
+    , RegisterView 3 [3]
+    , RegisterView 4 [4]
+    ]
+    [ RegisterView 100 [100]
+    , RegisterView 101 [101]
+    , RegisterView 102 [102]
+    , RegisterView 103 [103]
+    , RegisterView 104 [104]
+    , RegisterView 105 [105]
+    , RegisterView 106 [106]
+    , RegisterView 107 [107]
+    ]
+
+spill-everything-bank : RegisterBank
+spill-everything-bank =
+  WordBank []
+    [ RegisterView 200 [200]
+    , RegisterView 201 [201]
+    , RegisterView 202 [202]
+    , RegisterView 203 [203]
+    , RegisterView 204 [204]
+    , RegisterView 205 [205]
+    , RegisterView 206 [206]
+    , RegisterView 207 [207]
+    , RegisterView 208 [208]
+    , RegisterView 209 [209]
+    , RegisterView 210 [210]
+    , RegisterView 211 [211]
+    ]
+
+zero-scratch-bank : RegisterBank
+zero-scratch-bank = WordBank [RegisterView 1 [1]] []
+
+aliased-scratch-bank : RegisterBank
+aliased-scratch-bank =
+  WordBank [RegisterView 1 [5]] [RegisterView 9 [5]]
+
+repeated-register-bank : RegisterBank
+repeated-register-bank =
+  WordBank [RegisterView 1 [1]] [RegisterView 1 [2]]
+
+repeated-scratch-bank : RegisterBank
+repeated-scratch-bank =
+  WordBank [] [RegisterView 10 [4] , RegisterView 11 [4]]
+
+rejects-bank? : RegisterBank → Bool
+rejects-bank? bank =
+  check-bank bank
+    | Left _ = True
+    | Right _ = False
+
+bank-safety-laws : Bool
+bank-safety-laws =
+  (and
+    (not (rejects-bank? sample-word-bank))
+    (and
+      (not (rejects-bank? spill-everything-bank))
+      (and
+        (rejects-bank? aliased-scratch-bank)
+        (and
+          (rejects-bank? repeated-register-bank)
+          (rejects-bank? repeated-scratch-bank)))))
+
+
+;;; II. Whole-program positive tests with two register budgets
+
+data AllocationCanary :: Set
+  AllocationAccepted : Nat → Nat → Nat → Nat → AllocationCanary
+  AllocationRejected : Nat → AllocatedCompilationFailure → AllocationCanary
+
+observe-allocation : Nat → Nat → RegisterBank → SourceCFG → AllocationCanary
+observe-allocation identifier fuel bank source =
+  compile-to-machine fuel bank source
+    | Left failure = AllocationRejected identifier failure
+    | Right accepted =
+        accepted-machine accepted
+          | AllocatedCFG _ _ frame blocks =
+              (AllocationAccepted
+                identifier
+                frame
+                (emitted-machine-instruction-count blocks)
+                (nat-add (machine-program-loads blocks)
+                  (machine-program-stores blocks)))
+
+allocation-canary-accepted? : AllocationCanary → Bool
+allocation-canary-accepted? (AllocationAccepted _ _ _ _) = True
+allocation-canary-accepted? _ = False
+
+allocation-canary-rejected? : AllocationCanary → Bool
+allocation-canary-rejected? (AllocationRejected _ _) = True
+allocation-canary-rejected? _ = False
+
+all-allocations-accepted? : List AllocationCanary → Bool
+all-allocations-accepted? [] = True
+all-allocations-accepted? (head ∷ rest) =
+  allocation-canary-accepted? head and all-allocations-accepted? rest
+
+full-allocation-suite : Nat → List AllocationCanary
+full-allocation-suite fuel =
+  [ observe-allocation 1 fuel sample-word-bank diamond
+  , observe-allocation 2 fuel sample-word-bank countdown
+  , observe-allocation 3 fuel sample-word-bank constructor-switch
+  , observe-allocation 4 fuel sample-word-bank dominated-diamond
+  , observe-allocation 5 fuel sample-word-bank shadowed-local
+  , observe-allocation 11 fuel spill-everything-bank diamond
+  , observe-allocation 12 fuel spill-everything-bank countdown
+  , observe-allocation 13 fuel spill-everything-bank constructor-switch
+  , observe-allocation 14 fuel spill-everything-bank dominated-diamond
+  , observe-allocation 15 fuel spill-everything-bank shadowed-local
+  ]
+
+forced-spills-created? : Nat → Bool
+forced-spills-created? fuel =
+  compile-to-machine fuel spill-everything-bank countdown
+    | Left _ = False
+    | Right accepted =
+        accepted-machine accepted
+          | AllocatedCFG _ _ frame blocks =
+              (and
+                (not (nat-equal? frame 0))
+                (and
+                  (not (nat-equal? (machine-program-loads blocks) 0))
+                  (not (nat-equal? (machine-program-stores blocks) 0))))
+
+
+;;; III. Symbolic primitives: wrong opcode, order or spill slot
+
+symbolic-success? : List Home → VInstruction →
+                    List MachineInstruction → Bool
+symbolic-success? homes source machine =
+  check-symbolic-instruction homes source machine
+    | Left _ = False
+    | Right _ = True
+
+symbolic-rejection? : List Home → VInstruction →
+                      List MachineInstruction → Bool
+symbolic-rejection? homes source machine =
+  not (symbolic-success? homes source machine)
+
+sample-home-map : List Home
+sample-home-map =
+  [ StackHome 10 1
+  , StackHome 11 2
+  , StackHome 12 3
+  , RegisterHome 13 4
+  ]
+
+sample-add : VInstruction
+sample-add = VApply 12 Add [VRegister 10 , VRegister 11]
+
+correct-spilled-add : List MachineInstruction
+correct-spilled-add =
+  [ LoadSlot 100 1
+  , LoadSlot 101 2
+  , Primitive 102 Add [ReadPhysical 100 , ReadPhysical 101]
+  , StoreSlot 3 102
+  ]
+
+wrong-spilled-add : List MachineInstruction
+wrong-spilled-add =
+  [ LoadSlot 100 1
+  , LoadSlot 101 2
+  , Primitive 102 Sub [ReadPhysical 100 , ReadPhysical 101]
+  , StoreSlot 3 102
+  ]
+
+swapped-spilled-add : List MachineInstruction
+swapped-spilled-add =
+  [ LoadSlot 100 1
+  , LoadSlot 101 2
+  , Primitive 102 Add [ReadPhysical 101 , ReadPhysical 100]
+  , StoreSlot 3 102
+  ]
+
+wrong-source-slot : List MachineInstruction
+wrong-source-slot =
+  [ LoadSlot 100 2
+  , LoadSlot 101 1
+  , Primitive 102 Add [ReadPhysical 100 , ReadPhysical 101]
+  , StoreSlot 3 102
+  ]
+
+wrong-result-slot : List MachineInstruction
+wrong-result-slot =
+  [ LoadSlot 100 1
+  , LoadSlot 101 2
+  , Primitive 102 Add [ReadPhysical 100 , ReadPhysical 101]
+  , StoreSlot 2 102
+  ]
+
+symbolic-add-laws : Bool
+symbolic-add-laws =
+  (and
+    (symbolic-success? sample-home-map sample-add correct-spilled-add)
+    (and
+      (symbolic-rejection? sample-home-map sample-add wrong-spilled-add)
+      (and
+        (symbolic-rejection? sample-home-map sample-add swapped-spilled-add)
+        (and
+          (symbolic-rejection? sample-home-map sample-add wrong-source-slot)
+          (symbolic-rejection? sample-home-map sample-add wrong-result-slot)))))
+
+
+;;; IV. Chained copies and the special case of same-location coalescing
+
+correct-spilled-copy : List MachineInstruction
+correct-spilled-copy = [LoadSlot 100 1 , StoreSlot 2 100]
+
+correct-register-copy : List MachineInstruction
+correct-register-copy = [Transfer 4 (ReadPhysical 5)]
+
+same-register-copy : List MachineInstruction
+same-register-copy = []
+
+copy-laws : Bool
+copy-laws =
+  (and
+    (symbolic-success? [StackHome 10 1 , StackHome 11 2]
+      (VMove 11 (VRegister 10)) correct-spilled-copy)
+    (and
+      (symbolic-success? [RegisterHome 10 5 , RegisterHome 11 4]
+        (VMove 11 (VRegister 10)) correct-register-copy)
+      (and
+        (symbolic-success? [RegisterHome 10 4 , RegisterHome 11 4]
+          (VMove 11 (VRegister 10)) same-register-copy)
+        (symbolic-rejection? [StackHome 10 1 , StackHome 11 2]
+          (VMove 11 (VRegister 10)) [LoadSlot 100 2 , StoreSlot 2 100]))))
+
+
+;;; V. Terminator selector snapshots, including constructor identity
+
+terminator-symbolic-success? : List Home → VTerminator →
+                               List MachineInstruction →
+                               MachineTerminator → Bool
+terminator-symbolic-success? homes source prep terminal =
+  check-symbolic-terminator homes source prep terminal
+    | Left _ = False
+    | Right _ = True
+
+branch-snapshot-laws : Bool
+branch-snapshot-laws =
+  (and
+    (terminator-symbolic-success? [StackHome 10 1]
+      (VBranch (VRegister 10) 20 30)
+      [LoadSlot 100 1] (MachineBranch (ReadPhysical 100) 20 30))
+    (and
+      (not (terminator-symbolic-success? [StackHome 10 1]
+        (VBranch (VRegister 10) 20 30)
+        [LoadSlot 100 1] (MachineBranch (ReadPhysical 101) 20 30)))
+      (terminator-symbolic-success? [RegisterHome 10 4]
+        (VSwitch (VRegister 10) [(72 , 20) , (74 , 30)] 40)
+        [] (MachineSwitch (ReadPhysical 4) [(72 , 20) , (74 , 30)] 40))))
+
+
+;;; VI. Mutating a real emitted program while keeping its source fixed
+
+| The first contaminated load is found by inspecting actual emitted
+| machine code, not by assuming any source block numbering or traversal
+| position.  This catches an implementation which accidentally omits all
+| loads, because the expected forced-spill canary then fails.
+
+poison-load : List MachineInstruction → Maybe (List MachineInstruction)
+poison-load [] = Nothing
+poison-load (LoadSlot physical slot ∷ rest) =
+  Just (LoadSlot physical (S slot) ∷ rest)
+poison-load (instruction ∷ rest) =
+  poison-load rest
+    | Nothing = Nothing
+    | Just changed = Just (instruction ∷ changed)
+
+poison-first-fragments : List (List MachineInstruction) →
+                         Maybe (List (List MachineInstruction))
+poison-first-fragments [] = Nothing
+poison-first-fragments (head ∷ rest) =
+  poison-load head
+    | Just contaminated = Just (contaminated ∷ rest)
+    | Nothing =
+        poison-first-fragments rest
+          | Nothing = Nothing
+          | Just later = Just (head ∷ later)
+
+poison-first-block : List MachineBlock → Maybe (List MachineBlock)
+poison-first-block [] = Nothing
+poison-first-block (AllocatedBlock id chunks prep end ∷ rest) =
+  poison-first-fragments chunks
+    | Just changed =
+        Just (AllocatedBlock id changed prep end ∷ rest)
+    | Nothing =
+        poison-load prep
+          | Just badPrep =
+              Just (AllocatedBlock id chunks badPrep end ∷ rest)
+          | Nothing =
+              poison-first-block rest
+                | Nothing = Nothing
+                | Just later =
+                    Just (AllocatedBlock id chunks prep end ∷ later)
+
+poison-machine : MachineCFG → Maybe MachineCFG
+poison-machine (AllocatedCFG entry params frame blocks) =
+  poison-first-block blocks
+    | Nothing = Nothing
+    | Just changed = Just (AllocatedCFG entry params frame changed)
+
+reject-corrupted-actual-spill : Nat → Bool
+reject-corrupted-actual-spill fuel =
+  compile-to-machine fuel spill-everything-bank diamond
+    | Left _ = False
+    | Right accepted =
+        poison-machine (accepted-machine accepted)
+          | Nothing = False
+          | Just tampered =
+              verify-machine (accepted-analysis accepted)
+                (accepted-bank accepted) (accepted-homes accepted) tampered
+                  | Left _ = True
+                  | Right _ = False
+
+
+;;; VII. Frame-boundary and physical-home forgeries
+
+forge-frame : MachineCFG → MachineCFG
+forge-frame (AllocatedCFG entry params slots blocks) =
+  AllocatedCFG entry params (S slots) blocks
+
+reject-forged-frame : Nat → Bool
+reject-forged-frame fuel =
+  compile-to-machine fuel sample-word-bank diamond
+    | Left _ = False
+    | Right accepted =
+        verify-machine (accepted-analysis accepted)
+          (accepted-bank accepted) (accepted-homes accepted)
+          (forge-frame (accepted-machine accepted))
+            | Left _ = True
+            | Right _ = False
+
+rename-homes-to : ValueId → PhysId → List Home → List Home
+rename-homes-to _ _ [] = []
+rename-homes-to wanted physical (head ∷ rest)
+  | home-virtual head == wanted ->
+      RegisterHome wanted physical ∷ rename-homes-to wanted physical rest
+rename-homes-to wanted physical (head ∷ rest) =
+  head ∷ rename-homes-to wanted physical rest
+
+reject-forged-interference : Nat → Bool
+reject-forged-interference fuel =
+  compile-to-machine fuel sample-word-bank diamond
+    | Left _ = False
+    | Right accepted =
+        graph-pairs (accepted-analysis accepted)
+          | [] = False
+          | CannotShare a b ∷ _ =
+              rename-homes-to a 1 (accepted-homes accepted)
+                | first =
+                    rename-homes-to b 1 first
+                      | forged =
+                          verify-machine (accepted-analysis accepted)
+                            (accepted-bank accepted) forged
+                            (accepted-machine accepted)
+                              | Left _ = True
+                              | Right _ = False
+
+
+
+
+;;; VIII. No forged physical alias or unavailable scratch register
+
+aliased-word-bank : RegisterBank
+aliased-word-bank =
+  WordBank
+    [RegisterView 1 [20 , 21] , RegisterView 2 [21 , 22]]
+    [RegisterView 90 [90]]
+
+reject-aliased-live-pair : Bool
+reject-aliased-live-pair =
+  check-bank aliased-word-bank
+    | Left _ = False
+    | Right _ =
+        check-pair-home aliased-word-bank
+          [RegisterHome 10 1 , RegisterHome 11 2] 10 11
+            | Left (AliasConflict _ _) = True
+            | _ = False
+
+reject-unavailable-scratch : Bool
+reject-unavailable-scratch =
+  (match (emit-primitive 9 zero-scratch-bank
+      [StackHome 10 0 , StackHome 11 1 , StackHome 12 2]
+      12 Add [VRegister 10 , VRegister 11]) with
+    | Left (InsufficientScratch _) -> True
+    | _ -> False)
+
+dead-definition-clobber-is-rejected : Bool
+dead-definition-clobber-is-rejected =
+  (match (check-interference-edges sample-word-bank
+      [RegisterHome 10 1 , RegisterHome 11 1]
+      [CannotShare 10 11]) with
+    | Left (AliasConflict _ _) -> True
+    | _ -> False)
+
+no-unverified-shortcut : Bool
+no-unverified-shortcut =
+  (and
+    reject-aliased-live-pair
+    (and reject-unavailable-scratch dead-definition-clobber-is-rejected))
+
+
+;;; IX. One executable acceptance predicate for integration
+
+cycle-2-canaries : Nat → Bool
+cycle-2-canaries fuel =
+  (and
+    bank-safety-laws
+    (and
+      no-unverified-shortcut
+      (and
+        symbolic-add-laws
+        (and
+          copy-laws
+          (and
+            branch-snapshot-laws
+            (and
+              (all-allocations-accepted? (full-allocation-suite fuel))
+              (and
+                (forced-spills-created? fuel)
+                (and
+                  (reject-corrupted-actual-spill fuel)
+                  (and
+                    (reject-forged-frame fuel)
+                    (reject-forged-interference fuel))))))))))
+
+| Invoke `cycle-2-canaries` with a sufficiently large positive fuel.
+| A False result is a failed compiler acceptance suite, not permission to
+| publish an allocation.  Running out of analysis fuel is an error.

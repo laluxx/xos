@@ -1,0 +1,311 @@
+;;; Parse.mon --- Total recursive-descent bootstrap grammar for actual Monad text
+
+:author Laluxx
+:version 0.18.0
+:keywords compiler parser totality source-span kernel-boundary
+
+;;; Commentary:
+
+| The grammar is a genuine subset of Monad declarations:
+|   module-name := 'module' name 'where'
+|   definition := name ':' type ('->' type)*
+|                 name binder* '=' expression ';'?
+|   expression := decimal | '-' decimal | identifier
+|               | identifier '(' expressions-separated-by-comma ')'
+|
+| A function application is first-order. No parser action creates a
+| definition in the kernel environment. Explicit recursion fuel bounds
+| expression nesting independently of host stack depth. The lexer retains
+| the source spans and the parser never performs error recovery by skipping
+| an unknown declaration.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.Bootstrap.Text.Syntax
+
+module Compiler.Bootstrap.Text.Parse where
+
+
+;;; I. Token observations
+
+punctuation=? : TextPunctuation → TextPunctuation → Bool
+punctuation=? Colon Colon = True
+punctuation=? Equals Equals = True
+punctuation=? Arrow Arrow = True
+punctuation=? LeftParen LeftParen = True
+punctuation=? RightParen RightParen = True
+punctuation=? Comma Comma = True
+punctuation=? Semicolon Semicolon = True
+punctuation=? _ _ = False
+
+token-punctuation? : TextPunctuation → TextToken → Bool
+token-punctuation? want (Token (PunctuationToken got) _) =
+  punctuation=? want got
+token-punctuation? _ _ = False
+
+token-word? : String → TextToken → Bool
+token-word? want (Token (WordToken got) _) =
+  primStringEquality want got
+token-word? _ _ = False
+
+
+data ParsedWord :: Set
+  WordRead : String → TextSpan → List TextToken → ParsedWord
+
+read-word : List TextToken → String → Either TextFrontendError ParsedWord
+read-word (Token (WordToken word) span ∷ rest) _ =
+  Right (WordRead word span rest)
+read-word (token ∷ _) wanted =
+  Left (UnexpectedToken (token-span token) wanted)
+read-word [] wanted = Left (MissingToken (At 0 1 1) wanted)
+
+
+expect-word : String → List TextToken →
+              Either TextFrontendError (List TextToken)
+expect-word wanted (token ∷ rest) =
+  if token-word? wanted token then Right rest
+  else Left (UnexpectedToken (token-span token) wanted)
+expect-word wanted [] = Left (MissingToken (At 0 1 1) wanted)
+
+expect-punctuation : TextPunctuation → String → List TextToken →
+                     Either TextFrontendError (List TextToken)
+expect-punctuation wanted display (token ∷ rest) =
+  if token-punctuation? wanted token then Right rest
+  else Left (UnexpectedToken (token-span token) display)
+expect-punctuation _ display [] =
+  Left (MissingToken (At 0 1 1) display)
+
+
+;;; II. First-order operations are classified only after the complete call
+
+primitive-by-name : String → Maybe Operation
+primitive-by-name name =
+  if primStringEquality name "copy" then Just Copy
+  else if primStringEquality name "add" then Just Add
+  else if primStringEquality name "sub" then Just Sub
+  else if primStringEquality name "mul" then Just Mul
+  else if primStringEquality name "negate" then Just Negate
+  else if primStringEquality name "bitAnd" then Just BitAnd
+  else if primStringEquality name "bitOr" then Just BitOr
+  else if primStringEquality name "bitXor" then Just BitXor
+  else Nothing
+
+reserved-identifier? : String → Bool
+reserved-identifier? name =
+  primStringEquality name "module" or
+  primStringEquality name "where" or
+  primStringEquality name "Signed64" or
+  primStringEquality name "data" or
+  primStringEquality name "import" or
+  primStringEquality name "open" or
+  primStringEquality name "primitive" or
+  primStringEquality name "opaque" or
+  primStringEquality name "let" or
+  primStringEquality name "in" or
+  primStringEquality name "with" or
+  primStringEquality name "case" or
+  primStringEquality name "of"
+
+
+;;; III. Expression parser (bounded nesting, exact parentheses)
+
+data ParsedExpression :: Set
+  ExpressionRead : TextExpression → List TextToken → ParsedExpression
+
+
+data ParsedArguments :: Set
+  ArgumentsRead : List TextExpression → TextSpan → List TextToken →
+                  ParsedArguments
+
+parse-expression : Nat → List TextToken →
+                   Either TextFrontendError ParsedExpression
+parse-expression zero (token ∷ _) =
+  Left (ExcessiveExpressionDepth (token-span token))
+parse-expression zero [] =
+  Left (MissingToken (At 0 1 1) "expression fuel")
+parse-expression (S fuel) (Token (NumberToken value) span ∷ rest) =
+  Right (ExpressionRead (NumberExpression (pos value) span) rest)
+parse-expression (S fuel) (Token MinusToken leading ∷
+                            Token (NumberToken value) trailing ∷ rest) =
+  Right (ExpressionRead
+    (NumberExpression (negate (pos value))
+      (Between (span-start leading) (span-end trailing))) rest)
+parse-expression (S fuel) (Token MinusToken span ∷ _) =
+  Left (UnexpectedToken span "signed decimal literal")
+parse-expression (S fuel) (Token (WordToken name) span ∷ rest) =
+  parse-name-expression fuel name span rest
+parse-expression (S fuel) (token ∷ _) =
+  Left (UnexpectedToken (token-span token) "expression")
+parse-expression (S fuel) [] =
+  Left (MissingToken (At 0 1 1) "expression")
+
+primitive-expression-result : List TextExpression → TextSpan →
+                              List TextToken → Operation → ParsedExpression
+primitive-expression-result arguments span remaining operation =
+  ExpressionRead (PrimitiveExpression operation arguments span) remaining
+
+classify-text-application : String → List TextExpression → TextSpan →
+                            List TextToken → ParsedExpression
+classify-text-application name arguments span remaining =
+  primitive-by-name name
+    | Nothing = ExpressionRead (ApplyExpression name arguments span) remaining
+    | Just operation =
+        primitive-expression-result arguments span remaining operation
+
+parse-name-expression : Nat → String → TextSpan → List TextToken →
+                        Either TextFrontendError ParsedExpression
+parse-name-expression fuel name start
+    (Token (PunctuationToken LeftParen) _ ∷ rest) =
+  parse-arguments fuel rest
+    | Left error = Left error
+    | Right (ArgumentsRead arguments finish remaining) =
+        Right (classify-text-application name arguments
+          (Between (span-start start) (span-end finish)) remaining)
+parse-name-expression _ name span remaining =
+  Right (ExpressionRead (VariableExpression name span) remaining)
+
+parse-arguments : Nat → List TextToken →
+                  Either TextFrontendError ParsedArguments
+parse-arguments fuel (Token (PunctuationToken RightParen) span ∷ rest) =
+  Right (ArgumentsRead [] span rest)
+parse-arguments zero (token ∷ _) =
+  Left (ExcessiveExpressionDepth (token-span token))
+parse-arguments zero [] =
+  Left (MissingToken (At 0 1 1) "closing parenthesis")
+parse-arguments (S fuel) tokens =
+  parse-expression fuel tokens
+    | Left error = Left error
+    | Right (ExpressionRead value remaining) =
+        parse-argument-tail fuel [value] remaining
+
+parse-argument-tail : Nat → List TextExpression → List TextToken →
+                      Either TextFrontendError ParsedArguments
+parse-argument-tail fuel reversed
+    (Token (PunctuationToken RightParen) span ∷ rest) =
+  Right (ArgumentsRead (reverse-bootstrap-list reversed) span rest)
+parse-argument-tail zero _ (token ∷ _) =
+  Left (ExcessiveExpressionDepth (token-span token))
+parse-argument-tail (S fuel) reversed
+    (Token (PunctuationToken Comma) _ ∷ rest) =
+  parse-expression fuel rest
+    | Left error = Left error
+    | Right (ExpressionRead value remaining) =
+        parse-argument-tail fuel (value ∷ reversed) remaining
+parse-argument-tail _ _ (token ∷ _) =
+  Left (UnexpectedToken (token-span token) "comma or closing parenthesis")
+parse-argument-tail _ _ [] =
+  Left (MissingToken (At 0 1 1) "closing parenthesis")
+
+
+;;; IV. Parameter-and-return type chain, without type synthesis
+
+data ParsedTypeChain :: Set
+  TypeChainRead : List String → List TextToken → ParsedTypeChain
+
+parse-type-chain : List TextToken →
+                   Either TextFrontendError ParsedTypeChain
+parse-type-chain tokens =
+  read-word tokens "result type"
+    | Left error = Left error
+    | Right (WordRead typ _ rest) = parse-type-tail [typ] rest
+
+parse-type-tail : List String → List TextToken →
+                  Either TextFrontendError ParsedTypeChain
+parse-type-tail reversed (Token (PunctuationToken Arrow) _ ∷ rest) =
+  read-word rest "type after ->"
+    | Left error = Left error
+    | Right (WordRead typ _ remaining) =
+        parse-type-tail (typ ∷ reversed) remaining
+parse-type-tail reversed remaining =
+  Right (TypeChainRead (reverse-bootstrap-list reversed) remaining)
+
+
+data ParsedBinders :: Set
+  BindersRead : List String → List TextToken → ParsedBinders
+
+parse-binders : List String → List TextToken →
+                Either TextFrontendError ParsedBinders
+parse-binders reversed (Token (PunctuationToken Equals) _ ∷ rest) =
+  Right (BindersRead (reverse-bootstrap-list reversed) rest)
+parse-binders reversed (Token (WordToken name) _ ∷ rest) =
+  parse-binders (name ∷ reversed) rest
+parse-binders _ (token ∷ _) =
+  Left (UnexpectedToken (token-span token) "argument name or =")
+parse-binders _ [] = Left (MissingToken (At 0 1 1) "=")
+
+
+;;; V. Full declarations; no error recovery and no unconsumed text
+
+data ParsedDefinition :: Set
+  DefinitionRead : TextDefinition → List TextToken → ParsedDefinition
+
+parse-definition : Nat → List TextToken →
+                   Either TextFrontendError ParsedDefinition
+parse-definition fuel tokens =
+  read-word tokens "declaration name"
+    | Left error = Left error
+    | Right (WordRead name start rest) =
+        expect-punctuation Colon ":" rest
+          | Left error = Left error
+          | Right afterColon =
+              parse-type-chain afterColon
+                | Left error = Left error
+                | Right (TypeChainRead types afterTypes) =
+                    read-word afterTypes "matching definition name"
+                      | Left error = Left error
+                      | Right (WordRead implementation _ afterName) =
+                          if not (primStringEquality name implementation)
+                          then Left (UnexpectedToken start
+                            "type declaration must match the definition")
+                          else parse-binders [] afterName
+                            | Left error = Left error
+                            | Right (BindersRead binders afterEquals) =
+                                parse-expression fuel afterEquals
+                                  | Left error = Left error
+                                  | Right (ExpressionRead body remainder) =
+                                      Right (DefinitionRead
+                                        (Definition name binders types body
+                                          (Between (span-start start)
+                                            (span-end (expression-span body))))
+                                        (consume-semicolon remainder))
+
+consume-semicolon : List TextToken → List TextToken
+consume-semicolon (Token (PunctuationToken Semicolon) _ ∷ rest) = rest
+consume-semicolon rest = rest
+
+parse-definitions : Nat → List TextToken →
+                    Either TextFrontendError (List TextDefinition)
+parse-definitions _ [] = Right []
+parse-definitions fuel tokens =
+  parse-definition fuel tokens
+    | Left error = Left error
+    | Right (DefinitionRead definition rest) =
+        parse-definitions fuel rest
+          | Left error = Left error
+          | Right definitions = Right (definition ∷ definitions)
+
+parse-monad-module : Nat → List TextToken →
+                     Either TextFrontendError TextModule
+parse-monad-module fuel tokens =
+  expect-word "module" tokens
+    | Left error = Left error
+    | Right afterModule =
+        read-word afterModule "qualified module name"
+          | Left error = Left error
+          | Right (WordRead name _ afterName) =
+              expect-word "where" afterName
+                | Left error = Left error
+                | Right body =
+                    parse-definitions fuel body
+                      | Left error = Left error
+                      | Right [] = Left (ForbiddenSourceFeature
+                        "empty compiler bootstrap module")
+                      | Right declarations = Right (Module name declarations)

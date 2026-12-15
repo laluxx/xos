@@ -1,0 +1,373 @@
+;;; Encoding.mon --- Exact long-mode x86-64 instruction bytes
+
+:author   Laluxx
+:version  0.4.0
+:keywords compiler amd64 rex modrm disp32 imm64 instruction-encoding
+
+;;; Commentary:
+
+ This encoder consumes the Cycle 3 typed instruction constructors, never
+ assembly text. Every form has a unique canonical representation. Its
+ instruction set is intentionally the exact subset already selected:
+ 64-bit register arithmetic, RBP-relative word accesses, signed imm32,
+ MOVABS imm64, low-byte SETcc, frame setup and release. There are no
+ implied SIB operands, arbitrary memory bases, variable-width relaxation,
+ FP instructions or exception-free division.
+
+ REX.W selects 64-bit word operations; REX.R extends ModR/M.reg;
+ REX.B extends ModR/M.r/m or the opcode register. For SETcc, REX.W must
+ be zero and a *bare* 0x40 REX is required for SPL/BPL/SIL/DIL; otherwise
+ encodings 4..7 mean AH/CH/DH/BH. Every RBP memory form emits mod=10,
+ r/m=101, disp32. This also makes [rbp+0] unambiguous and avoids the
+ special RIP-relative interpretation of mod=00/rm=101.
+
+ The signed-immediate writer accepts mathematical Int values, so -2^31
+ and -2^63 have correct binary representations without host casts.
+ An incorrect ISA constructor is rejected rather than guessed.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.SSA.Graph
+import Compiler.X64.ABI
+import Compiler.X64.ISA
+import Compiler.X64.Select
+import Compiler.X64.Object.Bytes
+
+module Compiler.X64.Object.Encoding where
+
+
+;;; I. Explicit encoding diagnostics
+
+data EncodingError :: Set
+  BadLocalWord : SlotId → EncodingError
+  BadParameterWord : ParamId → EncodingError
+  BadIncomingWord : Nat → EncodingError
+  BadDisplacement : Int → EncodingError
+  BadImmediate : Int → EncodingError
+  BadStackReservation : Nat → EncodingError
+  ImmediateMultiplyUnsupported : EncodingError
+  ConditionUnsupported : Condition → EncodingError
+  MalformedISA : EncodingError
+  ExcessInstructionLength : Nat → EncodingError
+  OperandSerializationFailed : ByteError → EncodingError
+
+
+;;; II. Register fields and the four REX bits
+
+register-low : GPR → Nat
+register-low r = low-three-bits (register-code r)
+
+register-extended : GPR → Nat
+register-extended r = upper-register-bit (register-code r)
+
+modrm-byte : Nat → Nat → Nat → Nat
+modrm-byte mode reg rm =
+  nat-add (nat-mul 64 mode) (nat-add (nat-mul 8 reg) rm)
+
+sib-byte : Nat → Nat → Nat → Nat
+sib-byte scale index base =
+  nat-add (nat-mul 64 scale) (nat-add (nat-mul 8 index) base)
+
+rex-byte : Nat → Nat → Nat → Nat → Nat
+rex-byte w r x b =
+  nat-add 64
+    (nat-add (nat-mul 8 w)
+      (nat-add (nat-mul 4 r)
+        (nat-add (nat-mul 2 x) b)))
+
+rex-word-rm : GPR → GPR → Nat
+rex-word-rm reg rm =
+  rex-byte 1 (register-extended reg) 0 (register-extended rm)
+
+rex-word-register : GPR → Nat
+rex-word-register r = rex-byte 1 0 0 (register-extended r)
+
+rex-word-memory : GPR → Nat
+rex-word-memory reg = rex-byte 1 (register-extended reg) 0 0
+
+rex-lowbyte : GPR → List Nat
+rex-lowbyte register
+  | register-code register < 4 -> []
+rex-lowbyte register = [rex-byte 0 0 0 (register-extended register)]
+
+
+;;; III. Checked frame-relative addresses
+
+data FrameDisplacement :: Set
+  Displaced : Int → FrameDisplacement
+
+memory-displacement : FramePlan → Memory → Either EncodingError FrameDisplacement
+memory-displacement frame (LocalWord slot)
+  | not (slot < frame-spills frame) -> Left (BadLocalWord slot)
+  | stack-byte-offset slot >= 2147483648 ->
+      Left (BadDisplacement (negative-natural (stack-byte-offset slot)))
+  | otherwise -> Right (Displaced (negative-natural (stack-byte-offset slot)))
+memory-displacement frame (ParameterWord parameter) =
+  parameter-byte-offset frame parameter
+    | Nothing = Left (BadParameterWord parameter)
+    | Just offset
+      | offset >= 2147483648 -> Left (BadDisplacement (negative-natural offset))
+      | otherwise -> Right (Displaced (negative-natural offset))
+memory-displacement _ (IncomingArgument offset)
+  | offset < 16 -> Left (BadIncomingWord offset)
+  | offset >= 2147483648 -> Left (BadIncomingWord offset)
+  | otherwise -> Right (Displaced (pos offset))
+
+encode-memory-displacement : FramePlan → Memory →
+                             Either EncodingError ByteVector
+encode-memory-displacement frame memory =
+  memory-displacement frame memory
+    | Left err = Left err
+    | Right (Displaced displacement) =
+        i32 displacement
+          | Left err = Left (OperandSerializationFailed err)
+          | Right bytes = Right bytes
+
+
+;;; IV. Register-register and register-memory encoding patterns
+
+| For opcodes with ModR/M.reg as destination and .rm as source.
+encode-reg-reg : Nat → GPR → GPR → ByteVector
+encode-reg-reg opcode destination source =
+  [ rex-word-rm destination source
+  , opcode
+  , modrm-byte 3 (register-low destination) (register-low source)
+  ]
+
+| For opcodes with ModR/M.reg as source and .rm as destination.
+encode-rm-reg : Nat → GPR → GPR → ByteVector
+encode-rm-reg opcode destination source =
+  [ rex-word-rm source destination
+  , opcode
+  , modrm-byte 3 (register-low source) (register-low destination)
+  ]
+
+encode-reg-memory : Nat → FramePlan → GPR → Memory →
+                    Either EncodingError ByteVector
+encode-reg-memory opcode frame destination memory =
+  encode-memory-displacement frame memory
+    | Left err = Left err
+    | Right displacement =
+        Right ([ rex-word-memory destination
+               , opcode
+               , modrm-byte 2 (register-low destination) 5
+               ] ++ displacement)
+
+encode-memory-reg : Nat → FramePlan → Memory → GPR →
+                    Either EncodingError ByteVector
+encode-memory-reg opcode frame memory source =
+  encode-memory-displacement frame memory
+    | Left err = Left err
+    | Right displacement =
+        Right ([ rex-word-memory source
+               , opcode
+               , modrm-byte 2 (register-low source) 5
+               ] ++ displacement)
+
+
+;;; V. Sign-extending imm32, without erroneous zero extension
+
+encode-register-immediate : Nat → GPR → Int →
+                            Either EncodingError ByteVector
+encode-register-immediate extension register immediate =
+  i32 immediate
+    | Left _ = Left (BadImmediate immediate)
+    | Right bits =
+        Right ([ rex-word-register register
+               , 129
+               , modrm-byte 3 extension (register-low register)
+               ] ++ bits)
+
+| MOV r64, imm32 has opcode C7 /0, sign-extending to 64 bits.
+encode-move-signed32 : GPR → Int → Either EncodingError ByteVector
+encode-move-signed32 register immediate =
+  i32 immediate
+    | Left _ = Left (BadImmediate immediate)
+    | Right bits =
+        Right ([rex-word-register register , 199 ,
+                modrm-byte 3 0 (register-low register)] ++ bits)
+
+| MOVABS r64, imm64 has opcode B8+rd, not C7 /0.
+encode-movabs : GPR → Int → Either EncodingError ByteVector
+encode-movabs register literal =
+  i64 literal
+    | Left _ = Left (BadImmediate literal)
+    | Right bits =
+        Right ([rex-word-register register , nat-add 184 (register-low register)] ++ bits)
+
+
+;;; VI. One consistent grammar for binary ALU operations
+
+| The three alternatives are semantically distinct but all preserve the
+| same accumulator register. The immediate extension determines the ALU
+| opcode 81 /digit; it is not a free-form arithmetic tag.
+encode-alu : Nat → Nat → FramePlan → GPR → WordSource →
+             Either EncodingError ByteVector
+encode-alu opcode extension _ destination (FromGPR source) =
+  Right (encode-reg-reg opcode destination source)
+encode-alu opcode extension frame destination (FromMemory memory) =
+  encode-reg-memory opcode frame destination memory
+encode-alu opcode extension _ destination (FromSigned32 immediate) =
+  encode-register-immediate extension destination immediate
+
+encode-multiply : FramePlan → GPR → WordSource →
+                  Either EncodingError ByteVector
+encode-multiply _ dest (FromGPR register) =
+  Right ([rex-word-rm dest register , 15 , 175 ,
+          modrm-byte 3 (register-low dest) (register-low register)])
+encode-multiply frame dest (FromMemory memory) =
+  encode-memory-displacement frame memory
+    | Left err = Left err
+    | Right displacement =
+        Right ([rex-word-memory dest , 15 , 175 ,
+                modrm-byte 2 (register-low dest) 5] ++ displacement)
+encode-multiply _ _ (FromSigned32 _) = Left ImmediateMultiplyUnsupported
+
+
+;;; VII. Byte-producing interpretation of Cycle 3 ISA
+
+encode-raw-instruction : FramePlan → Instruction →
+                         Either EncodingError ByteVector
+encode-raw-instruction _ PushFramePointer = Right [85]
+encode-raw-instruction _ SetFramePointer =
+  Right (encode-rm-reg 137 RBP RSP)
+encode-raw-instruction _ (ReserveFrame count)
+  | count >= 2147483648 -> Left (BadStackReservation count)
+  | otherwise -> encode-register-immediate 5 RSP (pos count)
+encode-raw-instruction _ ReleaseFrame = Right [201]
+encode-raw-instruction frame (Move64 dest (FromGPR source)) =
+  Right (encode-reg-reg 139 dest source)
+encode-raw-instruction frame (Move64 dest (FromMemory memory)) =
+  encode-reg-memory 139 frame dest memory
+encode-raw-instruction _ (Move64 dest (FromSigned32 value)) =
+  encode-move-signed32 dest value
+encode-raw-instruction frame (Move64ToMemory memory source) =
+  encode-memory-reg 137 frame memory source
+encode-raw-instruction _ (MoveImmediate64 dest value) =
+  encode-movabs dest value
+encode-raw-instruction frame (Add64 dest source) =
+  encode-alu 3 0 frame dest source
+encode-raw-instruction frame (Sub64 dest source) =
+  encode-alu 43 5 frame dest source
+encode-raw-instruction frame (And64 dest source) =
+  encode-alu 35 4 frame dest source
+encode-raw-instruction frame (Or64 dest source) =
+  encode-alu 11 1 frame dest source
+encode-raw-instruction frame (Xor64 dest source) =
+  encode-alu 51 6 frame dest source
+encode-raw-instruction frame (Compare64 dest source) =
+  encode-alu 59 7 frame dest source
+encode-raw-instruction frame (Multiply64 dest source) =
+  encode-multiply frame dest source
+encode-raw-instruction _ (Neg64 dest) =
+  Right ([rex-word-register dest , 247 ,
+          modrm-byte 3 3 (register-low dest)])
+encode-raw-instruction _ (Test64 left right) =
+  Right (encode-rm-reg 133 left right)
+encode-raw-instruction _ (SetLowByte IfEqual register) =
+  Right (rex-lowbyte register ++ [15 , 148 ,
+         modrm-byte 3 0 (register-low register)])
+encode-raw-instruction _ (SetLowByte IfSignedLess register) =
+  Right (rex-lowbyte register ++ [15 , 156 ,
+         modrm-byte 3 0 (register-low register)])
+encode-raw-instruction _ (SetLowByte IfNonzero _) =
+  Left (ConditionUnsupported IfNonzero)
+
+| A single instruction cannot exceed the architectural length bound.
+encode-instruction : FramePlan → Instruction →
+                     Either EncodingError ByteVector
+encode-instruction frame instruction =
+  encode-raw-instruction frame instruction
+    | Left err = Left err
+    | Right bytes
+      | length bytes > 15 -> Left (ExcessInstructionLength (length bytes))
+      | not (valid-octets? bytes) -> Left MalformedISA
+      | otherwise -> Right bytes
+
+encode-instructions : FramePlan → List Instruction →
+                      Either EncodingError ByteVector
+encode-instructions _ [] = Right []
+encode-instructions frame (head ∷ rest) =
+  encode-instruction frame head
+    | Left err = Left err
+    | Right encoded =
+        encode-instructions frame rest
+          | Left err = Left err
+          | Right tail = Right (encoded ++ tail)
+
+encode-fragments : FramePlan → List (List Instruction) →
+                   Either EncodingError ByteVector
+encode-fragments _ [] = Right []
+encode-fragments frame (fragment ∷ rest) =
+  encode-instructions frame fragment
+    | Left err = Left err
+    | Right bytes =
+        encode-fragments frame rest
+          | Left err = Left err
+          | Right tail = Right (bytes ++ tail)
+
+
+;;; VIII. Exact instruction widths for checked label layout
+
+instruction-width : FramePlan → Instruction → Either EncodingError Nat
+instruction-width frame instruction =
+  encode-instruction frame instruction
+    | Left err = Left err
+    | Right bytes = Right (length bytes)
+
+instruction-list-width : FramePlan → List Instruction → Either EncodingError Nat
+instruction-list-width frame instructions =
+  encode-instructions frame instructions
+    | Left err = Left err
+    | Right bytes = Right (length bytes)
+
+fragment-width : FramePlan → List (List Instruction) → Either EncodingError Nat
+fragment-width frame fragments =
+  encode-fragments frame fragments
+    | Left err = Left err
+    | Right bytes = Right (length bytes)
+
+
+;;; IX. Encoding-level structural laws
+
+has-rex-word? : List Nat → Bool
+has-rex-word? [] = False
+has-rex-word? (head ∷ _) = head >= 72 and head < 80
+
+canonical-memory-width : Nat
+canonical-memory-width = 7
+
+canonical-imm32-width : Nat
+canonical-imm32-width = 7
+
+canonical-movabs-width : Nat
+canonical-movabs-width = 10
+
+valid-rex? : Nat → Bool
+valid-rex? byte = byte >= 64 and byte < 80
+
+exact-mov-encoding? : FramePlan → GPR → GPR → ByteVector → Bool
+exact-mov-encoding? frame destination source expected =
+  encode-instruction frame (Move64 destination (FromGPR source))
+    | Left _ = False
+    | Right observed = byte-vector=? observed expected
+
+exact-stack-load? : FramePlan → GPR → Memory → ByteVector → Bool
+exact-stack-load? frame destination source expected =
+  encode-instruction frame (Move64 destination (FromMemory source))
+    | Left _ = False
+    | Right observed = byte-vector=? observed expected
+
+exact-setcc? : FramePlan → GPR → Condition → ByteVector → Bool
+exact-setcc? frame destination condition expected =
+  encode-instruction frame (SetLowByte condition destination)
+    | Left _ = False
+    | Right observed = byte-vector=? observed expected

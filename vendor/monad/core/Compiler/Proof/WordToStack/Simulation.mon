@@ -1,0 +1,135 @@
+;;; Simulation.mon --- WordLang-to-StackLang finite trace comparison
+
+:author Laluxx
+:version 0.10.0
+:keywords CakeML word_to_stackProof finite simulation frame preservation
+
+;;; Commentary:
+
+| Validation first establishes exact source-directed translation, then
+| evaluates the Word and Stack machines independently with equal fuel.
+| Both must finish, agree on the result and ordered FFI trace, and have
+| equal maximum continuation depth. One- or two-sided fuel exhaustion is
+| never evidence of preservation. This is a finite test oracle, not a
+| universally quantified, native-kernel-checked forward simulation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Data.Either
+import Compiler.IR.WordRecursive
+import Compiler.IR.StackRecursive
+import Compiler.Proof.FirstOrder.Symbolic
+import Compiler.Proof.DataToWord.Evaluation
+import Compiler.Proof.WordToStack.Translation
+import Compiler.Proof.WordToStack.Evaluation
+
+module Compiler.Proof.WordToStack.Simulation where
+
+
+;;; I. Both source and target results are retained in evidence
+
+data StackSimulationEvidence :: Set
+  StackSimulated : StackTranslationEvidence → SymbolicObservation →
+                   SymbolicObservation → Nat → Nat → StackSimulationEvidence
+
+
+stack-simulation-source : StackSimulationEvidence → SymbolicObservation
+stack-simulation-source (StackSimulated _ source _ _ _) = source
+
+
+stack-simulation-target : StackSimulationEvidence → SymbolicObservation
+stack-simulation-target (StackSimulated _ _ target _ _) = target
+
+
+stack-simulation-word-depth : StackSimulationEvidence → Nat
+stack-simulation-word-depth (StackSimulated _ _ _ depth _) = depth
+
+
+stack-simulation-stack-depth : StackSimulationEvidence → Nat
+stack-simulation-stack-depth (StackSimulated _ _ _ _ depth) = depth
+
+
+stack-simulation-effect-count : StackSimulationEvidence → Nat
+stack-simulation-effect-count result =
+  symbolic-effect-count (stack-simulation-target result)
+
+
+;;; II. Each failure mode has a separate constructor
+
+data StackSimulationError :: Set
+  StackTranslationRejected : StackTranslationFailure → StackSimulationError
+  StackSourceFault : WordEvalFailure → StackSimulationError
+  StackTargetFault : StackEvalFailure → StackSimulationError
+  StackBothExhausted : StackSimulationError
+  StackOnlySourceExhausted : StackSimulationError
+  StackOnlyTargetExhausted : StackSimulationError
+  StackObservationsDiffer : StackSimulationError
+  StackDepthDiffer : Nat → Nat → StackSimulationError
+
+
+stack-compare : StackTranslationEvidence →
+                Either WordEvalFailure WMachine →
+                Either StackEvalFailure StackMachine →
+                Either StackSimulationError StackSimulationEvidence
+stack-compare _ (Left WordOutOfFuel) (Left StackOutOfFuel) =
+  Left StackBothExhausted
+stack-compare _ (Left WordOutOfFuel) _ =
+  Left StackOnlySourceExhausted
+stack-compare _ _ (Left StackOutOfFuel) =
+  Left StackOnlyTargetExhausted
+stack-compare _ (Left failure) _ = Left (StackSourceFault failure)
+stack-compare _ _ (Left failure) = Left (StackTargetFault failure)
+stack-compare audited (Right (WFinished source sourcePeak))
+                      (Right (StackHalted target targetPeak))
+  | not (symbolic-observation-equal? source target) =
+      Left StackObservationsDiffer
+  | not (nat-equal? sourcePeak targetPeak) =
+      Left (StackDepthDiffer sourcePeak targetPeak)
+  | otherwise = Right (StackSimulated audited source target
+                        sourcePeak targetPeak)
+stack-compare _ _ _ = Left StackObservationsDiffer
+
+
+verify-stack-simulation : Nat → WordProgram → StackProgram →
+                          Either StackSimulationError StackSimulationEvidence
+verify-stack-simulation fuel word target =
+  verify-stack-translation word target
+    | Left failure = Left (StackTranslationRejected failure)
+    | Right accepted =
+        stack-compare accepted
+          (word-evaluate fuel word) (stack-evaluate fuel target)
+
+
+stack-simulation-accepts? : Nat → WordProgram → StackProgram → Bool
+stack-simulation-accepts? fuel word target =
+  verify-stack-simulation fuel word target
+    | Left _ = False
+    | Right _ = True
+
+
+stack-simulation-inconclusive? : Nat → WordProgram → StackProgram → Bool
+stack-simulation-inconclusive? fuel word target =
+  verify-stack-simulation fuel word target
+    | Left StackBothExhausted = True
+    | _ = False
+
+
+;;; III. Separate the achieved model boundary from future theorems
+
+data StackProofFrontier :: Set
+  CanonicalDenseWordFrames : StackProofFrontier
+  IndependentFrameEncoding : StackProofFrontier
+  BoundedCallReturnTrace : StackProofFrontier
+  ExplicitReturnAddressABI : StackProofFrontier
+  RootBitmapAdequacy : StackProofFrontier
+  StackToLabNativeCalls : StackProofFrontier
+  GeneralForwardSimulation : StackProofFrontier
+
+
+stack-frontier-modelled? : StackProofFrontier → Bool
+stack-frontier-modelled? CanonicalDenseWordFrames = True
+stack-frontier-modelled? IndependentFrameEncoding = True
+stack-frontier-modelled? BoundedCallReturnTrace = True
+stack-frontier-modelled? _ = False

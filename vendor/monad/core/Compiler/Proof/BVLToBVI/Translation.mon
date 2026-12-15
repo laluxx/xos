@@ -1,0 +1,263 @@
+;;; Translation.mon --- Independent BVL-to-BVI translation validation
+
+:author Laluxx
+:version 0.6.0
+:keywords CakeML bvl_to_bviProof code lookup preservation effect safety
+
+;;; Commentary:
+
+| This checker is independent of Compiler.Pass.BVLToBVI.Translate. It is
+| passed the *original* FirstOrderProgram, and reconstructs the expected
+| code table, instructions and return directly from that original.
+|
+| Merely having a well-typed BVI candidate cannot authorize compilation:
+| a candidate with a different effect order, changed code body, forged
+| code label or altered capture operand could be well-typed but wrong.
+| The checker walks both source and candidate in strict execution order.
+|
+| The check is a source-directed, executable translation validator. An
+| accepted result is NOT a kernel-certified proof of CakeML's stronger
+| HOL4 bvl_to_bvi correctness theorem. In particular, no assertion is
+| made about the heap, compilation oracle or machine-code simulation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.IR.BVI
+import Compiler.Analysis.FirstOrder.Scope
+import Compiler.Driver.RuntimeHIR
+import Compiler.Proof.FirstOrder.Call
+import Compiler.Proof.BVLToBVI.Names
+
+module Compiler.Proof.BVLToBVI.Translation where
+
+
+;;; I. Original function declarations authorize installed code bodies
+
+bvi-matches-source-code? : FirstOrderCode → BVICode → Bool
+bvi-matches-source-code? source candidate =
+  nat-equal? (first-code-id source) (bvi-code-source candidate) and
+  nat-equal? (bvi-code-label candidate)
+    (bvi-user-label (first-code-id source)) and
+  same-runtime-parameters?
+    (first-code-captures source) (bvi-code-captures candidate) and
+  same-runtime-parameters?
+    (first-code-arguments source) (bvi-code-arguments candidate) and
+  runtime-type=? (first-code-result source) (bvi-code-result candidate) and
+  same-runtime-instructions?
+    (first-code-body source) (bvi-code-body candidate) and
+  same-runtime-atom?
+    (first-code-return source) (bvi-code-return candidate)
+
+
+bvi-matches-installed-code? : FirstOrderCode → List BVICode → Bool
+bvi-matches-installed-code? original codes =
+  find-bvi-code (bvi-user-label (first-code-id original)) codes
+    | Nothing = False
+    | Just candidate = bvi-matches-source-code? original candidate
+
+
+bvi-check-code-bodies : List FirstOrderCode → List BVICode → Bool
+bvi-check-code-bodies [] _ = True
+bvi-check-code-bodies (source ∷ rest) codes =
+  bvi-matches-installed-code? source codes and
+  bvi-check-code-bodies rest codes
+
+
+;;; II. Every step retains the source's original binding and operands
+
+bvi-environment-step-identical? : FirstOrderEnvironment →
+                                   BVIInstruction → Bool
+bvi-environment-step-identical? (MakeEnvironment owner source atoms)
+                                 (BStore owner2 target atoms2) =
+  nat-equal? owner owner2 and
+  nat-equal? target (bvi-user-label source) and
+  same-runtime-atoms? atoms atoms2
+bvi-environment-step-identical? _ _ = False
+
+
+bvi-call-step-identical? : RuntimeBinder → CodeId → ClosureId →
+                           List RuntimeAtom → BVIInstruction → Bool
+bvi-call-step-identical? binder source owner atoms
+                          (BDirect binder2 target owner2 atoms2) =
+  same-runtime-binder? binder binder2 and
+  nat-equal? target (bvi-user-label source) and
+  nat-equal? owner owner2 and
+  same-runtime-atoms? atoms atoms2
+bvi-call-step-identical? _ _ _ _ _ = False
+
+
+bvi-step-identical? : FirstOrderStep → BVIInstruction → Bool
+bvi-step-identical? (DeclareEnvironment environment) candidate =
+  bvi-environment-step-identical? environment candidate
+bvi-step-identical? (ExecuteWord original) (BWord candidate) =
+  same-runtime-instruction? original candidate
+bvi-step-identical? (InvokeFirstOrder binder source owner atoms) candidate =
+  bvi-call-step-identical? binder source owner atoms candidate
+bvi-step-identical? _ _ = False
+
+
+bvi-step-sequence-identical? : List FirstOrderStep →
+                               List BVIInstruction → Bool
+bvi-step-sequence-identical? [] [] = True
+bvi-step-sequence-identical? (original ∷ rest) (candidate ∷ others) =
+  bvi-step-identical? original candidate and
+  bvi-step-sequence-identical? rest others
+bvi-step-sequence-identical? _ _ = False
+
+
+bvi-entry-interface-identical? : FirstOrderProgram → BVIProgram → Bool
+bvi-entry-interface-identical? source target =
+  primStringEquality (first-owner source) (bvi-owner target) and
+  same-runtime-parameters?
+    (first-parameters source) (bvi-parameters target) and
+  same-runtime-foreigns?
+    (first-foreigns source) (bvi-foreigns target) and
+  runtime-type=? (first-result source) (bvi-result target) and
+  same-runtime-atom? (first-return source) (bvi-return target)
+
+
+;;; III. Call target resolution is checked against saved environments
+
+data KnownTarget :: Set
+  TargetSaved : ClosureId → Nat → KnownTarget
+
+
+saved-target-id : KnownTarget → ClosureId
+saved-target-id (TargetSaved owner _) = owner
+
+
+saved-target-label : KnownTarget → Nat
+saved-target-label (TargetSaved _ label) = label
+
+
+find-saved-target : ClosureId → List KnownTarget → Maybe KnownTarget
+find-saved-target _ [] = Nothing
+find-saved-target owner (target ∷ rest)
+  | nat-equal? owner (saved-target-id target) = Just target
+  | otherwise = find-saved-target owner rest
+
+
+bvi-source-step-target-ok? : BVIProgram → List KnownTarget →
+                             BVIInstruction → Bool
+bvi-source-step-target-ok? _ _ (BWord _) = True
+bvi-source-step-target-ok? _ _ (BStore _ _ _) = True
+bvi-source-step-target-ok? program known
+                           (BDirect binder label owner values) =
+  find-saved-target owner known
+    | Nothing = False
+    | Just captured
+      | not (nat-equal? (saved-target-label captured) label) = False
+      | otherwise =
+          find-bvi-code label (bvi-codes program)
+            | Nothing = False
+            | Just code =
+                runtime-type=? (binder-representation binder)
+                  (bvi-code-result code) and
+                length values == length (bvi-code-arguments code)
+
+
+bvi-targets-scoped? : BVIProgram → List KnownTarget →
+                      List BVIInstruction → Bool
+bvi-targets-scoped? _ _ [] = True
+bvi-targets-scoped? program known
+                    (BStore owner label atoms ∷ rest) =
+  find-saved-target owner known
+    | Just _ = False
+    | Nothing =
+        find-bvi-code label (bvi-codes program)
+          | Nothing = False
+          | Just code =
+              length atoms == length (bvi-code-captures code) and
+              bvi-targets-scoped? program
+                (TargetSaved owner label ∷ known) rest
+bvi-targets-scoped? program known (instruction ∷ rest) =
+  bvi-source-step-target-ok? program known instruction and
+  bvi-targets-scoped? program known rest
+
+
+;;; IV. An original source and independent name/call checks are mandatory
+
+data BVITranslationFailure :: Set
+  BVIOriginalInvalid : BVITranslationFailure
+  BVIOriginalCallInvalid : BVITranslationFailure
+  BVIInterfaceChanged : BVITranslationFailure
+  BVINamesChanged : BVINameError → BVITranslationFailure
+  BVICodeBodyChanged : BVITranslationFailure
+  BVIExecutionChanged : BVITranslationFailure
+  BVITargetScopeChanged : BVITranslationFailure
+
+
+data AuditedBVI :: Set
+  BVITranslationAccepted : FirstOrderProgram → BVIProgram → Nat → AuditedBVI
+
+
+audited-bvi-source : AuditedBVI → FirstOrderProgram
+audited-bvi-source (BVITranslationAccepted source _ _) = source
+
+
+audited-bvi-target : AuditedBVI → BVIProgram
+audited-bvi-target (BVITranslationAccepted _ target _) = target
+
+
+audited-bvi-installed-count : AuditedBVI → Nat
+audited-bvi-installed-count (BVITranslationAccepted _ _ count) = count
+
+
+verify-bvl-to-bvi : FirstOrderProgram → BVIProgram →
+                    Either BVITranslationFailure AuditedBVI
+verify-bvl-to-bvi original candidate
+  | not (first-program-valid? original) = Left BVIOriginalInvalid
+  | otherwise =
+      verify-first-order-calls original
+        | Left _ = Left BVIOriginalCallInvalid
+        | Right _ =
+            check-bvi-code-names original candidate
+              | Left failure = Left (BVINamesChanged failure)
+              | Right installed
+                | not (bvi-entry-interface-identical? original candidate) =
+                    Left BVIInterfaceChanged
+                | not (bvi-check-code-bodies
+                    (first-codes original) (bvi-codes candidate)) =
+                    Left BVICodeBodyChanged
+                | not (bvi-step-sequence-identical?
+                    (first-steps original) (bvi-main candidate)) =
+                    Left BVIExecutionChanged
+                | not (bvi-targets-scoped? candidate []
+                    (bvi-main candidate)) = Left BVITargetScopeChanged
+                | otherwise =
+                    Right (BVITranslationAccepted original candidate installed)
+
+
+;;; V. Proof-record consumers must retain the admitted original
+
+bvi-translation-accepts? : FirstOrderProgram → BVIProgram → Bool
+bvi-translation-accepts? original candidate =
+  verify-bvl-to-bvi original candidate
+    | Left _ = False
+    | Right _ = True
+
+
+bvi-translation-rejects? : FirstOrderProgram → BVIProgram → Bool
+bvi-translation-rejects? original candidate =
+  not (bvi-translation-accepts? original candidate)
+
+
+bvi-audit-preserves-function-count? : AuditedBVI → Bool
+bvi-audit-preserves-function-count? evidence =
+  length (first-codes (audited-bvi-source evidence)) ==
+  bvi-code-count (audited-bvi-target evidence)
+
+
+bvi-audit-preserves-call-count? : AuditedBVI → Bool
+bvi-audit-preserves-call-count? evidence =
+  first-program-call-count (audited-bvi-source evidence) ==
+  bvi-program-call-count (audited-bvi-target evidence)

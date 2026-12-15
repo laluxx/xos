@@ -1,0 +1,151 @@
+;;; Index.mon --- Edge-occurrence indexing for immutable control-flow revisions
+
+:author   Laluxx
+:version  0.26.0
+:keywords compiler CFG incidence index edge identity analysis lifetime
+
+;;; Commentary:
+
+ An edge is an occurrence of a transfer, not merely a pair of vertices.
+ In particular, a conditional may have two distinct argument vectors for
+ the same destination. A predecessor set would identify those occurrences
+ and thus give an incorrect uniqueness test for block fusion.
+
+ We represent the incidence relation as a finite map indexed by target
+ label. Each row contains the original source label, arm and argument
+ vector. Rows are sorted by nominal target label; occurrences within a row
+ retain source traversal order. Labels need not be dense or small.
+
+ The index is a producer-side acceleration structure. Its lifetime is one
+ immutable function revision; a change to any terminal requires a rebuild.
+ It neither certifies the graph nor replaces the independent edit audit,
+ which continues to scan the original syntax. The list-backed finite map
+ is intentionally a reference representation for a future balanced map.
+ Its construction is O(E V) in the worst case, with O(V + E) storage.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+
+module Compiler.Analysis.Control.Index where
+
+
+;;; I. Distinguish a transfer occurrence from its endpoint pair
+
+data TransferArm :: Set
+  JumpArm : TransferArm
+  TrueArm : TransferArm
+  FalseArm : TransferArm
+
+
+data TransferOccurrence :: Set
+  Occurrence : BlockId → TransferArm → RuntimeTarget → TransferOccurrence
+
+
+occurrence-source : TransferOccurrence → BlockId
+occurrence-source (Occurrence source _ _) = source
+
+
+occurrence-arm : TransferOccurrence → TransferArm
+occurrence-arm (Occurrence _ arm _) = arm
+
+
+occurrence-target : TransferOccurrence → RuntimeTarget
+occurrence-target (Occurrence _ _ target) = target
+
+
+occurrence-destination : TransferOccurrence → BlockId
+occurrence-destination edge = runtime-target-name (occurrence-target edge)
+
+
+terminal-occurrences : BlockId → RuntimeTerminator → List TransferOccurrence
+terminal-occurrences source (HJump target) = [Occurrence source JumpArm target]
+terminal-occurrences source (HBranch _ yes no) =
+  [Occurrence source TrueArm yes, Occurrence source FalseArm no]
+terminal-occurrences _ _ = []
+
+
+block-occurrences : RuntimeBlock → List TransferOccurrence
+block-occurrences block =
+  terminal-occurrences (runtime-block-name block) (runtime-block-terminator block)
+
+
+all-occurrences : List RuntimeBlock → List TransferOccurrence
+all-occurrences [] = []
+all-occurrences (block ∷ rest) =
+  _++_ (block-occurrences block) (all-occurrences rest)
+
+
+;;; II. Construct incidence rows by right fold, preserving occurrence order
+
+data IncidenceRow :: Set
+  IncomingRow : BlockId → List TransferOccurrence → IncidenceRow
+
+
+data ControlIndex :: Set
+  IndexedControl : List IncidenceRow → ControlIndex
+
+
+insert-occurrence : TransferOccurrence → List IncidenceRow → List IncidenceRow
+insert-occurrence edge [] = [IncomingRow (occurrence-destination edge) [edge]]
+insert-occurrence edge (IncomingRow name edges ∷ rest) =
+  nat-equal? (occurrence-destination edge) name
+    | True = IncomingRow name (edge ∷ edges) ∷ rest
+    | False =
+        (occurrence-destination edge < name)
+          | True = IncomingRow (occurrence-destination edge) [edge] ∷
+              IncomingRow name edges ∷ rest
+          | False = IncomingRow name edges ∷ insert-occurrence edge rest
+
+
+index-occurrences : List TransferOccurrence → List IncidenceRow
+index-occurrences [] = []
+index-occurrences (edge ∷ rest) = insert-occurrence edge (index-occurrences rest)
+
+
+build-control-index : RuntimeFunction → ControlIndex
+build-control-index source =
+  IndexedControl (index-occurrences (all-occurrences (runtime-blocks source)))
+
+
+;;; III. Query exactly the multiplicity of incoming transfer occurrences
+
+lookup-incoming : BlockId → List IncidenceRow → List TransferOccurrence
+lookup-incoming _ [] = []
+lookup-incoming wanted (IncomingRow name edges ∷ rest) =
+  nat-equal? wanted name
+    | True = edges
+    | False =
+        (wanted < name)
+          | True = []
+          | False = lookup-incoming wanted rest
+
+
+indexed-incoming : BlockId → ControlIndex → List TransferOccurrence
+indexed-incoming name (IndexedControl rows) = lookup-incoming name rows
+
+
+indexed-incoming-count : BlockId → ControlIndex → Nat
+indexed-incoming-count name index = length (indexed-incoming name index)
+
+
+row-occurrence-count : List IncidenceRow → Nat
+row-occurrence-count [] = 0
+row-occurrence-count (IncomingRow _ edges ∷ rest) =
+  nat-add (length edges) (row-occurrence-count rest)
+
+
+indexed-edge-count : ControlIndex → Nat
+indexed-edge-count (IndexedControl rows) = row-occurrence-count rows
+
+
+;;; IV. Count the original occurrences without grouping
+
+| Structural size counts transfers, not distinct predecessor labels.
+control-edge-count : RuntimeFunction → Nat
+control-edge-count source = length (all-occurrences (runtime-blocks source))

@@ -1,0 +1,354 @@
+;;; MotionAudit.mon --- Inductive transport and independent lexical simulation
+
+:author   Laluxx
+:version  0.29.0
+:keywords compiler LICM translation validation invariant induction
+
+;;; Commentary:
+
+ The witness is not a claim that an expression merely has constant
+ operands. It supplies a simultaneous induction invariant for each local
+ operand and a representation-preserving transport for the result.
+ We check the actual original and candidate blocks in lockstep.
+
+ At the unique external entry, the original header slots agree with
+ their preheader representatives. Each internal edge maintains the
+ selected equality by forwarding a member of the corresponding support
+ set. Since the admitted primitive is total and referentially transparent,
+ evaluation at the preheader equals evaluation at every header visit.
+ The candidate retains that result in an extra parameter of every loop
+ block. Dropping these parameters gives the original valuation, except
+ that the original instruction result is already available at the header.
+
+ All other instructions execute in the same order. A call before the
+ removed primitive, even a nonreturning call, cannot observe the early
+ total evaluation. No control transition is added or removed. Divergence,
+ return and trap observations therefore agree under the word semantics.
+ This is an informal simulation argument, not a kernel theorem. Neither
+ the producer's graph index nor its closure algorithm is used here.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Loop.InvariantContract
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Queries
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Analysis.Loop.Canonical
+import Compiler.Driver.RuntimeHIR
+import Compiler.Pass.Optimize.Audit
+import Compiler.Pass.Optimize.ControlAudit
+import Compiler.Pass.Loop.MotionContract
+
+module Compiler.Pass.Loop.MotionAudit where
+
+
+;;; I. Read the induction obligations directly from original edge slots
+
+support-actual? : List LocalId → RuntimeAtom → Bool
+support-actual? support (LocalAtom name) = _∈?_ name support
+support-actual? _ _ = False
+
+
+supported-slots? : List LocalId → List RuntimeBinder → List RuntimeAtom → Bool
+supported-slots? _ [] [] = True
+supported-slots? support (binder ∷ rest) (actual ∷ tail) =
+  (not (_∈?_ (binder-identity binder) support) or support-actual? support actual) and
+  supported-slots? support rest tail
+supported-slots? _ _ _ = False
+
+
+support-target? : List LocalId → RuntimeBlock → RuntimeTarget → Bool
+support-target? support block (HTarget dest args) =
+  nat-equal? dest (runtime-block-name block)
+    | False = True
+    | True = supported-slots? support (runtime-block-parameters block) args
+
+
+support-terminal? : List LocalId → RuntimeBlock → RuntimeTerminator → Bool
+support-terminal? support block (HJump target) = support-target? support block target
+support-terminal? support block (HBranch _ yes no) =
+  support-target? support block yes and support-target? support block no
+support-terminal? _ _ _ = True
+
+
+internal-support? : List BlockId → List LocalId → RuntimeBlock → List RuntimeBlock → Bool
+internal-support? _ _ _ [] = True
+internal-support? members support target (owner ∷ rest) =
+  (not (_∈?_ (runtime-block-name owner) members) or
+    support-terminal? support target (runtime-block-terminator owner)) and
+  internal-support? members support target rest
+
+
+region-parameters : List BlockId → List RuntimeBlock → List LocalId
+region-parameters _ [] = []
+region-parameters members (block ∷ rest) =
+  _∈?_ (runtime-block-name block) members
+    | False = region-parameters members rest
+    | True = _++_ (parameter-names (runtime-block-parameters block))
+        (region-parameters members rest)
+
+
+all-support-edges? : List BlockId → List LocalId → List RuntimeBlock →
+                     List RuntimeBlock → Bool
+all-support-edges? _ _ _ [] = True
+all-support-edges? members support blocks (target ∷ rest) =
+  (not (_∈?_ (runtime-block-name target) members) or
+    internal-support? members support target blocks) and
+  all-support-edges? members support blocks rest
+
+
+transport-agrees? : RuntimeFunction → NaturalLoop → RuntimeBlock → LocalId →
+                    List LocalId → Bool
+transport-agrees? source row header seed support =
+  sorted? support and _∈?_ seed support and
+  set=? (_∩_ support (parameter-names (runtime-block-parameters header))) [seed] and
+  _⊆?_ support (region-parameters (loop-members row) (runtime-blocks source)) and
+  all-support-edges? (loop-members row) support (runtime-blocks source) (runtime-blocks source)
+
+
+origin-agrees? : RuntimeFunction → NaturalLoop → RuntimeBlock → List RuntimeAtom →
+                 RuntimeAtom → OperandOrigin → Bool
+origin-agrees? source row header actuals (LocalAtom name) (Origin atom support) =
+  atom-substitution? True (runtime-block-parameters header) actuals (LocalAtom name) atom and
+  transport-agrees? source row header name support
+origin-agrees? _ _ _ _ original (Origin atom []) = same-runtime-atom? original atom
+origin-agrees? _ _ _ _ _ _ = False
+
+
+origins-agree? : RuntimeFunction → NaturalLoop → RuntimeBlock → List RuntimeAtom →
+                  List RuntimeAtom → List OperandOrigin → Bool
+origins-agree? _ _ _ _ [] [] = True
+origins-agree? source row header actuals (arg ∷ args) (origin ∷ origins) =
+  origin-agrees? source row header actuals arg origin and
+  origins-agree? source row header actuals args origins
+origins-agree? _ _ _ _ _ _ = False
+
+
+;;; II. An exact transport map has one slot per original member
+
+carry-owners : List TransportSlot → List BlockId
+carry-owners [] = []
+carry-owners (slot ∷ rest) = carry-owner slot ∷ carry-owners rest
+
+
+carry-identities : List TransportSlot → List LocalId
+carry-identities [] = []
+carry-identities (slot ∷ rest) = carry-name slot ∷ carry-identities rest
+
+
+header-carry? : BlockId → LocalId → List TransportSlot → Bool
+header-carry? header old slots =
+  find-carry header slots
+    | Nothing = False
+    | Just name = nat-equal? name old
+
+
+fresh-carries? : BlockId → List RuntimeBinder → List TransportSlot → Bool
+fresh-carries? _ _ [] = True
+fresh-carries? header used (CarrySlot owner name ∷ rest) =
+  (nat-equal? owner header or not (_∈?_ name (parameter-names used))) and
+  fresh-carries? header used rest
+
+
+carry-map-agrees? : RuntimeFunction → NaturalLoop → LocalId → LocalId →
+                    List TransportSlot → Bool
+carry-map-agrees? source row old fresh slots =
+  sorted? (carry-owners slots) and set=? (carry-owners slots) (loop-members row) and
+  nat-equal? (length slots) (length (canonicalⁿ (carry-identities slots))) and
+  not (_∈?_ fresh (carry-identities slots)) and
+  not (_∈?_ fresh (parameter-names (runtime-all-binders (runtime-blocks source)))) and
+  header-carry? (loop-header row) old slots and
+  fresh-carries? (loop-header row) (runtime-all-binders (runtime-blocks source)) slots
+
+
+;;; III. Compare edge payloads as an original prefix plus one final slot
+
+carried-edge? : List BlockId → LocalId → RuntimeTarget → RuntimeTarget → Bool
+carried-edge? members name (HTarget dest args) (HTarget actual values) =
+  nat-equal? dest actual and
+  carried-arguments? (_∈?_ dest members) name args values
+
+
+carried-arguments? : Bool → LocalId → List RuntimeAtom → List RuntimeAtom → Bool
+carried-arguments? False _ args values = same-runtime-atoms? args values
+carried-arguments? True name [] [LocalAtom actual] = nat-equal? name actual
+carried-arguments? True name (arg ∷ args) (value ∷ values) =
+  same-runtime-atom? arg value and carried-arguments? True name args values
+carried-arguments? True _ _ _ = False
+
+
+carried-term? : List BlockId → LocalId → RuntimeTerminator → RuntimeTerminator → Bool
+carried-term? members name (HJump target) (HJump actual) =
+  carried-edge? members name target actual
+carried-term? members name (HBranch test yes no) (HBranch other left right) =
+  same-runtime-atom? test other and carried-edge? members name yes left and
+  carried-edge? members name no right
+carried-term? _ _ (HReturn value) (HReturn actual) = same-runtime-atom? value actual
+carried-term? _ _ (HTrap reason) (HTrap actual) = nat-equal? reason actual
+carried-term? _ _ _ _ = False
+
+
+;;; IV. The single moved instruction must be the only change to original code
+
+body-without? : LocalId → List RuntimeInstruction → List RuntimeInstruction → Bool
+body-without? _ [] _ = False
+body-without? name (instruction ∷ rest) candidate =
+  nat-equal? name (binder-identity (runtime-instruction-binder instruction))
+    | True = same-runtime-instructions? rest candidate
+    | False = body-prefix? name instruction rest candidate
+
+
+body-prefix? : LocalId → RuntimeInstruction → List RuntimeInstruction →
+               List RuntimeInstruction → Bool
+body-prefix? _ _ _ [] = False
+body-prefix? name instruction rest (actual ∷ tail) =
+  same-runtime-instruction? instruction actual and body-without? name rest tail
+
+
+body-appended? : RuntimeInstruction → List RuntimeInstruction → List RuntimeInstruction → Bool
+body-appended? moved [] [actual] = same-runtime-instruction? moved actual
+body-appended? moved (instruction ∷ rest) (actual ∷ tail) =
+  same-runtime-instruction? instruction actual and body-appended? moved rest tail
+body-appended? _ _ _ = False
+
+
+binders-appended? : RuntimeBinder → List RuntimeBinder → List RuntimeBinder → Bool
+binders-appended? binder [] [actual] = same-runtime-binder? binder actual
+binders-appended? binder (old ∷ rest) (actual ∷ tail) =
+  same-runtime-binder? old actual and binders-appended? binder rest tail
+binders-appended? _ _ _ = False
+
+
+member-body? : Bool → LocalId → List RuntimeInstruction → List RuntimeInstruction → Bool
+member-body? True name body candidate = body-without? name body candidate
+member-body? False _ body candidate = same-runtime-instructions? body candidate
+
+
+motion-block? : NaturalLoop → BlockId → RuntimeBinder → RuntimeInstruction →
+                List TransportSlot → RuntimeBlock → RuntimeBlock → Bool
+motion-block? row preheader old moved slots (HBlock name formals body terminal)
+  (HBlock actual params code term) =
+    nat-equal? name actual and motion-block-content? row preheader old moved slots
+      name formals body terminal params code term
+
+
+motion-block-content? : NaturalLoop → BlockId → RuntimeBinder → RuntimeInstruction →
+                        List TransportSlot → BlockId → List RuntimeBinder →
+                        List RuntimeInstruction → RuntimeTerminator → List RuntimeBinder →
+                        List RuntimeInstruction → RuntimeTerminator → Bool
+motion-block-content? row preheader old moved slots name formals body terminal params code term =
+  nat-equal? name preheader
+    | True = same-runtime-binders? formals params and body-appended? moved body code and
+        carried-term? (loop-members row) (binder-identity (runtime-instruction-binder moved))
+          terminal term
+    | False =
+        find-carry name slots
+          | Nothing = same-runtime-binders? formals params and
+              same-runtime-instructions? body code and same-runtime-term? terminal term
+          | Just local = binders-appended? (RuntimeBind local (binder-representation old))
+              formals params and member-body? (nat-equal? name (loop-header row))
+                (binder-identity old) body code and carried-term? (loop-members row) local terminal term
+
+
+motion-blocks? : NaturalLoop → BlockId → RuntimeBinder → RuntimeInstruction →
+                 List TransportSlot → List RuntimeBlock → List RuntimeBlock → Bool
+motion-blocks? _ _ _ _ _ [] [] = True
+motion-blocks? row preheader old moved slots (block ∷ rest) (actual ∷ tail) =
+  motion-block? row preheader old moved slots block actual and
+  motion-blocks? row preheader old moved slots rest tail
+motion-blocks? _ _ _ _ _ _ _ = False
+
+
+;;; V. Anchor the witness to a certified region and its unique entry
+
+find-motion-region : BlockId → List NaturalLoop → Maybe NaturalLoop
+find-motion-region _ [] = Nothing
+find-motion-region header (row ∷ rest) =
+  nat-equal? header (loop-header row)
+    | True = Just row
+    | False = find-motion-region header rest
+
+
+find-motion-instruction : LocalId → List RuntimeInstruction → Maybe RuntimeInstruction
+find-motion-instruction _ [] = Nothing
+find-motion-instruction name (instruction ∷ rest) =
+  nat-equal? name (binder-identity (runtime-instruction-binder instruction))
+    | True = Just instruction
+    | False = find-motion-instruction name rest
+
+
+preheader-agrees? : RuntimeFunction → NaturalLoop → BlockId → Bool
+preheader-agrees? source row owner =
+  loop-preheader source row
+    | Nothing = False
+    | Just name = nat-equal? name owner
+
+
+check-motion-instruction? : RuntimeFunction → RuntimeFunction → NaturalLoop → RuntimeBlock →
+                            BlockId → LocalId → List OperandOrigin → List TransportSlot →
+                            List RuntimeAtom → Maybe RuntimeInstruction → Bool
+check-motion-instruction? source target row header preheader fresh origins slots actuals
+  (Just (HPrimitive old op args)) =
+    speculatable-word? op and origins-agree? source row header actuals args origins and
+    carry-map-agrees? source row (binder-identity old) fresh slots and
+    motion-blocks? row preheader old
+      (HPrimitive (RuntimeBind fresh (binder-representation old)) op (origin-vector origins))
+      slots (runtime-blocks source) (runtime-blocks target)
+check-motion-instruction? _ _ _ _ _ _ _ _ _ _ = False
+
+
+check-motion-blocks? : RuntimeFunction → RuntimeFunction → NaturalLoop → BlockId → LocalId →
+                       LocalId → List OperandOrigin → List TransportSlot →
+                       Maybe RuntimeBlock → Maybe RuntimeBlock → Bool
+check-motion-blocks? source target row preheader old fresh origins slots
+  (Just header) (Just (HBlock _ _ _ (HJump (HTarget dest actuals)))) =
+    nat-equal? dest (loop-header row) and check-motion-instruction? source target row header
+      preheader fresh origins slots actuals
+      (find-motion-instruction old (runtime-block-instructions header))
+check-motion-blocks? _ _ _ _ _ _ _ _ _ _ = False
+
+
+motion-relation? : LoopSnapshot → MotionEdit → RuntimeFunction → Bool
+motion-relation? snapshot (HoistWord header preheader old fresh origins slots) target =
+  loop-snapshot-agrees? snapshot and canonical-forest? snapshot and
+  same-signature? (loop-snapshot-source snapshot) target and
+  check-motion-region? (loop-snapshot-source snapshot) target preheader old fresh origins slots
+    (find-motion-region header (forest-loops (loop-snapshot-forest snapshot)))
+
+
+check-motion-region? : RuntimeFunction → RuntimeFunction → BlockId → LocalId → LocalId →
+                       List OperandOrigin → List TransportSlot → Maybe NaturalLoop → Bool
+check-motion-region? source target preheader old fresh origins slots (Just row) =
+  preheader-agrees? source row preheader and
+  check-motion-blocks? source target row preheader old fresh origins slots
+    (find-runtime-block (loop-header row) (runtime-blocks source))
+    (find-runtime-block preheader (runtime-blocks source))
+check-motion-region? _ _ _ _ _ _ _ Nothing = False
+
+
+data MotionError :: Set
+  MotionAdmissionFailed : ControlAuditError → MotionError
+  MotionRelationRejected : MotionError
+
+
+verify-motion : Nat → LoopSnapshot → MotionEdit → RuntimeFunction → Either MotionError ()
+verify-motion fuel snapshot edit target =
+  admit-control fuel (loop-snapshot-source snapshot)
+    | Left failure = Left (MotionAdmissionFailed failure)
+    | Right _ =
+        motion-relation? snapshot edit target
+          | False = Left MotionRelationRejected
+          | True =
+              admit-control fuel target
+                | Left failure = Left (MotionAdmissionFailed failure)
+                | Right _ = Right ()

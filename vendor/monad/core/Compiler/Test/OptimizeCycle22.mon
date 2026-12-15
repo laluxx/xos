@@ -1,0 +1,279 @@
+;;; OptimizeCycle22.mon --- Adversarial executable canaries for checked DCE
+
+:author   Laluxx
+:version  0.22.0
+:keywords compiler tests sparse DCE effect SSA phi projection audit
+
+;;; Commentary:
+
+ A useful optimizer test checks what remains, not merely that compilation
+ succeeds. These fixtures use sparse nominal identifiers and deliberately
+ reorder the block inventory. The loop includes a dead phi cycle, which
+ ordinary single-use-count deletion would fail to eliminate.
+
+ The tests challenge the producer and the independent audit separately.
+ The native backend probe is a different obligation from the HIR laws.
+ None of these declarations is reported as executed until a native Monad
+ test runner actually evaluates it.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.Operation
+import Compiler.IR.EffectSSA
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Demand.Graph
+import Compiler.Analysis.Demand.Worklist
+import Compiler.Pass.Erasure.Construct
+import Compiler.Pass.Optimize.Audit
+import Compiler.Driver.RuntimeHIR
+import Compiler.Driver.OptimizedRuntime
+
+module Compiler.Test.OptimizeCycle22 where
+
+
+;;; I. Calls are roots, even when their results are never observed
+
+chain-source : RuntimeFunction
+chain-source = HFunction "dce_chain" 10 []
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 10 []
+      [ HPrimitive (RuntimeBind 20 Signed64) Copy [LiteralAtom 4]
+      , HPrimitive (RuntimeBind 21 Signed64) Add [LocalAtom 20, LiteralAtom 3]
+      , HPrimitive (RuntimeBind 22 Signed64) Mul [LocalAtom 21, LiteralAtom 2]
+      , HPrimitive (RuntimeBind 30 Signed64) Copy [LiteralAtom 9]
+      , HCall (RuntimeBind 31 Signed64) "observe_word" [LocalAtom 30]
+      , HCall (RuntimeBind 32 Signed64) "observe_word" [LiteralAtom 7]
+      , HPrimitive (RuntimeBind 33 Signed64) Negate [LocalAtom 31] ]
+      (HReturn (LiteralAtom 42)) ]
+
+
+chain-expected : RuntimeFunction
+chain-expected = HFunction "dce_chain" 10 []
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 10 []
+      [ HPrimitive (RuntimeBind 30 Signed64) Copy [LiteralAtom 9]
+      , HCall (RuntimeBind 31 Signed64) "observe_word" [LocalAtom 30]
+      , HCall (RuntimeBind 32 Signed64) "observe_word" [LiteralAtom 7] ]
+      (HReturn (LiteralAtom 42)) ]
+
+
+optimizes-to? : RuntimeFunction → RuntimeFunction → List Nat → Bool
+optimizes-to? original expected live =
+  optimize-runtime 256 original
+    | Left _ = False
+    | Right checked = runtime-source-identical? expected (dce-function checked) and
+                      set=? live (dce-live checked)
+
+
+chain-law : Bool
+chain-law = optimizes-to? chain-source chain-expected [30, 31, 32]
+
+
+;;; II. Remove an unobserved loop-carried SCC, preserving loop progress
+
+loop-source : RuntimeFunction
+loop-source = HFunction "dce_loop" 9 [] [] Signed64
+  [ HBlock 40 [RuntimeBind 50 Signed64] [] (HReturn (LocalAtom 50))
+  , HBlock 20 [RuntimeBind 21 Signed64, RuntimeBind 22 Signed64]
+      [ HPrimitive (RuntimeBind 23 Signed64) Add [LocalAtom 21, LiteralAtom 1]
+      , HPrimitive (RuntimeBind 24 Signed64) Sub [LocalAtom 22, LiteralAtom 1]
+      , HPrimitive (RuntimeBind 25 Boolean64) Equal [LocalAtom 24, LiteralAtom 0] ]
+      (HBranch (LocalAtom 25) (HTarget 40 [LocalAtom 24])
+                              (HTarget 20 [LocalAtom 23, LocalAtom 24]))
+  , HBlock 9 [] [] (HJump (HTarget 20 [LiteralAtom 5, LiteralAtom 3])) ]
+
+
+loop-expected : RuntimeFunction
+loop-expected = HFunction "dce_loop" 9 [] [] Signed64
+  [ HBlock 40 [RuntimeBind 50 Signed64] [] (HReturn (LocalAtom 50))
+  , HBlock 20 [RuntimeBind 22 Signed64]
+      [ HPrimitive (RuntimeBind 24 Signed64) Sub [LocalAtom 22, LiteralAtom 1]
+      , HPrimitive (RuntimeBind 25 Boolean64) Equal [LocalAtom 24, LiteralAtom 0] ]
+      (HBranch (LocalAtom 25) (HTarget 40 [LocalAtom 24])
+                              (HTarget 20 [LocalAtom 24]))
+  , HBlock 9 [] [] (HJump (HTarget 20 [LiteralAtom 3])) ]
+
+
+loop-law : Bool
+loop-law = optimizes-to? loop-source loop-expected [22, 24, 25, 50]
+
+
+;;; III. A diamond uses the destination mask on BOTH incoming edges
+
+diamond-source : RuntimeFunction
+diamond-source = HFunction "dce_diamond" 3 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 30 [RuntimeBind 51 Signed64, RuntimeBind 52 Signed64,
+                RuntimeBind 53 Signed64]
+      [HPrimitive (RuntimeBind 60 Signed64) Add [LocalAtom 51, LocalAtom 53]]
+      (HReturn (LocalAtom 60))
+  , HBlock 10 [] [] (HJump (HTarget 30 [LiteralAtom 1, LiteralAtom 2, LiteralAtom 3]))
+  , HBlock 20 [] [] (HJump (HTarget 30 [LiteralAtom 4, LiteralAtom 5, LiteralAtom 6]))
+  , HBlock 3 [] [] (HBranch (ParamAtom 0) (HTarget 10 []) (HTarget 20 [])) ]
+
+
+diamond-expected : RuntimeFunction
+diamond-expected = HFunction "dce_diamond" 3 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 30 [RuntimeBind 51 Signed64, RuntimeBind 53 Signed64]
+      [HPrimitive (RuntimeBind 60 Signed64) Add [LocalAtom 51, LocalAtom 53]]
+      (HReturn (LocalAtom 60))
+  , HBlock 10 [] [] (HJump (HTarget 30 [LiteralAtom 1, LiteralAtom 3]))
+  , HBlock 20 [] [] (HJump (HTarget 30 [LiteralAtom 4, LiteralAtom 6]))
+  , HBlock 3 [] [] (HBranch (ParamAtom 0) (HTarget 10 []) (HTarget 20 [])) ]
+
+
+diamond-law : Bool
+diamond-law = optimizes-to? diamond-source diamond-expected [51, 53, 60]
+
+
+;;; IV. Malformed dead definitions must not be laundered by optimization
+
+bad-dead-source : RuntimeFunction
+bad-dead-source = HFunction "bad_dead" 0 [] [] Signed64
+  [ HBlock 0 []
+      [HPrimitive (RuntimeBind 9 Signed64) Add [LocalAtom 99, LiteralAtom 1]]
+      (HReturn (LiteralAtom 0)) ]
+
+
+bad-entry-source : RuntimeFunction
+bad-entry-source = HFunction "bad_entry" 0 [] [] Signed64
+  [HBlock 0 [RuntimeBind 10 Signed64] [] (HReturn (LiteralAtom 0))]
+
+
+rejects-original? : RuntimeFunction → Bool
+rejects-original? source =
+  optimize-runtime 256 source
+    | Left (OptimizedOriginalConstruction _) = True
+    | Left (OptimizedOriginalAdmission _) = True
+    | _ = False
+
+
+;;; V. Adversarial independent audit: both under- and over-approximation
+
+rejects-demand? : List Nat → Bool
+rejects-demand? claimed =
+  propose-runtime-lowering chain-source
+    | Left _ = False
+    | Right erased =
+        verify-dce 256 chain-source erased claimed chain-expected
+          | Left DCEIncorrectDemand = True
+          | _ = False
+
+
+reordered-calls : RuntimeFunction
+reordered-calls = HFunction "dce_chain" 10 []
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 10 []
+      [ HPrimitive (RuntimeBind 30 Signed64) Copy [LiteralAtom 9]
+      , HCall (RuntimeBind 32 Signed64) "observe_word" [LiteralAtom 7]
+      , HCall (RuntimeBind 31 Signed64) "observe_word" [LocalAtom 30] ]
+      (HReturn (LiteralAtom 42)) ]
+
+
+reorder-rejected? : Bool
+reorder-rejected? =
+  propose-runtime-lowering chain-source
+    | Left _ = False
+    | Right erased =
+        verify-dce 256 chain-source erased [30, 31, 32] reordered-calls
+          | Left (DCEChangedInstructions _) = True
+          | _ = False
+
+
+wrong-diamond-edge : RuntimeFunction
+wrong-diamond-edge = HFunction "dce_diamond" 3 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 30 [RuntimeBind 51 Signed64, RuntimeBind 53 Signed64]
+      [HPrimitive (RuntimeBind 60 Signed64) Add [LocalAtom 51, LocalAtom 53]]
+      (HReturn (LocalAtom 60))
+  , HBlock 10 [] [] (HJump (HTarget 30 [LiteralAtom 1, LiteralAtom 2]))
+  , HBlock 20 [] [] (HJump (HTarget 30 [LiteralAtom 4, LiteralAtom 6]))
+  , HBlock 3 [] [] (HBranch (ParamAtom 0) (HTarget 10 []) (HTarget 20 [])) ]
+
+
+wrong-edge-rejected? : Bool
+wrong-edge-rejected? =
+  propose-runtime-lowering diamond-source
+    | Left _ = False
+    | Right erased =
+        verify-dce 256 diamond-source erased [51, 53, 60] wrong-diamond-edge
+          | Left (DCEChangedTerminator _) = True
+          | _ = False
+
+
+;;; VI. Generic demand engine laws and explicit policy regression
+
+cycle-without-root? : Bool
+cycle-without-root? =
+  solve-demand (DemandGraphOf [Demand 8 [9], Demand 9 [8]] [])
+    | Right result = set=? (marked-values result) []
+    | Left _ = False
+
+
+cycle-with-root? : Bool
+cycle-with-root? =
+  solve-demand (DemandGraphOf [Demand 8 [9], Demand 9 [8]] [8])
+    | Right result = set=? (marked-values result) [8, 9] and
+                     (_≡ᵇ_ (processed-values result) 2)
+    | Left _ = False
+
+
+unknown-dependency-rejected? : Bool
+unknown-dependency-rejected? =
+  solve-demand (DemandGraphOf [Demand 8 [9]] [])
+    | Left (UnknownDemandInput _ _) = True
+    | _ = False
+
+
+policy-law : Bool
+policy-law =
+  removable-word? Add and not (removable-word? Quot) and
+  not (removable-word? (Field 0)) and not (removable-word? (Tagged 1 2)) and
+  observable-instruction? (Invoke 1 "observe_word" [])
+
+
+;;; VII. The output of the optimization is admitted by the actual driver
+
+native-loop-probe? : Bool
+native-loop-probe? =
+  compile-optimized-runtime 256 loop-source
+    | Left _ = False
+    | Right object = runtime-source-identical? loop-expected (optimized-demand-function object) and
+                     (length (optimized-object-bytes object) > 0)
+
+
+idempotence-law : Bool
+idempotence-law = optimizes-to? loop-expected loop-expected [22, 24, 25, 50]
+
+
+cycle22-optimization-laws : Bool
+cycle22-optimization-laws =
+  chain-law and loop-law and diamond-law and idempotence-law and
+  rejects-original? bad-dead-source and rejects-original? bad-entry-source and
+  rejects-demand? [30, 31] and rejects-demand? [20, 30, 31, 32] and
+  reorder-rejected? and wrong-edge-rejected? and cycle-without-root? and
+  cycle-with-root? and unknown-dependency-rejected? and policy-law
+
+
+tests
+  :cycle22-optimization:
+  assert-eq chain-law True "dead chains vanish; ordered calls remain"
+  assert-eq loop-law True "unobserved phi cycles vanish without changing the loop"
+  assert-eq diamond-law True "both predecessor argument vectors follow destination mask"
+  assert-eq idempotence-law True "DCE is idempotent on an admitted fixed point"
+  assert-eq (rejects-original? bad-dead-source) True "dead undefined uses are rejected"
+  assert-eq (rejects-original? bad-entry-source) True "entry binders lack initial values"
+  assert-eq (rejects-demand? [30, 31]) True "missing observable root rejected"
+  assert-eq (rejects-demand? [20, 30, 31, 32]) True "nonleast demand rejected"
+  assert-eq reorder-rejected? True "foreign effect reordering rejected"
+  assert-eq wrong-edge-rejected? True "type-correct wrong edge operand rejected"
+  assert-eq cycle-without-root? True "rootless cycle stays dead"
+  assert-eq cycle-with-root? True "rooted cycle processed once per definition"
+  assert-eq unknown-dependency-rejected? True "even dead malformed graph edges rejected"
+  assert-eq policy-law True "unknown or trapping operations are not removable"
+  assert-eq native-loop-probe? True "optimized loop reaches checked ELF64 object emission"

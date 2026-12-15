@@ -1,0 +1,172 @@
+;;; KernelRecursorPublication.mon --- Guarded definitions in the original spine
+
+:author Laluxx
+:version 0.1.0
+:keywords guarded-publication prefix-derivations structural-recursion typed-delta
+
+;;; Commentary:
+
+  Publish r : (x : D) → P x with body step r only after the original typed
+  plan and its complete guard have been checked. Motive, declared type and
+  EVERY method goal/body are quoted into DefinitionDerivation over the exact
+  predecessor. A recursive name cannot occur in those prefix derivations.
+  Unsupported native proof forms reject; successful typing is not erased
+  into an unchecked permission to create a recursive declaration.
+
+  The new authoritative rule is GuardedDefinitionFormed, an explicit
+  structural-recursion admission rule. Global typing reuses KDefinedGlobal. Constructor-gated δ uses the explicit
+  KCGuardedDefinitionDelta rule; ordinary unrestricted δ cannot unfold a
+  GuardedTransparent declaration. No new AST or signature spine is introduced.
+
+  The stored formation proves the canonical induction schema, rather than
+  claiming its body is nonrecursive in the predecessor. It retains owner-bound motive and method derivations with a total native
+  interpretation below; the existing native checker
+  also verifies the whole ordinary step independently of guard construction.
+  Agda's accessibility model is supporting theory, not a Monad refinement proof.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Syntax.RecursorSchemes
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.RecursorGuard
+import Syntax.Agda.Core.Rules.KernelRecursorFormation
+import Syntax.Agda.Core.Checkers.KernelRecursorChecking
+import Syntax.Agda.Core.Checkers.KernelDefinitionAdmission
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+
+module Syntax.Agda.Core.Checkers.KernelRecursorPublication where
+
+
+;;; I. Quotation preserves original ownership and every method derivation
+
+data RecursorPublicationError :: Set
+  RecursorPublicationRejected : RecursorError → RecursorPublicationError
+  RecursorPublicationUnsupportedProof : RecursorPublicationError
+  RecursorPublicationTypeRejected : NativeCheckError → RecursorPublicationError
+
+
+store-recursor-owner : RecursorOwner prefix family constructors →
+  StoredRecursorOwner prefix family constructors
+store-recursor-owner (RecursorData member formed) = StoredRecursorData member formed
+store-recursor-owner (RecursorLinked member formed) = StoredRecursorLinked member formed
+
+
+store-recursor-methods : CheckedRecursorMethods prefix family cs motive methods →
+  Maybe (StoredRecursorMethods prefix family cs motive methods)
+store-recursor-methods RecursorMethodsNil = Just StoredMethodsNil
+store-recursor-methods (RecursorMethodsCons goal level equation formed typed rest) = do
+  quoted-goal ← quote-definition-typing formed
+  quoted-method ← quote-definition-typing typed
+  quoted-rest ← store-recursor-methods rest
+  Just (StoredMethodsCons goal level equation quoted-goal quoted-method quoted-rest)
+
+
+;;; II. Total interpretation of stored finite receipts; no proof is a Boolean
+
+restore-recursor-owner : StoredRecursorOwner prefix family constructors →
+  RecursorOwner prefix family constructors
+restore-recursor-owner (StoredRecursorData member formed) = RecursorData member formed
+restore-recursor-owner (StoredRecursorLinked member formed) = RecursorLinked member formed
+
+
+restore-recursor-methods : StoredRecursorMethods prefix family cs motive methods →
+  CheckedRecursorMethods prefix family cs motive methods
+restore-recursor-methods StoredMethodsNil = RecursorMethodsNil
+restore-recursor-methods (StoredMethodsCons goal level equation formed typed rest) =
+  RecursorMethodsCons goal level equation (definition-typing-native formed)
+    (definition-typing-native typed) (restore-recursor-methods rest)
+
+
+;;; III. Formation for the one canonical recursive body, over its predecessor
+
+certify-guarded-recursor : (fuel : Nat) → (prefix : KernelSignature Σ keys) →
+  (id family : Nat) → (motive : Term 1) → (methods : List (Nat, Term 0)) →
+  (policy : Transparency) →
+  Either RecursorPublicationError
+    (SomeGuardedRecursorDefinition prefix id family motive methods policy)
+certify-guarded-recursor fuel prefix id family motive methods policy =
+  check-recursor fuel prefix family motive methods
+    | Left err → Left (RecursorPublicationRejected err)
+    | Right (RecursorChecked constructors owner motiveLevel motiveTyped
+        checked step equation guarded stepTyped) →
+        native-sort fuel prefix Empty KernelContextEmpty (recursor-type family motive)
+          | Left err → Left (RecursorPublicationTypeRejected err)
+          | Right (SortInKernel typeLevel formed) →
+              quote-definition-typing formed
+                | Nothing → Left RecursorPublicationUnsupportedProof
+                | Just storedType →
+                    quote-definition-typing motiveTyped
+                      | Nothing → Left RecursorPublicationUnsupportedProof
+                      | Just storedMotive →
+                          store-recursor-methods checked
+                            | Nothing → Left RecursorPublicationUnsupportedProof
+                            | Just storedMethods → Right
+                                (GuardedRecursorDefinition step
+                                  (GuardedDefinitionFormed constructors (store-recursor-owner owner)
+                                    motiveLevel typeLevel storedMotive storedType storedMethods
+                                    step equation guarded))
+
+
+data SomeGuardedRecursorDefinition :: KernelSignature Σ keys → Nat → Nat →
+  Term 1 → List (Nat, Term 0) → Transparency → Set
+  GuardedRecursorDefinition : (step : Term 0) →
+    DefinitionFormation prefix
+      (Define id (recursor-type family motive) (App step (Global id)) (guarded-transparency policy)) →
+    SomeGuardedRecursorDefinition prefix id family motive methods policy
+
+
+;;; IV. Constructor-gated recursive δ with independent endpoint checking
+
+data GuardedDeltaError :: Set
+  GuardedDeltaMissing : GuardedDeltaError
+  GuardedDeltaPolicy : GuardedDeltaError
+  GuardedDeltaNeedsConstructor : GuardedDeltaError
+  GuardedDeltaWrongTarget : GuardedDeltaError
+  GuardedDeltaTyping : NativeCheckError → GuardedDeltaError
+
+
+data ExactGuardedDefinitionDelta :: KernelSignature Σ keys → Context n →
+  Nat → Term n → Term n → Set
+  GuardedDeltaChecked : (A : Term n) →
+    KernelHasType kernel Γ (App (Global id) input) A →
+    KernelHasType kernel Γ target A →
+    KernelConverts kernel Γ (App (Global id) input) target →
+    ExactGuardedDefinitionDelta kernel Γ id input target
+
+
+check-guarded-definition-delta : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (id : Nat) → (input target : Term n) →
+  Either GuardedDeltaError (ExactGuardedDefinitionDelta kernel Γ id input target)
+check-guarded-definition-delta fuel kernel Γ id (Con c args) target =
+  lookup-kernel-definition kernel id
+    | Nothing → Left GuardedDeltaMissing
+    | Just (FoundDefinition
+        (Define id (Pi (Global family) P) body GuardedTransparent) member) →
+        same-scoped target (App (embed-closed n body) (Con c args))
+          | Nothing → Left GuardedDeltaWrongTarget
+          | Just refl →
+              let A = instantiate n (open-recursor-motive n P) (Con c args)
+              in check-native-term fuel kernel Γ (Con c args) (Global family)
+                | Left err → Left (GuardedDeltaTyping err)
+                | Right (NativeDone argument) →
+                    check-native-term fuel kernel Γ (App (Global id) (Con c args)) A
+                      | Left err → Left (GuardedDeltaTyping err)
+                      | Right (NativeDone source) →
+                          check-native-term fuel kernel Γ target A
+                            | Left err → Left (GuardedDeltaTyping err)
+                            | Right (NativeDone reduct) → Right
+                                (GuardedDeltaChecked A source reduct
+                                  (KCGuardedDefinitionDelta member argument source reduct))
+    | Just _ → Left GuardedDeltaPolicy
+check-guarded-definition-delta _ _ _ _ _ _ = Left GuardedDeltaNeedsConstructor
+
+;;; KernelRecursorPublication.mon ends here

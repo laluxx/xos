@@ -1,0 +1,114 @@
+;;; Worklist.mon --- Sparse backward demand propagation
+
+:author   Laluxx
+:version  0.22.0
+:keywords compiler sparse SSA worklist finite closure
+
+;;; Commentary:
+
+ Mark a value when it enters the pending set, not when it leaves. Thus a
+ diamond or loop never schedules the same definition twice. At each step
+ the pending set is a subset of the marked set, and every processed
+ definition has all of its dependencies marked.
+
+ With n distinct definitions, at most n successful pops are possible.
+ One extra unit of fuel permits the empty-queue observation. The graph
+ is checked before traversal; unknown names cannot silently become leaves.
+ The list representation is deterministic but not an O(n + e) hash map;
+ this interface leaves room for a verified dense-index implementation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.Support.NatSet
+import Compiler.Analysis.Demand.Graph
+
+module Compiler.Analysis.Demand.Worklist where
+
+
+;;; I. An untrusted graph must describe a closed, unique def-use universe
+
+data DemandFailure :: Set
+  DuplicateDemandDefinition : ValueId → DemandFailure
+  UnknownDemandRoot : ValueId → DemandFailure
+  UnknownDemandInput : ValueId → ValueId → DemandFailure
+  MissingDemandRow : ValueId → DemandFailure
+  DemandBudgetExhausted : Nat → DemandFailure
+
+
+check-roots : List ValueId → List ValueId → Either DemandFailure ()
+check-roots _ [] = Right ()
+check-roots known (name ∷ rest) =
+  (_∈?_ name known)
+    | True = check-roots known rest
+    | False = Left (UnknownDemandRoot name)
+
+
+check-inputs : List ValueId → ValueId → List ValueId → Either DemandFailure ()
+check-inputs _ _ [] = Right ()
+check-inputs known owner (name ∷ rest) =
+  (_∈?_ name known)
+    | True = check-inputs known owner rest
+    | False = Left (UnknownDemandInput owner name)
+
+
+check-rows : List ValueId → List DemandRow → Either DemandFailure ()
+check-rows _ [] = Right ()
+check-rows known (row ∷ rest) =
+  check-inputs known (demand-name row) (demand-inputs row)
+    | Left failure = Left failure
+    | Right _ = check-rows known rest
+
+
+check-demand : DemandGraph → Either DemandFailure ()
+check-demand (DemandGraphOf rows roots) =
+  demand-names rows
+    | names =
+        first-repeated names
+          | Just name = Left (DuplicateDemandDefinition name)
+          | Nothing =
+              check-roots names roots
+                | Left failure = Left failure
+                | Right _ = check-rows names rows
+
+
+;;; II. Mark-on-enqueue, with explicit finite fuel
+
+data DemandResult :: Set
+  DemandSolved : List ValueId → Nat → DemandResult
+
+
+marked-values : DemandResult → List ValueId
+marked-values (DemandSolved marked _) = marked
+
+
+processed-values : DemandResult → Nat
+processed-values (DemandSolved _ count) = count
+
+
+walk-demand : Nat → List DemandRow → List ValueId → List ValueId → Nat →
+              Either DemandFailure DemandResult
+walk-demand _ _ [] marked count = Right (DemandSolved marked count)
+walk-demand Z _ (_ ∷ _) _ count = Left (DemandBudgetExhausted count)
+walk-demand (S fuel) rows (name ∷ pending) marked count =
+  find-demand name rows
+    | Nothing = Left (MissingDemandRow name)
+    | Just row =
+        demand-inputs row ∖ marked
+          | fresh = walk-demand fuel rows (fresh ++ pending)
+                      (marked ∪ fresh) (S count)
+
+
+solve-demand : DemandGraph → Either DemandFailure DemandResult
+solve-demand graph =
+  check-demand graph
+    | Left failure = Left failure
+    | Right _ =
+        canonicalⁿ (demand-roots graph)
+          | roots = walk-demand (S (length (demand-rows graph)))
+                      (demand-rows graph) roots roots 0

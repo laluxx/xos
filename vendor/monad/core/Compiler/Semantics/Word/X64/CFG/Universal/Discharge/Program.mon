@@ -1,0 +1,238 @@
+;;; Program.mon --- Reachable-prefix discharge under original compiler authority
+
+:author Laluxx
+:version 0.17.0
+:keywords compiler backend certification reachable states CFG paths proofs
+
+;;; Commentary:
+
+| The exact local checker must be connected to a real emitted CFG. A bag of
+| individually valid instruction examples is not sufficient: one could
+| substitute a proof from a different block or omit an intermediate loop
+| iteration. This module takes the original VerifiedNative, invokes its
+| independent native replay gate, and then verifies a reachable CFG prefix.
+|
+| Every visited MicroSquare is discharged against the original machine
+| block and selected native block at exactly the reached entry states.
+| The bridge and microstep validators from Cycles 15/16 are deliberately
+| rerun. No saved source/target result is treated as authoritative.
+|
+| This is per-valuation reachable-path validation, not an unbounded proof
+| of all paths: an arbitrary prefix fuel limits the explored execution.
+| A certified periodic lasso would give a particular infinite orbit, not
+| universality over initial data. Proof.mon makes the remaining universal
+| premises explicit and independent from these samples.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Gate
+import Compiler.Semantics.Word.X64.CFG.Universal.Microstep
+import Compiler.Semantics.Word.X64.CFG.Universal.Prefix
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Obligation
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Trace
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Block
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Program where
+
+
+;;; I. Authority, exact path, and all extra local body obligations
+
+data ProgramDischarge :: Set
+  ProgramWitness : VerifiedNative → MicroCFGPrefix →
+                   List BlockDischarge → ProgramDischarge
+
+program-authority : ProgramDischarge → VerifiedNative
+program-authority (ProgramWitness authority _ _) = authority
+
+program-prefix : ProgramDischarge → MicroCFGPrefix
+program-prefix (ProgramWitness _ prefix _) = prefix
+
+program-blocks : ProgramDischarge → List BlockDischarge
+program-blocks (ProgramWitness _ _ blocks) = blocks
+
+program-target-work : ProgramDischarge → Nat
+program-target-work program =
+  prefix-target-steps (program-prefix program)
+
+program-source-work : ProgramDischarge → Nat
+program-source-work program =
+  prefix-source-steps (program-prefix program)
+
+program-block-count : ProgramDischarge → Nat
+program-block-count program =
+  prefix-blocks (program-prefix program)
+
+
+;;; II. There is no path from a forged VerifiedNative to admission
+
+data ProgramFault :: Set
+  ProgramAuthorityInvalid : CFGGateFault → ProgramFault
+  ProgramPrefixRejected : PrefixFault → ProgramFault
+  ProgramBlockRejected : Nat → BlockFault → ProgramFault
+  ProgramWrongInventory : Nat → ProgramFault
+  ProgramChangedValuation : Nat → ProgramFault
+  ProgramForgedSourcePath : ProgramFault
+  ProgramForgedTargetPath : ProgramFault
+  ProgramMissingBlock : Nat → ProgramFault
+  ProgramExtraBlock : Nat → ProgramFault
+  ProgramWrongTraceOrder : Nat → ProgramFault
+  ProgramWrongInitialSource : ProgramFault
+  ProgramWrongInitialTarget : ProgramFault
+  ProgramWrongFinalSource : ProgramFault
+  ProgramWrongFinalTarget : ProgramFault
+  ProgramIncorrectTargetWork : ProgramFault
+  ProgramIncompleteLocalProof : Nat → ProgramFault
+  ProgramFalseUniversalClaim : ProgramFault
+
+
+;;; III. Walk only visited blocks, not an unordered inventory
+
+discharge-squares : Nat → Valuation → List RegisterBinding →
+                    MachineCFG → NativeProgram → List MicroSquare →
+                    Either ProgramFault (List BlockDischarge)
+discharge-squares _ _ _ _ _ [] = Right []
+discharge-squares index rho bindings machine native (square ∷ rest)
+  | not (same-valuation? rho (micro-square-valuation square)) =
+      Left (ProgramChangedValuation index)
+  | otherwise =
+      check-block-discharge rho bindings machine native
+        (micro-square-label square)
+        (micro-source-before (micro-square-source square))
+        (micro-target-before (micro-square-target square))
+        | Left fault = Left (ProgramBlockRejected index fault)
+        | Right block =
+            discharge-squares (S index) rho bindings machine native rest
+              | Left fault = Left fault
+              | Right suffix = Right (block ∷ suffix)
+
+
+;;; IV. Starting from the existing authority, generate reachable evidence
+
+make-program-discharge : Nat → Valuation → VerifiedNative →
+                         MachineState → ConcreteState →
+                         Either ProgramFault ProgramDischarge
+make-program-discharge fuel rho proposed symbolic concrete =
+  replay-native-authority proposed
+    | Left fault = Left (ProgramAuthorityInvalid fault)
+    | Right authority =
+        check-micro-prefix fuel rho
+          (native-ticket-bindings authority)
+          (native-ticket-machine authority)
+          (accepted-native authority)
+          (abstract-initial (native-ticket-machine authority) symbolic)
+          (native-initial (accepted-native authority) concrete)
+          | Left fault = Left (ProgramPrefixRejected fault)
+          | Right prefix =
+              discharge-squares 0 rho (native-ticket-bindings authority)
+                (native-ticket-machine authority)
+                (accepted-native authority) (prefix-squares prefix)
+                | Left fault = Left fault
+                | Right blocks = Right (ProgramWitness authority prefix blocks)
+
+
+;;; V. Readback rebuilds BOTH the CFG path and its local certificates
+
+same-discharge-list? : List BlockDischarge → List BlockDischarge → Bool
+same-discharge-list? [] [] = True
+same-discharge-list? (first ∷ rest) (other ∷ tail) =
+  (discharge-label first == discharge-label other) and
+  same-square? (discharge-square first) (discharge-square other) and
+  block-body-equal? (discharge-body first) (discharge-body other) and
+  same-discharge-list? rest tail
+same-discharge-list? _ _ = False
+
+reverify-program-discharge : ProgramDischarge →
+                             Either ProgramFault ProgramDischarge
+reverify-program-discharge proposed =
+  replay-native-authority (program-authority proposed)
+    | Left fault = Left (ProgramAuthorityInvalid fault)
+    | Right authority =
+        verify-micro-prefix (native-ticket-bindings authority)
+          (native-ticket-machine authority) (accepted-native authority)
+          (program-prefix proposed)
+          | Left fault = Left (ProgramPrefixRejected fault)
+          | Right prefix =
+              discharge-squares 0 (prefix-rho prefix)
+                (native-ticket-bindings authority)
+                (native-ticket-machine authority)
+                (accepted-native authority) (prefix-squares prefix)
+                | Left fault = Left fault
+                | Right blocks
+                  | not (same-discharge-list? blocks
+                           (program-blocks proposed)) =
+                      Left (ProgramWrongInventory (length blocks))
+                  | otherwise = Right (ProgramWitness authority prefix blocks)
+
+
+;;; VI. Every block must discharge, and the witness count must agree
+
+all-block-tickets-consistent? : List BlockDischarge → Bool
+all-block-tickets-consistent? [] = True
+all-block-tickets-consistent? (block ∷ rest) =
+  block-ticket-consistent? block and all-block-tickets-consistent? rest
+
+program-body-work : ProgramDischarge → Nat
+program-body-work program = local-body-work (program-blocks program)
+
+local-body-work : List BlockDischarge → Nat
+local-body-work [] = 0
+local-body-work (block ∷ rest) =
+  trace-work (discharge-body block) + local-body-work rest
+
+local-terminal-work : List BlockDischarge → Nat
+local-terminal-work [] = 0
+local-terminal-work (_ ∷ rest) = S (local-terminal-work rest)
+
+program-recomputed-target-work : ProgramDischarge → Nat
+program-recomputed-target-work program =
+  program-body-work program + local-terminal-work (program-blocks program)
+
+program-cost-agrees? : ProgramDischarge → Bool
+program-cost-agrees? program =
+  program-target-work program == program-recomputed-target-work program and
+  length (program-blocks program) == program-block-count program
+
+program-is-replayable? : ProgramDischarge → Bool
+program-is-replayable? proposed =
+  reverify-program-discharge proposed
+    | Left _ = False
+    | Right actual =
+        all-block-tickets-consistent? (program-blocks actual) and
+        program-cost-agrees? actual
+
+
+;;; VII. Universal status cannot be inferred from fuel or a loop label
+
+data ProgramProofScope :: Set
+  ReachablePrefixOnly : ProgramProofScope
+  UniversalInitialStates : ProgramProofScope
+  MachineCheckedSimulation : ProgramProofScope
+
+proof-scope : ProgramDischarge → ProgramProofScope
+proof-scope _ = ReachablePrefixOnly
+
+is-universal-proof? : ProgramDischarge → Bool
+is-universal-proof? _ = False
+
+| The strict progression is:
+|   CheckedLocal -> checked reachable prefix -> identity-typed CoupledCFG
+|   -> universal source-to-selected local law -> all-prefix correctness.
+| Neither arrow from an executable ticket to a dependent proof is automatic.
+| In particular this file does not pretend a finite checker constructs a
+| UniversalCFGStep or a coinductive divergence theorem.
+
+;;; End of Program.mon

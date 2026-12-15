@@ -1,0 +1,193 @@
+;;; TypedConversionReplay.mon --- Proof-producing typed conversion transactions
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core proof-replay typed-transitivity subject-reduction
+
+;;; Commentary:
+
+ Cycle 82's trace replay proves conversion but not typing of the source
+ or all intermediate terms. This implementation adds precisely the missing
+ invariant. The authoritative type is chosen by checking the FIRST raw
+ recipe, and every subsequent raw recipe is checked at that same type.
+ An ordinary βδ step must be accepted by Converter; an ι step must be
+ reconstructed with exact family provenance by KernelConversionReplay.
+ No evaluator return, source tag, or normalized syntax is cast to a proof.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelConversion
+import Syntax.Agda.Core.Rules.TypedConversionRequests
+import Syntax.Agda.Core.Rules.ClosedCaseElimination
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelTermEvidence
+import Syntax.Agda.Core.Checkers.KernelConversionReplay
+
+module Syntax.Agda.Core.Checkers.TypedConversionReplay where
+
+
+;;; I. Proof-relevant error algebra: first failing instruction wins
+
+data TypedTraceError :: Set
+  TraceInitialRejected : TermRecipeError → TypedTraceError
+  TraceTargetRejected : TermRecipeError → TypedTraceError
+  TraceWrongSource : TypedTraceError
+  TraceWrongTarget : TypedTraceError
+  TraceWrongType : TypedTraceError
+  TraceOldConversionRejected : KernelConversionError → TypedTraceError
+  TraceClosedIotaRejected : KernelReplayError → TypedTraceError
+  TraceIotaNeedsCase : TypedTraceError
+  TraceIotaWrongFamily : TypedTraceError
+  TraceFuelExhausted : TypedTraceError
+  TraceInstructionAt : Nat → TypedTraceError → TypedTraceError
+
+
+;;; II. Independently recheck the *target typing* before conversion
+
+data SomeCertifiedTypedStep :: KernelSignature Σ keys → Context n →
+                               Term n → Term n → TypedConversionInstruction n → Set
+  CertifiedTarget : (target : Term n) →
+                    CertifiedTypedStep kernel Γ source A instruction target →
+                    SomeCertifiedTypedStep kernel Γ source A instruction
+
+| The starting proof is mandatory. Even a reflexive conversion does not
+| admit an arbitrary ill-typed term; the target gets checked separately.
+recheck-typed-step : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source A : Term n) → KernelHasType kernel Γ source A →
+  (instruction : TypedConversionInstruction n) →
+  Either TypedTraceError
+    (SomeCertifiedTypedStep kernel Γ source A instruction)
+recheck-typed-step Z _ _ _ _ _ _ = Left TraceFuelExhausted
+recheck-typed-step (S fuel) kernel Γ source A source-typed
+    (OrdinaryConversion recipe) =
+  check-kernel-term-recipe fuel kernel Γ recipe
+    | Left err → Left (TraceTargetRejected err)
+    | Right (CertifiedRecipe target T proof) →
+        same-scoped T A
+          | Nothing → Left TraceWrongType
+          | Just refl →
+              check-old-kernel-conversion fuel kernel Γ source target
+                | Left err → Left (TraceOldConversionRejected err)
+                | Right conversion →
+                    Right (CertifiedTarget target
+                      (CertifiedOrdinary proof source-typed conversion))
+recheck-typed-step (S fuel) kernel Γ source A source-typed
+    (ClosedIotaReduction family recipe) =
+  check-kernel-term-recipe fuel kernel Γ recipe
+    | Left err → Left (TraceTargetRejected err)
+    | Right (CertifiedRecipe target T proof) →
+        same-scoped T A
+          | Nothing → Left TraceWrongType
+          | Just refl →
+              recheck-typed-iota-step fuel kernel Γ source A family
+                target proof
+
+
+;;; III. The source MUST be an original certified closed case
+
+| The family is recovered from the original rechecked eliminator.
+| A claim such as 'my family is the same because it prints the same name'
+| cannot build the required propositional equality.
+recheck-typed-iota-step : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source A : Term n) → (family : Nat) → (target : Term n) →
+  CertifiedTermRecipe kernel Γ recipe target A →
+  Either TypedTraceError
+    (SomeCertifiedTypedStep kernel Γ source A
+      (ClosedIotaReduction family recipe))
+recheck-typed-iota-step fuel kernel Γ
+    (Case scrutinee motive branches) A family target proof =
+  replay-raw-iota fuel kernel Γ family scrutinee motive branches
+    (Case scrutinee motive branches) target A
+    | Left err → Left (TraceClosedIotaRejected err)
+    | Right replayed →
+        same-identifier (closed-case-family (replayed-case replayed)) family
+          | Nothing → Left TraceIotaWrongFamily
+          | Just refl →
+              Right (CertifiedTarget target (CertifiedIota proof replayed refl))
+recheck-typed-iota-step _ _ _ _ _ _ _ _ = Left TraceIotaNeedsCase
+
+
+;;; IV. Compose typed steps, preserving the SAME original type
+
+| The recursion decreases the list of instructions. Failure records the
+| zero-based position of the FIRST rejected step. A checked prefix cannot
+| escape as a completed transcript on failure of any later step.
+recheck-typed-steps : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source A : Term n) → KernelHasType kernel Γ source A →
+  (instructions : List (TypedConversionInstruction n)) →
+  Either TypedTraceError
+    (SomeTypedSteps kernel Γ source A instructions)
+recheck-typed-steps fuel kernel Γ source A typed [] =
+  Right (CompletedSteps source (StepsDone typed))
+recheck-typed-steps Z _ _ _ _ _ (_ ∷ _) = Left TraceFuelExhausted
+recheck-typed-steps (S fuel) kernel Γ source A typed (first ∷ rest) =
+  recheck-typed-step fuel kernel Γ source A typed first
+    | Left err → Left (TraceInstructionAt Z err)
+    | Right (CertifiedTarget middle witness) →
+        recheck-typed-steps fuel kernel Γ middle A
+          (step-target-typing witness) rest
+          | Left (TraceInstructionAt offset err) →
+              Left (TraceInstructionAt (S offset) err)
+          | Left err → Left err
+          | Right (CompletedSteps final remainder) →
+              Right (CompletedSteps final (StepsNext witness remainder))
+
+
+;;; V. Recheck the raw recipe AND the requested exact final endpoints
+
+replay-exact-typed-trace : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (initial : KernelTermRecipe n) →
+  (instructions : List (TypedConversionInstruction n)) →
+  (source target A : Term n) →
+  Either TypedTraceError
+    (CheckedTypedTranscript kernel Γ initial instructions source target A)
+replay-exact-typed-trace fuel kernel Γ initial instructions source target A =
+  check-kernel-term-recipe fuel kernel Γ initial
+    | Left err → Left (TraceInitialRejected err)
+    | Right (CertifiedRecipe recovered recovered-A witness) →
+        same-scoped recovered source
+          | Nothing → Left TraceWrongSource
+          | Just refl →
+              same-scoped recovered-A A
+                | Nothing → Left TraceWrongType
+                | Just refl →
+                    recheck-typed-steps fuel kernel Γ source A
+                      (recipe-typing witness) instructions
+                      | Left err → Left err
+                      | Right (CompletedSteps finished proof) →
+                          same-scoped finished target
+                            | Nothing → Left TraceWrongTarget
+                            | Just refl → Right (TranscriptAccepted witness proof)
+
+
+;;; VI. Typed end-to-end proof, no Boolean-to-derivation conversion
+
+| All observations below project from the intrinsically indexed GADT.
+| Failure paths have no constructor for a successful prefix.
+trace-length : List (TypedConversionInstruction n) → Nat
+trace-length [] = Z
+trace-length (_ ∷ xs) = S (trace-length xs)
+
+data TypedTraceReport :: Set
+  TypedTraceAccepted : Nat → TypedTraceReport
+  TypedTraceRejected : TypedTraceError → TypedTraceReport
+
+inspect-typed-trace : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (initial : KernelTermRecipe n) →
+  (instructions : List (TypedConversionInstruction n)) →
+  (source target A : Term n) → TypedTraceReport
+inspect-typed-trace fuel kernel Γ initial instructions source target A =
+  replay-exact-typed-trace fuel kernel Γ initial instructions source target A
+    | Left err → TypedTraceRejected err
+    | Right proof → TypedTraceAccepted (trace-length instructions)

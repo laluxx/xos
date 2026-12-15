@@ -1,0 +1,153 @@
+;;; Signature.mon --- Ordered global declarations over the single scoped syntax
+
+:author Laluxx
+:version 0.2.0
+:keywords agda-core signature globals definitions nominal-identity delta
+
+;;; Commentary:
+
+ A signature is a finite ordered spine of declarations. Its constructors are
+ intentionally RAW: neither a source parser nor a user may obtain a kernel
+ judgment merely by constructing SigSnoc. Checkers.Signature checks every
+ declaration against its predecessor; thus a body cannot reference itself,
+ a later definition, or a mutual cycle. Definition identifiers are stable
+ nominal naturals (NOT de Bruijn variables). The reducibility flag controls
+ δ only; it cannot remove the body or establish an axiom.
+
+ The corresponding Agda Core source is Syntax.Signature: definitions, data
+ and records live in a global signature that is distinct from local contexts.
+ This cycle implements the transparent/opaque nonrecursive definition slice.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Maybe
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+
+module Syntax.Agda.Core.Syntax.Signature where
+
+
+;;; I. Identity and reducibility are independent notions
+
+data Transparency :: Set
+  Transparent : Transparency
+  Opaque      : Transparency
+  GuardedTransparent : Transparency
+
+
+| Recursive transparency exposes computation only at a constructor argument.
+| In particular it can NEVER inhabit the ordinary Transparent delta premise.
+guarded-transparency : Transparency → Transparency
+guarded-transparency Opaque = Opaque
+guarded-transparency Transparent = GuardedTransparent
+guarded-transparency GuardedTransparent = GuardedTransparent
+
+| Every named declaration contains its declared type and implementation.
+| In particular Opaque is NOT an uninterpreted axiom: it owns a body that
+| was checked at admission but may not be used by definitional conversion.
+data Definition :: Set
+  Define : Nat → Term 0 → Term 0 → Transparency → Definition
+
+identifier : Definition → Nat
+identifier (Define id _ _ _) = id
+
+declared-type : Definition → Term 0
+declared-type (Define _ declared _ _) = declared
+
+definition-body : Definition → Term 0
+definition-body (Define _ _ body _) = body
+
+transparency : Definition → Transparency
+transparency (Define _ _ _ policy) = policy
+
+
+;;; II. Ordered, acyclic *raw* signatures
+
+data Signature :: Nat → Set
+  SigNil  : Signature 0
+  SigSnoc : Signature n → Definition → Signature (S n)
+
+signature-length : Signature n → Nat
+signature-length SigNil       = Z
+signature-length (SigSnoc Γ _) = S (signature-length Γ)
+
+same-id : Nat → Nat → Bool
+same-id n m = n ≡ᵇ m
+
+lookup-definition : Signature n → Nat → Maybe Definition
+lookup-definition SigNil _ = Nothing
+lookup-definition (SigSnoc Γ d) id =
+  lookup-definition-step (same-id id (identifier d)) Γ d id
+
+lookup-definition-step : Bool → Signature n → Definition → Nat →
+                         Maybe Definition
+lookup-definition-step True _ d _ = Just d
+lookup-definition-step False Γ _ id = lookup-definition Γ id
+
+contains : Signature n → Nat → Bool
+contains SigNil _ = False
+contains (SigSnoc Γ d) id =
+  contains-step (same-id id (identifier d)) Γ d id
+
+contains-step : Bool → Signature n → Definition → Nat → Bool
+contains-step True _ _ _ = True
+contains-step False Γ _ id = contains Γ id
+
+
+;;; III. Prefix construction does not grant typing authority
+
+data SignatureError :: Set
+  DuplicateIdentifier : SignatureError
+  MissingIdentifier   : SignatureError
+  OpaqueUnfolding     : SignatureError
+
+append-fresh : Signature n → Definition → Either SignatureError (Signature (S n))
+append-fresh Γ d =
+  append-fresh-step (contains Γ (identifier d)) Γ d
+
+append-fresh-step : Bool → Signature n → Definition →
+                    Either SignatureError (Signature (S n))
+append-fresh-step True _ _ = Left DuplicateIdentifier
+append-fresh-step False Γ d = Right (SigSnoc Γ d)
+
+| A name is only a *lookup request*. The checker must independently infer
+| its type against the authoritative, previously admitted signature.
+global-type : Signature k → (n : Nat) → Nat → Either SignatureError (Term n)
+global-type SigNil _ _ = Left MissingIdentifier
+global-type (SigSnoc Γ d) n id =
+  global-type-step (same-id id (identifier d)) Γ n id d
+
+global-type-step : Bool → Signature k → (n : Nat) → Nat → Definition →
+                   Either SignatureError (Term n)
+global-type-step True _ n _ d = Right (embed-closed n (declared-type d))
+global-type-step False Γ n id _ = global-type Γ n id
+
+| Unfolding is a separate operation. The declaration identity never changes
+| because a module is opened, renamed, imported or made public.
+unfold-definition : (n : Nat) → Definition → Either SignatureError (Term n)
+unfold-definition n (Define _ _ body Transparent) =
+  Right (embed-closed n body)
+unfold-definition _ (Define _ _ _ Opaque) = Left OpaqueUnfolding
+unfold-definition _ (Define _ _ _ GuardedTransparent) = Left OpaqueUnfolding
+
+unfold : Signature k → (n : Nat) → Nat → Either SignatureError (Term n)
+unfold SigNil _ _ = Left MissingIdentifier
+unfold (SigSnoc Γ d) n id = unfold-step (same-id id (identifier d)) Γ n id d
+
+unfold-step : Bool → Signature k → (n : Nat) → Nat → Definition →
+              Either SignatureError (Term n)
+unfold-step True _ n _ d = unfold-definition n d
+unfold-step False Γ n id _ = unfold Γ n id
+
+
+;;; IV. Predicates used by independent signature validation
+
+all-unique : Signature n → Bool
+all-unique SigNil = True
+all-unique (SigSnoc Γ d) =
+  all-unique Γ and not (contains Γ (identifier d))
+
+| No primitive to turn Bool into a HasType, ClosedLevel or ValidSignature
+| exists. Validation of types AND bodies is implemented in the checker.

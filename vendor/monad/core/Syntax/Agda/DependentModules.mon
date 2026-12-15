@@ -1,0 +1,286 @@
+;;; DependentModules.mon --- Telescope-indexed Agda modules and record receivers
+
+:author   Laluxx
+:version  0.4.0
+:keywords agda dependent telescope contextual category reindexing mutaform
+
+;;; Commentary:
+
+ Cycle 56 / 72. An Agda module application is a *dependent substitution*.
+ Given Γ ⊢ M : Σ and Δ ⊢ σ : Γ, each declaration A in Σ is interpreted
+ at A[σ], not at its pre-application type. A record field additionally
+ depends on its receiver and all earlier fields.
+
+ This module extends the Cycle 53–55 mathematical module theory using the
+ SAME well-scoped expressions and substitutions already defined in Monad's
+ ContextMorphisms. It intentionally does not introduce another expression
+ syntax, another nominal identity scheme, or an unchecked proof constructor.
+
+ Agda's module telescope may contain explicit, implicit or instance binders;
+ parameters are abstracted into the definitions. Constructors have a special
+ implicit abstraction convention. Opening a record module may instantiate its
+ receiver. In this slice all hidden arguments must be supplied explicitly by
+ a checked elaborator: no pretending that instance inference has happened.
+
+ Research:
+  https://agda.readthedocs.io/en/latest/language/telescopes.html
+  https://agda.readthedocs.io/en/latest/language/module-system.html
+  https://agda.readthedocs.io/en/latest/language/record-types.html
+  https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+
+ The Python companion executes a restricted, genuine λΠΣ𝒰Id reference
+ checker. The opaque TC signatures here are compiler obligations and NOT
+ native functions accepted by monadc or a trusted kernel in this release.
+
+;;; Navigation:
+
+  I.    Intrinsically scoped dependent substitutions
+  II.   Telescope-indexed modules and instantiated fibres
+  III.  Dependent record receiver telescopes
+  IV.   Actual Σ projections and their dependent result types
+  V.    Native compiler and independent-checker contract
+  VI.   Mathematical laws and next-cycle dependencies
+
+;;; Code:
+
+import Primitive
+import Builtin.Bool
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Builtin.Reflection
+import Logic.Derivation.ScopedKernel
+import Logic.Derivation.ContextMorphisms
+import Syntax.Agda
+import Syntax.Agda.ModuleTheory
+import Syntax.Agda.ScopeGraph
+import Syntax.Agda.GeneratedNamespaces
+
+module Syntax.Agda.DependentModules where
+
+
+;;; I. The reindexing operation already belongs to Monad's core calculus
+
+| This module deliberately does not duplicate SCExpr, context substitution,
+| weakening or binder traversal. Γ and Δ are scopes, not arbitrary arrays.
+| The *candidate* substitution is intrinsically scope-correct; semantic
+| well-typedness additionally requires a judgment in the independent kernel.
+| Using the existing ContextMorphisms order:
+|     σ : Γ → Δ   and   τ : Δ → Θ
+|     (σ ; τ)(t) = τ(σ(t))
+reindex-module-term : CMSubstitution n m → SCExpr n → SCExpr m
+reindex-module-term σ term = substitute-expression σ term
+
+
+| The input substitutions are newest-first, so composition must preserve
+| that convention. This is the existing total substitution operation.
+reindex-module-compose : (n : Nat) → (m : Nat) → (k : Nat) →
+                         CMSubstitution n m → CMSubstitution m k →
+                         CMSubstitution n k
+reindex-module-compose n m k σ τ =
+    compose-substitution n m k σ τ
+
+
+;;; II. Checked applications are NOT an untyped list of module arguments
+
+| Visibility is syntax metadata: hidden arguments remain mathematical
+| parameters and must be instantiated and verified under their dependency.
+| The compatibility layer must never invent an implicit proof or instance.
+data ModuleHiding : Set
+  explicit-parameter : ModuleHiding
+  implicit-parameter : ModuleHiding
+  instance-parameter : ModuleHiding
+
+
+| A binder's declared type lives in exactly its earlier telescope prefix.
+| SCExpr n only proves SCOPING; the compiler checks its universe formation.
+data DependentModuleParameter :: Nat → Set
+  dependent-parameter : String → ModuleHiding → SCExpr n →
+                        DependentModuleParameter n
+
+
+data DependentModuleTelescope :: Nat → Nat → Set
+  empty-parameters  : DependentModuleTelescope n n
+  extend-parameters : DependentModuleTelescope n m →
+                      DependentModuleParameter m →
+                      DependentModuleTelescope n (S m)
+
+
+| Terms/types of entries may refer to all module parameters, and an
+| application must instantiate them via *one* checked context morphism.
+| Origins belong to the existing canonical signature, not the caller.
+data DependentModuleEntry :: Nat → Set
+  dependent-definition : AgdaResolvedOrigin → SCExpr n → SCExpr n →
+                         DependentModuleEntry n
+  dependent-axiom      : AgdaResolvedOrigin → SCExpr n →
+                         DependentModuleEntry n
+
+
+data DependentModuleFamily :: Nat → Set
+  dependent-module : String → DependentModuleTelescope 0 n →
+                     List (DependentModuleEntry n) →
+                     DependentModuleFamily n
+
+
+| A module application is candidate syntax paired with the SAME morphism
+| used to instantiate every member. Only the native elaborator can mark
+| this application checked against the current telescope and signature.
+data DependentModuleApplication :: Nat → Nat → Set
+  module-application : DependentModuleFamily n → CMSubstitution n m →
+                       DependentModuleApplication n m
+
+
+entry-type : DependentModuleEntry n → SCExpr n
+entry-type (dependent-definition _ ty _) = ty
+entry-type (dependent-axiom _ ty) = ty
+
+
+| Pure, total expression instantiation. Its output SCExpr m remains a
+| candidate until independently validated in the destination context.
+instantiated-type : DependentModuleApplication n m →
+                    DependentModuleEntry n → SCExpr m
+instantiated-type (module-application _ σ) entry =
+  reindex-module-term σ (entry-type entry)
+
+
+| No alias may silently create a new declaration identity.
+entry-origin : DependentModuleEntry n → AgdaResolvedOrigin
+entry-origin (dependent-definition origin _ _) = origin
+entry-origin (dependent-axiom origin _) = origin
+
+
+;;; III. A record receiver is a dependent telescope, not a tuple of Any
+
+| For fields f₀:A₀, f₁:A₁[f₀], ..., the type of fᵢ has only the
+| prefix with i earlier fields in scope. Substituting later field values
+| into Aᵢ is WRONG; Cycle 56 caught and tests that indexing error.
+data DependentRecordFields :: Nat → Nat → Set
+  no-record-fields : DependentRecordFields n n
+  record-field     : DependentRecordFields n m → AgdaResolvedOrigin → SCExpr m →
+                     DependentRecordFields n (S m)
+
+
+| A field environment is a scoped substitution from the ENTIRE extended
+| telescope into the receiver's ambient context; native checking validates
+| every dependent field witness sequentially.
+data DependentRecordReceiver :: Nat → Nat → Nat → Set
+  record-receiver : DependentModuleApplication n m →
+                    DependentRecordFields n k → CMSubstitution k m →
+                    DependentRecordReceiver n k m
+
+
+| A receiver includes its module parameter instantiation and field witnesses.
+| The pure morphism is not an Agda-generated projection until the compiler
+| validates record formation, positivity, erasure and receiver type.
+receiver-substitution : DependentRecordReceiver n k m → CMSubstitution k m
+receiver-substitution (record-receiver _ _ σ) = σ
+
+
+;;; IV. Σ projection typing is a genuine dependent substitution equation
+
+| These Σ-based observations reuse the existing intrinsically scoped
+| term constructors. They are a correctness model for *dependent* fields,
+| not a claim that an Agda nominal record is definitionally equal to Σ.
+project-first : SCExpr m → SCExpr m
+project-first receiver = fst receiver
+
+
+| Under Σ (x : A) (B x), snd receiver : B[fst receiver / x].
+| lift/motive handling is delegated to the existing scoped substitution.
+project-second-type : SCExpr (S m) → SCExpr m → SCExpr m
+project-second-type body receiver =
+  substitute-expression (CMConsSubstitution (fst receiver)
+                           (identity-substitution m)) body
+
+
+project-second : SCExpr m → SCExpr m
+project-second receiver = snd receiver
+
+
+;;; IV.a. Contextual public presentations preserve the checked application
+
+| An application used in an open context may be published only into that
+| SAME dependent context, without closing over variables or escaping a
+| local binder. The native checker must compare the original registry
+| fingerprint, context telescope, substitution and selected exports.
+| Public view metadata cannot confer a theorem or a global signature.
+data ContextualModuleView :: Nat → Nat → Set
+  contextual-public-view : DependentModuleApplication n m →
+                           List AgdaSelector → List PresentationRename →
+                           List ModuleCandidate → ContextualModuleView n m
+
+
+| Only source presentations change when using, hiding or renaming. The
+| environment, original origin and instantiated type remain unchanged.
+| A pure view is not a publication transaction until trusted replay.
+contextual-presentation : ContextualModuleView n m →
+                          List ModuleCandidate
+contextual-presentation (contextual-public-view _ _ _ names) = names
+
+
+| Cycle 56's restricted source bridge recognizes only:
+|   module M = Qualified.Path x y
+|   open module M = Qualified.Path x y
+| where x and y are checked LOCAL binders; unsupported Agda syntax is
+| explicitly rejected, not skipped. Complete grammar is Cycle 58 work.
+data AgdaAppliedModuleDirective : Set
+  applied-module-directive : String → List String → List String → Bool →
+                             AgdaAppliedModuleDirective
+
+
+;;; V. Native implementation/independent kernel boundary
+
+| The typed elaborator must:
+|  (1) normalize and type-check every telescope prefix in universe order;
+|  (2) infer hidden/instance arguments or explicitly reject unresolved ones;
+|  (3) check each substitution fibre and preserve binder relevance;
+|  (4) use the existing nominal registry; no user-specified origin forgery;
+|  (5) instantiate members and record receivers under the *same* substitution;
+|  (6) preserve parameter/receiver morphisms and universes in typed HIR;
+|  (7) replay the resulting CLOSED declaration through independent checking;
+|  (8) publish atomically only after kernel acceptance.
+opaque primitive elaborate-dependent-moduleTC :
+  AgdaScopeGraph → List String → TC AgdaScopeGraph
+
+
+| A record's generated namespace may contain nontrivial dependent fields;
+| scope resolution alone is not the existence of a record eliminator.
+opaque primitive elaborate-record-receiverTC :
+  AgdaScopeGraph → List String → TC AgdaScopeGraph
+
+
+| A Bool here reports a checker decision; the compiler must never treat it
+| as a Proof or as permission to bypass its independently audited kernel.
+opaque primitive independent-check-module-applicationTC :
+  AgdaScopeGraph → TC Bool
+
+
+| A contextual open/public application must be reconstructed and compared
+| against the canonical signature and lexical revision before publishing.
+opaque primitive replay-contextual-module-viewTC :
+  AgdaScopeGraph → ContextualModuleView n m → TC Bool
+
+
+;;; VI. The typed contextual laws required for the production compiler
+
+| For well-typed σ : Δ → Γ and Γ ⊢ t : A:
+|     Δ ⊢ t[σ] : A[σ]
+|
+| For well-typed σ : Δ → Γ and τ : Θ → Δ:
+|     (t[σ])[τ] ≡ t[σ ; τ] : A[σ ; τ]
+|
+| With checked identity idΓ:
+|     t[idΓ] ≡ t.
+|
+| For a dependent receiver r : Σ (x : A) B x:
+|     Γ ⊢ fst r : A
+|     Γ ⊢ snd r : B[fst r / x]
+|
+| These are semantic preservation obligations, NOT axioms and not claims of
+| Agda-checked metatheorems. Candidate source proves scope indexing only.
+|
+| Cycle 57: explicit substitution fusion and identity/composition proofs for
+| all module entries, then compositional nested module/record applications.
+| Cycle 58: connect concrete Agda parser nodes with real scope transactions.
+| Cycle 59: typed HIR nodes and independent kernel replay, not observation.

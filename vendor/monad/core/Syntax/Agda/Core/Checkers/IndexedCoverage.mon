@@ -1,0 +1,304 @@
+;;; IndexedCoverage.mon --- Total conservative coverage for indexed GADTs
+
+:author Laluxx
+:version 0.2.0
+:keywords agda-core GADT indexed-pattern coverage absurd-clauses case-trees
+
+;;; Commentary:
+
+ Agda's indexed coverage checker may omit an arm only after constructor
+ return indices have been unified with the scrutinee indices and a conflict
+ has been established. A blocked constraint is NOT an absurd case. This
+ module refines Cycle 70's exact-coverage checker by recording explicit
+ reachability and missing-case obligations, never by guessing an absent arm.
+
+ The current independent term checker is not yet able to certify native
+ datatype disjointness, so the trusted classifier defaults to Undetermined.
+ The API accepts a proof-indexed disjointness capability, not untrusted
+ strings or an arbitrary Boolean. Its removal is the next kernel milestone.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Unit
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.IndexConstraints
+import Syntax.Agda.Core.Checkers.InductiveCoverage
+import Syntax.Agda.Core.Syntax.IndexedFamilies
+import Syntax.Agda.Core.Rules.IndexedConstructorFormation
+import Syntax.Agda.Core.Rules.CheckedIndexEquations
+
+module Syntax.Agda.Core.Checkers.IndexedCoverage where
+
+
+;;; I. A missing branch is either impossible or a definite error
+
+data IndexedCoverageError :: Set
+  FamilyStillParameterized : IndexedCoverageError
+  DuplicateInventory       : Nat → IndexedCoverageError
+  DuplicateAlternative     : Nat → IndexedCoverageError
+  ForeignAlternative       : Nat → IndexedCoverageError
+  MissingReachable         : Nat → IndexedCoverageError
+  MissingBlocked           : Nat → IndexedCoverageError
+  IndexArityNotEstablished : Nat → IndexedCoverageError
+  MissingObservation       : Nat → IndexedCoverageError
+  RepeatedObservation      : Nat → IndexedCoverageError
+  ForeignObservation       : Nat → IndexedCoverageError
+
+| A coverage proof is indexed by the actual supplied source branches.
+| The impossible case requires a rigid conflict from the SAME inventory;
+| its existence cannot be inferred from an empty branch list.
+data ConstructorCaseStatus :: FamilyInventory n → Nat → Set
+  HasArm        : (body : Term m) → ConstructorCaseStatus inventory id
+  ImpossibleArm : (target given : Term m) →
+                  IndexClash inventory target given →
+                  ConstructorCaseStatus inventory id
+
+| We retain ordered proof obligations, not just their count.
+data IndexedCaseWitness :: FamilyInventory n → Set
+  CoveredNone : IndexedCaseWitness inventory
+  CoveredNext : (id : Nat) → ConstructorCaseStatus inventory id →
+                IndexedCaseWitness inventory → IndexedCaseWitness inventory
+
+| A complete case is never manufactured unless each possible constructor
+| has a branch and every omission has a genuine clash witness.
+data IndexedCaseCandidate :: FamilyInventory n → Nat → Set
+  CandidateView : (inventory : FamilyInventory n) →
+                  IndexedCaseWitness inventory →
+                  List (Nat, Term m) → IndexedCaseCandidate inventory m
+
+
+;;; II. Preserve the checked inventory's actual owner and identities
+
+expected-ids : FamilyInventory n → List Nat
+expected-ids (Inventory _ constructors) = constructor-keys constructors
+
+same-key : Nat → Nat → Bool
+same-key = same-id
+
+unique-keys : List Nat → Either IndexedCoverageError Builtin.Unit.Unit
+unique-keys [] = Right Builtin.Unit.tt
+unique-keys (id ∷ rest) =
+  if contains-name id rest then Left (DuplicateInventory id)
+  else unique-keys rest
+
+unique-alternatives : List (Nat, Term m) →
+                      Either IndexedCoverageError Builtin.Unit.Unit
+unique-alternatives [] = Right Builtin.Unit.tt
+unique-alternatives ((id, _) ∷ rest) =
+  if branch-present id rest then Left (DuplicateAlternative id)
+  else unique-alternatives rest
+
+check-alternative-owners : List Nat → List (Nat, Term m) →
+                           Either IndexedCoverageError Builtin.Unit.Unit
+check-alternative-owners allowed [] = Right Builtin.Unit.tt
+check-alternative-owners allowed ((id, _) ∷ rest) =
+  if contains-name id allowed then check-alternative-owners allowed rest
+  else Left (ForeignAlternative id)
+
+
+;;; III. Index comparisons are informative, not proof reflection
+
+| We compare the supplied result-index spines of an INSTANTIATED
+| constructor. Field instantiation and return typing are checked by
+| ConstructorElaboration before these requests can enter the kernel.
+| The comparison is conservative even if both syntax trees look different.
+data InstantiatedReturn :: Nat → Set
+  ReturnOf : Nat → List (Term n) → InstantiatedReturn n
+
+index-spine : Nat → Term n → Maybe (InstantiatedReturn n)
+index-spine family result =
+  family-application family result
+    | Just (AppliedFamily id indices) → Just (ReturnOf id indices)
+    | Nothing → Nothing
+
+| A proved clash can be extracted from a single index position only when
+| the exact family inventory provides a disjointness capability.
+data SpineClash :: FamilyInventory n → Set
+  ClashAt : (before : Nat) → IndexClash inventory x y →
+            SpineClash inventory
+
+find-spine-clash : (inventory : FamilyInventory n) →
+                   Maybe (CheckedDisjointness inventory) →
+                   Nat → List (Term m) → List (Term m) →
+                   Maybe (SpineClash inventory)
+find-spine-clash inventory authority position [] [] = Nothing
+find-spine-clash inventory authority position (x ∷ xs) (y ∷ ys) =
+  classify-index inventory authority x y
+    | RigidConflict witness → Just (ClashAt position witness)
+    | _ → find-spine-clash inventory authority (S position) xs ys
+find-spine-clash _ _ _ _ _ = Nothing
+
+| The query reports a classified obligation. Different index lengths do
+| NOT imply impossibility: they indicate an ill-formed application until
+| the family index telescope has been checked.
+data Feasibility :: Set
+  DefinitelyImpossible : Feasibility
+  NotProvedImpossible  : Feasibility
+  NeedsIndexTypeCheck  : Feasibility
+
+classify-spines : (inventory : FamilyInventory n) →
+                  Maybe (CheckedDisjointness inventory) →
+                  List (Term m) → List (Term m) → Feasibility
+classify-spines inventory authority [] [] = NotProvedImpossible
+classify-spines inventory authority (x ∷ xs) (y ∷ ys) =
+  classify-index inventory authority x y
+    | RigidConflict _ → DefinitelyImpossible
+    | _ → classify-spines inventory authority xs ys
+classify-spines _ _ _ _ = NeedsIndexTypeCheck
+
+
+;;; IV. Construct evidence for exact coverage in a checked family view
+
+| The simpler exact coverage result remains available and does not require
+| solving index equations. It is always a valid conservative fallback.
+compile-exhaustive : DataFamily n → List (Nat, Term n) →
+                     Either CoverageError (CompleteCase n)
+compile-exhaustive = check-case-coverage
+
+| An unresolved indexed branch is REQUIRED. Optional disjointness is not
+| smuggled into this API through serialized metadata or inferred names.
+check-possible : (inventory : FamilyInventory n) →
+                 (id : Nat) →
+                 (target given : Term m) →
+                 (authority : Maybe (CheckedDisjointness inventory)) →
+                 List (Nat, Term m) →
+                 Either IndexedCoverageError (ConstructorCaseStatus inventory id)
+check-possible inventory id target given authority branches =
+  branch-for id branches
+    | Just body → Right (HasArm body)
+    | Nothing →
+        classify-index inventory authority target given
+          | RigidConflict witness →
+              Right (ImpossibleArm target given witness)
+          | Undetermined → Left (MissingBlocked id)
+          | SameIndex _ → Left (MissingReachable id)
+
+| This consumes a list of already checked constructor-return observations.
+| A production caller MUST derive them from the checked family signature,
+| never from source-supplied tuples. This function makes no such claim.
+data ReturnObservation :: Nat → Set
+  ObserveReturn : Nat → Term n → Term n → ReturnObservation n
+
+coverage-obligations : (inventory : FamilyInventory n) →
+                       Maybe (CheckedDisjointness inventory) →
+                       List (ReturnObservation m) →
+                       List (Nat, Term m) →
+                       Either IndexedCoverageError (IndexedCaseWitness inventory)
+coverage-obligations inventory authority [] branches = Right CoveredNone
+coverage-obligations inventory authority (ObserveReturn id target given ∷ rest) branches = do
+  status ← check-possible inventory id target given authority branches
+  tail ← coverage-obligations inventory authority rest branches
+  Right (CoveredNext id status tail)
+
+observation-ids : List (ReturnObservation m) → List Nat
+observation-ids [] = []
+observation-ids (ObserveReturn id _ _ ∷ rest) = id ∷ observation-ids rest
+
+check-observation-ids : List Nat → List Nat →
+                        Either IndexedCoverageError Builtin.Unit.Unit
+check-observation-ids [] [] = Right Builtin.Unit.tt
+check-observation-ids [] (id ∷ _) = Left (ForeignObservation id)
+check-observation-ids (id ∷ rest) supplied =
+  if not (contains-name id supplied) then Left (MissingObservation id)
+  else if contains-name id rest then Left (RepeatedObservation id)
+  else check-observation-ids rest (remove-observation id supplied)
+
+remove-observation : Nat → List Nat → List Nat
+remove-observation _ [] = []
+remove-observation id (x ∷ xs) =
+  if same-id id x then xs else x ∷ remove-observation id xs
+
+| A well-scoped obligation list is still only a source-side case candidate.
+| A native case typing derivation must also establish dependent motive
+| typing, return-index equations and every reachable branch's type.
+prepare-indexed-coverage : (inventory : FamilyInventory n) →
+                           Maybe (CheckedDisjointness inventory) →
+                           List (ReturnObservation m) →
+                           List (Nat, Term m) →
+                           Either IndexedCoverageError (IndexedCaseCandidate inventory m)
+prepare-indexed-coverage inventory authority observations branches = do
+  _ ← unique-keys (expected-ids inventory)
+  _ ← unique-alternatives branches
+  _ ← check-alternative-owners (expected-ids inventory) branches
+  _ ← check-observation-ids (expected-ids inventory) (observation-ids observations)
+  witnesses ← coverage-obligations inventory authority observations branches
+  Right (CandidateView inventory witnesses branches)
+
+
+;;; VI. Coverage obligations from a formed, uniquely owned constructor list
+
+| An indexed formation proof retains ALL constructors, not an arbitrary
+| count. This structural projection builds its source observation list from
+| the ORIGINAL family. It never trusts caller-supplied constructor IDs.
+data FormedInventoryView :: Signature k → Context n →
+                            IndexTelescope n → List (Constructor n) → Set
+  FormationView : IndexedConstructorInventory Σ family Γ Δ cs →
+                  FormedInventoryView Σ Γ Δ cs
+
+formed-ids : IndexedConstructorInventory Σ family Γ Δ cs → List Nat
+formed-ids InventoryEnd = []
+formed-ids (InventoryCons {c = c} _ rest) =
+  constructor-id c ∷ formed-ids rest
+
+| Omission still requires a checked rigid clash for EACH missing branch.
+| Formation alone is deliberately insufficient to synthesize those proofs.
+check-formed-arm-identifiers : (forms : IndexedConstructorInventory Σ family Γ Δ cs) →
+                               List (Nat, Term n) →
+                               Either IndexedCoverageError Builtin.Unit.Unit
+check-formed-arm-identifiers forms arms = do
+  _ ← unique-alternatives arms
+  check-alternative-owners (formed-ids forms) arms
+
+| The remaining `CheckedDisjointness` capability is a typed kernel premise,
+| not a flag set by source-level constructor registration.
+
+
+;;; VII. Checked equation telescopes: no more untyped return observations
+
+| This entrypoint consumes equation TYPES and their HasType derivations.
+| It will never confuse a blocked equation with a proof of impossibility.
+| The disjointness capability must originate from the admitted family.
+classify-typed-obligations : (inventory : FamilyInventory m) →
+                             Maybe (CheckedDisjointness inventory) →
+                             EquationTelescope Σ Γ → EquationDisposition
+classify-typed-obligations inventory authority equations =
+  summarize-equations inventory authority equations
+
+| In particular, with no independently checked disjointness, the only
+| automatically solved case is structural reflexivity. A non-reflexive
+| open index cannot justify omitting a constructor arm.
+blocked-without-injectivity : (inventory : FamilyInventory m) →
+                              EquationTelescope Σ Γ → Bool
+blocked-without-injectivity inventory equations =
+  classify-typed-obligations inventory Nothing equations
+    | StillOpen → True
+    | _ → False
+
+
+;;; VIII. Kernel-independent diagnostic boundary for open index problems
+
+| Total and conservative: no disjointness capability means that an open
+| equation must not remove a constructor from a coverage requirement.
+data OpenCoverageStatus :: Set
+  AllIndicesReflexive                 : OpenCoverageStatus
+  NeedEveryBranch                     : OpenCoverageStatus
+  TypedContradictionRequiresAuthority : OpenCoverageStatus
+
+preview-typed-coverage : (inventory : FamilyInventory m) →
+                         Maybe (CheckedDisjointness inventory) →
+                         EquationTelescope Σ Γ → OpenCoverageStatus
+preview-typed-coverage inventory authority equations =
+  summarize-equations inventory authority equations
+    | AllSolved → AllIndicesReflexive
+    | StillOpen → NeedEveryBranch
+    | Contradictory → TypedContradictionRequiresAuthority
+
+| TypedContradictionRequiresAuthority is merely a diagnostic classification:
+| downstream code must retain the actual IndexClash evidence and the exact
+| kernel member, not accept this nullary tag as an impossible pattern proof.

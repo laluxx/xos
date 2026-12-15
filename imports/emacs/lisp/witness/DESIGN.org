@@ -1,0 +1,238 @@
+#+title: Witness Design
+#+options: toc:2
+
+* Purpose
+
+Witness turns a named point in a file into a durable reference with two
+layers:
+
+1. a real Emacs marker while the buffer is alive;
+2. reconstruction evidence in a sidecar while the buffer is absent.
+
+The package deliberately does not pretend that an Emacs marker can itself
+survive process lifetime.  Instead, it treats the live marker as authoritative
+and persists enough evidence to recreate it safely.
+
+* Core invariants
+
+** Native marker authority
+
+While a file is visited, marker movement is owned entirely by Emacs.  File
+Witness installs no per-edit relocation callback.  A buffer modification tick
+only tells the persistence layer that a later checkpoint may be necessary.
+
+** Kill and Emacs exit are durability boundaries
+
+Ordinary explicit checkpoints still refuse to serialize against modified
+source text.  The default =kill= policy is intentionally different: buffer
+death snapshots the current witness state even when the source text is
+modified, commits its sidecar, hands that sidecar to the central index, and
+only then detaches the live overlay.  This guarantees that killing a buffer
+changes a witness from =live= to =cache= instead of deleting it from the global
+navigator.
+
+Emacs exit is a second guaranteed boundary.  Before the process terminates,
+Witness checkpoints every still-live witness buffer and then serializes
+the central index.  Correct cross-session behavior therefore does not depend
+on users manually killing every source buffer before quitting Emacs.
+
+If source edits are discarded, the next visit sees a content-hash mismatch and
+runs the same contextual relocation used for any external edit.  Ambiguity is
+still fail-closed.  =save=, =save-and-kill=, and =manual= remain available for
+different durability/churn tradeoffs.
+
+** Never guess through ambiguity
+
+After an external file change, relocation candidates are scored against text
+before and after the saved position.  A candidate must exceed both a confidence
+threshold and the runner-up by a minimum margin.  Otherwise the witness becomes
+=stale=.
+
+A stale witness:
+
+- is not followed by a normal jump;
+- prevents a changed witness set from being persisted;
+- can be inspected deliberately with a prefix argument;
+- must be explicitly reanchored or deleted before new state replaces the old
+  evidence.
+
+** Sidecars are data, not programs
+
+Sidecars are parsed with =read-eval= disabled and validated before use.  The
+reader accepts exactly one data object.  Invalid or unreadable sidecars are not
+overwritten automatically.
+
+** Optimistic concurrency
+
+The sidecar byte fingerprint observed at load time is the fast optimistic
+concurrency guard.  The validated loaded sidecar is also retained as a baseline.
+If the fingerprint changes, persistence performs a three-way merge of baseline,
+live state, and current on-disk state.  Disjoint witness-level edits merge when
+both sides share the same source-content hash; overlapping edits to one witness
+or snapshots based on different source contents remain conflicts.
+
+** Atomic replacement
+
+A new sidecar is written to a nearby temporary file and renamed into place.
+Existing file modes are preserved when replacing an existing sidecar.
+
+* Persistence format
+
+Format version 1 is a single plist.  Conceptually:
+
+#+begin_src emacs-lisp
+(:witness-format 1
+ :content-sha256 "..."
+ :saved-at "2026-09-15T12:00:00Z"
+ :witnesses
+ ((:name "dep.pattern-unification"
+   :position 12345
+   :insertion-type t
+   :created-at "2026-09-15T11:30:00Z"
+   :before "..."
+   :after "..."
+   :line-fragment "..."
+   :line-fragment-offset 17
+   :line-number 421
+   :column 8)))
+#+end_src
+
+=:position=, =:line-number=, and =:column= are reconstruction evidence, not
+stable identity.  =:name= is the file-local stable identity.
+
+The whole-buffer SHA-256 provides a fast path.  If it matches, positions are
+reconstructed directly.  If it differs, contextual relocation is attempted.
+
+* Relocation
+
+The built-in resolver considers a bounded candidate set generated from:
+
+- the historical position;
+- combined before/after context when available;
+- the saved same-line fragment;
+- a suffix of the pre-point context;
+- a prefix of the post-point context.
+
+Each candidate receives a score dominated by common suffix/prefix agreement on
+the two sides, with a small historical-distance penalty.  Candidate search and
+scoring are intentionally bounded by customizable limits.
+
+This is conservative by design.  A compiler knowledge system is better served
+by an explicit stale reference than a convincing jump to the wrong duplicate
+function.
+
+* Org link contract
+
+The custom link grammar is:
+
+#+begin_example
+witness:FILE::NAME
+#+end_example
+
+For example:
+
+#+begin_example
+[[witness:../dep.c::dep.pattern-unification][pattern unification]]
+#+end_example
+
+=FILE= is resolved relative to the Org buffer containing the link.  =NAME= is
+a file-local witness identifier and contains no colon.  The link itself never
+contains a line, column, or character offset.
+
+Following the link visits the target file, reconstructs its witness state, and
+jumps through the live marker.  A stale witness is refused unless the Org open
+operation carries a prefix argument, which is treated as deliberate fallback
+inspection.
+
+* Failure model
+
+Witness is intentionally fail-closed where a wrong source location would
+be worse than no source location:
+
+- malformed sidecar -> load warning, no overwrite;
+- disjoint concurrent sidecar change -> safe three-way merge;
+- overlapping/different-source concurrent change -> write conflict;
+- ambiguous relocation -> stale witness;
+- stale witness -> normal jump refused;
+- modified source buffer -> checkpoint allowed at kill/Emacs-exit boundaries;
+- source save with no witness changes -> no sidecar write;
+- buffer kill with current sidecar -> cache handoff is still verified;
+
+* Complexity
+
+For ordinary editing, the package adds no per-change Lisp relocation work;
+Emacs markers already move as part of core buffer editing.
+
+On persistence, anchor capture is proportional to the number of witnesses plus
+a whole-buffer hash.  On an unchanged reopen, the hash gives direct position
+reconstruction.  On a changed reopen, contextual searches are bounded by
+=witness-max-relocation-candidates= per witness.
+
+* Extension boundary
+
+The storage path is abstracted by =witness-sidecar-file-function=.  The
+core therefore does not assume whether witness metadata is adjacent to source,
+kept in a project metadata tree, or redirected to a user-private location.
+
+The on-disk format is versioned so future semantic anchors can be introduced
+without silently reinterpreting old data.
+* Navigation UI boundary
+
+The persistence engine does not depend on a minibuffer frontend.  Interactive
+witness selection dispatches through =witness-jump-interface=.  The
+separate =witness-consult.el= layer uses Consult when available and leaves
+Vertico to render the normal completing-read protocol.  This keeps durable
+marker semantics independent of presentation while still supporting live
+preview, fuzzy filtering, status colors, and contextual annotations.
+
+Consult preview is transactional: candidate motion temporarily moves point and
+highlights the corresponding source line; both abort and acceptance restore
+the original point before =witness-jump= performs the final checked jump.
+This means preview never changes the semantic result of the command and stale
+witness safety remains owned by the core jump operation.
+
+
+* Global index architecture
+
+Durable truth remains distributed in per-file sidecars.  The global index is a
+rebuildable acceleration layer, not an authority.  It serializes compact
+search records keyed by absolute source file and witness name.
+
+Startup loads this cache synchronously, then a bounded idle walker reconciles
+configured filesystem roots.  Sidecars whose modification time and size have
+not changed are not reparsed.  Long scans checkpoint periodically.  A
+successful sidecar persistence is a durability boundary: it first ensures the
+central index is initialized, then force-rereads the just-written sidecar,
+upserts the =(absolute-file, witness-name)= records, and serializes the central
+cache before buffer kill can remove the live overlay.  Loading an existing
+sidecar also repairs a missing cache entry.
+
+Global query composition starts from the complete retained central cache and
+overlays records derived from live Emacs markers by stable
+=(absolute-file, witness-name)= identity.  Merely visiting a file can never
+mask cached witnesses that are absent from its live table.  Explicit live
+delete/rename operations carry tombstones so intentional removals are reflected
+immediately without confusing absence with deletion.  Therefore edits in an
+open buffer are visible to global navigation immediately without per-edit
+persistence, while buffer death removes only the transient live overlay and
+reveals the retained cached record underneath.  The global UI therefore treats
+=liveness= as presentation state: a retained record is =cached= while closed and
+returns to =live= as soon as a source buffer (including a Consult preview) owns
+the reconstructed marker.  Relocation quality remains a separate core concern;
+only unresolved =stale= state overrides the live/cached presentation.
+
+Ordinary incremental filesystem reconciliation is monotonic: it discovers and
+refreshes records but does not delete cached witnesses solely because a path is
+currently unavailable.  Destructive cleanup is explicit through
+=witness-index-prune=, while =witness-index-rebuild= discards the old
+cache and constructs a fresh authoritative view from configured roots.
+
+The global selector may preview a closed-file witness, but acceptance still
+visits the file and reconstructs the real marker from its sidecar.  A stale
+central cache can therefore cause at worst a stale search candidate, never a
+false durable location.
+
+The filesystem scanner intentionally does not follow directory symlinks and
+allows virtual/generated trees to be excluded.  The default root is the user
+home directory; indexing =/= is explicitly supported for users who want a
+literal machine-wide index.

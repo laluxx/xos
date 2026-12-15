@@ -1,0 +1,155 @@
+;;; SignatureMembership.mon --- Decidable nominal lookup with intrinsic evidence
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core nominal-signature constructive-membership opaque
+
+;;; Commentary:
+
+ Resolution is indexed by the full declaration, not by a claimed name/type
+ pair. The ONLY successful result carries an Entry derivation into the
+ original signature. All recursors work on the prefix spine, so a missing
+ name cannot be turned into a membership proof by a frontend Boolean.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Maybe
+import Builtin.Equality
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Rules.Typing
+
+module Syntax.Agda.Core.Rules.SignatureMembership where
+
+
+;;; I. Nominal equality and disequality are constructive decisions
+
+equal-nat : (a : Nat) → (b : Nat) → Maybe (a ≡ b)
+equal-nat Z Z = Just refl
+equal-nat (S a) (S b) =
+  equal-nat a b
+    | Just refl → Just refl
+    | Nothing   → Nothing
+equal-nat _ _ = Nothing
+
+apart-nat : (a : Nat) → (b : Nat) → Maybe (Apart a b)
+apart-nat Z (S b) = Just ZeroSuc
+apart-nat (S a) Z = Just SucZero
+apart-nat (S a) (S b) =
+  apart-nat a b
+    | Just apart → Just (SucSuc apart)
+    | Nothing    → Nothing
+apart-nat Z Z = Nothing
+
+
+;;; II. Intrinsically indexed membership
+
+data Located :: (Σ : Signature k) → Nat → Set
+  Located : (d : Definition) → Entry Σ d → Located Σ (identifier d)
+
+lookup-entry : (Σ : Signature k) → (id : Nat) → Maybe (Located Σ id)
+lookup-entry SigNil id = Nothing
+lookup-entry (SigSnoc Σ d) id =
+  equal-nat id (identifier d)
+    | Just refl → Just (Located d AtEnd)
+    | Nothing   →
+        lookup-entry Σ id
+          | Just (Located older proof) →
+              Just (Located older (Earlier proof))
+          | Nothing → Nothing
+
+| The boolean-free witness of freshness is stronger than contains = False.
+| A duplicate declaration has no inhabitant of Fresh in its predecessor.
+fresh-evidence : (Σ : Signature k) → (id : Nat) → Maybe (Fresh Σ id)
+fresh-evidence SigNil _ = Just FreshNil
+fresh-evidence (SigSnoc Σ d) id =
+  apart-nat id (identifier d)
+    | Nothing = Nothing
+    | Just away =
+        fresh-evidence Σ id
+          | Nothing = Nothing
+          | Just prefix = Just (FreshSnoc away prefix)
+
+
+;;; III. Reducibility is proved by matching the actual constructor
+
+data TransparentMember :: (Σ : Signature k) → Nat → Set
+  TransparentMember : (typ body : Term 0) →
+                      Entry Σ (Define id typ body Transparent) → TransparentMember Σ id
+
+transparent-member : (Σ : Signature k) → (id : Nat) →
+                     Maybe (TransparentMember Σ id)
+transparent-member Σ id =
+  lookup-entry Σ id
+    | Just (Located (Define id typ body Transparent) member) →
+        Just (TransparentMember typ body member)
+    | _ → Nothing
+
+| This is a purely structural projection: it cannot create an independent
+| certificate, and does not use the signature chosen by a requesting client.
+signature-of : CheckedSignature sigma → Signature k
+signature-of CheckedNil = SigNil
+signature-of (CheckedSnoc d checked _ _ _) =
+  SigSnoc (signature-of checked) d
+
+| The declared type is transported by the existing closed-term embedding.
+| No local-variable substitution is performed on nominal identifiers.
+member-type : Located sigma id → (n : Nat) → Term n
+member-type (Located d _) n = embed-closed n (declared-type d)
+
+;;; IV. Proof-indexed lookup without erasing the signature index
+
+| A checked prefix carries its OWN spine index. We traverse the certificate
+| directly, so the returned Entry refers to Σ, not to a separately reified
+| or client-provided registry. This is what TyGlobal actually consumes.
+lookup-checked : (checked : CheckedSignature sigma) → (id : Nat) →
+                 Maybe (Located sigma id)
+lookup-checked CheckedNil _ = Nothing
+lookup-checked (CheckedSnoc d checked _ _ _) id =
+  equal-nat id (identifier d)
+    | Just refl → Just (Located d AtEnd)
+    | Nothing →
+        lookup-checked checked id
+          | Just (Located previous member) →
+              Just (Located previous (Earlier member))
+          | Nothing → Nothing
+
+fresh-checked : (checked : CheckedSignature sigma) → (id : Nat) →
+                Maybe (Fresh sigma id)
+fresh-checked CheckedNil _ = Just FreshNil
+fresh-checked (CheckedSnoc d checked _ _ _) id =
+  apart-nat id (identifier d)
+    | Nothing = Nothing
+    | Just apart =
+        fresh-checked checked id
+          | Nothing = Nothing
+          | Just prefix = Just (FreshSnoc apart prefix)
+
+transparent-checked : (checked : CheckedSignature sigma) → (id : Nat) →
+                      Maybe (TransparentMember sigma id)
+transparent-checked checked id =
+  lookup-checked checked id
+    | Just (Located (Define id typ body Transparent) member) →
+        Just (TransparentMember typ body member)
+    | _ → Nothing
+
+apart-present? : Maybe a → Bool
+apart-present? (Just _) = True
+apart-present? Nothing = False
+
+apart-test-id : Nat
+apart-test-id = S (S (S (S (S (S (S Z))))))
+
+tests
+  :term:
+  assert-eq (apart-present? (apart-nat Z Z)) False
+    "zero is not apart from itself"
+  assert-eq (apart-present? (apart-nat (S Z) (S Z))) False
+    "successor equality recurses to zero"
+  assert-eq (apart-present? (apart-nat apart-test-id apart-test-id)) False
+    "deep successor equality recurses to zero"
+  assert-eq (apart-present? (apart-nat (S Z) (S (S Z)))) True
+    "successor disequality recurses to its predecessor"
+  :term:

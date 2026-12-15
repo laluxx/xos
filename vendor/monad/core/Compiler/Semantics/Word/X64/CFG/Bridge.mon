@@ -1,0 +1,424 @@
+;;; Bridge.mon --- Independent source/native CFG translation validation
+
+:author   Laluxx
+:version  0.15.0
+:keywords forward simulation block refinement executable commuting diagram
+
+;;; Commentary:
+
+| At an abstract basic-block boundary both machines have a stable semantic
+| state, but one abstract instruction can require several native operations.
+| The correct simulation is therefore a relation between BLOCK transitions,
+| not a false claim that their instruction counters move in lockstep.
+|
+| A checked block square contains source and target successor configurations,
+| an exact visible action, and a state relation. The checker independently
+| executes the existing abstract machine and concrete native instruction
+| interpreters. It neither calls Select.select-block nor trusts precomputed
+| witness states or stored outcomes. This is translation validation, not a
+| compiler pass proving its own output correct.
+|
+| The state relation projects the symbolic machine's admitted storage
+| locations into the concrete state. Extra native scratch registers may
+| exist, so exact array equality is too strong, but every symbolic physical
+| register and frame slot must be present with the same value. Tracked
+| comparison/test flags must match. Untracked flags impose no obligation.
+|
+| This finite checker applies to one valuation and one reached state.
+| General preservation requires the universal local lemmas and the indexed
+| CFG simulation theorem in Proof.mon; no finite set of accepted squares
+| is promoted to a universal law.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Verify
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.CFG.Shape
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+
+module Compiler.Semantics.Word.X64.CFG.Bridge where
+
+
+;;; I. A simulation relation with explicit PC and observable state
+
+pair-of-cursors? : AbstractPosition → NativePosition → Bool
+pair-of-cursors? (AtAbstract a _) (AtNative b _) = a == b
+pair-of-cursors? (AbstractReturned a) (NativeReturned b) =
+  word-equal? a b
+pair-of-cursors? (AbstractTrapped a) (NativeTrapped b) = a == b
+pair-of-cursors? _ _ = False
+
+same-observable-storage? : ConcreteState → ConcreteState → Bool
+same-observable-storage? expected actual =
+  register-entries-equal? (concrete-registers expected)
+                           (concrete-registers actual) and
+  memory-entries-equal? (concrete-memory expected)
+                         (concrete-memory actual)
+
+flags-refine? : FlagKnowledge → FlagKnowledge → Bool
+flags-refine? UntrackedFlags _ = True
+flags-refine? tracked observed = flag-knowledge-equal? tracked observed
+
+state-projects? : Valuation → MachineState → ConcreteState → Bool
+state-projects? rho symbolic concrete =
+  denote-state rho symbolic
+    | Left _ = False
+    | Right expected =
+        same-observable-storage? expected concrete and
+          flags-refine? (concrete-flags expected) (concrete-flags concrete)
+
+configurations-refine? : Valuation → AbstractConfiguration →
+                         NativeConfiguration → Bool
+configurations-refine? rho (AbstractAt pc symbolic)
+                            (NativeAt other concrete) =
+  pair-of-cursors? pc other and
+    state-projects? rho symbolic concrete
+
+block-frontier-related? : Valuation → AbstractConfiguration →
+                          NativeConfiguration → Bool
+block-frontier-related? rho (AbstractAt (AtAbstract label 0) state)
+                            (NativeAt (AtNative other 0) concrete) =
+  label == other and state-projects? rho state concrete
+block-frontier-related? rho (AbstractAt (AbstractReturned a) state)
+                            (NativeAt (NativeReturned b) concrete) =
+  word-equal? a b and state-projects? rho state concrete
+block-frontier-related? rho (AbstractAt (AbstractTrapped a) state)
+                            (NativeAt (NativeTrapped b) concrete) =
+  a == b and state-projects? rho state concrete
+block-frontier-related? _ _ _ = False
+
+
+;;; II. Semantic block execution skips no executable source operations
+
+| Execute all of the original allocated instructions, including its
+| terminator preparation. The latter may contain symbolic updates that
+| native instruction selection represents by multiple physical steps.
+
+data AbstractBlockExit :: Set
+  AbstractBlockDone : AbstractConfiguration → ControlAction →
+                      AbstractBlockExit
+
+data NativeBlockExit :: Set
+  NativeBlockDone : NativeConfiguration → ControlAction →
+                    NativeBlockExit
+
+abstract-exit-config : AbstractBlockExit → AbstractConfiguration
+abstract-exit-config (AbstractBlockDone config _) = config
+
+abstract-exit-action : AbstractBlockExit → ControlAction
+abstract-exit-action (AbstractBlockDone _ action) = action
+
+native-exit-config : NativeBlockExit → NativeConfiguration
+native-exit-config (NativeBlockDone config _) = config
+
+native-exit-action : NativeBlockExit → ControlAction
+native-exit-action (NativeBlockDone _ action) = action
+
+execute-abstract-block : Valuation → List RegisterBinding →
+                         MachineBlock → MachineState →
+                         Either AbstractFault AbstractBlockExit
+execute-abstract-block rho bindings block state =
+  execute-abstract bindings (machine-instructions block) state
+    | Left err = Left (AbstractMachineError (machine-block-id block) Z err)
+    | Right after =
+        abstract-terminator rho bindings (machine-block-id block)
+          (machine-end block) after
+          | Left err = Left err
+          | Right transition =
+              Right (AbstractBlockDone
+                (abstract-result transition) (abstract-action transition))
+
+execute-native-block : NativeBlock → ConcreteState →
+                       Either NativeStepFault NativeBlockExit
+execute-native-block block initial =
+  body-without-epilogue block
+    | Nothing = Left (BodyHasInvalidEpilogue (native-block-id block))
+    | Just body =
+        concrete-run body initial
+          | Left err = Left (NativeInstructionFailed
+                               (native-block-id block) Z err)
+          | Right after =
+              step-native-terminal (native-block-id block)
+                (native-block-end block) after
+                | Left err = Left err
+                | Right transition =
+                    Right (NativeBlockDone
+                       (step-result transition) (step-action transition))
+
+
+;;; III. Report the precise first point at which a diagram fails
+
+data BridgeFault :: Set
+  BridgeShapeFault : ShapeFault → BridgeFault
+  BridgeSourceFailed : BlockId → AbstractFault → BridgeFault
+  BridgeTargetFailed : BlockId → NativeStepFault → BridgeFault
+  BridgeUnrelatedEntry : BlockId → BridgeFault
+  BridgeDifferentLabels : BlockId → BlockId → BridgeFault
+  BridgeDifferentActions : BlockId → BridgeFault
+  BridgeDifferentWordObservations : BlockId → BridgeFault
+  BridgeUnrelatedSuccessors : BlockId → BridgeFault
+  BridgeTerminalProgressMismatch : BlockId → BridgeFault
+  BridgeClaimedInitialMismatch : BlockId → BridgeFault
+  BridgeClaimedSourceMismatch : BlockId → BridgeFault
+  BridgeClaimedTargetMismatch : BlockId → BridgeFault
+  BridgeClaimedActionMismatch : BlockId → BridgeFault
+  BridgeWrongBlockInventory : BridgeFault
+  BridgeExecutionFuelExhausted : Nat → BridgeFault
+
+
+data CheckedBlockSquare :: Set
+  Square : BlockId → Valuation → AbstractConfiguration →
+           NativeConfiguration → AbstractConfiguration →
+           NativeConfiguration → ControlAction → CheckedBlockSquare
+
+square-label : CheckedBlockSquare → BlockId
+square-label (Square label _ _ _ _ _ _) = label
+
+square-rho : CheckedBlockSquare → Valuation
+square-rho (Square _ rho _ _ _ _ _) = rho
+
+square-before-source : CheckedBlockSquare → AbstractConfiguration
+square-before-source (Square _ _ source _ _ _ _) = source
+
+square-before-target : CheckedBlockSquare → NativeConfiguration
+square-before-target (Square _ _ _ target _ _ _) = target
+
+square-after-source : CheckedBlockSquare → AbstractConfiguration
+square-after-source (Square _ _ _ _ source _ _) = source
+
+square-after-target : CheckedBlockSquare → NativeConfiguration
+square-after-target (Square _ _ _ _ _ target _) = target
+
+square-event : CheckedBlockSquare → ControlAction
+square-event (Square _ _ _ _ _ _ event) = event
+
+
+;;; IV. Independent construction of a commuting control-flow square
+
+check-block-square : Valuation → List RegisterBinding →
+                     MachineBlock → NativeBlock →
+                     AbstractConfiguration → NativeConfiguration →
+                     Either BridgeFault CheckedBlockSquare
+check-block-square rho bindings machine native source target
+  | machine-block-id machine /= native-block-id native =
+      Left (BridgeDifferentLabels (machine-block-id machine)
+                                 (native-block-id native))
+  | not (block-frontier-related? rho source target) =
+      Left (BridgeUnrelatedEntry (machine-block-id machine))
+  | not (abstract-pc-equal? (abstract-position source)
+              (AtAbstract (machine-block-id machine) 0)) =
+      Left (BridgeUnrelatedEntry (machine-block-id machine))
+  | otherwise =
+      check-block-pair machine native
+        | Left err = Left (BridgeShapeFault err)
+        | Right _ =
+            execute-abstract-block rho bindings machine (abstract-data source)
+              | Left err =
+                  Left (BridgeSourceFailed (machine-block-id machine) err)
+              | Right first =
+                  execute-native-block native (native-data target)
+                    | Left err =
+                        Left (BridgeTargetFailed (native-block-id native) err)
+                    | Right second
+                      | not (same-action? (abstract-exit-action first)
+                                           (native-exit-action second)) =
+                          Left (BridgeDifferentActions (machine-block-id machine))
+                      | not (block-frontier-related? rho
+                             (abstract-exit-config first)
+                             (native-exit-config second)) =
+                          Left (BridgeUnrelatedSuccessors
+                                (machine-block-id machine))
+                      | otherwise ->
+                          Right (Square (machine-block-id machine) rho
+                            source target
+                            (abstract-exit-config first)
+                            (native-exit-config second)
+                            (abstract-exit-action first))
+
+
+;;; V. Forged public constructors do not grant authority
+
+verify-block-square : List RegisterBinding → MachineBlock → NativeBlock →
+                      CheckedBlockSquare →
+                      Either BridgeFault CheckedBlockSquare
+verify-block-square bindings machine native claimed =
+  check-block-square (square-rho claimed) bindings machine native
+    (square-before-source claimed) (square-before-target claimed)
+    | Left err = Left err
+    | Right actual
+      | not (abstract-configuration-equal?
+            (square-after-source actual) (square-after-source claimed)) =
+          Left (BridgeClaimedSourceMismatch (square-label claimed))
+      | not (native-configuration-equal?
+            (square-after-target actual) (square-after-target claimed)) =
+          Left (BridgeClaimedTargetMismatch (square-label claimed))
+      | not (same-action? (square-event actual)
+                           (square-event claimed)) =
+          Left (BridgeClaimedActionMismatch (square-label claimed))
+      | otherwise -> Right actual
+
+
+;;; VI. A checked CFG traversal follows BOTH actual successors
+
+| Iterating over input block order would fail on backedges and would let
+| a checker silently skip an otherwise unreachable block's malformed exit.
+| Shape validation covers every block; this evaluator follows the actual
+| runtime execution, including loops, starting from the named entry.
+
+data CheckedCFGTrace :: Set
+  AcceptedCFGTrace : List CheckedBlockSquare →
+                     AbstractConfiguration → NativeConfiguration →
+                     Bool → CheckedCFGTrace
+
+cfg-squares : CheckedCFGTrace → List CheckedBlockSquare
+cfg-squares (AcceptedCFGTrace squares _ _ _) = squares
+
+cfg-final-source : CheckedCFGTrace → AbstractConfiguration
+cfg-final-source (AcceptedCFGTrace _ source _ _) = source
+
+cfg-final-target : CheckedCFGTrace → NativeConfiguration
+cfg-final-target (AcceptedCFGTrace _ _ target _) = target
+
+cfg-trace-complete? : CheckedCFGTrace → Bool
+cfg-trace-complete? (AcceptedCFGTrace _ _ _ complete) = complete
+
+cfg-observations : CheckedCFGTrace → List ControlAction
+cfg-observations trace = visible-actions (square-actions (cfg-squares trace))
+
+square-actions : List CheckedBlockSquare → List ControlAction
+square-actions [] = []
+square-actions (square ∷ rest) = square-event square ∷ square-actions rest
+
+run-checked-cfg : Nat → Valuation → List RegisterBinding →
+                  MachineCFG → NativeProgram →
+                  AbstractConfiguration → NativeConfiguration →
+                  Either BridgeFault CheckedCFGTrace
+run-checked-cfg Z rho _ machine _ source target
+  | not (block-frontier-related? rho source target) =
+      Left (BridgeUnrelatedEntry (machine-entry machine))
+  | otherwise =
+      Right (AcceptedCFGTrace [] source target
+        (not (abstract-running? source)))
+run-checked-cfg (S fuel) rho bindings machine native source target
+  | not (block-frontier-related? rho source target) =
+      Left (BridgeUnrelatedEntry (machine-entry machine))
+  | not (abstract-running? source) =
+      Right (AcceptedCFGTrace [] source target True)
+  | otherwise =
+      abstract-position source
+        | AtAbstract label 0 =
+            find-machine-block label (machine-blocks machine)
+              | Nothing = Left BridgeWrongBlockInventory
+              | Just from =
+                  find-native-cfg-block label (native-blocks native)
+                    | Nothing = Left BridgeWrongBlockInventory
+                    | Just to =
+                        check-block-square rho bindings from to source target
+                          | Left err = Left err
+                          | Right square =
+                              run-checked-cfg fuel rho bindings machine native
+                                (square-after-source square)
+                                (square-after-target square)
+                                | Left err = Left err
+                                | Right (AcceptedCFGTrace rest finalS finalT complete) =
+                                    Right (AcceptedCFGTrace
+                                      (square ∷ rest) finalS finalT complete)
+        | _ = Left (BridgeUnrelatedEntry (machine-entry machine))
+
+check-cfg-execution : Nat → Valuation → List RegisterBinding →
+                      MachineCFG → NativeProgram → MachineState →
+                      ConcreteState → Either BridgeFault CheckedCFGTrace
+check-cfg-execution fuel rho bindings machine native symbolic concrete =
+  check-cfg-shape machine native
+    | Left fault = Left (BridgeShapeFault fault)
+    | Right _ =
+        run-checked-cfg fuel rho bindings machine native
+          (abstract-initial machine symbolic)
+          (native-initial native concrete)
+
+
+;;; VII. Independent rechecking of an untrusted CFG trace inventory
+
+;;; VII.a. Exact valuation provenance, not merely coincident observations
+
+same-named-word-entries? : List (Nat, Word64) → List (Nat, Word64) → Bool
+same-named-word-entries? [] [] = True
+same-named-word-entries? ((a , x) ∷ as) ((b , y) ∷ bs) =
+  a == b and word-equal? x y and same-named-word-entries? as bs
+same-named-word-entries? _ _ = False
+
+same-architecture-entries? : List (GPR, Word64) →
+                            List (GPR, Word64) → Bool
+same-architecture-entries? [] [] = True
+same-architecture-entries? ((a , x) ∷ as) ((b , y) ∷ bs) =
+  register=? a b and word-equal? x y and
+  same-architecture-entries? as bs
+same-architecture-entries? _ _ = False
+
+same-valuation? : Valuation → Valuation → Bool
+same-valuation? a b =
+  same-named-word-entries? (physical-values a) (physical-values b) and
+  same-named-word-entries? (stack-values a) (stack-values b) and
+  same-named-word-entries? (parameter-values a) (parameter-values b) and
+  same-architecture-entries? (architectural-values a)
+                             (architectural-values b)
+
+same-square? : CheckedBlockSquare → CheckedBlockSquare → Bool
+same-square? a b =
+  same-valuation? (square-rho a) (square-rho b) and
+  square-label a == square-label b and
+  abstract-configuration-equal?
+    (square-before-source a) (square-before-source b) and
+  native-configuration-equal?
+    (square-before-target a) (square-before-target b) and
+  abstract-configuration-equal?
+    (square-after-source a) (square-after-source b) and
+  native-configuration-equal?
+    (square-after-target a) (square-after-target b) and
+  same-action? (square-event a) (square-event b)
+
+same-squares? : List CheckedBlockSquare → List CheckedBlockSquare → Bool
+same-squares? [] [] = True
+same-squares? (a ∷ as) (b ∷ bs) = same-square? a b and same-squares? as bs
+same-squares? _ _ = False
+
+verify-cfg-execution : List RegisterBinding → MachineCFG → NativeProgram →
+                       CheckedCFGTrace → Either BridgeFault CheckedCFGTrace
+verify-cfg-execution bindings machine native claimed =
+  cfg-squares claimed
+    | [] = Left BridgeWrongBlockInventory
+    | first ∷ rest =
+        check-cfg-execution (length (cfg-squares claimed))
+          (square-rho first) bindings machine native
+          (abstract-data (square-before-source first))
+          (native-data (square-before-target first))
+          | Left err = Left err
+          | Right actual
+            | cfg-trace-complete? actual /= cfg-trace-complete? claimed =
+                Left (BridgeTerminalProgressMismatch (machine-entry machine))
+            | not (same-squares? (cfg-squares actual)
+                                 (cfg-squares claimed)) =
+                Left (BridgeClaimedActionMismatch (machine-entry machine))
+            | not (abstract-configuration-equal?
+                    (cfg-final-source actual) (cfg-final-source claimed)) =
+                Left (BridgeClaimedSourceMismatch (machine-entry machine))
+            | not (native-configuration-equal?
+                    (cfg-final-target actual) (cfg-final-target claimed)) =
+                Left (BridgeClaimedTargetMismatch (machine-entry machine))
+            | otherwise -> Right actual
+
+;;; End of Bridge.mon

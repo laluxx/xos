@@ -1,0 +1,126 @@
+;;; KernelTermEvidence.mon --- Reconstruct a typed term from raw provenance
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core proof-replay bidirectional typing signed-provenance
+
+;;; Commentary:
+
+ This module is the executable, kernel-owned bridge from ordinary
+ bidirectional term checking and the admitted constructor/case judgments.
+ It never guesses a constructor's family from a string or considers an
+ indexed-family formation to be a constructor introduction. A lambda or
+ a neutral term is checked by the EXISTING ordinary proof-producing checker
+ with an expected type; kernel-owned constructs use existing canonical
+ values and complete closed eliminators. No alternate SCExpr is defined.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.ClosedCaseElimination
+import Syntax.Agda.Core.Rules.TypedConversionRequests
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.CanonicalValues
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+
+module Syntax.Agda.Core.Checkers.KernelTermEvidence where
+
+
+;;; I. Exhaustive failures at the precise provenance boundary
+
+data TermRecipeError :: Set
+  OrdinaryTermRejected : DerivationError → TermRecipeError
+  NativeTermRejected : NativeCheckError → TermRecipeError
+  ConstructorTermRejected : CanonicalValueError → TermRecipeError
+  CaseTermRejected : ClosedEliminationError → TermRecipeError
+  RecipeWrongFamily : TermRecipeError
+  RecipeWrongTerm : TermRecipeError
+  RecipeWrongType : TermRecipeError
+  RecipeFuelExhausted : TermRecipeError
+
+
+;;; II. A recipe is never considered a proof
+
+| Unlike an inferred AST annotation, OrdinaryTerm demands actual HasType
+| from the native proof-producing bidirectional checker.
+check-kernel-term-recipe : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (recipe : KernelTermRecipe n) →
+  Either TermRecipeError (SomeCertifiedTermRecipe kernel Γ recipe)
+check-kernel-term-recipe Z _ _ _ = Left RecipeFuelExhausted
+check-kernel-term-recipe (S fuel) kernel Γ (NativeTerm term A) =
+  check-native-term fuel kernel Γ term A
+    | Left err → Left (NativeTermRejected err)
+    | Right (NativeDone proof) →
+        Right (CertifiedRecipe term A (OriginalNative proof))
+check-kernel-term-recipe (S fuel) kernel Γ (OrdinaryTerm term A) =
+  check-proof fuel (kernel-globals kernel) Γ term A
+    | Left err → Left (OrdinaryTermRejected err)
+    | Right (Done typed) →
+        Right (CertifiedRecipe term A (OriginalTerm typed))
+check-kernel-term-recipe (S fuel) kernel Γ
+    (ConstructorTerm family constructor args) =
+  check-canonical-value fuel kernel Γ family constructor args
+    | Left err → Left (ConstructorTermRejected err)
+    | Right (FoundCanonicalValue term T proof) →
+        same-scoped term (Con constructor args)
+          | Nothing → Left RecipeWrongTerm
+          | Just refl →
+              same-scoped T (Global family)
+                | Nothing → Left RecipeWrongType
+                | Just refl →
+                    Right (CertifiedRecipe (Con constructor args)
+                      (Global family) (OriginalConstructor proof))
+check-kernel-term-recipe (S fuel) kernel Γ
+    (ClosedCaseTerm family scrutinee motive branches) =
+  check-closed-eliminator fuel kernel Γ family scrutinee motive branches
+    | Left err → Left (CaseTermRejected err)
+    | Right checked →
+        same-identifier (closed-case-family checked) family
+          | Nothing → Left RecipeWrongFamily
+          | Just refl →
+              same-scoped (closed-case-term checked)
+                (Case scrutinee motive branches)
+                | Nothing → Left RecipeWrongTerm
+                | Just refl →
+                    Right (CertifiedRecipe (Case scrutinee motive branches)
+                      (closed-case-type checked)
+                      (OriginalCase checked refl refl))
+
+
+;;; III. Expected terms and types are independently compared
+
+| A caller-supplied source or type cannot change what the checker inferred.
+| The comparison returns propositional equalities, NOT a boolean cast.
+data ExactCertifiedRecipe :: KernelSignature Σ keys → Context n →
+                             KernelTermRecipe n → Term n → Term n → Set
+  ExactRecipe : CertifiedTermRecipe kernel Γ recipe term A →
+                ExactCertifiedRecipe kernel Γ recipe term A
+
+check-exact-recipe : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (recipe : KernelTermRecipe n) → (wanted wanted-type : Term n) →
+  Either TermRecipeError
+    (ExactCertifiedRecipe kernel Γ recipe wanted wanted-type)
+check-exact-recipe fuel kernel Γ recipe wanted A =
+  check-kernel-term-recipe fuel kernel Γ recipe
+    | Left err → Left err
+    | Right (CertifiedRecipe actual T evidence) →
+        same-scoped wanted actual
+          | Nothing → Left RecipeWrongTerm
+          | Just refl →
+              same-scoped A T
+                | Nothing → Left RecipeWrongType
+                | Just refl → Right (ExactRecipe evidence)
+
+| This bridge exists to hand the actual HasType witness to the interpreter.
+| No proof can be recovered from an observed status or a numeric debug ID.
+exact-recipe-typing :
+  ExactCertifiedRecipe kernel Γ recipe term A →
+  KernelHasType kernel Γ term A
+exact-recipe-typing (ExactRecipe proof) = recipe-typing proof

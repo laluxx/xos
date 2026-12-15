@@ -1,0 +1,414 @@
+;;; CallPlan.mon --- Explicit call boundaries in the self-hosted Monad native compiler
+
+:author   Laluxx
+:version  0.5.0
+:keywords compiler sysv call-clobber external-symbol callsite verified-native
+
+;;; Commentary:
+
+ A call is not an ordinary copy of a register.  It changes control flow,
+ writes the architectural return register, destroys all caller-saved
+ registers, and temporarily transfers control to a symbol resolved by the
+ linker.  Its arguments are simultaneous values, not a sequence of MOVs.
+
+ This module represents the new phase *after* an accepted Cycle 3 function.
+ The producer supplies explicit insertion boundaries after completed native
+ instruction fragments.  No insertion is permitted inside one of the
+ already-verified instruction fragments, which might encode a two-address
+ operation, a flags-sensitive comparison, or a spill-rewrite certificate.
+
+ The source of an argument is an existing physical word, spill location,
+ immutable function parameter snapshot, or exactly representable i64.
+ The result is a word in RAX, subsequently placed in one named destination.
+
+ Calls are currently external direct, non-variadic SysV calls with integral
+ or pointer-sized arguments and a single integer return.  No aggregate,
+ XMM, exception unwinding, tail call, indirect call or trampoline is inferred
+ from this surface.  The original native CFG remains an immutable witness.
+
+ Crucially, a call manifest supplied to this module does not by itself
+ establish source-program semantics: the source-level call operation still
+ has to be integrated into SSA and into the kernel's effect discipline.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.CFG
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Verify
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.IR.CallPlan where
+
+
+;;; I. Distinct argument origins; none are implicit machine lvalues
+
+data CallArgument :: Set
+  ArgumentRegister  : GPR → CallArgument
+  ArgumentSpill     : SlotId → CallArgument
+  ArgumentParameter : ParamId → CallArgument
+  ArgumentLiteral   : Int → CallArgument
+
+call-integer=? : Int → Int → Bool
+call-integer=? left right = (= left right)
+
+call-argument=? : CallArgument → CallArgument → Bool
+call-argument=? (ArgumentRegister a) (ArgumentRegister b) = register=? a b
+call-argument=? (ArgumentSpill a) (ArgumentSpill b) = nat-equal? a b
+call-argument=? (ArgumentParameter a) (ArgumentParameter b) = nat-equal? a b
+call-argument=? (ArgumentLiteral a) (ArgumentLiteral b) =
+  call-integer=? a b
+call-argument=? _ _ = False
+
+call-arguments=? : List CallArgument → List CallArgument → Bool
+call-arguments=? [] [] = True
+call-arguments=? (a ∷ as) (b ∷ bs) =
+  call-argument=? a b and call-arguments=? as bs
+call-arguments=? _ _ = False
+
+call-argument-source-registers : CallArgument → List GPR
+call-argument-source-registers (ArgumentRegister r) = [r]
+call-argument-source-registers _ = []
+
+call-argument-registers : List CallArgument → List GPR
+call-argument-registers [] = []
+call-argument-registers (head ∷ tail) =
+  (call-argument-source-registers head) ++
+    (call-argument-registers tail)
+
+call-argument-spills : List CallArgument → List SlotId
+call-argument-spills [] = []
+call-argument-spills (ArgumentSpill n ∷ rest) =
+  n ∷ call-argument-spills rest
+call-argument-spills (_ ∷ rest) = call-argument-spills rest
+
+call-argument-parameters : List CallArgument → List ParamId
+call-argument-parameters [] = []
+call-argument-parameters (ArgumentParameter p ∷ rest) =
+  p ∷ call-argument-parameters rest
+call-argument-parameters (_ ∷ rest) = call-argument-parameters rest
+
+call-argument-immediates : List CallArgument → List Int
+call-argument-immediates [] = []
+call-argument-immediates (ArgumentLiteral literal ∷ rest) =
+  literal ∷ call-argument-immediates rest
+call-argument-immediates (_ ∷ rest) = call-argument-immediates rest
+
+
+;;; II. The destination is not in the live-through register set
+
+data CallResult :: Set
+  IgnoreReturn : CallResult
+  ReturnRegister : GPR → CallResult
+  ReturnSpill : SlotId → CallResult
+
+call-result=? : CallResult → CallResult → Bool
+call-result=? IgnoreReturn IgnoreReturn = True
+call-result=? (ReturnRegister a) (ReturnRegister b) = register=? a b
+call-result=? (ReturnSpill a) (ReturnSpill b) = nat-equal? a b
+call-result=? _ _ = False
+
+call-result-registers : CallResult → List GPR
+call-result-registers IgnoreReturn = []
+call-result-registers (ReturnRegister r) = [r]
+call-result-registers (ReturnSpill _) = []
+
+call-result-spills : CallResult → List SlotId
+call-result-spills (ReturnSpill slot) = [slot]
+call-result-spills _ = []
+
+
+;;; III. A nominal insertion point is a boundary *after* fragment i
+
+| For a native block with n fragments, legal positions are 0,...,n.
+| A position of zero is before the first fragment, and n is after the last.
+| The terminator preparation never contains a call insertion point.
+| This convention is deliberately different from a machine-PC address.
+
+data CallSite :: Set
+  Boundary : BlockId → Nat → CallSite
+
+call-site-block : CallSite → BlockId
+call-site-block (Boundary block _) = block
+
+call-site-fragment : CallSite → Nat
+call-site-fragment (Boundary _ fragment) = fragment
+
+call-site=? : CallSite → CallSite → Bool
+call-site=? (Boundary block index) (Boundary other ordinal) =
+  (nat-equal? block other) and (nat-equal? index ordinal)
+
+
+data CallRequest :: Set
+  CallExternal : CallSite → String → List CallArgument →
+                 List GPR → CallResult → CallRequest
+
+call-request-site : CallRequest → CallSite
+call-request-site (CallExternal at _ _ _ _) = at
+
+call-request-name : CallRequest → String
+call-request-name (CallExternal _ name _ _ _) = name
+
+call-request-arguments : CallRequest → List CallArgument
+call-request-arguments (CallExternal _ _ arguments _ _) = arguments
+
+call-request-live : CallRequest → List GPR
+call-request-live (CallExternal _ _ _ live _) = live
+
+call-request-result : CallRequest → CallResult
+call-request-result (CallExternal _ _ _ _ result) = result
+
+call-request=? : CallRequest → CallRequest → Bool
+call-request=? (CallExternal site name args live result)
+               (CallExternal other target others living returned) =
+  and (call-site=? site other)
+    (and (primStringEquality name target)
+      (and (call-arguments=? args others)
+        (and (call-register-lists=? live living)
+          (call-result=? result returned))))
+
+call-requests=? : List CallRequest → List CallRequest → Bool
+call-requests=? [] [] = True
+call-requests=? (a ∷ as) (b ∷ bs) =
+  call-request=? a b and call-requests=? as bs
+call-requests=? _ _ = False
+
+call-request-names : List CallRequest → List String
+call-request-names [] = []
+call-request-names (CallExternal _ name _ _ _ ∷ tail) =
+  name ∷ call-request-names tail
+
+call-register-lists=? : List GPR → List GPR → Bool
+call-register-lists=? [] [] = True
+call-register-lists=? (left ∷ leftRest) (right ∷ rightRest) =
+  register=? left right and call-register-lists=? leftRest rightRest
+call-register-lists=? _ _ = False
+
+call-request-sites : List CallRequest → List CallSite
+call-request-sites [] = []
+call-request-sites (CallExternal site _ _ _ _ ∷ tail) =
+  site ∷ call-request-sites tail
+
+call-site-member? : CallSite → List CallSite → Bool
+call-site-member? _ [] = False
+call-site-member? site (head ∷ tail) =
+  call-site=? site head or call-site-member? site tail
+
+first-repeated-call-site : List CallSite → Maybe CallSite
+first-repeated-call-site [] = Nothing
+first-repeated-call-site (head ∷ tail)
+  | call-site-member? head tail -> Just head
+first-repeated-call-site (_ ∷ tail) = first-repeated-call-site tail
+
+call-request-at : CallSite → List CallRequest → Maybe CallRequest
+call-request-at _ [] = Nothing
+call-request-at site (CallExternal at name arguments live result ∷ tail)
+  | call-site=? site at ->
+      Just (CallExternal at name arguments live result)
+call-request-at site (_ ∷ tail) = call-request-at site tail
+
+call-import-member? : String → List String → Bool
+call-import-member? _ [] = False
+call-import-member? wanted (head ∷ rest) =
+  primStringEquality wanted head or call-import-member? wanted rest
+
+call-unique-imports : List String → List String
+call-unique-imports [] = []
+call-unique-imports (head ∷ rest)
+  | call-import-member? head rest -> call-unique-imports rest
+call-unique-imports (head ∷ rest) = head ∷ call-unique-imports rest
+
+call-imports : List CallRequest → List String
+call-imports requests = call-unique-imports (call-request-names requests)
+
+
+;;; IV. Each call has a separately replayable fragment
+
+data CallAtom :: Set
+  ExistingInstruction : Instruction → CallAtom
+  ExternalJumpAndLink : String → CallAtom
+
+call-atom=? : CallAtom → CallAtom → Bool
+call-atom=? (ExistingInstruction a) (ExistingInstruction b) = instruction=? a b
+call-atom=? (ExternalJumpAndLink a) (ExternalJumpAndLink b) =
+  primStringEquality a b
+call-atom=? _ _ = False
+
+call-atoms=? : List CallAtom → List CallAtom → Bool
+call-atoms=? [] [] = True
+call-atoms=? (a ∷ as) (b ∷ bs) = call-atom=? a b and call-atoms=? as bs
+call-atoms=? _ _ = False
+
+call-fragments=? : List (List CallAtom) → List (List CallAtom) → Bool
+call-fragments=? [] [] = True
+call-fragments=? (a ∷ as) (b ∷ bs) =
+  call-atoms=? a b and call-fragments=? as bs
+call-fragments=? _ _ = False
+
+call-fragment-instructions : List Instruction → List CallAtom
+call-fragment-instructions [] = []
+call-fragment-instructions (head ∷ tail) =
+  ExistingInstruction head ∷ call-fragment-instructions tail
+
+
+data CallBlock :: Set
+  CallBasicBlock : BlockId → List (List CallAtom) →
+                   List CallAtom → Terminal → CallBlock
+
+call-block-name : CallBlock → BlockId
+call-block-name (CallBasicBlock id _ _ _) = id
+
+call-block-fragments : CallBlock → List (List CallAtom)
+call-block-fragments (CallBasicBlock _ fragments _ _) = fragments
+
+call-block-preparation : CallBlock → List CallAtom
+call-block-preparation (CallBasicBlock _ _ preparation _) = preparation
+
+call-block-terminal : CallBlock → Terminal
+call-block-terminal (CallBasicBlock _ _ _ terminal) = terminal
+
+call-block-names : List CallBlock → List BlockId
+call-block-names [] = []
+call-block-names (head ∷ rest) = call-block-name head ∷ call-block-names rest
+
+call-block=? : CallBlock → CallBlock → Bool
+call-block=? (CallBasicBlock name chunks prep end)
+             (CallBasicBlock other parts ready terminal) =
+  and (nat-equal? name other)
+    (and (call-fragments=? chunks parts)
+      (and (call-atoms=? prep ready) (terminal=? end terminal)))
+
+call-blocks=? : List CallBlock → List CallBlock → Bool
+call-blocks=? [] [] = True
+call-blocks=? (a ∷ as) (b ∷ bs) = call-block=? a b and call-blocks=? as bs
+call-blocks=? _ _ = False
+
+
+;;; V. Retain both accepted previous-stage evidence and the call manifest
+
+data CallProgram :: Set
+  CallCFG : VerifiedNative → FramePlan → List Instruction →
+            List CallBlock → List CallRequest → CallProgram
+
+call-original : CallProgram → VerifiedNative
+call-original (CallCFG source _ _ _ _) = source
+
+call-frame : CallProgram → FramePlan
+call-frame (CallCFG _ frame _ _ _) = frame
+
+call-prologue : CallProgram → List Instruction
+call-prologue (CallCFG _ _ prologue _ _) = prologue
+
+call-blocks : CallProgram → List CallBlock
+call-blocks (CallCFG _ _ _ blocks _) = blocks
+
+call-manifest : CallProgram → List CallRequest
+call-manifest (CallCFG _ _ _ _ requests) = requests
+
+call-entry : CallProgram → BlockId
+call-entry proposed = native-entry (accepted-native (call-original proposed))
+
+call-parameters : CallProgram → List ParamId
+call-parameters proposed = native-parameters (accepted-native (call-original proposed))
+
+call-source-frame : CallProgram → FramePlan
+call-source-frame proposed = native-frame (accepted-native (call-original proposed))
+
+call-source-blocks : CallProgram → List NativeBlock
+call-source-blocks proposed = native-blocks (accepted-native (call-original proposed))
+
+
+;;; VI. Precise rejection is preferable to silently changing an ABI
+
+data CallError :: Set
+  DuplicateInsertion : CallSite → CallError
+  UnknownInsertionBlock : BlockId → CallError
+  OutsideFragmentBoundary : CallSite → CallError
+  ReservedArgumentRegister : GPR → CallError
+  ReservedResultRegister : GPR → CallError
+  LiveRegisterNotVolatile : GPR → CallError
+  LiveRegisterRepeated : GPR → CallError
+  ReturnOverwritesLive : GPR → CallError
+  SpillOutsideSource : SlotId → CallError
+  ResultSpillOutsideSource : SlotId → CallError
+  UnknownParameter : ParamId → CallError
+  LiteralOutsideI64 : Int → CallError
+  CallSymbolNotValid : String → CallError
+  CallSymbolShadowsFunction : String → CallError
+  CallFrameTooLarge : Nat → CallError
+  MissingFrameReservation : CallError
+  CallFrameWrongLayout : CallError
+  CallerSaveNotPreserved : GPR → CallError
+  WrongCallArgumentOrder : Nat → CallError
+  WrongCallTarget : String → CallError
+  WrongCallFragment : CallSite → CallError
+  WrongCallProgramStructure : BlockId → CallError
+  CallEncodingRejected : ByteError → CallError
+  CallInstructionEncodingRejected : CallError
+  CallRelocationMalformed : Nat → CallError
+  CallELFRejected : ELFError → CallError
+  CallObjectRejected : CallError
+  CallInvariantViolation : Nat → CallError
+
+call-error-site : CallError → Maybe CallSite
+call-error-site (DuplicateInsertion site) = Just site
+call-error-site (OutsideFragmentBoundary site) = Just site
+call-error-site (WrongCallFragment site) = Just site
+call-error-site _ = Nothing
+
+
+;;; VII. Quantities used by sizing and validation
+
+max-natural : Nat → Nat → Nat
+max-natural a b = (if (nat-less? a b) b a)
+
+max-call-arity : List CallRequest → Nat
+max-call-arity [] = 0
+max-call-arity (head ∷ rest) =
+  max-natural (length (call-request-arguments head)) (max-call-arity rest)
+
+stack-argument-count : Nat → Nat
+stack-argument-count n = (if (nat-leq? n 6) 0 (nat-sub n 6))
+
+max-outgoing-count : List CallRequest → Nat
+max-outgoing-count requests = stack-argument-count (max-call-arity requests)
+
+has-call? : List CallRequest → Bool
+has-call? [] = False
+has-call? _ = True
+
+count-call-atoms : List CallAtom → Nat
+count-call-atoms [] = 0
+count-call-atoms (ExternalJumpAndLink _ ∷ tail) =
+  S (count-call-atoms tail)
+count-call-atoms (_ ∷ tail) = count-call-atoms tail
+
+count-fragment-calls : List (List CallAtom) → Nat
+count-fragment-calls [] = 0
+count-fragment-calls (head ∷ rest) =
+  nat-add (count-call-atoms head) (count-fragment-calls rest)
+
+count-block-calls : CallBlock → Nat
+count-block-calls (CallBasicBlock _ fragments prep _) =
+  nat-add (count-fragment-calls fragments) (count-call-atoms prep)
+
+count-program-calls : List CallBlock → Nat
+count-program-calls [] = 0
+count-program-calls (head ∷ rest) =
+  nat-add (count-block-calls head) (count-program-calls rest)

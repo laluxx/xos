@@ -1,0 +1,109 @@
+;;; KernelPiDomainConversionChecking.mon --- Raw converted-domain Pi replay
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core convPis dependent-binders independent-replay
+
+;;; Commentary:
+
+  Reimplementation reference: convPis compares the two domains, then
+  codomains aligned under one binder. De Bruijn scope alignment is already
+  canonical here, but the two typed contexts remain distinct.
+  https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/Converter.agda#L258-L267
+
+  Reuse domain/codomain replay, certify both identity maps, replay target
+  codomain formation through the right-to-left map, and check the exact
+  reindexed expression. No caller-supplied transport witness is accepted.
+  Successful output retains both endpoint typings at the inferred common
+  product universe. The general converter now has its own decreasing
+  mutual Pi integration; annotated-lambda domain checking and structural
+  substitution preservation remain separate work.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelDomainTransport
+import Syntax.Agda.Core.Rules.KernelPiDomainConversion
+import Syntax.Agda.Core.Checkers.KernelDomainTransportChecking
+import Syntax.Agda.Core.Checkers.KernelTypedSubstitutionChecking
+import Syntax.Agda.Core.Checkers.KernelSubstitutionPreservationChecking
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelPiDomainConversionChecking where
+
+
+;;; I. Distinct budget, shape and context-transport failures
+
+data PiConversionError :: Set
+  PiComparisonFuelExhausted : PiConversionError
+  PiHeadFuelExhausted : PiConversionError
+  PiCheckFuelExhausted : PiConversionError
+  PiNotProducts : PiConversionError
+  PiAgreementRejected : DomainBridgeError → PiConversionError
+  PiForwardMapRejected : TypedMapError → PiConversionError
+  PiBackwardMapRejected : TypedMapError → PiConversionError
+  PiFormationRejected : PreservationError → PiConversionError
+  PiIdentityMismatch : PiConversionError
+
+
+;;; II. Original products remain the exact indices of the result
+
+replay-pi-conversion : (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (left right : Term n) →
+  Either PiConversionError (CheckedPiEquality kernel Γ left right)
+replay-pi-conversion Z _ _ _ _ _ _ = Left PiComparisonFuelExhausted
+replay-pi-conversion (S comparisonFuel) Z _ _ _ _ _ = Left PiHeadFuelExhausted
+replay-pi-conversion (S comparisonFuel) (S headBudget) Z _ _ _ _ =
+  Left PiCheckFuelExhausted
+replay-pi-conversion (S comparisonFuel) (S headBudget) (S checkFuel) kernel Γ
+    (Pi A B) (Pi D C) =
+  check-pi-domains (S comparisonFuel) (S headBudget) (S checkFuel)
+    kernel Γ A D B C
+    | Left err → Left (PiAgreementRejected err)
+    | Right agreement →
+        check-typed-map (S checkFuel) kernel
+          (Extend Γ A) (Extend Γ D) (identity (S n))
+          | Left err → Left (PiForwardMapRejected err)
+          | Right leftToRight →
+              check-typed-map (S checkFuel) kernel
+                (Extend Γ D) (Extend Γ A) (identity (S n))
+                | Left err → Left (PiBackwardMapRejected err)
+                | Right rightToLeft →
+                    check-preserved-formation-with (S checkFuel) kernel
+                      (Extend Γ D) (Extend Γ A) (identity (S n)) rightToLeft C
+                      | Left err → Left (PiFormationRejected err)
+                      | Right transported →
+                          same-scoped (reindex (identity (S n)) C) C
+                            | Nothing → Left PiIdentityMismatch
+                            | Just identityLaw →
+                                Right (PiEqualityChecked agreement leftToRight
+                                  rightToLeft transported identityLaw)
+replay-pi-conversion (S comparisonFuel) (S headBudget) (S checkFuel) _ _ _ _ =
+  Left PiNotProducts
+
+
+;;; III. Erased diagnostics cannot substitute for retained proof objects
+
+data PiConversionReport :: Set
+  PiConversionAccepted : PiConversionReport
+  PiConversionRejected : PiConversionError → PiConversionReport
+
+inspect-pi-conversion : (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (left right : Term n) → PiConversionReport
+inspect-pi-conversion comparisonFuel headBudget checkFuel kernel Γ left right =
+  replay-pi-conversion comparisonFuel headBudget checkFuel kernel Γ left right
+    | Left err → PiConversionRejected err
+    | Right _ → PiConversionAccepted
+
+
+;;; IV. No general context equality or derived substitution theorem
+
+| A later compiler handoff consumes pi-equality-source, pi-equality-target
+| and pi-equality-converts. The raw report above contains none of them.
+| A serialized success flag, source hash or native receipt is not proof.

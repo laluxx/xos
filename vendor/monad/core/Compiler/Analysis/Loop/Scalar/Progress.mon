@@ -1,0 +1,119 @@
+;;; Progress.mon --- A finite ranking between successive header visits
+
+:author   Laluxx
+:version  0.31.0
+:keywords loop progress ranking total instructions exact count
+
+;;; Commentary:
+
+| First-hit arithmetic alone cannot guarantee a trip count. A loop
+| may trap, take a different exit, call a nonreturning function, or
+| diverge in a nested cycle. For a small total fragment, establish a
+| finite ranking of all nonheader blocks. Returning to the header
+| resets the ranking; every other internal edge strictly decreases it.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Demand.Graph
+import Compiler.Analysis.Control.Index
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Scalar.Exit
+
+module Compiler.Analysis.Loop.Scalar.Progress where
+
+
+| An order of nonheader vertices, from smallest to largest rank.
+| The header itself is not a ranked vertex.
+record ProgressOrder : Set where
+  constructor ReturnsInOrder
+  field
+    return-order : List BlockId
+
+
+| Reuse the established total-word policy. In particular, do not use
+| syntactic purity as a substitute for termination and trap freedom.
+total-body? : List RuntimeInstruction → Bool
+total-body? [] = True
+total-body? (HPrimitive _ operation _ ∷ rest) =
+  removable-word? operation and total-body? rest
+total-body? (HCall _ _ _ ∷ _) = False
+
+
+| Filter all vertices, rather than only the ones observed on some
+| execution. This is deliberately conservative for infeasible arms.
+total-region? : List BlockId → List RuntimeBlock → Bool
+total-region? _ [] = True
+total-region? members (HBlock owner _ body _ ∷ rest) =
+  (not (_∈?_ owner members) or total-body? body) and total-region? members rest
+
+
+;;; A producer using the incidence representation
+
+| Before peeling a vertex, require at least one successor and ensure
+| that all its successors have already been ranked (or are the header).
+| An edge to any unrelated exit therefore prevents successful peeling.
+all-ranked? : BlockId → List BlockId → List TransferOccurrence → Bool
+all-ranked? _ _ [] = True
+all-ranked? header ranked (edge ∷ rest) =
+  (nat-equal? header (occurrence-destination edge) or
+    _∈?_ (occurrence-destination edge) ranked) and all-ranked? header ranked rest
+
+
+outgoing-edges : BlockId → List TransferOccurrence → List TransferOccurrence
+outgoing-edges _ [] = []
+outgoing-edges owner (edge ∷ rest) =
+  nat-equal? owner (occurrence-source edge)
+    | True  = edge ∷ outgoing-edges owner rest
+    | False = outgoing-edges owner rest
+
+
+nonempty-ranked? : BlockId → List BlockId → List TransferOccurrence → Bool
+nonempty-ranked? _ _ [] = False
+nonempty-ranked? header ranked (edge ∷ rest) = all-ranked? header ranked (edge ∷ rest)
+
+
+choose-ranked : BlockId → List TransferOccurrence → List BlockId → List BlockId → Maybe BlockId
+choose-ranked _ _ _ [] = Nothing
+choose-ranked header edges ranked (vertex ∷ rest) =
+  nonempty-ranked? header ranked (outgoing-edges vertex edges)
+    | True  = Just vertex
+    | False = choose-ranked header edges ranked rest
+
+
+| Each step removes one pending vertex. Fuel is the initial number
+| of nonheader vertices; there is no arbitrary convergence budget.
+peel-progress : Nat → BlockId → List TransferOccurrence → List BlockId → List BlockId →
+                Maybe (List BlockId)
+peel-progress _ _ _ [] _ = Just []
+peel-progress Z _ _ (_ ∷ _) _ = Nothing
+peel-progress (S fuel) header edges pending ranked =
+  choose-ranked header edges ranked pending
+    | Nothing     = Nothing
+    | Just vertex =
+        peel-progress fuel header edges (_∖_ pending [vertex]) (vertex ∷ ranked)
+          | Nothing   = Nothing
+          | Just rest = Just (vertex ∷ rest)
+
+
+| Header polarity is checked by the caller. A progress witness alone
+| does not describe which header branch is taken.
+discover-progress : RuntimeFunction → NaturalLoop → Maybe ProgressOrder
+discover-progress source row =
+  total-region? (loop-members row) (runtime-blocks source)
+    | False = Nothing
+    | True  = finish-progress (peel-progress (length (loop-members row)) (loop-header row)
+                (all-occurrences (runtime-blocks source))
+                (_∖_ (loop-members row) [loop-header row]) [])
+
+
+finish-progress : Maybe (List BlockId) → Maybe ProgressOrder
+finish-progress Nothing     = Nothing
+finish-progress (Just order) = Just (ReturnsInOrder order)

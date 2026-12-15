@@ -1,0 +1,160 @@
+;;; Bifoldable.mon --- Folding and traversing two-slot structures
+
+:author   Laluxx
+:version  1.0.0
+:keywords bifoldable bitraversable bifunctor fold traverse two-parameter typeclass
+
+;;; Commentary:
+
+ Bifunctor owns structure-preserving mapping over both type parameters of a
+ binary type constructor. Bifoldable and Bitraversable are its folding and
+ traversing counterparts: they let Either, tagged pairs, validation-style
+ accumulators, and other two-slot data be reduced or sequenced through an
+ effect without first collapsing one side away.
+
+ The tempting alternative is projecting a Bifunctor down to an ordinary
+ Foldable or Traversable by fixing one parameter -- treating Either e a as
+ Foldable in a alone, say. That discards the other slot entirely, which is
+ usually exactly the information the caller needed: summarizing every error a
+ batch produced needs the Left values, not just the successful Right ones.
+ Bifoldable and Bitraversable fold or traverse both slots with independent
+ functions instead of privileging one.
+
+ bifoldr/bifoldl are the minimal primitives, exactly mirroring Foldable's own
+ choice, and bifoldMap is derived from bifoldr in terms of Monoid's append,
+ the same relationship foldMap has to foldr in Data.Foldable.
+
+ Bitraversable requires Bifunctor and Bifoldable together: a lawful
+ bitraverse must be able to both change and observe each slot, and if mapping
+ and folding were defined independently they could silently disagree about
+ slot order or which values they touch. Requiring the pair up front, and
+ deriving the effect-free specializations from bitraverse, keeps that
+ agreement statically enforced rather than a hoped-for convention between
+ unrelated instances.
+
+;;; Code:
+
+import Data.Functor
+import Data.Semigroup
+import Control.Applicative
+import Data.Either
+import Data.Maybe
+import Text.Show
+
+module Data.Bifoldable
+  [Bifoldable bifoldr bifoldl bifoldMap
+   Bitraversable bitraverse bisequenceA]
+
+
+class Bifoldable p where
+  bifoldr   :: (a -> c -> c) -> (b -> c -> c) -> c -> p a b -> c
+  bifoldl   :: (c -> a -> c) -> (c -> b -> c) -> c -> p a b -> c
+  bifoldMap :: Monoid m => (a -> m) -> (b -> m) -> p a b -> m
+
+  bifoldMap leftInject rightInject values ->
+    bifoldr
+      (lambda (value accumulated) (append (leftInject value) accumulated))
+      (lambda (value accumulated) (append (rightInject value) accumulated))
+      mempty
+      values
+
+  | higher-kinded: p :: Type -> Type -> Type
+  | minimal complete definition: bifoldr and bifoldl
+  |
+  | bifoldMap is derived once from the structure's right-fold order, mirroring
+  | Foldable's own foldMap default. An instance that also has Bifunctor must
+  | keep bifoldr/bifoldl agreeing with bimap about which value occupies which
+  | slot; nothing here enforces that beyond the instance author's care, the
+  | same trust Foldable already places in Functor for ordinary containers.
+
+
+class (Bifunctor p, Bifoldable p) => Bitraversable p where
+  bitraverse  :: Applicative f => (a -> f c) -> (b -> f d) -> p a b -> f (p c d)
+  bisequenceA :: Applicative f => p (f a) (f b) -> f (p a b)
+
+  bisequenceA values ->
+    bitraverse (lambda (value) value) (lambda (value) value) values
+
+  | higher-kinded: p :: Type -> Type -> Type; f :: Type -> Type
+  | minimal complete definition: bitraverse
+  |
+  | laws: identity, composition, and naturality follow the standard
+  | Traversable contract, applied independently on each slot; bimap and
+  | bifoldMap must agree with the effect-free and Const-applicative
+  | specializations of bitraverse, the same coherence Traversable already
+  | requires against Functor and Foldable.
+
+
+;;; Either instance
+|
+| Either is the smallest genuine two-slot structure already in Core, and the
+| one every Haskell developer reaches for first, so it anchors this module's
+| tests the way Coll anchors Foldable's.
+
+
+define bifoldr-either :: (a -> c -> c) -> (b -> c -> c) -> c -> Either a b -> c
+  leftStep _ seed [Left value]   -> leftStep value seed
+  _ rightStep seed [Right value] -> rightStep value seed
+
+
+define bifoldl-either :: (c -> a -> c) -> (c -> b -> c) -> c -> Either a b -> c
+  leftStep _ seed [Left value]   -> leftStep seed value
+  _ rightStep seed [Right value] -> rightStep seed value
+
+
+instance Bifoldable Either
+  bifoldr leftStep rightStep seed values -> bifoldr-either leftStep rightStep seed values
+  bifoldl leftStep rightStep seed values -> bifoldl-either leftStep rightStep seed values
+
+
+define bitraverse-either :: Applicative f => (a -> f c) -> (b -> f d) -> Either a b -> f (Either c d)
+  leftEffect _ [Left value]   -> liftA (lambda (result) (Left result))  (leftEffect value)
+  _ rightEffect [Right value] -> liftA (lambda (result) (Right result)) (rightEffect value)
+
+
+instance Bitraversable Either
+  bitraverse leftEffect rightEffect values -> bitraverse-either leftEffect rightEffect values
+
+
+define bifold-test-left-int :: Int -> Either Int Int
+  value -> Left value
+
+
+define bifold-test-right-int :: Int -> Either Int Int
+  value -> Right value
+
+
+tests
+  :bifoldable-either:
+  assert-eq
+    (bifoldr (lambda (x acc) (x + acc)) (lambda (x acc) (x + acc)) 0 (bifold-test-left-int 5))
+    5
+    "Bifoldable Either bifoldr folds a populated Left slot"
+
+  assert-eq
+    (bifoldr (lambda (x acc) (x + acc)) (lambda (x acc) (x + acc)) 0 (bifold-test-right-int 7))
+    7
+    "Bifoldable Either bifoldr folds a populated Right slot"
+
+  assert-eq
+    (bifoldMap show show (bifold-test-left-int 3))
+    "3"
+    "Bifoldable Either bifoldMap on Left derives from bifoldr"
+
+  assert-eq
+    (bifoldMap show show (bifold-test-right-int 4))
+    "4"
+    "Bifoldable Either bifoldMap on Right derives from bifoldr"
+  :bifoldable-either:
+
+  :bitraversable-either:
+  assert-eq
+    (bitraverse (lambda (x) (Just (x + 1))) (lambda (x) (Just (x * 2))) (bifold-test-left-int 5))
+    (Just (Left 6))
+    "Bitraversable Either bitraverse runs the effect on Left and leaves Right's shape alone"
+
+  assert-eq
+    (bitraverse (lambda (x) (Just (x + 1))) (lambda (x) (Just (x * 2))) (bifold-test-right-int 5))
+    (Just (Right 10))
+    "Bitraversable Either bitraverse runs the effect on Right and leaves Left's shape alone"
+  :bitraversable-either:

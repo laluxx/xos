@@ -1,0 +1,301 @@
+;;; Byte.mon --- Exact partial-register write laws for SETcc
+
+:author Laluxx
+:version 0.18.0
+:keywords Intel SETcc byte preservation quotient-remainder Word64 register aliases
+
+;;; Commentary:
+
+| x86-64 SETcc writes one byte. It does not assign an entire 64-bit
+| register, and unlike a 32-bit write it does NOT implicitly zero the
+| upper 56 bits. Correct lowering of Boolean comparisons commonly
+| depends on MOV r64,0 followed by SETcc r8. MOV preserves EFLAGS.
+|
+| Writing n = 256q+r with 0 <= r < 256, the semantic byte replacement
+| is 256q+b, where b is 0 or 1. Therefore:
+|
+|     upper(write8(n,b)) = 256q = upper(n)
+|     low(write8(n,b))   = b
+|     write8(0,b)       = wordOfBool(b).
+|
+| The executable source of truth remains Concrete.set-low-byte-value.
+| This file does not introduce another machine update function or copy
+| the bitvector arithmetic. It witnesses the three equations using the
+| existing quotient/remainder projections, then ties them to a concrete
+| register update and stable flags.
+|
+| The quotient/remainder identity and bound are GENERAL mathematical
+| premises. A sampled equality test is not promoted to a universal proof.
+| A general theorem must establish those premises in Monad's kernel.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.FiniteMap
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Alias
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Byte where
+
+
+;;; I. Byte/word observations are projections of Concrete, not new words
+
+byte-value : Bool → Word64
+byte-value = word-of-bool
+
+word-low8 : Word64 → Nat
+word-low8 = low-byte
+
+word-upper56 : Word64 → Nat
+word-upper56 = high-byte-region
+
+word-low8-after-set : Word64 → Bool → Nat
+word-low8-after-set old bit = word-low8 (set-low-byte-value old bit)
+
+word-upper56-after-set : Word64 → Bool → Nat
+word-upper56-after-set old bit = word-upper56 (set-low-byte-value old bit)
+
+low-byte-bound? : Word64 → Bool
+low-byte-bound? word = word-low8 word < 256
+
+upper-region-aligned? : Word64 → Bool
+upper-region-aligned? word =
+  remainder-of (divide-positive (word-upper56 word) 256) == 0
+
+word-byte-decomposition? : Word64 → Bool
+word-byte-decomposition? word =
+  word-unsigned word == word-upper56 word + word-low8 word and
+  low-byte-bound? word and upper-region-aligned? word
+
+
+;;; II. The three observable laws and their preconditions
+
+check-byte-upper-law : Word64 → Bool → Bool
+check-byte-upper-law old bit =
+  word-upper56-after-set old bit == word-upper56 old
+
+check-byte-lower-law : Word64 → Bool → Bool
+check-byte-lower-law old bit =
+  word-low8-after-set old bit == word-unsigned (byte-value bit)
+
+check-byte-zero-law : Bool → Bool
+check-byte-zero-law bit =
+  word-equal? (set-low-byte-value word-zero bit) (byte-value bit)
+
+check-byte-bounds-law : Word64 → Bool → Bool
+check-byte-bounds-law old bit =
+  word-in-range? old and
+  word-in-range? (set-low-byte-value old bit) and
+  word-byte-decomposition? old and
+  word-byte-decomposition? (set-low-byte-value old bit)
+
+check-byte-idempotent : Word64 → Bool → Bool
+check-byte-idempotent old bit =
+  word-equal?
+    (set-low-byte-value (set-low-byte-value old bit) bit)
+    (set-low-byte-value old bit)
+
+check-byte-last-write : Word64 → Bool → Bool → Bool
+check-byte-last-write old first second =
+  word-equal?
+    (set-low-byte-value (set-low-byte-value old first) second)
+    (set-low-byte-value old second)
+
+check-byte-commutes-other-register :
+  GPR → GPR → Word64 → ConcreteState → Bool
+check-byte-commutes-other-register destination observer bitState state
+  | register=? destination observer -> False
+  | otherwise ->
+      read-concrete-register observer state
+        | Left _ = False
+        | Right before =
+            update-concrete-register destination bitState state
+              | Left _ = False
+              | Right after =
+                  read-concrete-register observer after
+                    | Left _ = False
+                    | Right now = word-equal? before now
+
+
+;;; III. Identity-typed byte laws, deliberately requiring exact evidence
+
+data BytePreservation (old : Word64) (truth : Bool) :: Set
+  BytePreserved :
+    word-upper56 (set-low-byte-value old truth) ≡ word-upper56 old →
+    word-low8 (set-low-byte-value old truth) ≡
+      word-unsigned (word-of-bool truth) →
+    BytePreservation old truth
+
+byte-upper-proof :
+  {old : Word64} {truth : Bool} → BytePreservation old truth →
+  word-upper56 (set-low-byte-value old truth) ≡ word-upper56 old
+byte-upper-proof (BytePreserved upper _) = upper
+
+byte-lower-proof :
+  {old : Word64} {truth : Bool} → BytePreservation old truth →
+  word-low8 (set-low-byte-value old truth) ≡
+    word-unsigned (word-of-bool truth)
+byte-lower-proof (BytePreserved _ lower) = lower
+
+| Both zero-initialized Boolean cases are closed by reduction, not by
+| appealing to any externally checked sample.
+
+set-low-zero-false :
+  set-low-byte-value word-zero False ≡ word-zero
+set-low-zero-false = refl
+
+set-low-zero-true :
+  set-low-byte-value word-zero True ≡ word-one
+set-low-zero-true = refl
+
+
+;;; IV. The exact concrete register law
+
+data ByteUpdate :: Set
+  ByteChanged : Condition → GPR → Bool → Word64 →
+                ConcreteState → ConcreteState → ByteUpdate
+
+byte-update-condition : ByteUpdate → Condition
+byte-update-condition (ByteChanged cond _ _ _ _ _) = cond
+
+byte-update-register : ByteUpdate → GPR
+byte-update-register (ByteChanged _ r _ _ _ _) = r
+
+byte-update-truth : ByteUpdate → Bool
+byte-update-truth (ByteChanged _ _ b _ _ _) = b
+
+byte-update-old : ByteUpdate → Word64
+byte-update-old (ByteChanged _ _ _ old _ _) = old
+
+byte-update-before : ByteUpdate → ConcreteState
+byte-update-before (ByteChanged _ _ _ _ before _) = before
+
+byte-update-after : ByteUpdate → ConcreteState
+byte-update-after (ByteChanged _ _ _ _ _ after) = after
+
+
+data ByteFault :: Set
+  ByteInvalidInitial : ByteFault
+  ByteNoRegister : GPR → ByteFault
+  ByteMissingFlags : FlagError → ByteFault
+  ByteNoConcreteStep : ConcreteError → ByteFault
+  ByteNotPartOfRegisteredState : ByteFault
+  ByteIncorrectWord : ByteFault
+  ByteIncorrectUpper56 : ByteFault
+  ByteIncorrectLow8 : ByteFault
+  ByteIncorrectDomain : ByteFault
+  ByteChangedMemory : ByteFault
+  ByteChangedFlags : ByteFault
+  ByteForgedCertificate : ByteFault
+
+check-byte-update : Condition → GPR → ConcreteState →
+                    Either ByteFault ByteUpdate
+check-byte-update condition register before
+  | not (well-owned-state? before) = Left ByteInvalidInitial
+  | otherwise =
+      read-concrete-register register before
+        | Left _ = Left (ByteNoRegister register)
+        | Right previous =
+            decode-condition condition (concrete-flags before)
+              | Left err = Left (ByteMissingFlags err)
+              | Right truth =
+                  concrete-step (SetLowByte condition register) before
+                    | Left err = Left (ByteNoConcreteStep err)
+                    | Right after =
+                        read-concrete-register register after
+                          | Left _ = Left (ByteNoRegister register)
+                          | Right actual
+                            | not (word-equal?
+                                actual (set-low-byte-value previous truth)) =
+                                  Left ByteIncorrectWord
+                            | not (check-byte-upper-law previous truth) =
+                                  Left ByteIncorrectUpper56
+                            | not (check-byte-lower-law previous truth) =
+                                  Left ByteIncorrectLow8
+                            | not (same-register-domain? before after and
+                                   same-memory-domain? before after) =
+                                  Left ByteIncorrectDomain
+                            | not (memory-view-preserved? before after) =
+                                  Left ByteChangedMemory
+                            | not (flags-preserved? before after) =
+                                  Left ByteChangedFlags
+                            | otherwise =
+                                  Right (ByteChanged condition register truth
+                                                 previous before after)
+
+
+;;; V. Fail-closed replay of a supplied byte certificate
+
+readback-byte-update : ByteUpdate → Either ByteFault ByteUpdate
+readback-byte-update
+  (ByteChanged condition register claimedTruth claimedOld before claimedAfter) =
+    check-byte-update condition register before
+      | Left err = Left err
+      | Right actual
+        | not (bool-equal claimedTruth (byte-update-truth actual)) =
+            Left ByteForgedCertificate
+        | not (word-equal? claimedOld (byte-update-old actual)) =
+            Left ByteForgedCertificate
+        | not (concrete-state-equal? claimedAfter (byte-update-after actual)) =
+            Left ByteForgedCertificate
+        | otherwise = Right actual
+
+
+;;; VI. Original flags are necessary for a valid SETcc
+
+check-zero-then-set : Condition → GPR → ConcreteState →
+                      Either ByteFault ByteUpdate
+check-zero-then-set condition register before =
+  concrete-step (MoveImmediate64 register 0) before
+    | Left err = Left (ByteNoConcreteStep err)
+    | Right zeroed = check-byte-update condition register zeroed
+
+check-zero-set-word : Condition → GPR → ConcreteState → Bool
+check-zero-set-word condition register state =
+  check-zero-then-set condition register state
+    | Left _ = False
+    | Right proof =
+        read-concrete-register register (byte-update-after proof)
+          | Left _ = False
+          | Right value =
+              word-equal? value (word-of-bool (byte-update-truth proof))
+
+| This is NOT valid if a flag-changing XOR r,r is used instead of MOV.
+| The byte value alone cannot justify the original comparison condition.
+
+
+;;; VII. Universal premises, not inferred from bounded tests
+
+| For arbitrary old canonical words, proving the upper56 identity needs
+| the division algorithm for divisor 256 plus the bound 0 <= b < 256.
+| The closed zero cases above are unconditional source-level equalities.
+
+UniversalByteUpper : Set
+UniversalByteUpper =
+  (old : Word64) → (truth : Bool) →
+  word-upper56 (set-low-byte-value old truth) ≡ word-upper56 old
+
+UniversalByteLower : Set
+UniversalByteLower =
+  (old : Word64) → (truth : Bool) →
+  word-low8 (set-low-byte-value old truth) ≡
+    word-unsigned (word-of-bool truth)
+
+universal-byte-assembly :
+  UniversalByteUpper → UniversalByteLower →
+  (old : Word64) → (truth : Bool) → BytePreservation old truth
+universal-byte-assembly upper lower old truth =
+  BytePreserved (upper old truth) (lower old truth)
+
+| Neither `check-byte-update` nor `check-byte-upper-law` has the type
+| UniversalByteUpper. That prevents empirical success from discharging
+| universal machine refinement by an unchecked coercion.

@@ -1,0 +1,282 @@
+;;; Denotation.mon --- Concretization of the existing symbolic AMD64 semantics
+
+:author Laluxx
+:version 0.13.0
+:keywords compiler semantics denotation valuation symbolic machine refinement
+
+;;; Commentary:
+
+| Compiler.Semantics.X64 already owns a symbolic native evaluator. This
+| module does not shadow its Meaning or MachineState. Instead, it defines
+| the interpretation ⟦_⟧ρ of the *existing* symbolic syntax into the
+| bounded Word64 semantic domain introduced in Cycle 12.
+|
+| Valuations assign words to old allocated physical registers, old stack
+| slots, immutable input parameters and unknown architecture registers.
+| Missing atoms fail: treating an uninitialized symbol as zero would make
+| an invalid native program spuriously pass a refinement check.
+|
+| The interpretation of WordApplied delegates to the canonical Operation
+| evaluator. The native evaluator uses instruction-specific transfers;
+| therefore the comparison is not between two copies of the selector.
+| IncompleteByteWrite is interpreted as a low-eight-bit update, not as
+| a full-register Boolean. That distinction is essential for SETcc.
+|
+| The denotation of FlagsUnavailable is UntrackedFlags, a *relation* over
+| physical states rather than an assertion that EFLAGS is all zero. We
+| check only the condition flags that are observable in this ISA subset.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+
+module Compiler.Semantics.Word.X64.Denotation where
+
+
+;;; I. A valuation is not a trusted proof object
+
+data Valuation :: Set
+  InterpretAtoms : List (PhysId, Word64) → List (SlotId, Word64) →
+                   List (ParamId, Word64) → List (GPR, Word64) → Valuation
+
+physical-values : Valuation → List (PhysId, Word64)
+physical-values (InterpretAtoms xs _ _ _) = xs
+
+stack-values : Valuation → List (SlotId, Word64)
+stack-values (InterpretAtoms _ xs _ _) = xs
+
+parameter-values : Valuation → List (ParamId, Word64)
+parameter-values (InterpretAtoms _ _ xs _) = xs
+
+architectural-values : Valuation → List (GPR, Word64)
+architectural-values (InterpretAtoms _ _ _ xs) = xs
+
+
+;;; II. Atom lookup remains nominal
+
+lookup-physical-value : PhysId → List (PhysId, Word64) → Maybe Word64
+lookup-physical-value _ [] = Nothing
+lookup-physical-value wanted ((name , word) ∷ rest)
+  | wanted == name -> Just word
+lookup-physical-value wanted (_ ∷ rest) =
+  lookup-physical-value wanted rest
+
+lookup-slot-value : SlotId → List (SlotId, Word64) → Maybe Word64
+lookup-slot-value _ [] = Nothing
+lookup-slot-value wanted ((name , word) ∷ rest)
+  | wanted == name -> Just word
+lookup-slot-value wanted (_ ∷ rest) = lookup-slot-value wanted rest
+
+lookup-parameter-value : ParamId → List (ParamId, Word64) → Maybe Word64
+lookup-parameter-value _ [] = Nothing
+lookup-parameter-value wanted ((name , word) ∷ rest)
+  | wanted == name -> Just word
+lookup-parameter-value wanted (_ ∷ rest) =
+  lookup-parameter-value wanted rest
+
+lookup-architecture-value : GPR → List (GPR, Word64) → Maybe Word64
+lookup-architecture-value _ [] = Nothing
+lookup-architecture-value wanted ((name , word) ∷ rest)
+  | register=? wanted name -> Just word
+lookup-architecture-value wanted (_ ∷ rest) =
+  lookup-architecture-value wanted rest
+
+
+;;; III. No silent completion of missing atoms
+
+data DenotationError :: Set
+  MissingPhysicalAtom : PhysId → DenotationError
+  MissingStackAtom : SlotId → DenotationError
+  MissingParameterAtom : ParamId → DenotationError
+  MissingArchitecturalAtom : GPR → DenotationError
+  ErasedUninitializedParameter : ParamId → DenotationError
+  DenotationInvalidWord : Nat → DenotationError
+  DenotationInvalidPrimitive : Operation → DenotationError
+  DenotationInvalidStateInventory : DenotationError
+
+check-atom-word : Word64 → Either DenotationError Word64
+check-atom-word word
+  | word-in-range? word -> Right word
+  | otherwise -> Left (DenotationInvalidWord (word-magnitude word))
+
+require-physical : PhysId → Valuation → Either DenotationError Word64
+require-physical name rho =
+  lookup-physical-value name (physical-values rho)
+    | Nothing = Left (MissingPhysicalAtom name)
+    | Just word = check-atom-word word
+
+require-slot : SlotId → Valuation → Either DenotationError Word64
+require-slot name rho =
+  lookup-slot-value name (stack-values rho)
+    | Nothing = Left (MissingStackAtom name)
+    | Just word = check-atom-word word
+
+require-parameter : ParamId → Valuation → Either DenotationError Word64
+require-parameter name rho =
+  lookup-parameter-value name (parameter-values rho)
+    | Nothing = Left (MissingParameterAtom name)
+    | Just word = check-atom-word word
+
+require-architecture : GPR → Valuation → Either DenotationError Word64
+require-architecture name rho =
+  lookup-architecture-value name (architectural-values rho)
+    | Nothing = Left (MissingArchitecturalAtom name)
+    | Just word = check-atom-word word
+
+
+;;; IV. Structural interpretation of existing symbolic expressions
+
+mutual
+  denote-meaning : Valuation → Meaning → Either DenotationError Word64
+  denote-meaning rho (PreviousPhysical name) = require-physical name rho
+  denote-meaning rho (PreviousSlot name) = require-slot name rho
+  denote-meaning rho (IncomingParameter name) = require-parameter name rho
+  denote-meaning rho (UninitializedParameter name) =
+    Left (ErasedUninitializedParameter name)
+  denote-meaning rho (UnknownArchitectural name) =
+    require-architecture name rho
+  denote-meaning _ (ConstantWord number) =
+    Right (word-of-int number)
+  denote-meaning rho (WordApplied operation inputs) =
+    denote-meanings rho inputs
+      | Left err = Left err
+      | Right values =
+          evaluate-primitive-bits operation values
+            | Nothing = Left (DenotationInvalidPrimitive operation)
+            | Just answer = check-atom-word answer
+  denote-meaning rho (IncompleteByteWrite old truth) =
+    denote-meaning rho old
+      | Left err = Left err
+      | Right before =
+          denote-meaning rho truth
+            | Left err = Left err
+            | Right boolean =
+                word-is-canonical-boolean? boolean
+                  | False = Left (DenotationInvalidWord
+                                      (word-magnitude boolean))
+                  | True = Right (set-low-byte-value before
+                                   (word-unsigned boolean == 1))
+
+  denote-meanings : Valuation → List Meaning →
+                    Either DenotationError (List Word64)
+  denote-meanings _ [] = Right []
+  denote-meanings rho (head ∷ rest) =
+    denote-meaning rho head
+      | Left err = Left err
+      | Right first =
+          denote-meanings rho rest
+            | Left err = Left err
+            | Right tail = Right (first ∷ tail)
+
+
+;;; V. Interpret exact state inventories
+
+denote-registers : Valuation → List (GPR, Meaning) →
+                   Either DenotationError (List (GPR, Word64))
+denote-registers _ [] = Right []
+denote-registers rho ((register , meaning) ∷ rest) =
+  denote-meaning rho meaning
+    | Left err = Left err
+    | Right value =
+        denote-registers rho rest
+          | Left err = Left err
+          | Right tail = Right ((register , value) ∷ tail)
+
+denote-memory : Valuation → List (Memory, Meaning) →
+                Either DenotationError (List (Memory, Word64))
+denote-memory _ [] = Right []
+denote-memory rho ((address , meaning) ∷ rest) =
+  denote-meaning rho meaning
+    | Left err = Left err
+    | Right value =
+        denote-memory rho rest
+          | Left err = Left err
+          | Right tail = Right ((address , value) ∷ tail)
+
+
+denote-flags : Valuation → SymbolicFlags →
+               Either DenotationError FlagKnowledge
+denote-flags _ FlagsUnavailable = Right UntrackedFlags
+denote-flags rho (ComparedWords a b) =
+  denote-meaning rho a
+    | Left err = Left err
+    | Right first =
+        denote-meaning rho b
+          | Left err = Left err
+          | Right second = Right (comparison-flags first second)
+denote-flags rho (TestedWord meaning) =
+  denote-meaning rho meaning
+    | Left err = Left err
+    | Right word = Right (test-register-flags word)
+
+
+denote-state : Valuation → MachineState →
+               Either DenotationError ConcreteState
+denote-state rho symbolic =
+  denote-registers rho (state-registers symbolic)
+    | Left err = Left err
+    | Right registers =
+        denote-memory rho (state-memory symbolic)
+          | Left err = Left err
+          | Right memory =
+              denote-flags rho (state-flags symbolic)
+                | Left err = Left err
+                | Right flags =
+                    MachineWords registers memory flags
+                      | result
+                        | valid-concrete-state? result -> Right result
+                        | otherwise -> Left DenotationInvalidStateInventory
+
+
+;;; VI. A model relation, not unrestricted structural type equality
+
+state-related? : Valuation → MachineState → ConcreteState → Bool
+state-related? rho symbolic concrete =
+  denote-state rho symbolic
+    | Left _ = False
+    | Right meaning = concrete-state-equal? meaning concrete
+
+meaning-related? : Valuation → Meaning → Word64 → Bool
+meaning-related? rho symbolic concrete =
+  denote-meaning rho symbolic
+    | Left _ = False
+    | Right meaning = word-equal? meaning concrete
+
+
+;;; VII. Closed instances, kept separate from the universal theorem
+
+| These constructors are not authority: validate-denotation replays the
+| equations and rejects fabricated or malformed results.
+
+data DenotationCertificate :: Set
+  StateDenotes : Valuation → MachineState → ConcreteState →
+                 DenotationCertificate
+
+validate-denotation : DenotationCertificate →
+                      Either DenotationError ConcreteState
+validate-denotation (StateDenotes rho symbolic concrete) =
+  denote-state rho symbolic
+    | Left err = Left err
+    | Right expected
+      | concrete-state-equal? expected concrete -> Right expected
+      | otherwise -> Left DenotationInvalidStateInventory
+
+check-denotation : Valuation → MachineState →
+                   Either DenotationError DenotationCertificate
+check-denotation rho symbolic =
+  denote-state rho symbolic
+    | Left err = Left err
+    | Right state = Right (StateDenotes rho symbolic state)

@@ -1,0 +1,89 @@
+;;; RecordElaboration.mon --- Dependent record fields and nominal projection requests
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-record projection telescope exact-field-checking
+
+;;; Commentary:
+
+ A record declaration is a dependent telescope: later field types depend
+ on the values of earlier fields, so positional lookup without substitution
+ is unsound. We use the SAME substitution that closes Π, Σ and module
+ parameters. The field identities are immutable Nat origins, not ordinals.
+
+ This legacy interface remains a source-elaboration diagnostic. The native
+ proof-producing path is KernelBidirectional's check-native-record-values,
+ KRecordValue and KRecordProjection over original admitted RecordMember
+ evidence. A successful diagnostic call is not one of those derivations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Unit
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Checkers.TypeCheck
+import Syntax.Agda.Core.Checkers.GlobalTypeCheck
+
+module Syntax.Agda.Core.Checkers.RecordElaboration where
+
+
+data RecordError :: Set
+  MissingField  : Nat → RecordError
+  ExtraField    : Nat → RecordError
+  WrongField    : Nat → RecordError
+  IllTypedField : Nat → TypeError → RecordError
+  FieldNotFound : Nat → RecordError
+
+| Evaluation and elimination use the original identifiers. There is NO
+| ordinal-to-field fallback, even for two fields with identical names.
+check-fields : (fuel : Nat) → Signature k → (n : Nat) → Context n →
+   RecordFields n → List (Nat, Term n) → Either RecordError Builtin.Unit.Unit
+check-fields fuel Σ n Γ FieldEnd [] = Right Builtin.Unit.tt
+check-fields fuel Σ n Γ FieldEnd ((id, _) ∷ _) = Left (ExtraField id)
+check-fields fuel Σ n Γ (FieldBind id p rest) [] = Left (MissingField id)
+check-fields fuel Σ n Γ (FieldBind id p rest) ((other, value) ∷ values) =
+  same-id id other
+    | False → Left (WrongField other)
+    | True  →
+        check-in fuel Σ n Γ value (parameter-type p)
+          | Left err → Left (IllTypedField id err)
+          | Right _  →
+              check-fields fuel Σ n Γ
+                (substitute-fields (single n value) rest) values
+
+| Return the fully instantiated TYPE of a field, after checking all
+| predecessors in their actual dependent order.
+field-type : (fuel : Nat) → Signature k → (n : Nat) → Context n →
+   Nat → RecordFields n → List (Nat, Term n) → Either RecordError (Term n)
+field-type fuel Σ n Γ wanted FieldEnd _ = Left (FieldNotFound wanted)
+field-type fuel Σ n Γ wanted (FieldBind id p rest) [] =
+  if same-id wanted id then Right (parameter-type p)
+  else Left (MissingField id)
+field-type fuel Σ n Γ wanted (FieldBind id p rest) ((other, value) ∷ values) =
+  same-id id other
+    | False → Left (WrongField other)
+    | True →
+        check-in fuel Σ n Γ value (parameter-type p)
+          | Left err → Left (IllTypedField id err)
+          | Right _  →
+              if same-id wanted id then Right (parameter-type p)
+              else field-type fuel Σ n Γ wanted
+                     (substitute-fields (single n value) rest) values
+
+record-request : (fuel : Nat) → Signature k → (n : Nat) → Context n →
+    Nat → RecordFields n → List (Nat, Term n) →
+    Either RecordError (Term n)
+record-request fuel Σ n Γ recordId fields values = do
+  _ ← check-fields fuel Σ n Γ fields values
+  Right (Record recordId values)
+
+| The resulting Term is syntactically well scoped, and its fields were
+| checked diagnostically. It remains an admission REQUEST, not a proof
+| that recordId is registered under a trusted record-family signature.

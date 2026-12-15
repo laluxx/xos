@@ -1,0 +1,214 @@
+;;; Signature.mon --- δ-aware normalization against an explicit global prefix
+
+:author Laluxx
+:version 0.2.0
+:keywords agda-core delta reduction globals whnf normal-form
+
+;;; Commentary:
+
+ A pure machine over the one canonical Term n, not another syntax tree.
+ Globals resolve only through a supplied signature; opaque definitions are
+ neutral, not untrusted axioms. Well-formedness and acyclicity of that
+ signature are obligations of Checkers.Signature before use here. Fuel
+ exhaustion stays distinguishable from successful conversion.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Reduce
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Reduce.Machine
+import Syntax.Agda.Core.Reduce.Strong
+import Syntax.Agda.Core.Reduce.ConstructorCase
+
+module Syntax.Agda.Core.Reduce.Signature where
+
+
+;;; I. Head reduction and controlled δ
+
+step-in : Signature k → (n : Nat) → Term n → Maybe (Term n)
+step-in Γ n (Global id) =
+  unfold Γ n id
+    | Right body → Just body
+    | Left _     → Nothing
+step-in Γ n (App (Lam _ body) x) = Just (instantiate n body x)
+step-in Γ n (App f x) =
+  step-in Γ n f
+    | Just f′ → Just (App f′ x)
+    | Nothing → Nothing
+step-in _ n (First (Pair a _ _)) = Just a
+step-in Γ n (First p) =
+  step-in Γ n p
+    | Just p′ → Just (First p′)
+    | _       → Nothing
+step-in _ n (Second (Pair _ b _)) = Just b
+step-in Γ n (Second p) =
+  step-in Γ n p
+    | Just p′ → Just (Second p′)
+    | _       → Nothing
+step-in _ n (Let _ value body) = Just (instantiate n body value)
+step-in _ _ (Ascribe term _) = Just term
+step-in _ _ (ElimJ A a _ base a (Refl A a)) = Just base
+step-in Γ n (ElimJ A a P base y path) =
+  step-in Γ n path
+    | Just path′ → Just (ElimJ A a P base y path′)
+    | _          → Nothing
+step-in _ n (Case (Con id arguments) motive branches) =
+  reduce-constructor-case id arguments branches
+step-in Γ n (Case scrutinee motive branches) =
+  step-in Γ n scrutinee
+    | Just next → Just (Case next motive branches)
+    | Nothing   → Nothing
+step-in _ _ (Proj field (Record record fields)) =
+  project-record field (Record record fields)
+step-in Γ n (Proj field record) =
+  step-in Γ n record
+    | Just next → Just (Proj field next)
+    | Nothing   → Nothing
+step-in _ _ _ = Nothing
+
+whnf-in : (fuel : Nat) → Signature k → (n : Nat) → Term n → Either EvalError (Term n)
+whnf-in fuel Γ n term =
+  step-in Γ n term
+    | Nothing → Right term
+    | Just next →
+        fuel
+          | Z      → Left Exhausted
+          | S more → whnf-in more Γ n next
+
+
+;;; II. Full normalization, including both binders of J
+
+mutual
+  normalize-in : (fuel : Nat) → Signature k → (n : Nat) → Term n → Either EvalError (Term n)
+  normalize-in Z _ _ _ = Left Exhausted
+  normalize-in (S fuel) Γ n term = do
+    head ← whnf-in fuel Γ n term
+    normalize-in-head fuel Γ n head
+
+  normalize-in-head : (fuel : Nat) → Signature k → (n : Nat) → Term n → Either EvalError (Term n)
+  normalize-in-head _ _ _ (V i) = Right (V i)
+  normalize-in-head _ _ _ (Global id) = Right (Global id)
+  normalize-in-head _ _ _ (U level) = Right (U level)
+  normalize-in-head fuel Γ n (Pi A B) = do
+    A′ ← normalize-in fuel Γ n A
+    B′ ← normalize-in fuel Γ (S n) B
+    Right (Pi A′ B′)
+  normalize-in-head fuel Γ n (Lam A body) = do
+    A′ ← normalize-in fuel Γ n A
+    body′ ← normalize-in fuel Γ (S n) body
+    Right (Lam A′ body′)
+  normalize-in-head fuel Γ n (App f x) = do
+    f′ ← normalize-in fuel Γ n f
+    x′ ← normalize-in fuel Γ n x
+    whnf-in fuel Γ n (App f′ x′)
+      | Right result → normalize-in-result fuel Γ n result
+      | Left err     → Left err
+  normalize-in-head fuel Γ n (Sigma A B) = do
+    A′ ← normalize-in fuel Γ n A
+    B′ ← normalize-in fuel Γ (S n) B
+    Right (Sigma A′ B′)
+  normalize-in-head fuel Γ n (Pair a b T) = do
+    a′ ← normalize-in fuel Γ n a
+    b′ ← normalize-in fuel Γ n b
+    T′ ← normalize-in fuel Γ n T
+    Right (Pair a′ b′ T′)
+  normalize-in-head fuel Γ n (First p) = do
+    p′ ← normalize-in fuel Γ n p
+    whnf-in fuel Γ n (First p′)
+      | Right result → normalize-in-result fuel Γ n result
+      | Left err     → Left err
+  normalize-in-head fuel Γ n (Second p) = do
+    p′ ← normalize-in fuel Γ n p
+    whnf-in fuel Γ n (Second p′)
+      | Right result → normalize-in-result fuel Γ n result
+      | Left err     → Left err
+  normalize-in-head _ _ _ Unit = Right Unit
+  normalize-in-head _ _ _ Trivial = Right Trivial
+  normalize-in-head fuel Γ n (Equal A x y) = do
+    A′ ← normalize-in fuel Γ n A
+    x′ ← normalize-in fuel Γ n x
+    y′ ← normalize-in fuel Γ n y
+    Right (Equal A′ x′ y′)
+  normalize-in-head fuel Γ n (Refl A x) = do
+    A′ ← normalize-in fuel Γ n A
+    x′ ← normalize-in fuel Γ n x
+    Right (Refl A′ x′)
+  normalize-in-head fuel Γ n (ElimJ A a P d y p) = do
+    A′ ← normalize-in fuel Γ n A
+    a′ ← normalize-in fuel Γ n a
+    P′ ← normalize-in fuel Γ (S (S n)) P
+    d′ ← normalize-in fuel Γ n d
+    y′ ← normalize-in fuel Γ n y
+    p′ ← normalize-in fuel Γ n p
+    whnf-in fuel Γ n (ElimJ A′ a′ P′ d′ y′ p′)
+      | Right result → normalize-in-result fuel Γ n result
+      | Left err     → Left err
+  normalize-in-head fuel Γ n (Con id arguments) = do
+    arguments′ ← normalize-arguments-in fuel Γ n arguments
+    Right (Con id arguments′)
+  normalize-in-head fuel Γ n (Record id fields) = do
+    fields′ ← normalize-fields-in fuel Γ n fields
+    Right (Record id fields′)
+  normalize-in-head fuel Γ n (Proj id record) = do
+    record′ ← normalize-in fuel Γ n record
+    normalize-in-result fuel Γ n (Proj id record′)
+  normalize-in-head fuel Γ n (Case scrutinee motive branches) = do
+    scrutinee′ ← normalize-in fuel Γ n scrutinee
+    motive′ ← normalize-in fuel Γ (S n) motive
+    branches′ ← normalize-fields-in fuel Γ n branches
+    normalize-in-result fuel Γ n (Case scrutinee′ motive′ branches′)
+
+  normalize-arguments-in : (fuel : Nat) → Signature k → (n : Nat) →
+      List (Term n) → Either EvalError (List (Term n))
+  normalize-arguments-in _ _ _ [] = Right []
+  normalize-arguments-in fuel Γ n (x ∷ xs) = do
+    x′ ← normalize-in fuel Γ n x
+    xs′ ← normalize-arguments-in fuel Γ n xs
+    Right (x′ ∷ xs′)
+
+  normalize-fields-in : (fuel : Nat) → Signature k → (n : Nat) →
+      List (Nat, Term n) → Either EvalError (List (Nat, Term n))
+  normalize-fields-in _ _ _ [] = Right []
+  normalize-fields-in fuel Γ n ((id, x) ∷ xs) = do
+    x′ ← normalize-in fuel Γ n x
+    xs′ ← normalize-fields-in fuel Γ n xs
+    Right ((id, x′) ∷ xs′)
+
+  normalize-in-head fuel Γ n (Let A value body) =
+    normalize-in fuel Γ n (instantiate n body value)
+  normalize-in-head fuel Γ n (Ascribe term _) = normalize-in fuel Γ n term
+
+  | Calling normalize-in recursively on a normal form would consume fuel
+  | even for a stuck neutral. Preserve the finished head when it is stable.
+  normalize-in-result : (fuel : Nat) → Signature k → (n : Nat) → Term n → Either EvalError (Term n)
+  normalize-in-result fuel Γ n result =
+    step-in Γ n result
+      | Nothing → Right result
+      | Just _  → normalize-in fuel Γ n result
+
+
+;;; III. Certified environments are the authoritative evaluation entrypoint
+
+| The earlier whnf-in/normalize-in functions are retained for the legacy
+| raw-signature reference path. Neither can justify theorem publication.
+| These new entrypoints REQUIRE a proof-carrying signature and use the
+| environment/stack machine. They are the implementation path for the
+| self-hosted Agda Core checker.
+
+whnf-certified : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                 (n : Nat) → Term n → Either MachineError (Term n)
+whnf-certified = head-normalize
+
+normalize-certified : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                      (n : Nat) → Term n → Either MachineError (Term n)
+normalize-certified = strong-normalize
+
+| There is intentionally no conversion-certificate constructor based on
+| whnf-certified or normalize-certified returning successfully. The checker
+| must still construct a Converts derivation independently.

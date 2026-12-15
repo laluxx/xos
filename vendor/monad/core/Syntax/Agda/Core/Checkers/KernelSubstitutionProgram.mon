@@ -1,0 +1,213 @@
+;;; KernelSubstitutionProgram.mon --- Atomic compiler-facing substitution worklist
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core self-hosted-typing proof-replay atomic-program
+
+;;; Commentary:
+
+ One transaction reconstructs the original global signature, admits
+ requested inductive declarations, checks the source and destination
+ contexts, certifies a full simultaneous substitution and replays EVERY
+ preservation obligation. A late failing obligation rejects the program.
+
+ There are no mutable partially committed typing tables. The only success
+ value contains every per-goal KernelPreserved* witness at their exact
+ input indices, including the original KernelSignature and source map.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelTypedSubstitutions
+import Syntax.Agda.Core.Rules.KernelSubstitutionPreservation
+import Syntax.Agda.Core.Checkers.CertifiedSignature
+import Syntax.Agda.Core.Checkers.KernelAdmission
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelTypedSubstitutionChecking
+import Syntax.Agda.Core.Checkers.KernelSubstitutionPreservationChecking
+
+module Syntax.Agda.Core.Checkers.KernelSubstitutionProgram where
+
+
+;;; I. Raw source goals contain no certificate values
+
+data KernelSubstitutionGoal :: Nat → Set
+  SubstitutionTypingGoal : (t A : Term n) → KernelSubstitutionGoal n
+  SubstitutionFormationGoal : (A : Term n) → KernelSubstitutionGoal n
+  SubstitutionEqualityGoal : (t u A : Term n) → KernelSubstitutionGoal n
+
+
+;;; II. Each goal's output retains its exact source expression indices
+
+data CheckedSubstitutionGoal ::
+  KernelSignature Σ keys → Context n → Context m →
+  (σ : Sub n m) → KernelSubstitutionGoal n → Set
+  CheckedSubstitutionTyping :
+    KernelPreservedTyping kernel Γ Δ σ t A →
+    CheckedSubstitutionGoal kernel Γ Δ σ (SubstitutionTypingGoal t A)
+  CheckedSubstitutionFormation :
+    KernelPreservedFormation kernel Γ Δ σ A →
+    CheckedSubstitutionGoal kernel Γ Δ σ (SubstitutionFormationGoal A)
+  CheckedSubstitutionEquality :
+    KernelPreservedEquality kernel Γ Δ σ t u A →
+    CheckedSubstitutionGoal kernel Γ Δ σ (SubstitutionEqualityGoal t u A)
+
+
+data CheckedSubstitutionGoals ::
+  KernelSignature Σ keys → Context n → Context m →
+  Sub n m → List (KernelSubstitutionGoal n) → Set
+  CheckedSubstitutionNil : CheckedSubstitutionGoals kernel Γ Δ σ []
+  CheckedSubstitutionCons :
+    CheckedSubstitutionGoal kernel Γ Δ σ g →
+    CheckedSubstitutionGoals kernel Γ Δ σ rest →
+    CheckedSubstitutionGoals kernel Γ Δ σ (g ∷ rest)
+
+verified-goal-count : CheckedSubstitutionGoals kernel Γ Δ σ goals → Nat
+verified-goal-count CheckedSubstitutionNil = Z
+verified-goal-count (CheckedSubstitutionCons _ rest) =
+  S (verified-goal-count rest)
+
+
+;;; III. Fail-closed goal checking and precise error positions
+
+data SubstitutionGoalError :: Set
+  GoalTypingFailed : PreservationError → SubstitutionGoalError
+  GoalFormationFailed : PreservationError → SubstitutionGoalError
+  GoalEqualityFailed : PreservationError → SubstitutionGoalError
+  GoalFailureAt : Nat → SubstitutionGoalError → SubstitutionGoalError
+
+check-substitution-goal :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  KernelTypedMap kernel Γ Δ σ → (goal : KernelSubstitutionGoal n) →
+  Either SubstitutionGoalError
+    (CheckedSubstitutionGoal kernel Γ Δ σ goal)
+check-substitution-goal comparisonFuel headBudget checkFuel
+    kernel Γ Δ σ checked (SubstitutionTypingGoal t A) =
+  check-preserved-typing-with checkFuel kernel Γ Δ σ checked t A
+    | Left err → Left (GoalTypingFailed err)
+    | Right accepted → Right (CheckedSubstitutionTyping accepted)
+check-substitution-goal comparisonFuel headBudget checkFuel
+    kernel Γ Δ σ checked (SubstitutionFormationGoal A) =
+  check-preserved-formation-with checkFuel kernel Γ Δ σ checked A
+    | Left err → Left (GoalFormationFailed err)
+    | Right accepted → Right (CheckedSubstitutionFormation accepted)
+check-substitution-goal comparisonFuel headBudget checkFuel
+    kernel Γ Δ σ checked (SubstitutionEqualityGoal t u A) =
+  check-preserved-equality-with comparisonFuel headBudget checkFuel
+    kernel Γ Δ σ checked t u A
+    | Left err → Left (GoalEqualityFailed err)
+    | Right accepted → Right (CheckedSubstitutionEquality accepted)
+
+check-substitution-goals-from :
+  (position comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  KernelTypedMap kernel Γ Δ σ →
+  (goals : List (KernelSubstitutionGoal n)) →
+  Either SubstitutionGoalError
+    (CheckedSubstitutionGoals kernel Γ Δ σ goals)
+check-substitution-goals-from _ _ _ _ _ _ _ _ _ [] =
+  Right CheckedSubstitutionNil
+check-substitution-goals-from position comparisonFuel headBudget checkFuel
+    kernel Γ Δ σ checked (g ∷ goals) =
+  check-substitution-goal comparisonFuel headBudget checkFuel
+    kernel Γ Δ σ checked g
+    | Left err → Left (GoalFailureAt position err)
+    | Right accepted →
+        check-substitution-goals-from (S position) comparisonFuel
+          headBudget checkFuel kernel Γ Δ σ checked goals
+          | Left err → Left err
+          | Right rest → Right (CheckedSubstitutionCons accepted rest)
+
+
+;;; IV. Entire original-source program, not a synthetic HIR witness
+
+data KernelSubstitutionProgram :: Nat → Nat → Set
+  SubstitutionProgram :
+    List KernelRequest →
+    (Γ : Context n) → (Δ : Context m) →
+    (σ : Sub n m) → List (KernelSubstitutionGoal n) →
+    KernelSubstitutionProgram n m
+
+| Construct this only AFTER complete signature admission AND goal replay.
+| A partially checked list cannot inhabit this inductive data type.
+data VerifiedSubstitutionProgram ::
+  Signature k → KernelSubstitutionProgram n m → Set
+  SubstitutionProgramCommitted :
+    (keys : List Nat) → (kernel : KernelSignature Σ keys) →
+    KernelTypedMap kernel Γ Δ σ →
+    CheckedSubstitutionGoals kernel Γ Δ σ goals →
+    VerifiedSubstitutionProgram Σ
+      (SubstitutionProgram requests Γ Δ σ goals)
+
+committed-substitution-goals :
+  VerifiedSubstitutionProgram Σ
+    (SubstitutionProgram requests Γ Δ σ goals) → Nat
+committed-substitution-goals (SubstitutionProgramCommitted _ _ _ checked) =
+  verified-goal-count checked
+
+
+;;; V. One transaction checks the original signature first
+
+data SubstitutionProgramError :: Set
+  SubstitutionOriginalSignatureRejected : CertificationError →
+    SubstitutionProgramError
+  SubstitutionKernelAdmissionRejected : KernelAdmissionError →
+    SubstitutionProgramError
+  SubstitutionContextMapRejected : TypedMapError → SubstitutionProgramError
+  SubstitutionGoalBatchRejected : SubstitutionGoalError → SubstitutionProgramError
+
+replay-substitution-program :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (Σ : Signature k) → (program : KernelSubstitutionProgram n m) →
+  Either SubstitutionProgramError (VerifiedSubstitutionProgram Σ program)
+replay-substitution-program comparisonFuel headBudget checkFuel Σ
+    (SubstitutionProgram requests Γ Δ σ goals) =
+  certify checkFuel Σ
+    | Left err → Left (SubstitutionOriginalSignatureRejected err)
+    | Right certified →
+        admit-kernel-batch checkFuel (start-kernel certified) requests
+          | Left err → Left (SubstitutionKernelAdmissionRejected err)
+          | Right (Transaction keys kernel) →
+              check-typed-map checkFuel kernel Γ Δ σ
+                | Left err → Left (SubstitutionContextMapRejected err)
+                | Right checked →
+                    check-substitution-goals-from Z comparisonFuel
+                      headBudget checkFuel kernel Γ Δ σ checked goals
+                      | Left err → Left (SubstitutionGoalBatchRejected err)
+                      | Right completed →
+                          Right (SubstitutionProgramCommitted
+                            keys kernel checked completed)
+
+
+;;; VI. Report objects do not impersonate proof certificates
+
+data SubstitutionProgramStatus :: Set
+  SubstitutionAccepted : Nat → SubstitutionProgramStatus
+  SubstitutionRejected : SubstitutionProgramError → SubstitutionProgramStatus
+
+inspect-substitution-program :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (Σ : Signature k) → (program : KernelSubstitutionProgram n m) →
+  SubstitutionProgramStatus
+inspect-substitution-program comparisonFuel headBudget checkFuel Σ program =
+  replay-substitution-program comparisonFuel headBudget checkFuel Σ program
+    | Left err → SubstitutionRejected err
+    | Right checked → SubstitutionAccepted
+        (committed-substitution-goals checked)
+
+
+;;; VII. No partial commit, no implicit proof erasure
+
+| Production integration must perform an atomic handoff from this
+| VerifiedSubstitutionProgram to typed HIR. A printable status is never
+| proof evidence. The verification result is not published unless every
+| global declaration, dependent source image, and terminal goal succeeds.

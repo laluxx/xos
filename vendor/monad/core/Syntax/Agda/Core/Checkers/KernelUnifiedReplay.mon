@@ -1,0 +1,216 @@
+;;; KernelUnifiedReplay.mon --- Independently reconstructed β/ι/Σ/J traces
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core exact-endpoints kernel-replay subject-reduction
+
+;;; Commentary:
+
+ No untyped reduction function is allowed to manufacture definitional
+ equality. Every instruction invokes the ORIGINAL typed replay routine,
+ compares the computed source, target and type to the requested judgment,
+ and returns the proof constructed there. The only introduction rule for
+ a composite trace composes proofs at one identical intermediate term.
+
+ In particular the apparent computation snd (a,b) ↦ b is accepted only
+ when the certified fibre conversion of Cycle 96 supplies an inhabitant
+ of B[fst (a,b)] for b. A malicious compiler cannot replace that proof
+ with the weaker typing of b at B[a].
+
+ This is an executable proof-producing checker over the original SCExpr;
+ there is no separate normal-form grammar or evaluator signature.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelUnifiedReduction
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelSpineBetaReplay
+import Syntax.Agda.Core.Checkers.KernelNativeIotaReplay
+import Syntax.Agda.Core.Checkers.KernelSigmaJReplay
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelUnifiedReplay where
+
+
+;;; I. Precise failure algebra; never a success flag disguised as a proof
+
+data UnifiedReplayError :: Set
+  UnifiedFuel : UnifiedReplayError
+  UnifiedSourceRejected : NativeCheckError → UnifiedReplayError
+  UnifiedBetaRejected : SpineBetaError → UnifiedReplayError
+  UnifiedIotaRejected : NativeIotaReplayError → UnifiedReplayError
+  UnifiedPrimitiveRejected : PrimitiveError → UnifiedReplayError
+  UnifiedShapeMismatch : UnifiedReplayError
+  UnifiedWrongSource : UnifiedReplayError
+  UnifiedWrongTarget : UnifiedReplayError
+  UnifiedWrongType : UnifiedReplayError
+  UnifiedAt : Nat → UnifiedReplayError → UnifiedReplayError
+
+
+;;; II. Existential target is computed, not accepted from the caller
+
+data SomeUnifiedStep :: KernelSignature Σ keys → Context n →
+                        Term n → Term n → UnifiedInstruction → Set
+  UnifiedStepFound : (target : Term n) →
+    KernelUnifiedStep kernel Γ source target A instruction →
+    SomeUnifiedStep kernel Γ source A instruction
+
+
+;;; III. Rebuild and type-check exactly one step
+
+replay-unified-one : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source A : Term n) → KernelHasType kernel Γ source A →
+  (instruction : UnifiedInstruction) →
+  Either UnifiedReplayError (SomeUnifiedStep kernel Γ source A instruction)
+replay-unified-one Z _ _ _ _ _ _ = Left UnifiedFuel
+replay-unified-one (S fuel) kernel Γ source A typed ReduceNativeBeta =
+  reconstruct-spine-beta fuel kernel Γ source
+    | Left err → Left (UnifiedBetaRejected err)
+    | Right (SpineBetaFound original target T proof) →
+        same-scoped original source
+          | Nothing → Left UnifiedWrongSource
+          | Just refl →
+              same-scoped T A
+                | Nothing → Left UnifiedWrongType
+                | Just refl → Right (UnifiedStepFound target (UnifiedBeta proof))
+
+replay-unified-one (S fuel) kernel Γ (Case s motive arms) A typed ReduceNativeIota =
+  reconstruct-native-iota fuel kernel Γ s motive arms
+    | Left err → Left (UnifiedIotaRejected err)
+    | Right (NativeIotaFound original target T proof) →
+        same-scoped original (Case s motive arms)
+          | Nothing → Left UnifiedWrongSource
+          | Just refl →
+              same-scoped T A
+                | Nothing → Left UnifiedWrongType
+                | Just refl → Right (UnifiedStepFound target (UnifiedIota proof))
+replay-unified-one (S fuel) _ _ _ _ _ ReduceNativeIota =
+  Left UnifiedShapeMismatch
+
+| Each primitive branch matches its *original* proof constructor, not a
+| primitive success tag. Wrong labels therefore cannot reuse certificates.
+replay-unified-one (S fuel) kernel Γ
+    (First (Pair x y (Sigma D B))) A typed ReduceNativeFirst =
+  reconstruct-primitive fuel kernel Γ (First (Pair x y (Sigma D B)))
+    | Left err → Left (UnifiedPrimitiveRejected err)
+    | Right (PrimitiveFound original target T
+        (FirstComputed x y D B source-proof target-proof)) →
+        same-scoped original (First (Pair x y (Sigma D B)))
+          | Nothing → Left UnifiedWrongSource
+          | Just refl →
+              same-scoped T A
+                | Nothing → Left UnifiedWrongType
+                | Just refl →
+                    Right (UnifiedStepFound target
+                      (UnifiedFirst (FirstComputed x y D B source-proof target-proof)))
+    | Right _ → Left UnifiedShapeMismatch
+replay-unified-one (S fuel) _ _ _ _ _ ReduceNativeFirst =
+  Left UnifiedShapeMismatch
+
+replay-unified-one (S fuel) kernel Γ
+    (Second (Pair x y (Sigma D B))) A typed ReduceNativeSecond =
+  reconstruct-primitive fuel kernel Γ (Second (Pair x y (Sigma D B)))
+    | Left err → Left (UnifiedPrimitiveRejected err)
+    | Right (PrimitiveFound original target T
+        (SecondComputed x y D B source-proof target-proof)) →
+        same-scoped original (Second (Pair x y (Sigma D B)))
+          | Nothing → Left UnifiedWrongSource
+          | Just refl →
+              same-scoped T A
+                | Nothing → Left UnifiedWrongType
+                | Just refl →
+                    Right (UnifiedStepFound target
+                      (UnifiedSecond (SecondComputed x y D B source-proof target-proof)))
+    | Right _ → Left UnifiedShapeMismatch
+replay-unified-one (S fuel) _ _ _ _ _ ReduceNativeSecond =
+  Left UnifiedShapeMismatch
+
+replay-unified-one (S fuel) kernel Γ
+    (ElimJ D x P base y path) A typed ReduceNativeJ =
+  reconstruct-primitive fuel kernel Γ (ElimJ D x P base y path)
+    | Left err → Left (UnifiedPrimitiveRejected err)
+    | Right (PrimitiveFound original target T
+        (JComputed D x P base source-proof target-proof)) →
+        same-scoped original (ElimJ D x P base y path)
+          | Nothing → Left UnifiedWrongSource
+          | Just refl →
+              same-scoped T A
+                | Nothing → Left UnifiedWrongType
+                | Just refl →
+                    Right (UnifiedStepFound target
+                      (UnifiedJ (JComputed D x P base source-proof target-proof)))
+    | Right _ → Left UnifiedShapeMismatch
+replay-unified-one (S fuel) _ _ _ _ _ ReduceNativeJ =
+  Left UnifiedShapeMismatch
+
+
+;;; IV. Finite trace replay; failure never exports a successful prefix
+
+data SomeUnifiedSteps :: KernelSignature Σ keys → Context n →
+                         Term n → Term n → List UnifiedInstruction → Set
+  UnifiedStepsFound : (target : Term n) →
+    KernelUnifiedSteps kernel Γ source A instructions target →
+    SomeUnifiedSteps kernel Γ source A instructions
+
+replay-unified-steps : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source A : Term n) → KernelHasType kernel Γ source A →
+  (instructions : List UnifiedInstruction) →
+  Either UnifiedReplayError (SomeUnifiedSteps kernel Γ source A instructions)
+replay-unified-steps _ kernel Γ source A typed [] =
+  Right (UnifiedStepsFound source (UnifiedDone typed))
+replay-unified-steps Z _ _ _ _ _ (_ ∷ _) = Left UnifiedFuel
+replay-unified-steps (S fuel) kernel Γ source A typed (tag ∷ rest) =
+  replay-unified-one fuel kernel Γ source A typed tag
+    | Left err → Left (UnifiedAt Z err)
+    | Right (UnifiedStepFound middle first) →
+        replay-unified-steps fuel kernel Γ middle A
+          (unified-step-target first) rest
+          | Left (UnifiedAt position err) → Left (UnifiedAt (S position) err)
+          | Left err → Left err
+          | Right (UnifiedStepsFound target tail) →
+              Right (UnifiedStepsFound target (UnifiedTake first tail))
+
+
+;;; V. A compiler request must name exactly the independently found target
+
+replay-exact-unified : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (instructions : List UnifiedInstruction) →
+  (source target A : Term n) →
+  Either UnifiedReplayError
+    (CheckedUnifiedTrace kernel Γ instructions source target A)
+replay-exact-unified Z _ _ _ _ _ _ = Left UnifiedFuel
+replay-exact-unified (S fuel) kernel Γ instructions source target A =
+  check-native-term fuel kernel Γ source A
+    | Left err → Left (UnifiedSourceRejected err)
+    | Right (NativeDone typed) →
+        replay-unified-steps fuel kernel Γ source A typed instructions
+          | Left err → Left err
+          | Right (UnifiedStepsFound actual proof) →
+              same-scoped actual target
+                | Nothing → Left UnifiedWrongTarget
+                | Just refl → Right (UnifiedTraceAccepted typed proof)
+
+
+;;; VI. Diagnostic surface - intentionally not a kernel derivation
+
+data UnifiedReplayReport :: Set
+  UnifiedAccepted : Nat → UnifiedReplayReport
+  UnifiedRejected : UnifiedReplayError → UnifiedReplayReport
+
+inspect-unified : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (instructions : List UnifiedInstruction) →
+  (source target A : Term n) → UnifiedReplayReport
+inspect-unified fuel kernel Γ steps source target A =
+  replay-exact-unified fuel kernel Γ steps source target A
+    | Left err → UnifiedRejected err
+    | Right _ → UnifiedAccepted (unified-instruction-count steps)

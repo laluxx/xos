@@ -1,0 +1,136 @@
+;;; KernelSigmaHeadNaturality.mon --- Typed substitution of Σ computation
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core sigma substitution naturality subject-reduction
+
+;;; Commentary:
+
+ Abstract. The β-rule for the second projection is stable under a typed
+ dependent substitution. The subtlety is that its fibre is evaluated at
+ fst(pair), not directly at the pair's first field. Substitution therefore
+ acts both on the fibre under one binder AND on the actual scrutinee.
+
+       Γ ⊢ snd (a,b) ≡ b : B[fst(a,b)]
+       Δ ⊢ σ : Γ
+       -----------------------------------------------------------
+       Δ ⊢ snd (a[σ],b[σ]) ≡ b[σ] :
+                     B[lift σ][fst(a[σ],b[σ])]
+
+ This module does not invent a reduction rule after substitution. Both
+ source and target reduction certificates are independently replayed
+ against one immutable KernelSignature. An existing typed substitution
+ certificate is checked alongside the motive interchange proof, and
+ exact term/type equalities connect its endpoints to the reconstructed
+ destination certificate. A late failure rejects the entire operation.
+
+ A general normalization theorem is not assumed. This is a complete
+ checked naturality operation for the explicitly annotated Σ head redex.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelSubstitutionJudgments
+import Syntax.Agda.Core.Rules.KernelInterchangeLaws
+import Syntax.Agda.Core.Rules.KernelSigmaJJudgments
+import Syntax.Agda.Core.Checkers.KernelSubstitutionChecking
+import Syntax.Agda.Core.Checkers.KernelInterchangeChecking
+import Syntax.Agda.Core.Checkers.KernelSigmaJReplay
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelSigmaHeadNaturality where
+
+
+;;; I. The commuting square at the original dependent result type
+
+data SecondHeadNaturality ::
+  KernelSignature Σ keys → Context n → Context m → Sub n m →
+  Term n → Term n → Term n → Term (S n) → Set
+  SecondHeadCommutes :
+    ExactPrimitive kernel Γ
+      (Second (Pair x y (Sigma A B))) y
+      (instantiate n B (First (Pair x y (Sigma A B)))) →
+    KernelCheckedSubstitution kernel Γ Δ σ
+      (Second (Pair x y (Sigma A B)))
+      (instantiate n B (First (Pair x y (Sigma A B)))) →
+    MotiveInterchange σ B (First (Pair x y (Sigma A B))) →
+    ExactPrimitive kernel Δ
+      (Second (Pair (reindex σ x) (reindex σ y)
+        (Sigma (reindex σ A) (reindex (lift σ) B))))
+      (reindex σ y)
+      (instantiate m (reindex (lift σ) B)
+        (First (Pair (reindex σ x) (reindex σ y)
+          (Sigma (reindex σ A) (reindex (lift σ) B))))) →
+    reindex σ (Second (Pair x y (Sigma A B))) ≡
+      Second (Pair (reindex σ x) (reindex σ y)
+        (Sigma (reindex σ A) (reindex (lift σ) B))) →
+    reindex σ (instantiate n B (First (Pair x y (Sigma A B)))) ≡
+      instantiate m (reindex (lift σ) B)
+        (First (Pair (reindex σ x) (reindex σ y)
+          (Sigma (reindex σ A) (reindex (lift σ) B)))) →
+    SecondHeadNaturality kernel Γ Δ σ x y A B
+
+
+;;; II. Failure algebra separates checking from syntactic equations
+
+data HeadNaturalityError :: Set
+  HeadSourceRejected : PrimitiveError → HeadNaturalityError
+  HeadSubstitutionRejected : KernelSubstitutionError → HeadNaturalityError
+  HeadInterchangeRejected : InterchangeError → HeadNaturalityError
+  HeadDestinationRejected : PrimitiveError → HeadNaturalityError
+  HeadWrongSubstitutedSource : HeadNaturalityError
+  HeadWrongSubstitutedType : HeadNaturalityError
+
+
+;;; III. Exact, rechecked substitution square
+
+replay-second-head-naturality : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  (x y A : Term n) → (B : Term (S n)) →
+  Either HeadNaturalityError
+    (SecondHeadNaturality kernel Γ Δ σ x y A B)
+replay-second-head-naturality fuel kernel Γ Δ σ x y A B =
+  let pair = Pair x y (Sigma A B)
+      source = Second pair
+      T = instantiate n B (First pair)
+      x′ = reindex σ x
+      y′ = reindex σ y
+      A′ = reindex σ A
+      B′ = reindex (lift σ) B
+      pair′ = Pair x′ y′ (Sigma A′ B′)
+      source′ = Second pair′
+      T′ = instantiate m B′ (First pair′)
+  in replay-exact-primitive fuel kernel Γ source y T
+    | Left err → Left (HeadSourceRejected err)
+    | Right original →
+        recheck-kernel-substitution fuel kernel Γ Δ σ source T
+          | Left err → Left (HeadSubstitutionRejected err)
+          | Right transported →
+              check-motive-interchange σ B (First pair)
+                | Left err → Left (HeadInterchangeRejected err)
+                | Right fibre-square →
+                    replay-exact-primitive fuel kernel Δ source′ y′ T′
+                      | Left err → Left (HeadDestinationRejected err)
+                      | Right destination →
+                          same-scoped (reindex σ source) source′
+                            | Nothing → Left HeadWrongSubstitutedSource
+                            | Just refl →
+                                same-scoped (reindex σ T) T′
+                                  | Nothing → Left HeadWrongSubstitutedType
+                                  | Just refl →
+                                      Right (SecondHeadCommutes original
+                                        transported fibre-square destination
+                                        refl refl)
+
+
+;;; IV. Boundary of the verified operation
+
+| No source-level equality witness is obtained from a Boolean. Neither
+| ordinary conversion nor propositional equality is silently promoted
+| into kernel authority. This proof is restricted to a finite, concrete
+| substitution and a certified head redex; it is not proof of global NbE.

@@ -1,0 +1,355 @@
+;;; KernelProgramEvidence.mon --- Derivation-preserving native compiler handoff
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core mutaform proof-irrelevance native-hir kernel-judgment
+
+;;; Commentary:
+
+ This module exposes only logical interpretations of goals which have
+ already been checked by KernelProgramChecking. For ordinary constructor
+ and case expressions it returns KernelHasType; for ι it returns BOTH
+ endpoint typings AND the defining KernelConverts proof. This avoids the
+ common mistake of treating raw reduction endpoints as typed evidence.
+
+ The compiler can use this interface to attach derivations to HIR nodes,
+ but may not infer evidence from a debug summary or a parser flag. Native
+ binary encoding, decoding and independent proof-object replay are still
+ separate bootstrap obligations. There is no second term representation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelProgramGoals
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelConversionReplay
+import Syntax.Agda.Core.Checkers.KernelNativeIotaReplay
+import Syntax.Agda.Core.Checkers.KernelLinkedCaseReplay
+import Syntax.Agda.Core.Checkers.KernelLinkedIotaReplay
+import Syntax.Agda.Core.Rules.TypedConversionRequests
+import Syntax.Agda.Core.Rules.KernelHeadTrace
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Rules.KernelSubstitutionJudgments
+import Syntax.Agda.Core.Rules.KernelDerivationAction
+import Syntax.Agda.Core.Rules.KernelInductiveAction
+import Syntax.Agda.Core.Checkers.KernelInductiveTraceAction
+import Syntax.Agda.Core.Checkers.KernelCaseInterchangeReplay
+import Syntax.Agda.Core.Checkers.KernelTypedFusionReplay
+import Syntax.Agda.Core.Checkers.KernelSigmaJReplay
+import Syntax.Agda.Core.Checkers.KernelSigmaJSubstitution
+import Syntax.Agda.Core.Rules.KernelUnifiedReduction
+import Syntax.Agda.Core.Checkers.KernelUnifiedReplay
+import Syntax.Agda.Core.Checkers.KernelWeakHeadNormalization
+import Syntax.Agda.Core.Checkers.KernelBootstrapCaseNormalization
+import Syntax.Agda.Core.Rules.KernelSigmaJJudgments
+
+import Syntax.Agda.Core.Rules.KernelDefinitionalEquality
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+import Syntax.Agda.Core.Rules.KernelDependentElimination
+import Syntax.Agda.Core.Rules.KernelRecordConversion
+import Syntax.Agda.Core.Rules.KernelScopedUniverseAdmission
+import Syntax.Agda.Core.Checkers.KernelRecursorPublication
+import Syntax.Agda.Core.Checkers.KernelDefinitionAdmission
+import Syntax.Agda.Core.Rules.KernelRecursorFormation
+import Syntax.Agda.Core.Syntax.IndexRefinements
+import Syntax.Agda.Core.Syntax.DependentEquationTelescopes
+import Syntax.Agda.Core.Rules.KernelIndexSolutions
+import Syntax.Agda.Core.Checkers.KernelIndexedUnification
+import Syntax.Agda.Core.Rules.KernelSingletonContraction
+import Syntax.Agda.Core.Rules.KernelSingletonReplay
+module Syntax.Agda.Core.Rules.KernelProgramEvidence where
+
+
+;;; I. Retain typing judgments, not just their erased endpoint summaries
+
+data KernelJudgment :: KernelSignature Σ keys → Context n → Set
+  HasIndexSolution : (plan : IndexRefinementPlan n m) →
+    (requests : DependentEquationRequests n count) → CheckedIndexSolution kernel Γ plan requests →
+    KernelJudgment kernel Γ
+
+  | This receipt retains actual J, both original context maps and
+  | the checked dependent-continuation transport; no conversion shortcut.
+  HasSingletonContraction : (A t : Term n) →
+    (C : Term (S (S n))) → (base : Term n) →
+    KernelSingletonContraction kernel Γ A t C base →
+    KernelJudgment kernel Γ
+  | No proof erasure is permitted at this handoff. Retain the full replay
+  | receipt, including its six original-source agreement witnesses.
+  HasSingletonReplay : (A t : Term n) →
+    (C : Term (S (S n))) → (base : Term n) →
+    (source : Context (S (S n))) →
+    (collapse : Sub (S (S n)) n) →
+    (expand : Sub n (S (S n))) →
+    (law J transport : Term (S (S n))) →
+    KernelSingletonReplay kernel Γ A t C base
+      source collapse expand law J transport →
+    KernelJudgment kernel Γ
+  HasUniverse : (A : Term n) → (ℓ : Level) →
+                KernelHasType kernel Γ A (U ℓ) → KernelJudgment kernel Γ
+
+  HasExpression : (term A : Term n) →
+                  KernelHasType kernel Γ term A → KernelJudgment kernel Γ
+
+  HasTypedConversion : (source target A : Term n) →
+                       KernelHasType kernel Γ source A →
+                       KernelHasType kernel Γ target A →
+                       KernelConverts kernel Γ source target →
+                       KernelJudgment kernel Γ
+
+  | The target context may differ from the source program context.
+  | Store the checked morphism and BOTH typings instead of pretending
+  | that its target is a term of the original Γ.
+  HasSubstitutedExpression :
+    (m : Nat) → (Δ : Context m) → (σ : Sub n m) →
+    (term A : Term n) → (target B : Term m) →
+    ExactKernelSubstitution kernel Γ Δ σ term A target B →
+    KernelJudgment kernel Γ
+
+  HasDerivedExpression :
+    (m : Nat) → (Δ : Context m) → (σ : Sub n m) →
+    (t A : Term n) → (target B : Term m) →
+    KernelExactDerivedTyping kernel Γ Δ σ t A target B →
+    KernelJudgment kernel Γ
+
+  HasInductiveTransport :
+    (m : Nat) → (Δ : Context m) → (σ : Sub n m) →
+    (t A : Term n) → (target B : Term m) →
+    ExactKernelInductiveAction kernel Γ Δ σ t A target B →
+    KernelJudgment kernel Γ
+
+  HasInductiveTrace :
+    (m : Nat) → (Δ : Context m) → (σ : Sub n m) →
+    List HeadInstruction → (source target A : Term n) →
+    (expected B : Term m) →
+    ExactInductiveNaturalTrace kernel Γ Δ σ instructions
+      source target A expected B →
+    KernelJudgment kernel Γ
+
+  HasCaseInterchange :
+    (m : Nat) → (Δ : Context m) → (σ : Sub n m) →
+    (s : Term n) → (P : Term (S n)) →
+    List (Nat, Term n) → (A : Term n) →
+    (expected B : Term m) →
+    ExactKernelCaseInterchange kernel Γ Δ σ s P branches A expected B →
+    KernelJudgment kernel Γ
+
+  HasTypedFusion :
+    (m k : Nat) → (Δ : Context m) → (Θ : Context k) →
+    (σ : Sub n m) → (τ : Sub m k) →
+    (t A : Term n) → (result B : Term k) →
+    ExactKernelTypedFusion kernel Γ Δ Θ σ τ t A result B →
+    KernelJudgment kernel Γ
+
+  HasDependentJTransport :
+    (m : Nat) → (Δ : Context m) → (σ : Sub n m) →
+    (A x : Term n) → (P : Term (S (S n))) →
+    (base y path : Term n) → (result expected : Term m) →
+    ExactTransportedJ kernel Γ Δ σ A x P base y path result expected →
+    KernelJudgment kernel Γ
+
+  HasIotaEquality : (source target A : Term n) →
+                    KernelHasType kernel Γ source A →
+                    KernelHasType kernel Γ target A →
+                    KernelConverts kernel Γ source target →
+                    KernelJudgment kernel Γ
+
+
+;;; II. Every case is handled by the proof, not by a quoted source tag
+
+goal-judgment : (goal : KernelGoal n) →
+                CheckedKernelGoal kernel Γ goal → KernelJudgment kernel Γ
+goal-judgment (GoalIndexSolution budget plan requests) (GoalHasIndexSolution checked) =
+  HasIndexSolution plan requests checked
+
+goal-judgment (GoalSingletonContraction A t C base) (GoalHasSingletonContraction checked) =
+  HasSingletonContraction A t C base checked
+
+goal-judgment (GoalSingletonReplay A t C base source collapse expand law J transport)
+    (GoalHasSingletonReplay checked) =
+  HasSingletonReplay A t C base source collapse expand law J transport checked
+
+goal-judgment (GoalRecursorApproximation unfoldBudget headBudget depth family
+    motive methods seed input target A) (GoalHasRecursorApproximation proof) =
+  HasTypedConversion (recursor-approx-source proof) target A
+    (recursor-approx-source-typing proof) (recursor-approx-target-typing proof)
+    (recursor-approx-conversion proof)
+
+goal-judgment (GoalGuardedDefinitionDelta id input target)
+  (GoalHasGuardedDefinitionDelta (GuardedDeltaChecked A source reduct conversion)) =
+  HasTypedConversion (App (Global id) input) target A source reduct conversion
+
+goal-judgment (GoalDefinitionDelta id target)
+  (GoalHasDefinitionDelta (DefinitionDeltaChecked A source reduct conversion)) =
+  HasTypedConversion (Global id) target A source reduct conversion
+
+goal-judgment (GoalScopedUniverseTyping solveBudget closeBudget rigids metas policy input
+      sourceΓ source sourceType expected expectedType)
+    (GoalHasScopedUniverseTyping proof) =
+  HasExpression expected expectedType (scoped-universe-typing proof)
+
+goal-judgment (GoalRecordEta limit receiver expected expectedType)
+    (GoalHasRecordEta proof) =
+  HasTypedConversion receiver expected expectedType
+    (record-conversion-source proof) (record-conversion-target proof)
+    (record-conversion-equality proof)
+
+goal-judgment (GoalRecordProjectionBeta id field values expected expectedType)
+    (GoalHasRecordProjectionBeta proof) =
+  HasTypedConversion (Proj field (Record id values)) expected expectedType
+    (record-conversion-source proof) (record-conversion-target proof)
+    (record-conversion-equality proof)
+
+goal-judgment (GoalDependentSpine budget headBudget prefix Tin views result resultType)
+    (GoalHasDependentSpine proof) =
+  HasExpression result resultType (spine-result-typing proof)
+
+goal-judgment (GoalSigmaProjectionTransport budget headBudget pair A B D C ℓ k)
+    (GoalHasSigmaProjectionTransport proof) =
+  HasExpression (Second pair) (instantiate n B (First pair))
+    (sigma-returned-second proof)
+
+goal-judgment (GoalDefinitionalEquality budget headBudget left right A)
+    (GoalHasDefinitionalEquality proof) =
+  HasTypedConversion left right A
+    (checked-definition-source proof) (checked-definition-target proof)
+    (checked-definition-conversion proof)
+
+goal-judgment
+    (GoalDependentJTransport m Δ σ A x P base y path result expected)
+    (GoalHasDependentJTransport proof) =
+  HasDependentJTransport m Δ σ A x P base y path result expected proof
+
+goal-judgment (GoalUnifiedTrace steps source target A)
+    (GoalHasUnifiedTrace proof) =
+  HasTypedConversion source target A
+    (unified-trace-source proof) (unified-trace-target proof)
+    (unified-trace-equality proof)
+
+goal-judgment (GoalMixedHeadNormalization limit source target A)
+    (GoalHasMixedHeadNormalization proof) =
+  HasTypedConversion source target A
+    (mixed-exact-source proof) (mixed-exact-typing proof)
+    (mixed-exact-conversion proof)
+
+goal-judgment (GoalWeakHeadNormalization limit source target A)
+    (GoalHasWeakHeadNormalization proof) =
+  HasTypedConversion source target A
+    (exact-weak-head-source proof) (exact-weak-head-target proof)
+    (exact-weak-head-equality proof)
+
+goal-judgment (GoalPrimitiveReduction source target A)
+    (GoalHasPrimitiveReduction (PrimitiveExact step)) =
+  HasTypedConversion source target A
+    (primitive-original step) (primitive-result step)
+    (primitive-conversion step)
+
+goal-judgment (GoalTerm term A) (GoalHasTerm proof) =
+  HasExpression term A proof
+
+goal-judgment (GoalSort A ℓ) (GoalHasSort (SortInKernel k typed) refl) =
+  HasUniverse A k typed
+
+goal-judgment (GoalConstructor family ctor args result A)
+    (GoalHasConstructor canonical refl refl) =
+  HasExpression result A (KConstructor canonical)
+
+goal-judgment (GoalCase family scrutinee motive arms result A)
+    (GoalHasCase checked refl refl refl refl) =
+  HasExpression result A (KClosedCase checked)
+
+goal-judgment (GoalLinkedCase family scrutinee motive arms result A)
+    (GoalHasLinkedCase certificate) =
+  HasExpression result A (linked-case-typing certificate)
+
+goal-judgment (GoalLinkedIota family scrutinee motive arms source target A)
+    (GoalHasLinkedIota certificate) =
+  HasIotaEquality source target A (linked-iota-source-typing certificate)
+    (linked-iota-target-typing certificate)
+    (linked-iota-conversion certificate)
+
+goal-judgment (GoalHeadTrace instructions source target A)
+    (GoalHasHeadTrace trace) =
+  HasTypedConversion source target A (head-trace-source trace)
+    (head-trace-target trace) (head-trace-conversion trace)
+
+goal-judgment (GoalSubstitution m Δ σ term A target B)
+    (GoalHasSubstitution proof) =
+  HasSubstitutedExpression m Δ σ term A target B proof
+
+goal-judgment (GoalDerivationTransport m Δ σ term A target B)
+    (GoalHasDerivedTransport proof) =
+  HasDerivedExpression m Δ σ term A target B proof
+
+goal-judgment (GoalInductiveTransport m Δ σ t A target B)
+    (GoalHasInductiveTransport action) =
+  HasInductiveTransport m Δ σ t A target B action
+
+goal-judgment (GoalInductiveTrace m Δ σ steps source target A expected B)
+    (GoalHasInductiveTrace natural) =
+  HasInductiveTrace m Δ σ steps source target A expected B natural
+
+goal-judgment (GoalCaseInterchange m Δ σ s P branches A expected B)
+    (GoalHasCaseInterchange proof) =
+  HasCaseInterchange m Δ σ s P branches A expected B proof
+
+goal-judgment (GoalTypedFusion m k Δ Θ σ τ t A result B)
+    (GoalHasTypedFusion proof) =
+  HasTypedFusion m k Δ Θ σ τ t A result B proof
+
+goal-judgment (GoalTypedTrace initial instructions source target A)
+    (GoalHasTypedTrace trace) =
+  HasTypedConversion source target A (transcript-source-typing trace)
+    (transcript-target-typing trace) (transcript-equality trace)
+
+goal-judgment (GoalNativeIota family scrutinee motive arms source target A)
+    (GoalHasNativeIota (ExactIota (NativeIotaCertified case refl refl src dst conversion)
+      refl refl refl refl)) =
+  HasIotaEquality source target A src dst conversion
+
+goal-judgment (GoalIota family scrutinee motive arms source target A)
+    (GoalHasIota (ReplayedIota case src dst conversion) refl refl refl) =
+  HasIotaEquality source target A src dst conversion
+
+
+;;; III. A whole checked batch becomes a typed compiler worklist
+
+| This projection does not erase or forge any witness: the output contains
+| the exact original KernelHasType and KernelConverts derivations.
+judgments-of : (goals : List (KernelGoal n)) →
+               CheckedGoalBatch kernel Γ goals → List (KernelJudgment kernel Γ)
+judgments-of [] GoalsNil = []
+judgments-of (goal ∷ rest) (GoalsCons proof tail) =
+  goal-judgment goal proof ∷ judgments-of rest tail
+
+judgment-term-count : List (KernelJudgment kernel Γ) → Nat
+judgment-term-count [] = Z
+judgment-term-count (HasUniverse _ _ _ ∷ rest) =
+  S (judgment-term-count rest)
+judgment-term-count (HasExpression _ _ _ ∷ rest) =
+  S (judgment-term-count rest)
+judgment-term-count (HasTypedConversion _ _ _ _ _ _ ∷ rest) =
+  S (judgment-term-count rest)
+judgment-term-count (HasSubstitutedExpression _ _ _ _ _ _ _ _ ∷ rest) =
+  S (judgment-term-count rest)
+judgment-term-count (HasDerivedExpression _ _ _ _ _ _ _ _ ∷ rest) =
+  S (judgment-term-count rest)
+judgment-term-count (HasInductiveTransport _ _ _ _ _ _ _ _ ∷ rest) =
+  S (judgment-term-count rest)
+judgment-term-count (HasInductiveTrace _ _ _ _ _ _ _ _ _ _ ∷ rest) =
+  S (judgment-term-count rest)
+judgment-term-count (HasCaseInterchange _ _ _ _ _ _ _ _ _ ∷ rest) =
+  S (judgment-term-count rest)
+judgment-term-count (HasTypedFusion _ _ _ _ _ _ _ _ _ _ _ ∷ rest) =
+  S (judgment-term-count rest)
+judgment-term-count (HasDependentJTransport _ _ _ _ _ _ _ _ _ _ ∷ rest) =
+  S (judgment-term-count rest)
+judgment-term-count (HasIotaEquality _ _ _ _ _ _ ∷ rest) =
+  S (judgment-term-count rest)
+
+| A native compiler must still independently check the proof payload; an
+| in-memory GADT value is not authenticated merely by serialization.

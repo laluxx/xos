@@ -1,0 +1,222 @@
+;;; StackRecursive.mon --- Concrete logical stack frames for recursive word programs
+
+:author Laluxx
+:version 0.10.0
+:keywords CakeML word_to_stack StackLang call frame bitmap later
+
+;;; Commentary:
+
+| This IR makes ordinary-call frame storage explicit. Each live word slot
+| is assigned one dense, nonnegative offset in a canonical ascending order.
+| The target does not carry a mutable copy of the entire caller environment:
+| its continuation owns a layout plus values stored in a contiguous vector.
+| Call and return remain separate transitions, tail calls do not allocate.
+|
+| Stack offsets here are word indices in a private logical frame, not bytes
+| from RSP or RBP. There is no return-address convention, register allocator,
+| bitmap root semantics, finite heap, or executable x86-64 call instruction.
+| This distinction is essential before a later Stack-to-Lab proof.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Builtin.String
+import Compiler.IR.Operation
+import Compiler.IR.WordRecursive
+import Compiler.IR.RuntimeHIR
+
+module Compiler.IR.StackRecursive where
+
+
+;;; I. A frame layout maps every saved word to a unique dense offset
+
+type StackOffset = Nat
+
+
+data StackLocation :: Set
+  StackAt : WordSlot → StackOffset → StackLocation
+
+
+data StackLayout :: Set
+  StackSlots : Nat → List StackLocation → StackLayout
+
+
+stack-location-word : StackLocation → WordSlot
+stack-location-word (StackAt word _) = word
+
+
+stack-location-offset : StackLocation → StackOffset
+stack-location-offset (StackAt _ offset) = offset
+
+
+stack-layout-size : StackLayout → Nat
+stack-layout-size (StackSlots count _) = count
+
+
+stack-layout-locations : StackLayout → List StackLocation
+stack-layout-locations (StackSlots _ locations) = locations
+
+
+stack-layout-words : StackLayout → List WordSlot
+stack-layout-words (StackSlots _ locations) = stack-location-words locations
+
+
+stack-location-words : List StackLocation → List WordSlot
+stack-location-words [] = []
+stack-location-words (StackAt word _ ∷ rest) =
+  word ∷ stack-location-words rest
+
+
+stack-location-offsets : List StackLocation → List StackOffset
+stack-location-offsets [] = []
+stack-location-offsets (StackAt _ offset ∷ rest) =
+  offset ∷ stack-location-offsets rest
+
+
+stack-layout-empty? : StackLayout → Bool
+stack-layout-empty? (StackSlots Z []) = True
+stack-layout-empty? _ = False
+
+
+stack-layout-capacity : StackLayout → Nat
+stack-layout-capacity layout = length (stack-layout-locations layout)
+
+
+;;; II. Target instruction grammar retains all lexical and effect identity
+
+data StackInstruction :: Set
+  SPrimitive : WordBinder → Operation → List WordAtom → StackInstruction
+  SForeign : WordBinder → String → List WordAtom → StackInstruction
+
+
+data StackStep :: Set
+  SSave : ClosureId → Nat → List WordAtom → StackStep
+  SExecute : StackInstruction → StackStep
+  SCall : WordBinder → Nat → ClosureId → List WordAtom →
+          StackLayout → StackStep
+  SIfZero : WordAtom → List StackStep → List StackStep → StackStep
+
+
+data StackExit :: RuntimeType → Set
+  SReturn : WordAtom → StackExit result
+  STail : Nat → ClosureId → List WordAtom → StackExit result
+  SExitIfZero : WordAtom → StackExit result → StackExit result →
+                StackExit result
+
+
+stack-instruction-binder : StackInstruction → WordBinder
+stack-instruction-binder (SPrimitive binder _ _) = binder
+stack-instruction-binder (SForeign binder _ _) = binder
+
+
+stack-instruction-operands : StackInstruction → List WordAtom
+stack-instruction-operands (SPrimitive _ _ args) = args
+stack-instruction-operands (SForeign _ _ args) = args
+
+
+stack-call-layout : StackStep → Maybe StackLayout
+stack-call-layout (SCall _ _ _ _ layout) = Just layout
+stack-call-layout _ = Nothing
+
+
+stack-call-label : StackStep → Maybe Nat
+stack-call-label (SCall _ code _ _ _) = Just code
+stack-call-label _ = Nothing
+
+
+stack-call-frame-words : StackStep → List WordSlot
+stack-call-frame-words (SCall _ _ _ _ layout) = stack-layout-words layout
+stack-call-frame-words _ = []
+
+
+stack-exit-tail? : StackExit result → Bool
+stack-exit-tail? (STail _ _ _) = True
+stack-exit-tail? (SReturn _) = False
+stack-exit-tail? (SExitIfZero _ yes no) =
+  stack-exit-tail? yes or stack-exit-tail? no
+
+
+;;; III. Code table is first-order and retains result-type indices
+
+data StackCode :: Set
+  SCode : CodeId → Nat → List WordFormal → List WordFormal →
+          (result : RuntimeType) → List StackStep → StackExit result →
+          StackCode
+
+
+data StackProgram :: Set
+  SProgram : String → List WordFormal → List RuntimeForeign →
+             (result : RuntimeType) → List StackCode →
+             List StackStep → StackExit result → StackProgram
+
+
+stack-code-source : StackCode → CodeId
+stack-code-source (SCode source _ _ _ _ _ _) = source
+
+
+stack-code-label : StackCode → Nat
+stack-code-label (SCode _ label _ _ _ _ _) = label
+
+
+stack-code-captures : StackCode → List WordFormal
+stack-code-captures (SCode _ _ captures _ _ _ _) = captures
+
+
+stack-code-arguments : StackCode → List WordFormal
+stack-code-arguments (SCode _ _ _ args _ _ _) = args
+
+
+stack-code-result : StackCode → RuntimeType
+stack-code-result (SCode _ _ _ _ result _ _) = result
+
+
+stack-code-body : StackCode → List StackStep
+stack-code-body (SCode _ _ _ _ _ body _) = body
+
+
+stack-code-formals : StackCode → List WordFormal
+stack-code-formals code =
+  _++_ (stack-code-captures code) (stack-code-arguments code)
+
+
+find-stack-code : Nat → List StackCode → Maybe StackCode
+find-stack-code _ [] = Nothing
+find-stack-code label (code ∷ rest) =
+  (if (nat-equal? label (stack-code-label code))
+      (Just code)
+      (find-stack-code label rest))
+
+
+stack-program-code-table : StackProgram → List StackCode
+stack-program-code-table (SProgram _ _ _ _ codes _ _) = codes
+
+
+stack-program-parameters : StackProgram → List WordFormal
+stack-program-parameters (SProgram _ params _ _ _ _ _) = params
+
+
+stack-program-main : StackProgram → List StackStep
+stack-program-main (SProgram _ _ _ _ _ steps _) = steps
+
+
+stack-step-count : List StackStep → Nat
+stack-step-count [] = 0
+stack-step-count (SIfZero _ yes no ∷ rest) =
+  S (stack-step-count yes + stack-step-count no + stack-step-count rest)
+stack-step-count (_ ∷ rest) = S (stack-step-count rest)
+
+
+stack-code-size : List StackCode → Nat
+stack-code-size [] = 0
+stack-code-size (SCode _ _ _ _ _ body _ ∷ rest) =
+  stack-step-count body + stack-code-size rest
+
+
+stack-program-size : StackProgram → Nat
+stack-program-size (SProgram _ _ _ _ codes main _) =
+  stack-step-count main + stack-code-size codes

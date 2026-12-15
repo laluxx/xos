@@ -1,0 +1,353 @@
+;;; NativeCalls.mon --- Independent physical-register liveness at call boundaries
+
+:author   Laluxx
+:version  0.5.0
+:keywords compiler live-through dataflow sysv callsite fixedpoint
+
+;;; Commentary:
+
+ A claimed live-through list is not authority.  The verifier must derive a
+ lower bound on the registers whose old values are required after a call.
+ This module solves standard backwards liveness on the already-verified
+ Cycle 3 native CFG, then queries individual fragment boundaries.
+
+ An inserted call defines its explicit result register, and thus can replace
+ that one previously live value.  All other original live values must be
+ saved across the call.  A register used by later instructions may not be
+ silently omitted from the manifest merely to save one MOV.  Conversely,
+ extra conservatively saved caller registers do not invalidate correctness.
+
+ The analysis is finite: each block contributes at most sixteen GPR names.
+ The outer iteration is bounded by 32 × number-of-blocks plus two.  Failure
+ to reach a fixed point is an explicit diagnostic, not permission to trust
+ a partial approximation.  The transfer is monotone over finite sets.
+
+ This liveness is register-level, not source effect typing.  It protects
+ already accepted instruction fragments; integration of first-class calls
+ into source SSA still requires a source-level operation and effect judgment.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Verify
+import Compiler.IR.CallPlan
+import Compiler.Target.X64.Calls.Frame
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+import Compiler.Analysis.Dataflow.Graph
+import Compiler.Analysis.Dataflow.Backward
+import Compiler.Analysis.Dataflow.Certificate
+
+module Compiler.Analysis.Liveness.NativeCalls where
+
+
+;;; I. Finite register sets with architectural, not nominal, equality
+
+call-union : List GPR → List GPR → List GPR
+call-union [] ys = ys
+call-union (x ∷ xs) ys
+  | register-member? x ys -> call-union xs ys
+  | otherwise -> x ∷ call-union xs ys
+
+call-remove : GPR → List GPR → List GPR
+call-remove _ [] = []
+call-remove x (y ∷ ys)
+  | register=? x y -> call-remove x ys
+  | otherwise -> y ∷ call-remove x ys
+
+call-minus : List GPR → List GPR → List GPR
+call-minus xs [] = xs
+call-minus xs (y ∷ ys) = call-minus (call-remove y xs) ys
+
+call-subset? : List GPR → List GPR → Bool
+call-subset? [] _ = True
+call-subset? (head ∷ rest) other =
+  register-member? head other and call-subset? rest other
+
+call-set=? : List GPR → List GPR → Bool
+call-set=? left right =
+  call-subset? left right and call-subset? right left
+
+call-first-missing : List GPR → List GPR → Maybe GPR
+call-first-missing [] _ = Nothing
+call-first-missing (head ∷ rest) other
+  | not (register-member? head other) -> Just head
+call-first-missing (_ ∷ rest) other = call-first-missing rest other
+
+
+;;; II. Local transfer includes instruction reads, writes and terminators
+
+call-instruction-transfer : Instruction → List GPR → List GPR
+call-instruction-transfer instruction after =
+  call-union (instruction-reads instruction)
+             (call-minus after (instruction-writes instruction))
+
+call-list-transfer : List Instruction → List GPR → List GPR
+call-list-transfer [] after = after
+call-list-transfer (head ∷ rest) after =
+  call-instruction-transfer head (call-list-transfer rest after)
+
+call-flatten-fragments : List (List Instruction) → List Instruction
+call-flatten-fragments [] = []
+call-flatten-fragments (head ∷ rest) =
+  head ++ call-flatten-fragments rest
+
+call-terminal-reads : Terminal → List GPR
+call-terminal-reads ReturnWord = [RAX]
+call-terminal-reads _ = []
+
+
+;;; III. All block transfer equations are fixed-point dataflow equations
+
+data NativeLiveRow :: Set
+  NativeLive : BlockId → List GPR → List GPR → NativeLiveRow
+
+call-live-name : NativeLiveRow → BlockId
+call-live-name (NativeLive name _ _) = name
+
+call-live-in : NativeLiveRow → List GPR
+call-live-in (NativeLive _ inside _) = inside
+
+call-live-out : NativeLiveRow → List GPR
+call-live-out (NativeLive _ _ outside) = outside
+
+call-find-live : BlockId → List NativeLiveRow → Maybe NativeLiveRow
+call-find-live _ [] = Nothing
+call-find-live wanted (head ∷ rest)
+  | nat-equal? wanted (call-live-name head) -> Just head
+call-find-live wanted (_ ∷ rest) = call-find-live wanted rest
+
+call-zero-rows : List NativeBlock → List NativeLiveRow
+call-zero-rows [] = []
+call-zero-rows (head ∷ rest) =
+  NativeLive (native-block-id head) [] [] ∷ call-zero-rows rest
+
+call-live-successor : BlockId → List NativeLiveRow → List GPR
+call-live-successor id rows =
+  call-find-live id rows
+    | Nothing = []
+    | Just row = call-live-in row
+
+call-live-successors : List BlockId → List NativeLiveRow → List GPR
+call-live-successors [] _ = []
+call-live-successors (id ∷ rest) rows =
+  call-union (call-live-successor id rows)
+             (call-live-successors rest rows)
+
+call-recompute-row : List NativeLiveRow → NativeBlock → NativeLiveRow
+call-recompute-row rows block =
+  (call-recompute-row-from-outside block
+    (call-live-successors (terminal-successors (native-block-end block)) rows))
+
+call-recompute-row-from-outside : NativeBlock → List GPR → NativeLiveRow
+call-recompute-row-from-outside block outside =
+  NativeLive (native-block-id block) (call-list-transfer (native-block-code block) (call-union (call-terminal-reads (native-block-end block)) outside)) outside
+
+call-recompute-rows : List NativeLiveRow → List NativeBlock → List NativeLiveRow
+call-recompute-rows _ [] = []
+call-recompute-rows rows (head ∷ rest) =
+  call-recompute-row rows head ∷ call-recompute-rows rows rest
+
+call-live-row=? : NativeLiveRow → NativeLiveRow → Bool
+call-live-row=? (NativeLive a x y) (NativeLive b u v) =
+  nat-equal? a b and call-set=? x u and call-set=? y v
+
+call-live-rows=? : List NativeLiveRow → List NativeLiveRow → Bool
+call-live-rows=? [] [] = True
+call-live-rows=? (a ∷ as) (b ∷ bs) =
+  call-live-row=? a b and call-live-rows=? as bs
+call-live-rows=? _ _ = False
+
+
+data NativeLivenessFailure :: Set
+  NativeLivenessDidNotConverge : Nat → NativeLivenessFailure
+  NativeLivenessMissingBlock : BlockId → NativeLivenessFailure
+  NativeLivenessIllegalBoundary : CallSite → NativeLivenessFailure
+  NativeLivenessUnsaved : GPR → NativeLivenessFailure
+  NativeLivenessScratchLive : GPR → NativeLivenessFailure
+
+;;; IIIa. Register-code embedding into the canonical finite-set engine
+
+native-register-codes : List GPR → List Nat
+native-register-codes [] = []
+native-register-codes (r ∷ rest) =
+  insertⁿ (register-code r) (native-register-codes rest)
+
+all-native-registers : List GPR
+all-native-registers =
+  [RAX , RCX , RDX , RBX , RSP , RBP , RSI , RDI ,
+   R8 , R9 , R10 , R11 , R12 , R13 , R14 , R15]
+
+find-gpr-code : Nat → List GPR → Maybe GPR
+find-gpr-code _ [] = Nothing
+find-gpr-code code (r ∷ rest)
+  | nat-equal? (register-code r) code -> Just r
+find-gpr-code code (_ ∷ rest) = find-gpr-code code rest
+
+codes-to-registers : List Nat → List GPR
+codes-to-registers [] = []
+codes-to-registers (code ∷ rest) =
+  find-gpr-code code all-native-registers
+    | Nothing = codes-to-registers rest
+    | Just r = r ∷ codes-to-registers rest
+
+native-written-registers : List Instruction → List GPR
+native-written-registers [] = []
+native-written-registers (head ∷ rest) =
+  call-union (instruction-writes head) (native-written-registers rest)
+
+native-node : NativeBlock → FlowNode
+native-node block =
+  Node (native-block-id block)
+       (native-register-codes
+         (call-list-transfer (native-block-code block)
+           (call-terminal-reads (native-block-end block))))
+       (native-register-codes
+         (native-written-registers (native-block-code block)))
+       (terminal-successors (native-block-end block))
+
+native-nodes : List NativeBlock → List FlowNode
+native-nodes [] = []
+native-nodes (block ∷ rest) = native-node block ∷ native-nodes rest
+
+native-convert-rows : List NativeBlock → List FlowRow → List NativeLiveRow
+native-convert-rows [] _ = []
+native-convert-rows (block ∷ rest) rows =
+  find-flow-row (native-block-id block) rows
+    | Nothing = native-convert-rows rest rows
+    | Just row = NativeLive (native-block-id block)
+        (codes-to-registers (row-in row))
+        (codes-to-registers (row-out row)) ∷
+        native-convert-rows rest rows
+
+call-iterate-liveness : Nat → List NativeBlock → List NativeLiveRow →
+                        Either NativeLivenessFailure (List NativeLiveRow)
+call-iterate-liveness Z _ _ = Left (NativeLivenessDidNotConverge 0)
+call-iterate-liveness (S fuel) blocks _ =
+  check-flow-graph (plain-flow-graph (native-nodes blocks))
+    | Left _ = Left (NativeLivenessDidNotConverge 0)
+    | Right checked =
+        analyze-flow (nat-mul (S fuel) (S (length blocks))) checked
+          | Left _ = Left (NativeLivenessDidNotConverge 0)
+          | Right accepted =
+              native-convert-rows blocks (verified-flow-rows accepted)
+                | proposed =
+                    call-live-rows=?
+                      (call-recompute-rows proposed blocks) proposed
+                        | True = Right proposed
+                        | False = Left (NativeLivenessDidNotConverge 0)
+
+call-analyze-liveness : NativeProgram →
+                        Either NativeLivenessFailure (List NativeLiveRow)
+call-analyze-liveness source =
+  (call-analyze-liveness-blocks (native-blocks source))
+
+call-analyze-liveness-blocks : List NativeBlock →
+                               Either NativeLivenessFailure (List NativeLiveRow)
+call-analyze-liveness-blocks blocks =
+  (call-iterate-liveness
+    (nat-add (nat-mul 32 (length blocks)) 2)
+    blocks
+    (call-zero-rows blocks))
+
+
+
+;;; IV. The precise point is *before* fragment index
+
+call-drop-fragments : Nat → List (List Instruction) →
+                      Maybe (List (List Instruction))
+call-drop-fragments Z fragments = Just fragments
+call-drop-fragments (S _) [] = Nothing
+call-drop-fragments (S n) (_ ∷ rest) = call-drop-fragments n rest
+
+call-boundary-live : NativeProgram → List NativeLiveRow → CallSite →
+                     Either NativeLivenessFailure (List GPR)
+call-boundary-live native rows (Boundary name index) =
+  find-native-call-block name (native-blocks native)
+    | Nothing = Left (NativeLivenessMissingBlock name)
+    | Just block =
+        call-drop-fragments index (native-block-fragments block)
+          | Nothing = Left (NativeLivenessIllegalBoundary (Boundary name index))
+          | Just suffix =
+              call-find-live name rows
+                | Nothing = Left (NativeLivenessMissingBlock name)
+                | Just row =
+                    call-list-transfer
+                      (call-flatten-fragments suffix ++
+                       native-block-preparation block)
+                      (call-union (call-terminal-reads (native-block-end block))
+                                  (call-live-out row))
+
+find-native-call-block : BlockId → List NativeBlock → Maybe NativeBlock
+find-native-call-block _ [] = Nothing
+find-native-call-block wanted (head ∷ rest)
+  | nat-equal? (native-block-id head) wanted -> Just head
+find-native-call-block wanted (_ ∷ rest) =
+  find-native-call-block wanted rest
+
+
+;;; V. Calls define their result; all other live values must survive
+
+call-defined-registers : CallResult → List GPR
+call-defined-registers IgnoreReturn = []
+call-defined-registers (ReturnRegister register) = [register]
+call-defined-registers (ReturnSpill _) = []
+
+call-needs-preserving : List GPR → CallResult → List GPR
+call-needs-preserving live result =
+  call-minus live (call-defined-registers result)
+
+call-first-scratch-live : List GPR → Maybe GPR
+call-first-scratch-live [] = Nothing
+call-first-scratch-live (head ∷ rest)
+  | call-volatile-scratch? head -> Just head
+call-first-scratch-live (_ ∷ rest) = call-first-scratch-live rest
+
+check-call-live-through : NativeProgram → List NativeLiveRow →
+                          CallRequest → Either NativeLivenessFailure ()
+check-call-live-through native rows request =
+  call-boundary-live native rows (call-request-site request)
+    | Left err = Left err
+    | Right actual =
+        call-needs-preserving actual (call-request-result request)
+          | required =
+              call-first-scratch-live required
+                | Just scratch = Left (NativeLivenessScratchLive scratch)
+                | Nothing =
+                    call-first-missing required (call-request-live request)
+                      | Just missing = Left (NativeLivenessUnsaved missing)
+                      | Nothing = Right ()
+
+check-all-live-through : NativeProgram → List NativeLiveRow →
+                         List CallRequest → Either NativeLivenessFailure ()
+check-all-live-through _ _ [] = Right ()
+check-all-live-through native rows (head ∷ rest) =
+  check-call-live-through native rows head
+    | Left err = Left err
+    | Right _ = check-all-live-through native rows rest
+
+certify-call-liveness : VerifiedNative → List CallRequest →
+                        Either NativeLivenessFailure (List NativeLiveRow)
+certify-call-liveness accepted requests =
+  accepted-native accepted
+    | native =
+        call-analyze-liveness native
+          | Left err = Left err
+          | Right rows =
+              check-all-live-through native rows requests
+                | Left err = Left err
+                | Right _ = Right rows

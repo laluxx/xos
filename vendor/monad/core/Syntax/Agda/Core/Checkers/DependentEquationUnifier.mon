@@ -1,0 +1,157 @@
+;;; DependentEquationUnifier.mon --- Total proof-preserving telescope analysis
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-pattern-matching equation-telescope unifier
+
+;;; Commentary:
+
+ The proof-bearing equation telescope is the INPUT, not an untyped list.
+ Every step is checked under the previous equation proofs. Reflexivity
+ produces a witness for an equation; it does not delete a proof binder.
+ Flexible-variable solutions are checked proposals only, never a new
+ equivalent context until inverse maps are constructed.
+
+ The algorithm is total, traverses each input exactly once, and returns
+ a dependent trace with all binders retained. This is the safe computational
+ first stage of proof-relevant dependent pattern unification.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.DependentEquationTelescopes
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.CheckedIndexEquations
+import Syntax.Agda.Core.Rules.IndexUnification
+import Syntax.Agda.Core.Rules.ContextEquivalences
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.DependentEquationUnifier where
+
+
+;;; I. A local decision retains the entire well-typed equation
+
+data DependentDecision :: Signature k → Context n →
+                          (A lhs rhs : Term n) → Set
+  EquationReflexive  : (lhs ≡ rhs) →
+                       WellTypedEquation Σ Γ A lhs rhs →
+                       DependentDecision Σ Γ A lhs rhs
+  EquationCandidate  : (i : Fin n) →
+                       (lhs ≡ V i) →
+                       WellTypedEquation Σ Γ A lhs rhs →
+                       TypedFlexibleSolution Σ Γ i rhs →
+                       DependentDecision Σ Γ A lhs rhs
+  EquationUnresolved : WellTypedEquation Σ Γ A lhs rhs →
+                       DependentDecision Σ Γ A lhs rhs
+
+suggest-dependent-equation : (fuel : Nat) →
+  (valid : CheckedSignature Σ) → (Γ : Context n) →
+  (A lhs rhs : Term n) → WellTypedEquation Σ Γ A lhs rhs →
+  DependentDecision Σ Γ A lhs rhs
+suggest-dependent-equation fuel valid Γ A lhs rhs typed =
+  same-scoped lhs rhs
+    | Just refl → EquationReflexive refl typed
+    | Nothing →
+        lhs
+          | V i →
+              solve-flexible fuel valid Γ i rhs
+                | Right proposal → EquationCandidate i refl typed proposal
+                | Left _ → EquationUnresolved typed
+          | _ → EquationUnresolved typed
+
+
+;;; II. The trace preserves exactly the original dependent telescope
+
+| Recursive trace: its tail lives in the EXTENDED context. The trace
+| never substitutes an unproved proposal through dependent later types.
+data DependentUnifierTrace :: (Σ : Signature k) → (Γ : Context n) →
+                              DependentEquationRequests n m → Set
+  DependentTraceDone : DependentUnifierTrace Σ Γ RequestsDone
+  DependentTraceBind :
+                       DependentDecision Σ Γ A lhs rhs →
+                       DependentUnifierTrace Σ (Extend Γ (Equal A lhs rhs)) rest →
+                       DependentUnifierTrace Σ Γ (RequestsBind A lhs rhs rest)
+
+analyze-checked : (fuel : Nat) → (valid : CheckedSignature Σ) →
+  (Γ : Context n) → (requests : DependentEquationRequests n m) →
+  CheckedEquationTelescope Σ Γ requests →
+  DependentUnifierTrace Σ Γ requests
+analyze-checked _ _ _ RequestsDone CheckedEquationsDone = DependentTraceDone
+analyze-checked fuel valid Γ (RequestsBind A lhs rhs tail)
+                (CheckedEquationsBind premise rest) =
+  DependentTraceBind
+    (suggest-dependent-equation fuel valid Γ A lhs rhs premise)
+    (analyze-checked fuel valid (Extend Γ (Equal A lhs rhs)) tail rest)
+
+
+;;; III. A trace can report information, but cannot certify context change
+
+data DependentStatus :: Set
+  AllObservedReflexive : DependentStatus
+  CandidateExists      : DependentStatus
+  OpenObligation       : DependentStatus
+
+merge-dependent-status : DependentStatus → DependentStatus → DependentStatus
+merge-dependent-status OpenObligation _ = OpenObligation
+merge-dependent-status _ OpenObligation = OpenObligation
+merge-dependent-status CandidateExists _ = CandidateExists
+merge-dependent-status _ CandidateExists = CandidateExists
+merge-dependent-status AllObservedReflexive AllObservedReflexive =
+  AllObservedReflexive
+
+dependent-status : DependentUnifierTrace Σ Γ requests → DependentStatus
+dependent-status DependentTraceDone = AllObservedReflexive
+dependent-status (DependentTraceBind (EquationReflexive _ _) tail) =
+  dependent-status tail
+dependent-status (DependentTraceBind (EquationCandidate _ _ _ _) tail) =
+  merge-dependent-status CandidateExists (dependent-status tail)
+dependent-status (DependentTraceBind (EquationUnresolved _) tail) =
+  merge-dependent-status OpenObligation (dependent-status tail)
+
+trace-equations : DependentUnifierTrace Σ Γ requests → Nat
+trace-equations DependentTraceDone = Z
+trace-equations (DependentTraceBind _ rest) = S (trace-equations rest)
+
+trace-proposals : DependentUnifierTrace Σ Γ requests → Nat
+trace-proposals DependentTraceDone = Z
+trace-proposals (DependentTraceBind (EquationCandidate _ _ _ _) tail) =
+  S (trace-proposals tail)
+trace-proposals (DependentTraceBind _ tail) = trace-proposals tail
+
+trace-unresolved : DependentUnifierTrace Σ Γ requests → Nat
+trace-unresolved DependentTraceDone = Z
+trace-unresolved (DependentTraceBind (EquationUnresolved _) tail) =
+  S (trace-unresolved tail)
+trace-unresolved (DependentTraceBind _ tail) = trace-unresolved tail
+
+
+;;; IV. A total elaboration pipeline: typed input or explicit error
+
+data DependentUnifierResult :: (Σ : Signature k) → Context n →
+                               DependentEquationRequests n m → Set
+  AnalyzedDependentEquations :
+                               CheckedEquationTelescope Σ Γ requests →
+                               DependentUnifierTrace Σ Γ requests →
+                               DependentUnifierResult Σ Γ requests
+
+unify-dependent-requests : (fuel : Nat) →
+  (valid : CheckedSignature Σ) → (Γ : Context n) →
+  ValidContext Σ Γ → (requests : DependentEquationRequests n m) →
+  Either DependentEquationError (DependentUnifierResult Σ Γ requests)
+unify-dependent-requests fuel valid Γ validΓ requests =
+  check-dependent-equations fuel valid Γ validΓ requests
+    | Left err → Left err
+    | Right checked →
+        Right (AnalyzedDependentEquations checked
+                 (analyze-checked fuel valid Γ requests checked))
+
+| Most general unification is NOT inferred from a trace. A solved result
+| must carry CertifiedContextEquivalence, whose constructor demands two
+| typed context maps and BOTH composite inverse-law witnesses.

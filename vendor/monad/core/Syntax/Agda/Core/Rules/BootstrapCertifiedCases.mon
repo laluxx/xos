@@ -1,0 +1,197 @@
+;;; BootstrapCertifiedCases.mon --- A typed mixed β/ζ/π/J/ι bootstrap calculus
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core bootstrap dependent-iota typed-conversion proof-replay
+
+;;; Commentary:
+
+ The executable bootstrap machine already defines syntactic head steps.
+ Constructor dispatch cannot be another such untyped operation: its
+ admissibility depends on the ORIGINAL KernelSignature, the constructor
+ telescope, a checked motive, and an exact branch inventory.
+
+ This module is the mathematical boundary between the two machines.
+ There is one term grammar (SCExpr), one kernel conversion judgment and
+ one notion of family provenance. A mixed step is admitted ONLY through
+ a proof of both endpoint typings and their existing KernelConverts.
+
+   K ; Γ ⊢ t : A       t ↦ᴴ u       K ; Γ ⊢ u : A
+   ------------------------------------------------- ordinary head
+                    K ; Γ ⊢ t ≡ u
+
+   K ; Γ ⊢ case (c as) P bs : P (c as)
+   K ; Γ ⊢ branch(c) as   : P (c as)
+   original branch(c) ∈ admitted closed inventory
+   ------------------------------------------------- certified ι
+        K ; Γ ⊢ case (c as) P bs ≡ branch(c) as
+
+ Importantly, the case rule consumes NativeIotaCertificate from the
+ existing rechecker. It is *not* a new family-elimination axiom. A case
+ with unknown reduction semantics cannot be declared head-normal merely
+ because the untyped evaluator does not recognize it.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.BootstrapHeadMachine
+import Syntax.Agda.Core.Rules.BootstrapTypedPreservation
+import Syntax.Agda.Core.Checkers.KernelNativeIotaReplay
+import Syntax.Agda.Core.Checkers.KernelNeutralCaseChecking
+
+module Syntax.Agda.Core.Rules.BootstrapCertifiedCases where
+
+
+;;; I. The two authorities, one shared typed result
+
+data KernelMixedStep :: KernelSignature Σ keys → Context n →
+                        Term n → Term n → Term n → Set
+  MixedOrdinary : BootstrapPreserves kernel Γ source target A →
+    KernelMixedStep kernel Γ source target A
+
+  | Once a term is rechecked at a definitionally convertible type, all
+  | subsequent steps may retain the original trace type. This is ordinary
+  | kernel conversion, not equality reflection or an unchecked cast.
+  MixedRetyped : KernelMixedStep kernel Γ source target B →
+    KernelConverts kernel Γ B A →
+    KernelHasType kernel Γ A (U level) →
+    KernelMixedStep kernel Γ source target A
+
+  MixedIota : NativeIotaCertificate kernel Γ source target A →
+    KernelMixedStep kernel Γ source target A
+
+  | Evaluation may expose a constructor inside a case scrutinee. The
+  | scrutinee step is checked at the EXACT family type, and a separate
+  | KCFibreInstantiation relates P(s) to P(t). Both whole cases are
+  | checked against the same original motive instance P(s).
+  MixedScrutinee : (s t : Term n) → (P : Term (S n)) →
+    (arms : List (Nat, Term n)) →
+    KernelMixedStep kernel Γ s t (Global family) →
+    KernelConverts kernel Γ (instantiate n P s) (instantiate n P t) →
+    KernelHasType kernel Γ (Case s P arms) (instantiate n P s) →
+    KernelHasType kernel Γ (Case t P arms) (instantiate n P s) →
+    KernelMixedStep kernel Γ (Case s P arms) (Case t P arms)
+      (instantiate n P s)
+
+  | Function-head congruence is a contextual step. The full applications
+  | must be checked at the SAME type, not merely assembled from syntax.
+  MixedFunction : (argument : Term n) →
+    KernelMixedStep kernel Γ function reduct T →
+    KernelHasType kernel Γ (App function argument) A →
+    KernelHasType kernel Γ (App reduct argument) A →
+    KernelMixedStep kernel Γ (App function argument)
+      (App reduct argument) A
+
+
+;;; II. Elimination of a mixed step is into the ORIGINAL kernel judgments
+
+mixed-step-source : KernelMixedStep kernel Γ source target A →
+  KernelHasType kernel Γ source A
+mixed-step-source (MixedOrdinary proof) = bootstrap-preserved-source proof
+mixed-step-source (MixedRetyped proof converted formed) =
+  KKernelConversion (mixed-step-source proof) formed converted
+mixed-step-source (MixedIota (NativeIotaCertified _ _ _ src _ _)) = src
+mixed-step-source (MixedScrutinee _ _ _ _ _ _ src _) = src
+mixed-step-source (MixedFunction _ _ src _) = src
+
+mixed-step-target : KernelMixedStep kernel Γ source target A →
+  KernelHasType kernel Γ target A
+mixed-step-target (MixedOrdinary proof) = bootstrap-preserved-target proof
+mixed-step-target (MixedRetyped proof converted formed) =
+  KKernelConversion (mixed-step-target proof) formed converted
+mixed-step-target (MixedIota (NativeIotaCertified _ _ _ _ dst _)) = dst
+mixed-step-target (MixedScrutinee _ _ _ _ _ _ _ dst) = dst
+mixed-step-target (MixedFunction _ _ _ dst) = dst
+
+mixed-step-conversion : KernelMixedStep kernel Γ source target A →
+  KernelConverts kernel Γ source target
+mixed-step-conversion (MixedOrdinary proof) = bootstrap-preserved-conversion proof
+mixed-step-conversion (MixedRetyped proof _ _) = mixed-step-conversion proof
+mixed-step-conversion (MixedIota proof) = native-iota-conversion proof
+mixed-step-conversion (MixedScrutinee s t P arms head fibre src dst) =
+  KCCaseScrutinee s t P arms (mixed-step-conversion head) fibre src dst
+mixed-step-conversion (MixedFunction argument head _ _) =
+  KCApplication (mixed-step-conversion head) (KCOrdinary ConvRefl)
+
+
+;;; III. Inductive trace; no trusted conversion is supplied from outside
+
+data KernelMixedTrace :: KernelSignature Σ keys → Context n →
+                         Term n → Term n → Term n → Set
+  MixedDone : KernelHasType kernel Γ term A →
+    KernelMixedTrace kernel Γ term term A
+  MixedTake : KernelMixedStep kernel Γ source middle A →
+    KernelMixedTrace kernel Γ middle target A →
+    KernelMixedTrace kernel Γ source target A
+
+mixed-trace-source : KernelMixedTrace kernel Γ source target A →
+  KernelHasType kernel Γ source A
+mixed-trace-source (MixedDone typed) = typed
+mixed-trace-source (MixedTake first _) = mixed-step-source first
+
+mixed-trace-type : KernelMixedTrace kernel Γ source target A →
+  KernelHasType kernel Γ target A
+mixed-trace-type (MixedDone typed) = typed
+mixed-trace-type (MixedTake _ rest) = mixed-trace-type rest
+
+mixed-trace-conversion : KernelMixedTrace kernel Γ source target A →
+  KernelConverts kernel Γ source target
+mixed-trace-conversion (MixedDone _) = KCOrdinary ConvRefl
+mixed-trace-conversion (MixedTake first rest) =
+  KCTransitive (mixed-step-conversion first) (mixed-trace-conversion rest)
+
+mixed-trace-length : KernelMixedTrace kernel Γ source target A → Nat
+mixed-trace-length (MixedDone _) = Z
+mixed-trace-length (MixedTake _ rest) = S (mixed-trace-length rest)
+
+
+;;; IV. Normality is explicitly relative to typed mixed-head reduction
+
+| A case in an elimination-head spine cannot be declared normal by the
+| untyped machine. Stuck cases now demand a positive certified neutral
+| witness; the old shortcut is valid only when no such case is present.
+head-has-case : Term n → Bool
+head-has-case (Case _ _ _) = True
+head-has-case (App f _) = head-has-case f
+head-has-case (First pair) = head-has-case pair
+head-has-case (Second pair) = head-has-case pair
+head-has-case _ = False
+
+| A normality proof retains BOTH the ordinary head decision and the
+| absence of an unsupported case in the function-head spine.
+data KernelMixedNeutral :: KernelSignature Σ keys → Context n →
+                           Term n → Set
+  MixedNeutralVerified : head-candidate term ≡ Nothing →
+    head-has-case term ≡ False → KernelMixedNeutral kernel Γ term
+
+  | A stuck case can be genuinely neutral. Unlike a failed reduction,
+  | this proof carries its ORIGINAL KNativeCase inventory and a finite
+  | variable-headed neutral spine. Both are required by the normalizer.
+  MixedNeutralCertifiedCase :
+    KernelCertifiedNeutralCase kernel Γ term →
+    head-candidate term ≡ Nothing →
+    head-has-case term ≡ True → KernelMixedNeutral kernel Γ term
+
+data KernelMixedNormal :: KernelSignature Σ keys → Context n →
+                          Term n → Term n → Term n → Set
+  MixedHeadNormal : KernelMixedTrace kernel Γ source target A →
+    KernelMixedNeutral kernel Γ target →
+    KernelMixedNormal kernel Γ source target A
+
+mixed-normal-source : KernelMixedNormal kernel Γ source target A →
+  KernelHasType kernel Γ source A
+mixed-normal-source (MixedHeadNormal trace _) = mixed-trace-source trace
+
+mixed-normal-typing : KernelMixedNormal kernel Γ source target A →
+  KernelHasType kernel Γ target A
+mixed-normal-typing (MixedHeadNormal trace _) = mixed-trace-type trace
+
+mixed-normal-conversion : KernelMixedNormal kernel Γ source target A →
+  KernelConverts kernel Γ source target
+mixed-normal-conversion (MixedHeadNormal trace _) = mixed-trace-conversion trace

@@ -1,0 +1,164 @@
+;;; KernelHeadReplay.mon --- Independent finite β/ι replay with type preservation
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core native-evaluation proof-producing subject-reduction
+
+;;; Commentary:
+
+ A compiler may claim an arbitrary chain of β- and ι-steps. The kernel
+ must not trust its intermediate terms, claimed final target, or chosen
+ reduction labels. This module replays the entire instruction sequence
+ against the immutable admitted signature and recomputes every reduct.
+
+ Each head step must independently possess the SAME KernelHasType as the
+ initial term; its source is equal to the previous target by construction.
+ A failed step returns an error with its original zero-based position; no
+ checked prefix is published as a completed proof. The checker reduces
+ fuel on every recursive descent, so invalid traces cannot diverge.
+
+ Nothing here treats a machine success or an implementation normal form
+ as an internal definitional equality without a typing derivation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelHeadTrace
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelSpineBetaReplay
+import Syntax.Agda.Core.Checkers.KernelNativeIotaReplay
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelHeadReplay where
+
+
+;;; I. Exact failure accounting
+
+data HeadReplayError :: Set
+  HeadFuel : HeadReplayError
+  HeadStartRejected : NativeCheckError → HeadReplayError
+  HeadBetaRejected : SpineBetaError → HeadReplayError
+  HeadIotaRejected : NativeIotaReplayError → HeadReplayError
+  HeadWrongSource : HeadReplayError
+  HeadWrongType : HeadReplayError
+  HeadWrongTarget : HeadReplayError
+  HeadAt : Nat → HeadReplayError → HeadReplayError
+
+
+;;; II. The result of replay is a proof-indexed existential target
+
+data SomeHeadStep :: KernelSignature Σ keys → Context n →
+                     Term n → Term n → HeadInstruction → Set
+  HeadStepFound : (target : Term n) →
+    KernelTypedHeadStep kernel Γ source target A instruction →
+    SomeHeadStep kernel Γ source A instruction
+
+| We only accept a β at the head of an annotated λ application.
+| The recovered source and type are compared with the original goal.
+replay-one-head : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source A : Term n) → KernelHasType kernel Γ source A →
+  (instruction : HeadInstruction) →
+  Either HeadReplayError (SomeHeadStep kernel Γ source A instruction)
+replay-one-head Z _ _ _ _ _ _ = Left HeadFuel
+replay-one-head (S fuel) kernel Γ source A typed ReduceBeta =
+  reconstruct-spine-beta fuel kernel Γ source
+    | Left err → Left (HeadBetaRejected err)
+    | Right (SpineBetaFound original target result proof) →
+        same-scoped original source
+          | Nothing → Left HeadWrongSource
+          | Just refl →
+              same-scoped result A
+                | Nothing → Left HeadWrongType
+                | Just refl → Right (HeadStepFound target (HeadBeta proof))
+replay-one-head (S fuel) kernel Γ (Case s P arms) A typed ReduceIota =
+  reconstruct-native-iota fuel kernel Γ s P arms
+    | Left err → Left (HeadIotaRejected err)
+    | Right (NativeIotaFound original target result proof) →
+        same-scoped original (Case s P arms)
+          | Nothing → Left HeadWrongSource
+          | Just refl →
+              same-scoped result A
+                | Nothing → Left HeadWrongType
+                | Just refl → Right (HeadStepFound target (HeadIota proof))
+replay-one-head (S fuel) _ _ _ _ _ ReduceIota =
+  Left (HeadIotaRejected NativeIotaNeutral)
+
+
+;;; III. Structural recursion on trace length; no partial commit
+
+data SomeHeadSteps :: KernelSignature Σ keys → Context n →
+                      Term n → Term n → List HeadInstruction → Set
+  HeadStepsFound : (target : Term n) →
+    KernelTypedHeadSteps kernel Γ source A instructions target →
+    SomeHeadSteps kernel Γ source A instructions
+
+replay-head-steps : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source A : Term n) → KernelHasType kernel Γ source A →
+  (instructions : List HeadInstruction) →
+  Either HeadReplayError (SomeHeadSteps kernel Γ source A instructions)
+replay-head-steps fuel kernel Γ source A typed [] =
+  Right (HeadStepsFound source (HeadDone typed))
+replay-head-steps Z _ _ _ _ _ (_ ∷ _) = Left HeadFuel
+replay-head-steps (S fuel) kernel Γ source A typed (ReduceBeta ∷ rest) =
+  replay-one-head fuel kernel Γ source A typed ReduceBeta
+    | Left err → Left (HeadAt Z err)
+    | Right (HeadStepFound middle (HeadBeta proof)) →
+        replay-head-steps fuel kernel Γ middle A
+          (spine-beta-target-typing proof) rest
+          | Left (HeadAt position err) → Left (HeadAt (S position) err)
+          | Left err → Left err
+          | Right (HeadStepsFound target tail) →
+              Right (HeadStepsFound target (HeadTakeBeta proof tail))
+replay-head-steps (S fuel) kernel Γ source A typed (ReduceIota ∷ rest) =
+  replay-one-head fuel kernel Γ source A typed ReduceIota
+    | Left err → Left (HeadAt Z err)
+    | Right (HeadStepFound middle (HeadIota proof)) →
+        replay-head-steps fuel kernel Γ middle A
+          (head-step-target (HeadIota proof)) rest
+          | Left (HeadAt position err) → Left (HeadAt (S position) err)
+          | Left err → Left err
+          | Right (HeadStepsFound target tail) →
+              Right (HeadStepsFound target (HeadTakeIota proof tail))
+
+
+;;; IV. Reconstruct the original type and check the *exact* final target
+
+replay-exact-head-trace : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (instructions : List HeadInstruction) →
+  (source target A : Term n) →
+  Either HeadReplayError (CheckedHeadTrace kernel Γ instructions source target A)
+replay-exact-head-trace Z _ _ _ _ _ _ = Left HeadFuel
+replay-exact-head-trace (S fuel) kernel Γ instructions source target A =
+  check-native-term fuel kernel Γ source A
+    | Left err → Left (HeadStartRejected err)
+    | Right (NativeDone typed) →
+        replay-head-steps fuel kernel Γ source A typed instructions
+          | Left err → Left err
+          | Right (HeadStepsFound actual proof) →
+              same-scoped actual target
+                | Nothing → Left HeadWrongTarget
+                | Just refl → Right (HeadTraceAccepted typed proof)
+
+
+;;; V. Reports are diagnostic and do not inhabit kernel judgments
+
+data HeadTraceReport :: Set
+  HeadTraceSucceeded : Nat → HeadTraceReport
+  HeadTraceFailed : HeadReplayError → HeadTraceReport
+
+inspect-head-trace : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (instructions : List HeadInstruction) →
+  (source target A : Term n) → HeadTraceReport
+inspect-head-trace fuel kernel Γ instructions source target A =
+  replay-exact-head-trace fuel kernel Γ instructions source target A
+    | Left err → HeadTraceFailed err
+    | Right _ → HeadTraceSucceeded (head-instruction-count instructions)

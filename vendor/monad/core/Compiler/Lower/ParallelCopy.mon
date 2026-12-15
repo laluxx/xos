@@ -1,0 +1,490 @@
+;;; ParallelCopy.mon --- Simultaneous φ assignments as sequential virtual moves
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler SSA destruction parallel-copy cycle-breaking semantics
+
+;;; Commentary:
+
+ Let the parallel assignment at an incoming edge be
+
+     (x₁, …, xₙ) ← (v₁, …, vₙ).
+
+ All right-hand operands are evaluated in the PRE-EDGE environment.  The
+ naive sequentialization `x₁ ← v₁; ...; xₙ ← vₙ` is invalid when the left
+ and right register sets overlap.  For example, (a,b) ← (b,a) needs one
+ temporary, not two destructive moves.
+
+ We make the operational contract executable.  A schedule is constructed
+ by emitting moves to destinations that are no longer needed as OLD source
+ values; a closed cycle is broken by copying one destination into a fresh
+ scratch and redirecting each of its still-pending reads to that scratch.
+ A separate symbolic interpreter checks a proposed move schedule against
+ the simultaneous substitution.  It never trusts the scheduling procedure.
+
+ This module has no hidden undef value, no unchecked change of source
+ register identity, and no dependence on the order of compiler hash tables.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.IR.Names
+import Compiler.Lower.IR
+import Compiler.IR.Virtual
+
+module Compiler.Lower.ParallelCopy where
+
+
+;;; I. A finite simultaneous substitution
+
+data CopySlot :: Set
+  CopySlotOf : ValueId → VOperand → CopySlot
+
+copy-destination : CopySlot → ValueId
+copy-destination (CopySlotOf destination _) = destination
+
+copy-source : CopySlot → VOperand
+copy-source (CopySlotOf _ source) = source
+
+copy-destinations : List CopySlot → List ValueId
+copy-destinations [] = []
+copy-destinations (head ∷ rest) =
+  (copy-destination head) ∷ copy-destinations rest
+
+source-reads : ValueId → VOperand → Bool
+source-reads wanted (VRegister register) = _≡ᵇ_ wanted register
+source-reads _ _ = False
+
+sources-read : ValueId → List CopySlot → Bool
+sources-read _ [] = False
+sources-read wanted (head ∷ rest) =
+  source-reads-entry wanted head rest
+
+source-reads-entry : ValueId → CopySlot → List CopySlot → Bool
+source-reads-entry wanted (CopySlotOf _ operand) rest =
+  source-reads-result wanted operand rest (source-reads wanted operand)
+
+source-reads-result : ValueId → VOperand → List CopySlot → Bool → Bool
+source-reads-result _ _ _ True = True
+source-reads-result wanted _ rest False = sources-read wanted rest
+
+same-location? : CopySlot → Bool
+same-location? (CopySlotOf destination (VRegister source)) =
+  _≡ᵇ_ destination source
+same-location? _ = False
+
+without-trivial : List CopySlot → List CopySlot
+without-trivial [] = []
+without-trivial (head ∷ rest) =
+  without-trivial-result head rest (same-location? head)
+
+without-trivial-result : CopySlot → List CopySlot → Bool → List CopySlot
+without-trivial-result _ rest True = without-trivial rest
+without-trivial-result head rest False = head ∷ without-trivial rest
+
+remove-destination : ValueId → List CopySlot → List CopySlot
+remove-destination _ [] = []
+remove-destination wanted (head ∷ rest) =
+  remove-destination-result wanted head rest
+    (_≡ᵇ_ (copy-destination head) wanted)
+
+remove-destination-result : ValueId → CopySlot → List CopySlot → Bool →
+                           List CopySlot
+remove-destination-result _ _ rest True = rest
+remove-destination-result wanted head rest False =
+  head ∷ remove-destination wanted rest
+
+
+;;; II. Detecting an instruction safe to execute next
+
+| A move `d ← s` is safe when no *other* remaining assignment reads the
+| old value of d.  This is the precise dependency condition.  Testing
+| whether s happens to be a destination would reverse the dependency and
+| incorrectly compile the chain (a,b) ← (b,c).
+
+find-ready : List CopySlot → List CopySlot → Maybe CopySlot
+find-ready [] _ = Nothing
+find-ready (head ∷ tail) all =
+  find-ready-result head tail all
+    (not (sources-read (copy-destination head) all))
+
+find-ready-result : CopySlot → List CopySlot → List CopySlot → Bool →
+                    Maybe CopySlot
+find-ready-result head _ _ True = Just head
+find-ready-result _ tail all False = find-ready tail all
+
+replace-source : ValueId → ValueId → VOperand → VOperand
+replace-source old fresh (VRegister register) =
+  replace-source-result fresh register (_≡ᵇ_ old register)
+replace-source _ _ operand = operand
+
+replace-source-result : ValueId → ValueId → Bool → VOperand
+replace-source-result fresh _ True = VRegister fresh
+replace-source-result _ register False = VRegister register
+
+replace-captured : ValueId → ValueId → List CopySlot → List CopySlot
+replace-captured _ _ [] = []
+replace-captured old fresh [(CopySlotOf target source)|tail] =
+  [CopySlotOf target (replace-source old fresh source)|replace-captured old fresh tail]
+
+
+;;; III. Pure scheduling, with explicit finite progress
+
+data CopyError :: Set
+  RepeatedDestination : ValueId → CopyError
+  ExhaustedCopyBudget : Nat → CopyError
+  InvalidCopyInput    : ValueId → CopyError
+
+
+data CopySchedule :: Set
+  Scheduled : List VInstruction → ValueId → CopySchedule
+  EmptyScheduled : ValueId → CopySchedule
+
+empty-copy-schedule : ValueId → CopySchedule
+empty-copy-schedule next-scratch = EmptyScheduled next-scratch
+
+scheduled-instructions : CopySchedule → List VInstruction
+scheduled-instructions (Scheduled instructions _) = instructions
+scheduled-instructions (EmptyScheduled _) = []
+
+scheduled-next : CopySchedule → ValueId
+scheduled-next (Scheduled _ next) = next
+scheduled-next (EmptyScheduled next) = next
+
+prepend-scheduled-instruction : VInstruction → CopySchedule → CopySchedule
+prepend-scheduled-instruction instruction (Scheduled continuation final) =
+  Scheduled (instruction ∷ continuation) final
+prepend-scheduled-instruction instruction (EmptyScheduled final) =
+  Scheduled [instruction] final
+
+validate-destinations : List CopySlot → Either CopyError ()
+validate-destinations assignments =
+  first-repeated (copy-destinations assignments)
+    | Nothing = Right ()
+    | Just id = Left (RepeatedDestination id)
+
+| No recursive branch performs an unmeasured action: one source move is
+| retired, or one cycle is broken by consuming one new scratch register.
+| A generous bounded fuel is explicit at the API boundary.  Failure does
+| not return an incomplete schedule.
+
+schedule-pending : Nat → Nat → List CopySlot → Either CopyError CopySchedule
+schedule-pending _ next-scratch [] =
+  Right (empty-copy-schedule next-scratch)
+schedule-pending Z _ assignments =
+  Left (ExhaustedCopyBudget (length assignments))
+schedule-pending (S fuel) next-scratch assignments =
+  find-ready assignments assignments
+    | Just (CopySlotOf destination source) =
+        schedule-pending fuel next-scratch
+          (remove-destination destination assignments)
+          | Left err = Left err
+          | Right scheduled =
+              Right (prepend-scheduled-instruction
+                (VMove destination source) scheduled)
+    | Nothing =
+        assignments
+          | [CopySlotOf destination source|rest] =
+              schedule-pending fuel (S next-scratch)
+                (replace-captured destination next-scratch
+                  [CopySlotOf destination source|rest])
+                | Left err = Left err
+                | Right scheduled =
+                    Right (prepend-scheduled-instruction
+                      (VMove next-scratch (VRegister destination)) scheduled)
+          | [] = Left (ExhaustedCopyBudget Z)
+
+schedule-copies : Nat → ValueId → List CopySlot →
+                  Either CopyError CopySchedule
+schedule-copies fuel fresh assignments =
+  validate-destinations assignments
+    | Left err = Left err
+    | Right _ = schedule-pending fuel fresh (without-trivial assignments)
+
+
+;;; IV. A symbolic algebra for independent execution
+
+| A register on an incoming edge denotes an ORIGINAL symbolic value.
+| Simulation explicitly tracks changes.  Re-reading a destination must
+| therefore return the new expression, not the old expression.
+
+data Symbol :: Set
+  Original : ValueId → Symbol
+  Argument : ParamId → Symbol
+  Integer  : Int → Symbol
+
+symbol=? : Symbol → Symbol → Bool
+symbol=? (Original a) (Original b) = _≡ᵇ_ a b
+symbol=? (Argument a) (Argument b) = _≡ᵇ_ a b
+symbol=? (Integer a) (Integer b) = copy-integer-equal? a b
+symbol=? _ _ = False
+
+original-accessor-value : Symbol → Nat
+original-accessor-value value = __field_Original_0 value
+
+copy-integer-equal? : Int → Int → Bool
+copy-integer-equal? left right = (= left right)
+
+
+data SymbolBinding :: Set
+  SymbolBound : ValueId → Symbol → SymbolBinding
+
+data SymbolState :: Set
+  State : List SymbolBinding → SymbolState
+
+lookup-symbol : ValueId → SymbolState → Symbol
+lookup-symbol wanted (State entries) =
+  lookup-symbol-entry wanted entries
+
+lookup-symbol-entry : ValueId → List SymbolBinding → Symbol
+lookup-symbol-entry wanted [] = Original wanted
+lookup-symbol-entry wanted (entry ∷ rest) =
+  lookup-symbol-result wanted entry rest
+    (_≡ᵇ_ wanted (symbol-binding-id entry))
+
+lookup-symbol-result : ValueId → SymbolBinding → List SymbolBinding →
+                       Bool → Symbol
+lookup-symbol-result _ (SymbolBound _ value) _ True = value
+lookup-symbol-result wanted _ rest False =
+  lookup-symbol-entry wanted rest
+
+symbol-binding-id : SymbolBinding → ValueId
+symbol-binding-id (SymbolBound id _) = id
+
+remove-symbol : ValueId → List SymbolBinding → List SymbolBinding
+remove-symbol _ [] = []
+remove-symbol wanted (entry ∷ rest) =
+  remove-symbol-result wanted entry rest
+    (_≡ᵇ_ wanted (symbol-binding-id entry))
+
+remove-symbol-result : ValueId → SymbolBinding → List SymbolBinding → Bool →
+                       List SymbolBinding
+remove-symbol-result wanted _ rest True = remove-symbol wanted rest
+remove-symbol-result wanted entry rest False =
+  entry ∷ remove-symbol wanted rest
+
+write-symbol : ValueId → Symbol → SymbolState → SymbolState
+write-symbol wanted value (State values) =
+  State (SymbolBound wanted value ∷ remove-symbol wanted values)
+
+resolve-symbol : VOperand → SymbolState → Symbol
+resolve-symbol (VRegister id) state = lookup-symbol id state
+resolve-symbol (VParameter id) _ = Argument id
+resolve-symbol (VImmediate literal) _ = Integer literal
+
+original-symbol : VOperand → Symbol
+original-symbol (VRegister id) = Original id
+original-symbol (VParameter id) = Argument id
+original-symbol (VImmediate literal) = Integer literal
+
+
+;;; V. Semantic replay has its own failure vocabulary
+
+data CopyCheckError :: Set
+  UnexpectedInstruction : CopyCheckError
+  IllegalMoveTarget     : ValueId → CopyCheckError
+  UninitializedScratch  : ValueId → CopyCheckError
+  IncorrectParallelMove : ValueId → CopyCheckError
+  DuplicateCopyTarget   : ValueId → CopyCheckError
+
+is-written : ValueId → SymbolState → Bool
+is-written wanted (State entries) = is-written-entry wanted entries
+
+is-written-entry : ValueId → List SymbolBinding → Bool
+is-written-entry _ [] = False
+is-written-entry wanted (entry ∷ rest) =
+  is-written-result wanted entry rest
+    (_≡ᵇ_ wanted (symbol-binding-id entry))
+
+is-written-result : ValueId → SymbolBinding → List SymbolBinding → Bool → Bool
+is-written-result _ _ _ True = True
+is-written-result wanted _ rest False = is-written-entry wanted rest
+
+| The scratch floor is strictly above EVERY register used by the source
+| SSA.  Moves into lower identifiers are legal only for φ destinations.
+| A reference to a scratch before its first definition is not an arbitrary
+| symbolic input: it is an operational error.
+
+check-move-source : ValueId → SymbolState → VOperand →
+                    Either CopyCheckError ()
+check-move-source floor state (VRegister id) =
+  check-move-source-floor id state (_<ᵇ_ id floor)
+check-move-source _ _ _ = Right ()
+
+check-move-source-floor : ValueId → SymbolState → Bool →
+                          Either CopyCheckError ()
+check-move-source-floor _ _ True = Right ()
+check-move-source-floor id state False =
+  check-move-source-written id (is-written id state)
+
+check-move-source-written : ValueId → Bool → Either CopyCheckError ()
+check-move-source-written _ True = Right ()
+check-move-source-written id False = Left (UninitializedScratch id)
+
+check-move-target : ValueId → List ValueId → ValueId →
+                    Either CopyCheckError ()
+check-move-target floor destinations id =
+  check-move-target-floor id destinations (_<ᵇ_ id floor)
+
+check-move-target-floor : ValueId → List ValueId → Bool →
+                          Either CopyCheckError ()
+check-move-target-floor _ _ False = Right ()
+check-move-target-floor id destinations True =
+  check-move-target-membership id (_∈?_ id destinations)
+
+check-move-target-membership : ValueId → Bool → Either CopyCheckError ()
+check-move-target-membership _ True = Right ()
+check-move-target-membership id False = Left (IllegalMoveTarget id)
+
+symbolic-replay : ValueId → List ValueId → SymbolState →
+                  List VInstruction → Either CopyCheckError SymbolState
+symbolic-replay _ _ state [] = Right state
+symbolic-replay floor destinations state [(VMove dest operand)|rest] =
+  check-move-target floor destinations dest
+    | Left err = Left err
+    | Right _ =
+        check-move-source floor state operand
+          | Left err = Left err
+          | Right _ =
+              symbolic-replay floor destinations
+                (write-symbol dest (resolve-symbol operand state) state) rest
+symbolic-replay _ _ _ (_ ∷ _) = Left UnexpectedInstruction
+
+
+;;; VI. Recheck *all* simultaneous assignments in the initial state
+
+check-symbolic-post : List CopySlot → SymbolState →
+                      Either CopyCheckError ()
+check-symbolic-post [] _ = Right ()
+check-symbolic-post [(CopySlotOf destination operand)|rest] state =
+  (if (symbol=? (lookup-symbol destination state)
+                (original-symbol operand))
+      (check-symbolic-post rest state)
+      (Left (IncorrectParallelMove destination)))
+
+check-parallel-semantics : ValueId → List CopySlot → List VInstruction →
+                           Either CopyCheckError ()
+check-parallel-semantics floor assignments instructions =
+  first-repeated (copy-destinations assignments)
+    | Just duplicate = Left (DuplicateCopyTarget duplicate)
+    | Nothing =
+        symbolic-replay floor (copy-destinations assignments)
+          (State []) instructions
+            | Left err = Left err
+            | Right after = check-symbolic-post assignments after
+
+
+;;; VII. Structural invariants and standalone regressions
+
+| Correctness of `schedule-copies` is checked using an evaluator written
+| independently of the ready-move and cycle-breaking algorithms.  These
+| examples exercise swaps, rotations, chains, self-assignments, constants,
+| and parameter mixing; they are executable Monad values.
+
+simple-swap = [CopySlotOf 10 (VRegister 11), CopySlotOf 11 (VRegister 10)]
+
+rotation = [CopySlotOf 9 (VRegister 12), CopySlotOf 12 (VRegister 15), CopySlotOf 15 (VRegister 9)]
+
+copy-chain = [CopySlotOf 1 (VRegister 2), CopySlotOf 2 (VRegister 3), CopySlotOf 3 (VRegister 4), CopySlotOf 4 (VImmediate 17)]
+
+mixed-sources = [CopySlotOf 1 (VRegister 1), CopySlotOf 2 (VParameter 0), CopySlotOf 3 (VImmediate 5), CopySlotOf 4 (VRegister 2)]
+
+check-scheduled-semantics-result : ValueId → ValueId →
+                                   Either CopyCheckError () → Bool
+check-scheduled-semantics-result _ _ (Left _) = False
+check-scheduled-semantics-result fresh next (Right _) =
+  not (_<ᵇ_ next fresh)
+
+check-scheduled-schedule : ValueId → List CopySlot → CopySchedule → Bool
+check-scheduled-schedule fresh assignments (Scheduled instructions next) =
+  check-scheduled-semantics-result fresh next
+    (check-parallel-semantics fresh assignments instructions)
+check-scheduled-schedule fresh assignments (EmptyScheduled next) =
+  check-scheduled-semantics-result fresh next
+    (check-parallel-semantics fresh assignments [])
+
+check-scheduled-result : ValueId → List CopySlot →
+                         Either CopyError CopySchedule → Bool
+check-scheduled-result _ _ (Left _) = False
+check-scheduled-result fresh assignments (Right scheduled) =
+  check-scheduled-schedule fresh assignments scheduled
+
+check-scheduled : Nat → ValueId → List CopySlot → Bool
+check-scheduled fuel fresh assignments =
+  check-scheduled-result fresh assignments
+    (schedule-copies fuel fresh assignments)
+
+copy-eight : ValueId
+copy-eight = S (S (S (S (S (S (S (S Z)))))))
+
+copy-register-limit : ValueId
+copy-register-limit = value-id-add copy-eight copy-eight
+
+value-id-add : ValueId → ValueId → ValueId
+value-id-add Z right = right
+value-id-add (S left) right = S (value-id-add left right)
+
+swap-canary : Bool
+swap-canary = check-scheduled 32 copy-register-limit simple-swap
+
+rotation-canary : Bool
+rotation-canary = check-scheduled 32 copy-register-limit rotation
+
+chain-canary : Bool
+chain-canary = check-scheduled 32 copy-register-limit copy-chain
+
+mixed-canary : Bool
+mixed-canary = check-scheduled 32 copy-register-limit mixed-sources
+
+copy-check-rejected? : Either CopyCheckError () → Bool
+copy-check-rejected? (Left _) = True
+copy-check-rejected? (Right _) = False
+
+copy-check-accepted? : Either CopyCheckError () → Bool
+copy-check-accepted? (Left _) = False
+copy-check-accepted? (Right _) = True
+
+symbolic-replay-succeeded? : Either CopyCheckError SymbolState → Bool
+symbolic-replay-succeeded? (Left _) = False
+symbolic-replay-succeeded? (Right _) = True
+
+copy-schedule-produced? : Either CopyError CopySchedule → Bool
+copy-schedule-produced? (Left _) = False
+copy-schedule-produced? (Right _) = True
+
+malicious-sequential-swap : Bool
+malicious-sequential-swap = copy-check-rejected? (check-parallel-semantics copy-register-limit simple-swap [VMove 10 (VRegister 11), VMove 11 (VRegister 10)])
+
+malicious-foreign-write : Bool
+malicious-foreign-write = copy-check-rejected? (check-parallel-semantics copy-register-limit simple-swap [VMove 7 (VImmediate 0)])
+
+malicious-unborn-scratch : Bool
+malicious-unborn-scratch = copy-check-rejected? (check-parallel-semantics copy-register-limit simple-swap [VMove 10 (VRegister copy-register-limit), VMove 11 (VRegister 10)])
+
+
+tests
+  assert-eq
+    (nat-to-int (original-accessor-value (Original 11)))
+    11
+    "typed ADT accessor preserves a Nat literal field"
+  assert-eq
+    (symbol=? (lookup-symbol 10
+      (State [SymbolBound 10 (Original 11), SymbolBound 11 (Original 10)]))
+      (Original 11))
+    True
+    "ADT collection field preserves symbolic state entries"
+  assert-eq
+    (symbol=? (Integer 17) (Integer 17))
+    True
+    "symbolic immediate equality compares machine integers without ADT access"
+  assert-eq
+    (symbol=? (Integer 17) (Integer 18))
+    False
+    "symbolic immediate equality distinguishes machine integers"
+

@@ -1,0 +1,312 @@
+;;; Abstract.mon --- Source-side allocated CFG operational semantics
+
+:author   Laluxx
+:version  0.15.0
+:keywords symbolic abstract machine CFG operational semantics branch traces
+
+;;; Commentary:
+
+| This is the SOURCE side of machine-to-native refinement. Its program is
+| precisely Compiler.IR.Machine.MachineCFG, not a reconstructed syntax
+| invented to make the proof easy. The source semantics uses the existing
+| independent step-abstract interpretation, while native target semantics
+| uses the concrete x86-64 interpreter.
+|
+| Evaluation is parameterized by Valuation, whose only purpose is to
+| interpret the finite symbolic atoms as the canonical Word64 values.
+| A missing valuation is an error; it must not turn into zero. This design
+| permits branches and returns to be compared on a common value domain.
+|
+| Each abstract instruction is one silent small step. Crossing an original
+| CFG edge emits a Traverse event; each return emits a yielded Word64;
+| a trap emits RaiseCode. These events are the ONLY visible observations.
+| In particular, φ-copy staging and selected instruction expansion may
+| introduce extra internal steps but may not change these observations.
+|
+| The externally supplied RegisterBinding is already validated by the
+| original allocator and native selection gates. This interpreter does not
+| re-derive a binding by guessing a physical register.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.Verify
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.Simulation
+import Compiler.Semantics.Word.X64.CFG.Native
+
+module Compiler.Semantics.Word.X64.CFG.Abstract where
+
+
+;;; I. Program counter and explicit source state
+
+data AbstractPosition :: Set
+  AtAbstract : BlockId → Nat → AbstractPosition
+  AbstractReturned : Word64 → AbstractPosition
+  AbstractTrapped : Nat → AbstractPosition
+
+data AbstractConfiguration :: Set
+  AbstractAt : AbstractPosition → MachineState → AbstractConfiguration
+
+abstract-position : AbstractConfiguration → AbstractPosition
+abstract-position (AbstractAt pc _) = pc
+
+abstract-data : AbstractConfiguration → MachineState
+abstract-data (AbstractAt _ data) = data
+
+abstract-initial : MachineCFG → MachineState → AbstractConfiguration
+abstract-initial program state =
+  AbstractAt (AtAbstract (machine-entry program) 0) state
+
+abstract-running? : AbstractConfiguration → Bool
+abstract-running? (AbstractAt (AtAbstract _ _) _) = True
+abstract-running? _ = False
+
+abstract-pc-equal? : AbstractPosition → AbstractPosition → Bool
+abstract-pc-equal? (AtAbstract a i) (AtAbstract b j) =
+  a == b and i == j
+abstract-pc-equal? (AbstractReturned a) (AbstractReturned b) =
+  word-equal? a b
+abstract-pc-equal? (AbstractTrapped a) (AbstractTrapped b) = a == b
+abstract-pc-equal? _ _ = False
+
+abstract-configuration-equal? : AbstractConfiguration →
+                                AbstractConfiguration → Bool
+abstract-configuration-equal? (AbstractAt a state) (AbstractAt b other) =
+  abstract-pc-equal? a b and same-symbolic-state? state other
+
+
+;;; II. Access to a source machine instruction is nominal and bounded
+
+machine-instruction-at : Nat → List MachineInstruction →
+                         Maybe MachineInstruction
+machine-instruction-at Z [] = Nothing
+machine-instruction-at Z (head ∷ _) = Just head
+machine-instruction-at (S _) [] = Nothing
+machine-instruction-at (S n) (_ ∷ rest) =
+  machine-instruction-at n rest
+
+abstract-block-length : MachineBlock → Nat
+abstract-block-length block = length (machine-instructions block)
+
+
+;;; III. Precise fail-closed resolution of source control flow
+
+data AbstractFault :: Set
+  AbstractMissingBlock : BlockId → AbstractFault
+  AbstractMissingRegister : StepError → AbstractFault
+  AbstractUnknownWord : DenotationError → AbstractFault
+  AbstractMachineError : BlockId → Nat → StepError → AbstractFault
+  AbstractUnexpectedSwitch : BlockId → AbstractFault
+  AbstractInvalidCounter : BlockId → Nat → AbstractFault
+  AbstractAlreadyHalted : AbstractFault
+  AbstractPathCorrupt : Nat → AbstractFault
+  AbstractPathWrongFinal : AbstractFault
+  AbstractMalformedValuation : AbstractFault
+
+
+data AbstractTransition :: Set
+  DidAbstractStep : ControlAction → AbstractConfiguration → AbstractTransition
+
+abstract-action : AbstractTransition → ControlAction
+abstract-action (DidAbstractStep action _) = action
+
+abstract-result : AbstractTransition → AbstractConfiguration
+abstract-result (DidAbstractStep _ config) = config
+
+read-abstract-word : Valuation → List RegisterBinding →
+                     MachineOperand → MachineState →
+                     Either AbstractFault Word64
+read-abstract-word rho bindings operand state =
+  read-abstract-operand bindings operand state
+    | Left fault = Left (AbstractMissingRegister fault)
+    | Right symbolic =
+        denote-meaning rho symbolic
+          | Left fault = Left (AbstractUnknownWord fault)
+          | Right value = Right value
+
+abstract-terminator : Valuation → List RegisterBinding → BlockId →
+                      MachineTerminator → MachineState →
+                      Either AbstractFault AbstractTransition
+abstract-terminator _ _ label (MachineJump destination) state =
+  Right (DidAbstractStep (Traverse label destination)
+    (AbstractAt (AtAbstract destination 0) state))
+abstract-terminator rho bindings label (MachineBranch test yes no) state =
+  read-abstract-word rho bindings test state
+    | Left fault = Left fault
+    | Right value
+      | word-nonzero? value ->
+          Right (DidAbstractStep (Traverse label yes)
+            (AbstractAt (AtAbstract yes 0) state))
+      | otherwise ->
+          Right (DidAbstractStep (Traverse label no)
+            (AbstractAt (AtAbstract no 0) state))
+abstract-terminator _ _ label (MachineSwitch _ _ _) _ =
+  Left (AbstractUnexpectedSwitch label)
+abstract-terminator rho bindings _ (MachineReturn result) state =
+  read-abstract-word rho bindings result state
+    | Left fault = Left fault
+    | Right value =
+        Right (DidAbstractStep (YieldWord value)
+          (AbstractAt (AbstractReturned value) state))
+abstract-terminator _ _ _ (MachineTrap reason) state =
+  Right (DidAbstractStep (RaiseCode reason)
+    (AbstractAt (AbstractTrapped reason) state))
+
+
+;;; IV. Small steps, with explicit successor address
+
+abstract-progress : Valuation → List RegisterBinding → MachineCFG →
+                    AbstractConfiguration →
+                    Either AbstractFault AbstractTransition
+abstract-progress rho bindings program
+  (AbstractAt (AtAbstract label index) state) =
+  find-machine-block label (machine-blocks program)
+    | Nothing = Left (AbstractMissingBlock label)
+    | Just block =
+        machine-instruction-at index (machine-instructions block)
+          | Just instruction =
+              step-abstract bindings instruction state
+                | Left fault =
+                    Left (AbstractMachineError label index fault)
+                | Right after =
+                    Right (DidAbstractStep τ
+                      (AbstractAt (AtAbstract label (S index)) after))
+          | Nothing
+            | index == abstract-block-length block ->
+                abstract-terminator rho bindings label
+                  (machine-end block) state
+            | otherwise -> Left (AbstractInvalidCounter label index)
+abstract-progress _ _ _ _ = Left AbstractAlreadyHalted
+
+
+;;; V. Distinguish finite observable termination from out-of-fuel
+
+data AbstractRun :: Set
+  AbstractFinished : List ControlAction → AbstractConfiguration →
+                     Nat → AbstractRun
+  AbstractSuspended : List ControlAction → AbstractConfiguration →
+                      Nat → AbstractRun
+
+abstract-run-actions : AbstractRun → List ControlAction
+abstract-run-actions (AbstractFinished actions _ _) = actions
+abstract-run-actions (AbstractSuspended actions _ _) = actions
+
+abstract-run-state : AbstractRun → AbstractConfiguration
+abstract-run-state (AbstractFinished _ state _) = state
+abstract-run-state (AbstractSuspended _ state _) = state
+
+abstract-run-steps : AbstractRun → Nat
+abstract-run-steps (AbstractFinished _ _ n) = n
+abstract-run-steps (AbstractSuspended _ _ n) = n
+
+abstract-run-complete? : AbstractRun → Bool
+abstract-run-complete? (AbstractFinished _ _ _) = True
+abstract-run-complete? _ = False
+
+run-abstract-fuel : Nat → Valuation → List RegisterBinding → MachineCFG →
+                    AbstractConfiguration →
+                    Either AbstractFault AbstractRun
+run-abstract-fuel Z _ _ _ state
+  | abstract-running? state -> Right (AbstractSuspended [] state Z)
+  | otherwise -> Right (AbstractFinished [] state Z)
+run-abstract-fuel (S fuel) rho bindings program state
+  | not (abstract-running? state) =
+      Right (AbstractFinished [] state Z)
+  | otherwise =
+      abstract-progress rho bindings program state
+        | Left fault = Left fault
+        | Right transition =
+            run-abstract-fuel fuel rho bindings program
+              (abstract-result transition)
+              | Left fault = Left fault
+              | Right (AbstractFinished actions final steps) =
+                  Right (AbstractFinished
+                    (abstract-action transition ∷ actions) final (S steps))
+              | Right (AbstractSuspended actions final steps) =
+                  Right (AbstractSuspended
+                    (abstract-action transition ∷ actions) final (S steps))
+
+run-abstract-entry : Nat → Valuation → List RegisterBinding →
+                     MachineCFG → MachineState →
+                     Either AbstractFault AbstractRun
+run-abstract-entry fuel rho bindings program initial =
+  run-abstract-fuel fuel rho bindings program
+    (abstract-initial program initial)
+
+
+;;; VI. Readback of a claimed path; no abstract path trust shortcut
+
+data AbstractWitness :: Set
+  ObservedAbstract : AbstractConfiguration → ControlAction →
+                     AbstractConfiguration → AbstractWitness
+
+data AbstractPath :: Set
+  CheckedAbstractPath : AbstractConfiguration → List AbstractWitness →
+                        AbstractConfiguration → AbstractPath
+
+abstract-witness-before : AbstractWitness → AbstractConfiguration
+abstract-witness-before (ObservedAbstract before _ _) = before
+
+abstract-witness-action : AbstractWitness → ControlAction
+abstract-witness-action (ObservedAbstract _ action _) = action
+
+abstract-witness-after : AbstractWitness → AbstractConfiguration
+abstract-witness-after (ObservedAbstract _ _ after) = after
+
+replay-abstract-witnesses : Valuation → List RegisterBinding →
+                            MachineCFG → Nat → AbstractConfiguration →
+                            List AbstractWitness →
+                            Either AbstractFault AbstractConfiguration
+replay-abstract-witnesses _ _ _ _ state [] = Right state
+replay-abstract-witnesses rho bindings program index state (claim ∷ rest)
+  | not (abstract-configuration-equal?
+          state (abstract-witness-before claim)) =
+      Left (AbstractPathCorrupt index)
+  | otherwise =
+      abstract-progress rho bindings program state
+        | Left fault = Left fault
+        | Right actual
+          | not (same-action? (abstract-action actual)
+                               (abstract-witness-action claim)) =
+              Left (AbstractPathCorrupt index)
+          | not (abstract-configuration-equal?
+                  (abstract-result actual) (abstract-witness-after claim)) =
+              Left (AbstractPathCorrupt index)
+          | otherwise ->
+              replay-abstract-witnesses rho bindings program (S index)
+                (abstract-result actual) rest
+
+verify-abstract-path : Valuation → List RegisterBinding → MachineCFG →
+                       AbstractPath → Either AbstractFault AbstractPath
+verify-abstract-path rho bindings program
+  (CheckedAbstractPath initial claims final) =
+  replay-abstract-witnesses rho bindings program Z initial claims
+    | Left err = Left err
+    | Right after
+      | abstract-configuration-equal? after final ->
+          Right (CheckedAbstractPath initial claims final)
+      | otherwise -> Left AbstractPathWrongFinal
+
+abstract-witness-actions : List AbstractWitness → List ControlAction
+abstract-witness-actions [] = []
+abstract-witness-actions (head ∷ rest) =
+  abstract-witness-action head ∷ abstract-witness-actions rest
+
+abstract-path-visible : AbstractPath → List ControlAction
+abstract-path-visible (CheckedAbstractPath _ claims _) =
+  visible-actions (abstract-witness-actions claims)
+
+abstract-path-length : AbstractPath → Nat
+abstract-path-length (CheckedAbstractPath _ claims _) = length claims
+
+;;; End of Abstract.mon

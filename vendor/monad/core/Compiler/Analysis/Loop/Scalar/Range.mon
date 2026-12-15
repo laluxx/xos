@@ -1,0 +1,122 @@
+;;; Range.mon --- Lifting a signed word orbit to a monotone interval
+
+:author   Laluxx
+:version  0.31.0
+:keywords signed order no-wrap range monotone iteration
+
+;;; Commentary:
+
+| Signed order becomes natural order under the bias x ↦ x+2^63 (mod
+| 2^64). An additive recurrence then admits a monotone integer lift
+| only while its biased endpoints stay inside the word range. Do not
+| confuse this local statement with a global signed no-wrap flag.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.Maybe
+import Data.Nat
+import Compiler.Support.Bytes
+import Compiler.Semantics.Word.Canonical
+
+module Compiler.Analysis.Loop.Scalar.Range where
+
+
+| An ordered stride is a direction and a natural magnitude. Keeping
+| these separate avoids negating MIN_INT in the signed word domain.
+data OrderedStep :: Set
+  Rising  : Nat → OrderedStep
+  Falling : Nat → OrderedStep
+
+
+signed-coordinate : Word64 → Nat
+signed-coordinate word = word-unsigned (add-word word (Word word-sign-bit))
+
+
+ordered-step : Word64 → OrderedStep
+ordered-step stride =
+  word-negative? stride
+    | True  = Falling (word-unsigned (negate-word stride))
+    | False = Rising (word-unsigned stride)
+
+
+| The lift is valid for EVERY index 0..n if it is valid at n: the
+| unbounded integer sequence is monotone. The value at n is returned
+| in biased coordinates. The bound is established in Nat before multiplying.
+ordered-endpoint : Nat → OrderedStep → Nat → Maybe Nat
+ordered-endpoint start step n =
+  nat-less? start word-modulus
+    | False = Nothing
+    | True  = endpoint-in-range start step n
+
+
+endpoint-in-range : Nat → OrderedStep → Nat → Maybe Nat
+endpoint-in-range start (Rising d) n =
+  bounded-distance (nat-sub word-max start) d n
+    | Nothing       = Nothing
+    | Just distance = Just (nat-add start distance)
+endpoint-in-range start (Falling d) n =
+  bounded-distance start d n
+    | Nothing       = Nothing
+    | Just distance = Just (nat-sub start distance)
+
+
+| For positive d, n*d <= limit iff n <= floor(limit/d).
+| Check that bound before multiplication, especially on an untrusted
+| iteration number. Every accepted product fits in one word, but the
+| multiplication itself is ordinary natural arithmetic.
+bounded-distance : Nat → Nat → Nat → Maybe Nat
+bounded-distance _ Z _ = Just 0
+bounded-distance limit (S d) n =
+  nat-less? (quotient-of (divide-positive limit (S d))) n
+    | True  = Nothing
+    | False = Just (nat-mul n (S d))
+
+
+| Ceil(a/d), d>0. Avoid a+d-1 to keep the exact division explicit.
+ceil-positive : Nat → Nat → Nat
+ceil-positive a d = ceil-division (divide-positive a d)
+
+
+ceil-division : Division → Nat
+ceil-division (Divided q Z)     = q
+ceil-division (Divided q (S _)) = S q
+
+
+| Find an index at which x < bound has the desired truth value. The
+| result is only a candidate until the range audit checks no wrap
+| and minimality. A wrong-direction or stationary orbit is unknown.
+ordered-crossing : Bool → Nat → Nat → OrderedStep → Maybe Nat
+ordered-crossing wanted start bound step =
+  comparison-agrees? wanted start bound
+    | True  = Just 0
+    | False = crossing-from-miss wanted start bound step
+
+
+comparison-agrees? : Bool → Nat → Nat → Bool
+comparison-agrees? True  x bound = nat-less? x bound
+comparison-agrees? False x bound = not (nat-less? x bound)
+
+
+crossing-from-miss : Bool → Nat → Nat → OrderedStep → Maybe Nat
+crossing-from-miss True start bound (Falling (S d)) =
+  Just (S (quotient-of (divide-positive (nat-sub start bound) (S d))))
+crossing-from-miss False start bound (Rising (S d)) =
+  Just (ceil-positive (nat-sub bound start) (S d))
+crossing-from-miss _ _ _ _ = Nothing
+
+
+| Monotonicity plus an adjacent miss and hit establishes minimality.
+| For index zero only the hit is necessary. A wrapped endpoint cannot
+| be justified by this audit, even when it happens to match the test.
+ordered-first? : Bool → Nat → Nat → OrderedStep → Nat → Bool
+ordered-first? wanted start bound step Z = comparison-agrees? wanted start bound
+ordered-first? wanted start bound step (S n) =
+  ordered-endpoint start step (S n)
+    | Nothing = False
+    | Just end =
+        ordered-endpoint start step n
+          | Nothing = False
+          | Just previous = comparison-agrees? wanted end bound and
+              not (comparison-agrees? wanted previous bound)

@@ -1,0 +1,164 @@
+;;; DominanceAudit.mon --- Exact dominance via forbidden-vertex reachability
+
+:author   Laluxx
+:version  0.27.0
+:keywords compiler dominator certificates path semantics independent validation
+
+;;; Commentary:
+
+ Merely checking the dominance equations is not sufficient: cyclic
+ graphs can have multiple fixed points. Instead we appeal directly to
+ the path definition. For a reachable vertex v,
+
+     d dominates v  iff  v is not reachable in G minus {d}.
+
+ The deletion oracle starts from the entry unless it is forbidden, and
+ repeatedly scans the original terminal syntax. It does not use the
+ producer's incidence table, fixed-point equations, or nearest-parent
+ extraction. A path to a reachable vertex has a simple representative
+ of length at most |V|-1; |V| synchronous extensions therefore suffice.
+
+ For each candidate dominator we compute a single deletion column and
+ compare every row against it. This checks both positive and negative
+ claims. The parent relation is then checked by the defining strict
+ dominance property rather than by replaying the producer's search.
+
+ This is not the linear-time divergent-spanning-tree certificate of
+ Georgiadis and Tarjan. It is a deliberately expensive exact oracle,
+ useful for regression and publication of the initial reference analysis.
+ Its independent implementation is a replacement boundary for future
+ verified, more efficient certification.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Control.Dominance
+
+module Compiler.Analysis.Control.DominanceAudit where
+
+
+;;; I. Observe the graph directly, without producer-side incidence data
+
+syntax-labels : List RuntimeBlock → List BlockId
+syntax-labels [] = []
+syntax-labels (HBlock label _ _ _ ∷ rest) = label ∷ syntax-labels rest
+
+
+syntax-successors : RuntimeTerminator → List BlockId
+syntax-successors (HJump (HTarget label _)) = [label]
+syntax-successors (HBranch _ (HTarget yes _) (HTarget no _)) = [yes, no]
+syntax-successors _ = []
+
+
+closed-syntax? : List BlockId → List RuntimeBlock → Bool
+closed-syntax? _ [] = True
+closed-syntax? universe (HBlock _ _ _ terminal ∷ rest) =
+  _⊆?_ (syntax-successors terminal) universe and closed-syntax? universe rest
+
+
+| Extend from the OLD frontier only. In-place traversal order cannot
+| accidentally make an insufficient fuel budget appear adequate.
+path-extension : List RuntimeBlock → List BlockId → List BlockId
+path-extension [] _ = []
+path-extension (HBlock label _ _ terminal ∷ rest) old =
+  _∈?_ label old
+    | True = syntax-successors terminal ∪ path-extension rest old
+    | False = path-extension rest old
+
+
+path-closure : Nat → List RuntimeBlock → List BlockId → List BlockId → List BlockId
+path-closure Z _ _ reached = reached
+path-closure (S fuel) blocks forbidden reached =
+  reached ∪ (path-extension blocks reached ∖ forbidden)
+    | next =
+        set=? reached next
+          | True = reached
+          | False = path-closure fuel blocks forbidden next
+
+
+reachable-without : RuntimeFunction → BlockId → List BlockId → List BlockId
+reachable-without source start forbidden =
+  _∈?_ start forbidden
+    | True = []
+    | False = path-closure (length (runtime-blocks source))
+        (runtime-blocks source) forbidden [start]
+
+
+closed-reachable-graph? : RuntimeFunction → Bool
+closed-reachable-graph? source =
+  syntax-labels (runtime-blocks source)
+    | labels =
+        canonicalⁿ labels
+          | universe =
+              nat-equal? (length labels) (length universe) and
+              _∈?_ (runtime-entry source) universe and
+              closed-syntax? universe (runtime-blocks source) and
+              set=? universe (reachable-without source (runtime-entry source) [])
+
+
+;;; II. Exact domain, canonical rows and deletion columns
+
+rows-cover? : List BlockId → List BlockId → List DominanceRow → Bool
+rows-cover? _ [] [] = True
+rows-cover? universe (label ∷ rest) (DominatorsOf name members ∷ rows) =
+  nat-equal? label name and sorted? members and _⊆?_ members universe and
+  rows-cover? universe rest rows
+rows-cover? _ _ _ = False
+
+
+column-agrees? : BlockId → List BlockId → List DominanceRow → Bool
+column-agrees? _ _ [] = True
+column-agrees? candidate avoiding (DominatorsOf vertex members ∷ rest) =
+  _∈?_ candidate members
+    | True = not (_∈?_ vertex avoiding) and column-agrees? candidate avoiding rest
+    | False = _∈?_ vertex avoiding and column-agrees? candidate avoiding rest
+
+
+columns-agree? : RuntimeFunction → List BlockId → List DominanceRow → Bool
+columns-agree? _ [] _ = True
+columns-agree? source (candidate ∷ rest) rows =
+  column-agrees? candidate (reachable-without source (runtime-entry source) [candidate]) rows and
+  columns-agree? source rest rows
+
+
+;;; III. The parent is the unique strict dominator below all others
+
+strict-parent? : BlockId → BlockId → List BlockId → List DominanceRow → Bool
+strict-parent? vertex parent members rows =
+  not (nat-equal? vertex parent) and _∈?_ parent members and
+  _⊆?_ (members ∖ [vertex]) (row-dominators parent rows)
+
+
+parents-agree? : BlockId → List DominanceRow → List DominanceRow →
+                 List ImmediateRow → Bool
+parents-agree? _ _ [] [] = True
+parents-agree? _ _ [] (_ ∷ _) = False
+parents-agree? entry all (DominatorsOf vertex members ∷ rest) parents =
+  nat-equal? entry vertex
+    | True = parents-agree? entry all rest parents
+    | False = parent-slot-agrees? entry all vertex members rest parents
+
+
+parent-slot-agrees? : BlockId → List DominanceRow → BlockId → List BlockId →
+                      List DominanceRow → List ImmediateRow → Bool
+parent-slot-agrees? _ _ _ _ _ [] = False
+parent-slot-agrees? entry all vertex members rest (ImmediateOf label parent ∷ tail) =
+  nat-equal? label vertex and strict-parent? vertex parent members all and
+  parents-agree? entry all rest tail
+
+
+| Public constructors have no authority. This checks exact results,
+| not merely the presence of a plausible tree or a post-fixed point.
+dominance-agrees? : RuntimeFunction → Dominance → Bool
+dominance-agrees? source (DominanceOf rows parents) =
+  canonicalⁿ (syntax-labels (runtime-blocks source))
+    | universe = closed-reachable-graph? source and
+        rows-cover? universe universe rows and columns-agree? source universe rows and
+        parents-agree? (runtime-entry source) rows rows parents

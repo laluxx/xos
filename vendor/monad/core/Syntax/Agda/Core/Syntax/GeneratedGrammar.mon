@@ -1,0 +1,312 @@
+;;; GeneratedGrammar.mon --- Data and records generate their executable language
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core mutaform first-class-syntax datatype record generated-grammar
+
+;;; Commentary:
+
+ A datatype is not a stringly typed grammar declaration followed by an
+ unrelated interpreter. Its constructor telescope IS the source of the
+ constructor notation, arity, result indices, runtime term and namespace.
+ A record telescope similarly determines its field and projection syntax.
+ No IDs, types or names are synthesized by magic arithmetic or by parsing
+ source comments. Partial family applications remain first-class values;
+ only fully instantiated bodies yield constructor syntax.
+
+ A GeneratedGrammar is a presentation, not a CheckedSignature or HasType.
+ Admission is a separate, proof-producing operation. The same generated
+ rules are used by source reading, typed elaboration and case compilation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Bool
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Either
+import Logic.Derivation.DependentCore
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Module
+import Syntax.Agda.Core.Syntax.Globals
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Substitute
+
+module Syntax.Agda.Core.Syntax.GeneratedGrammar where
+
+
+;;; I. Generated rules retain the complete mathematical declaration
+
+| Constructor syntax has the actual dependent telescope, not a cached arity.
+| A constructor name belongs to one data family and never to a free-standing
+| unqualified string in the compiler's trusted namespace.
+data ConstructorRule :: Nat → Set
+  ConstructorRule : Nat → Constructor n → ConstructorRule n
+
+constructor-owner : ConstructorRule n → Nat
+constructor-owner (ConstructorRule owner _) = owner
+
+constructor-origin : ConstructorRule n → Nat
+constructor-origin (ConstructorRule _ ctor) = constructor-id ctor
+
+constructor-spelling : ConstructorRule n → String
+constructor-spelling (ConstructorRule _ ctor) = constructor-name ctor
+
+constructor-telescope : ConstructorRule n → Nat
+constructor-telescope (ConstructorRule _ ctor) = constructor-arity ctor
+
+constructor-result-type : ConstructorRule n → Term n
+constructor-result-type (ConstructorRule _ ctor) = constructor-type ctor
+
+| A record field rule owns the entire dependent record telescope. A field's
+| type may depend on its preceding fields; extracting an uninstantiated
+| field type and pretending it is closed would be incorrect.
+data RecordRule :: Nat → Set
+  RecordRule : Nat → Nat → String → RecordFields n → RecordRule n
+
+record-owner : RecordRule n → Nat
+record-owner (RecordRule owner _ _ _) = owner
+
+record-constructor-origin : RecordRule n → Nat
+record-constructor-origin (RecordRule _ constructor _ _) = constructor
+
+record-constructor-name : RecordRule n → String
+record-constructor-name (RecordRule _ _ spelling _) = spelling
+
+record-telescope : RecordRule n → RecordFields n
+record-telescope (RecordRule _ _ _ fields) = fields
+
+| A generated projection is indexed by the same original field ID as the
+| corresponding FieldBind. Its type lives in the telescope of preceding
+| fields and is instantiated by RecordElaboration at the point of use.
+data ProjectionRule :: Nat → Set
+  ProjectionRule : Nat → Nat → String → RecordFields n → ProjectionRule n
+
+projection-owner : ProjectionRule n → Nat
+projection-owner (ProjectionRule owner _ _ _) = owner
+
+projection-origin : ProjectionRule n → Nat
+projection-origin (ProjectionRule _ field _ _) = field
+
+projection-spelling : ProjectionRule n → String
+projection-spelling (ProjectionRule _ _ spelling _) = spelling
+
+
+;;; II. A finite algebra of executable generated syntax
+
+data GeneratedSymbol :: Nat → Set
+  DataSymbol              : Nat → String → GeneratedSymbol n
+  RecordSymbol            : Nat → String → GeneratedSymbol n
+  ConstructorSymbol       : Nat → Constructor n → GeneratedSymbol n
+  RecordConstructorSymbol : Nat → Nat → String → RecordFields n →
+                            GeneratedSymbol n
+  ProjectionSymbol        : ProjectionRule n → GeneratedSymbol n
+  RecordProjectionBlock   : Nat → RecordFields n → GeneratedSymbol n
+  ProjectionName          : Nat → Nat → String → GeneratedSymbol n
+
+data GeneratedGrammar :: Nat → Set
+  Grammar : List (GeneratedSymbol n) → GeneratedGrammar n
+
+symbols : GeneratedGrammar n → List (GeneratedSymbol n)
+symbols (Grammar entries) = entries
+
+| The full constructor description is reused, not reconstructed from names.
+generated-constructors : Nat → List (Constructor n) → List (GeneratedSymbol n)
+generated-constructors _ [] = []
+generated-constructors owner [ctor|rest] =
+  ConstructorSymbol owner ctor ∷ generated-constructors owner rest
+
+| Projection lookup descends through the original field telescope. At
+| every recursive step the field type lives under one extra binder. We
+| therefore return the original block, not a bogus Term n for later fields.
+field-member : Nat → RecordFields n → Bool
+field-member _ FieldEnd = False
+field-member wanted (FieldBind id p rest) =
+  same-id wanted id or field-member wanted rest
+
+field-identities : RecordFields n → List Nat
+field-identities FieldEnd = []
+field-identities (FieldBind id p rest) = id ∷ field-identities rest
+
+field-spellings : RecordFields n → List String
+field-spellings FieldEnd = []
+field-spellings (FieldBind _ p rest) = parameter-name p ∷ field-spellings rest
+
+| Names do not need to flatten dependent field types. They are metadata
+| for source lookup; the type is recovered from the original telescope.
+projection-names-for : Nat → RecordFields n → List (GeneratedSymbol m)
+projection-names-for _ FieldEnd = []
+projection-names-for owner (FieldBind id p rest) =
+  ProjectionName owner id (parameter-name p) ∷ projection-names-for owner rest
+
+| The projection inventory above deliberately does not erase dependent
+| binders. The following indexed telescope retains them exactly; it is the
+| source of all field names and types after receiver instantiation.
+data RecordProjectionTelescope :: Nat → Nat → Set
+  ProjectionEnd  : RecordProjectionTelescope owner n
+  ProjectionBind : Nat → Parameter n →
+                   RecordProjectionTelescope owner (S n) →
+                   RecordProjectionTelescope owner n
+
+projection-telescope : (owner : Nat) → RecordFields n →
+                       RecordProjectionTelescope owner n
+projection-telescope owner FieldEnd = ProjectionEnd
+projection-telescope owner (FieldBind id p rest) =
+  ProjectionBind id p (projection-telescope owner rest)
+
+| There is no run-time parser special case for a newly declared datatype.
+| Instantiating the telescope first yields the rule set automatically.
+data GrammarError :: Set
+  DataNeedsArguments   : Nat → GrammarError
+  RecordNeedsArguments : Nat → GrammarError
+
+generated-record-symbols : Nat → Nat → String → RecordFields n →
+                           List (GeneratedSymbol n)
+generated-record-symbols owner constructor name fields =
+  RecordConstructorSymbol owner constructor name fields ∷
+  RecordProjectionBlock owner fields ∷ projection-names-for owner fields
+
+compile-data-grammar : DataFamily n → Either GrammarError (GeneratedGrammar n)
+compile-data-grammar (DataBind _ body) =
+  Left (DataNeedsArguments (family-id body))
+compile-data-grammar (DataBody id _ name _ constructors) =
+  Right (Grammar (DataSymbol id name ∷ generated-constructors id constructors))
+
+compile-record-grammar : RecordFamily n → Either GrammarError (GeneratedGrammar n)
+compile-record-grammar (RecordBind _ body) =
+  Left (RecordNeedsArguments (record-id body))
+compile-record-grammar (RecordBody id _ name constructor _ fields) =
+  Right (Grammar (RecordSymbol id name ∷
+                  generated-record-symbols id constructor name fields))
+
+
+;;; III. Qualified lookup is nominal, independent of spelling
+
+| External presentation/renaming does not change these origins. A parser
+| may find a name using its scope graph, but the internal constructor
+| application always carries the resolved numeric declaration identity.
+find-constructor-rule : Nat → Nat → List (GeneratedSymbol n) →
+                        Maybe (ConstructorRule n)
+find-constructor-rule _ _ [] = Nothing
+find-constructor-rule owner id [symbol|rest] =
+  find-constructor-rule-step owner id symbol
+    (find-constructor-rule owner id rest)
+
+find-constructor-rule-step : Nat → Nat → GeneratedSymbol n →
+                             Maybe (ConstructorRule n) →
+                             Maybe (ConstructorRule n)
+find-constructor-rule-step owner id
+  (ConstructorSymbol rule-owner ctor) rest =
+  (if (and (same-id owner rule-owner)
+           (same-id id (constructor-id ctor)))
+      (Just (ConstructorRule rule-owner ctor))
+      rest)
+find-constructor-rule-step _ _ _ rest = rest
+
+find-record-rule : Nat → List (GeneratedSymbol n) → Maybe (RecordRule n)
+find-record-rule _ [] = Nothing
+find-record-rule owner [symbol|rest] =
+  find-record-rule-step owner symbol (find-record-rule owner rest)
+
+find-record-rule-step : Nat → GeneratedSymbol n → Maybe (RecordRule n) →
+                        Maybe (RecordRule n)
+find-record-rule-step owner
+  (RecordConstructorSymbol rule-owner constructor name fields) rest =
+  (if (same-id owner rule-owner)
+      (Just (RecordRule rule-owner constructor name fields)) rest)
+find-record-rule-step _ _ rest = rest
+
+find-projection-block : Nat → Nat → List (GeneratedSymbol n) →
+                        Maybe (RecordFields n)
+find-projection-block _ _ [] = Nothing
+find-projection-block owner field [symbol|rest] =
+  find-projection-block-step owner field symbol
+    (find-projection-block owner field rest)
+
+find-projection-block-step : Nat → Nat → GeneratedSymbol n →
+                             Maybe (RecordFields n) →
+                             Maybe (RecordFields n)
+find-projection-block-step owner field
+  (RecordProjectionBlock id fields) rest =
+  (if (and (same-id owner id) (field-member field fields))
+      (Just fields) rest)
+find-projection-block-step _ _ _ rest = rest
+
+| A generated name is always a view. Duplicate spelling across different
+| owners is legal, but the parser must first resolve that owner.
+constructor-display : ConstructorRule n → GlobalName
+constructor-display (ConstructorRule owner ctor) =
+  Named (constructor-id ctor) (constructor-name ctor) ConstructorKind (UnderData owner)
+
+record-display : RecordRule n → GlobalName
+record-display (RecordRule owner constructor name _) =
+  Named constructor name ConstructorKind (UnderRecord owner)
+
+| Source grammar composes by concatenation; nominal ownership still
+| disambiguates its members. This is a total algebra of syntax fragments.
+combine-grammars : GeneratedGrammar n → GeneratedGrammar n → GeneratedGrammar n
+combine-grammars (Grammar left) (Grammar right) = Grammar (left ++ right)
+
+empty-grammar : GeneratedGrammar n
+empty-grammar = Grammar []
+
+| Neither quotation nor grammar generation has a path to HasType.
+
+
+;;; IV. Native execution contracts
+
+tests
+  assert-eq
+    (family-id (DataBody Z Z "UnitLike" DCZero
+      [Returns Z "unitLike" (Global Z)]))
+    Z
+    "A generated-grammar source can execute a data declaration"
+  assert-eq
+    (constructor-owner (ConstructorRule Z (Returns Z "unitLike" (Global Z))))
+    Z "GeneratedGrammar reads a locally constructed constructor owner"
+  assert-eq
+    (match (compile-data-grammar
+      (DataBody Z Z "UnitLike" DCZero
+        [Returns Z "unitLike" (Global Z)])) with
+      | Right (Grammar generated) →
+          (match (find-constructor-rule Z Z generated) with
+          | Just _ → True
+          | _ → False)
+      | _ → False)
+    True "GeneratedGrammar generates and finds a constructor by owner and ID"
+  assert-eq
+    (match (compile-data-grammar
+      (DataBody Z Z "UnitLike" DCZero
+        [Returns Z "unitLike" (Global Z)])) with
+      | Right (Grammar generated) →
+          (match (find-constructor-rule (S Z) Z generated) with
+          | Nothing → True
+          | _ → False)
+      | _ → False)
+    True "GeneratedGrammar rejects a constructor lookup from another owner"
+  assert-eq
+    (match (compile-record-grammar
+      (RecordBody Z Z "PointLike" Z DCZero
+        (FieldBind (S Z) (explicit "x" (Global Z)) FieldEnd))) with
+      | Right (Grammar generated) →
+          (match (find-record-rule Z generated) with
+          | Just _ → True
+          | _ → False)
+      | _ → False)
+    True "GeneratedGrammar generates record constructor rules"
+  assert-eq
+    (match (compile-record-grammar
+      (RecordBody Z Z "PointLike" Z DCZero
+        (FieldBind (S Z) (explicit "x" (Global Z)) FieldEnd))) with
+      | Right (Grammar generated) →
+          (match (find-projection-block Z (S Z) generated) with
+          | Just _ → True
+          | _ → False)
+      | _ → False)
+    True "GeneratedGrammar retains dependent projection fields"
+  assert-eq (field-member Z FieldEnd) False
+    "GeneratedGrammar observes an empty record telescope"

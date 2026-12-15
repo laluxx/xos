@@ -1,0 +1,166 @@
+;;; MotionPipeline.mon --- Resource-bounded invariant motion on canonical loops
+
+:author   Laluxx
+:version  0.29.0
+:keywords compiler LICM pass scheduling analysis reuse resource contracts
+
+;;; Commentary:
+
+ A hoist preserves control shape but changes edge incidence and the
+ definition layout. Dominance and the loop forest can be reused through
+ the existing shape-preservation contract. Operand-invariance witnesses
+ cannot: the argument vectors have changed. We discover them anew after
+ every accepted edit.
+
+ The budget counts accepted hoists, not analysis sweeps. Each hoist moves
+ one primitive to a strictly outer scope of the selected region. The
+ representation grows by one parameter per member and one actual per
+ internal edge plus the entry. In a lexical SSA implementation this
+ increases static transport pressure, so we do not assert a universal
+ profitability theorem. The bounded tier is explicit and opt-in.
+
+ Stable means that this conservative header-only search finds no further
+ proposal. It does not mean that general LICM has reached an optimum.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Analysis.Loop.Canonical
+import Compiler.Pass.Optimize.ControlAudit
+import Compiler.Pass.Loop.MotionContract
+import Compiler.Pass.Loop.Motion
+import Compiler.Pass.Loop.MotionAudit
+
+module Compiler.Pass.Loop.MotionPipeline where
+
+
+data MotionStop :: Set
+  MotionStable : MotionStop
+  MotionLimit : MotionStop
+
+
+data MotionStep :: Set
+  AcceptedMotion : MotionEdit → RuntimeFunction → MotionStep
+
+
+data LoopMotion :: Set
+  MovedLoopWords : RuntimeFunction → RuntimeFunction → List MotionStep → MotionStop → LoopMotion
+
+
+data MotionPipelineError :: Set
+  MotionInitialRejected : ControlAuditError → MotionPipelineError
+  MotionAnalysisRejected : LoopAnalysisError → MotionPipelineError
+  MotionRequiresCanonical : MotionPipelineError
+  MotionEditRejected : MotionError → MotionPipelineError
+  MotionHistoryMismatch : MotionPipelineError
+
+
+motion-source : LoopMotion → RuntimeFunction
+motion-source (MovedLoopWords source _ _ _) = source
+
+
+motion-target : LoopMotion → RuntimeFunction
+motion-target (MovedLoopWords _ target _ _) = target
+
+
+motion-history : LoopMotion → List MotionStep
+motion-history (MovedLoopWords _ _ steps _) = steps
+
+
+motion-stop : LoopMotion → MotionStop
+motion-stop (MovedLoopWords _ _ _ stop) = stop
+
+
+;;; I. Re-observe eligibility even when no further edits are permitted
+
+run-motion : Nat → Nat → RuntimeFunction → LoopSnapshot → Either MotionPipelineError LoopMotion
+run-motion fuel budget original snapshot =
+  loop-snapshot-agrees? snapshot and canonical-forest? snapshot
+    | False = Left MotionRequiresCanonical
+    | True = inspect-motion fuel budget original snapshot
+        (choose-motion (loop-snapshot-source snapshot) (forest-loops (loop-snapshot-forest snapshot)))
+
+
+inspect-motion : Nat → Nat → RuntimeFunction → LoopSnapshot → Maybe MotionProposal →
+                 Either MotionPipelineError LoopMotion
+inspect-motion _ _ original snapshot Nothing =
+  Right (MovedLoopWords original (loop-snapshot-source snapshot) [] MotionStable)
+inspect-motion _ Z original snapshot (Just _) =
+  Right (MovedLoopWords original (loop-snapshot-source snapshot) [] MotionLimit)
+inspect-motion fuel (S remaining) original snapshot (Just (MotionCandidate edit target)) =
+  verify-motion fuel snapshot edit target
+    | Left failure = Left (MotionEditRejected failure)
+    | Right _ =
+        refresh-loops target snapshot
+          | Left failure = Left (MotionAnalysisRejected failure)
+          | Right next = prepend-motion edit target (run-motion fuel remaining original next)
+
+
+prepend-motion : MotionEdit → RuntimeFunction → Either MotionPipelineError LoopMotion →
+                 Either MotionPipelineError LoopMotion
+prepend-motion _ _ (Left failure) = Left failure
+prepend-motion edit target (Right (MovedLoopWords source final history stop)) =
+  Right (MovedLoopWords source final (AcceptedMotion edit target ∷ history) stop)
+
+
+move-loop-words : Nat → Nat → RuntimeFunction → Either MotionPipelineError LoopMotion
+move-loop-words fuel budget source =
+  admit-control fuel source
+    | Left failure = Left (MotionInitialRejected failure)
+    | Right _ =
+        capture-loops source
+          | Left failure = Left (MotionAnalysisRejected failure)
+          | Right snapshot = run-motion fuel budget source snapshot
+
+
+;;; II. Readback validates actual edits; the producer is only used for the stop policy
+
+same-motion-stop? : MotionStop → MotionStop → Bool
+same-motion-stop? MotionStable MotionStable = True
+same-motion-stop? MotionLimit MotionLimit = True
+same-motion-stop? _ _ = False
+
+
+check-motion-stop? : Nat → MotionStop → Maybe MotionProposal → Bool
+check-motion-stop? _ MotionStable Nothing = True
+check-motion-stop? Z MotionLimit (Just _) = True
+check-motion-stop? _ _ _ = False
+
+
+replay-motion : Nat → Nat → LoopSnapshot → RuntimeFunction → List MotionStep → MotionStop →
+                 Either MotionPipelineError ()
+replay-motion _ budget snapshot final [] stop =
+  runtime-source-identical? (loop-snapshot-source snapshot) final and
+  canonical-forest? snapshot and check-motion-stop? budget stop
+    (choose-motion final (forest-loops (loop-snapshot-forest snapshot)))
+    | True = Right ()
+    | False = Left MotionHistoryMismatch
+replay-motion _ Z _ _ (_ ∷ _) _ = Left MotionHistoryMismatch
+replay-motion fuel (S remaining) snapshot final (AcceptedMotion edit target ∷ rest) stop =
+  verify-motion fuel snapshot edit target
+    | Left failure = Left (MotionEditRejected failure)
+    | Right _ =
+        refresh-loops target snapshot
+          | Left failure = Left (MotionAnalysisRejected failure)
+          | Right next = replay-motion fuel remaining next final rest stop
+
+
+readback-motion : Nat → Nat → RuntimeFunction → LoopMotion → Either MotionPipelineError ()
+readback-motion fuel budget original (MovedLoopWords source final steps stop) =
+  runtime-source-identical? original source
+    | False = Left MotionHistoryMismatch
+    | True =
+        admit-control fuel source
+          | Left failure = Left (MotionInitialRejected failure)
+          | Right _ =
+              capture-loops source
+                | Left failure = Left (MotionAnalysisRejected failure)
+                | Right snapshot = replay-motion fuel budget snapshot final steps stop

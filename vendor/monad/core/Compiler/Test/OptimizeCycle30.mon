@@ -1,0 +1,213 @@
+;;; OptimizeCycle30.mon --- Scalar evolution laws and adversarial source witnesses
+
+:author   Laluxx
+:version  0.30.0
+:keywords compiler recurrence affine ring certificate regression
+
+;;; Commentary:
+
+| The existing LICM fixture carries both a descending counter and an
+| invariant value through a different lexical block. These tests reuse
+| that program rather than creating a competing loop representation.
+| The second fixture distinguishes equal and conflicting latch strides.
+| These native canaries require the Monad toolchain to run.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Semantics.Word.Canonical
+import Compiler.Analysis.Loop.Scalar.Expression
+import Compiler.Analysis.Loop.Scalar.Recurrence
+import Compiler.Analysis.Loop.Scalar.Certificate
+import Compiler.Analysis.Loop.Scalar.Audit
+import Compiler.Analysis.Loop.Scalar.Snapshot
+import Compiler.Test.OptimizeCycle29
+import Compiler.Driver.InvariantRuntime
+import Compiler.Driver.RuntimeHIR
+import Compiler.Pass.Loop.MotionPipeline
+
+module Compiler.Test.OptimizeCycle30 where
+
+
+;;; Affine ring laws
+
+| Compare a composed form to sequential substitution at one concrete
+| word. The Python suite separately exercises the law exhaustively on
+| small rings and on randomly selected 64-bit words.
+composition-law : Bool
+composition-law =
+  word-equal? (evaluate-affine (compose-affine (Affine (Word 3) (Word 7))
+    (Affine (Word 2) (Word 5))) (Word 11)) (Word 88)
+
+
+| The step equation is valid even when the recurrence wraps.
+recurrence-wrap-law : Bool
+recurrence-wrap-law =
+  word-equal? (recurrence-at word-all-ones word-one 1) word-zero
+
+
+nonlinear-law : Bool
+nonlinear-law =
+  multiply-affine variable-form variable-form
+    | Nothing = True
+    | Just _  = False
+
+
+| Derived sequences need not have the same stride as their seed.
+derived-sequence-law : Bool
+derived-sequence-law =
+  word-equal? (sequence-at (derive-sequence (Affine (Word 3) (Word 7)) (Word 2))
+    (Word 5) 4) (Word 46)
+
+
+;;; Actual typed source claims
+
+counter-law : Bool
+counter-law =
+  capture-scalars 512 motion-fixture
+    | Left _ = False
+    | Right snapshot =
+        query-scalar snapshot 10 100
+          | Just (ScalarWitness 10 0 100 (AddRec (ParamAtom 0) stride) _) =
+              word-equal? stride word-all-ones
+          | _ = False
+
+
+invariant-recurrence-law : Bool
+invariant-recurrence-law =
+  capture-scalars 512 motion-fixture
+    | Left _ = False
+    | Right snapshot =
+        query-scalar snapshot 10 101
+          | Just (ScalarWitness 10 0 101 (AddRec (ParamAtom 1) stride) _) =
+              word-is-zero? stride
+          | _ = False
+
+
+| The two dependent arithmetic instructions are expressed relative to
+| the invariant header parameter, not to a globally scoped definition.
+transported-expression-law : Bool
+transported-expression-law =
+  capture-scalars 512 motion-fixture
+    | Left _ = False
+    | Right snapshot =
+        query-scalar snapshot 10 101
+          | Nothing = False
+          | Just witness =
+              certified-sequence witness 104
+                | Just (Sequence form stride) = word-is-zero? stride and
+                    affine-equal? form (Affine (Word 3) (Word 21))
+                | Nothing = False
+
+
+;;; All backedges must establish the same translation
+
+latch-fixture : Int → RuntimeFunction
+latch-fixture right-step = HFunction "scalar_latches" 0
+  [RuntimeParam 0 Signed64, RuntimeParam 1 Boolean64] [] Signed64
+  [ HBlock 0 [] [] (HJump (HTarget 10 [ParamAtom 0]))
+  , HBlock 10 [RuntimeBind 100 Signed64]
+      [HPrimitive (RuntimeBind 101 Boolean64) Equal [LocalAtom 100, LiteralAtom 0]]
+      (HBranch (LocalAtom 101) (HTarget 90 [LocalAtom 100])
+        (HTarget 20 [LocalAtom 100]))
+  , HBlock 20 [RuntimeBind 110 Signed64] []
+      (HBranch (ParamAtom 1) (HTarget 30 [LocalAtom 110]) (HTarget 40 [LocalAtom 110]))
+  , HBlock 30 [RuntimeBind 120 Signed64]
+      [HPrimitive (RuntimeBind 121 Signed64) Add [LocalAtom 120, LiteralAtom 1]]
+      (HJump (HTarget 10 [LocalAtom 121]))
+  , HBlock 40 [RuntimeBind 130 Signed64]
+      [HPrimitive (RuntimeBind 131 Signed64) Add [LocalAtom 130, LiteralAtom right-step]]
+      (HJump (HTarget 10 [LocalAtom 131]))
+  , HBlock 90 [RuntimeBind 140 Signed64] [] (HReturn (LocalAtom 140)) ]
+
+
+matching-latches-law : Bool
+matching-latches-law =
+  capture-scalars 512 (latch-fixture 1)
+    | Left _ = False
+    | Right snapshot =
+        query-scalar snapshot 10 100
+          | Just (ScalarWitness _ _ _ (AddRec _ stride) _) = word-equal? stride word-one
+          | Nothing = False
+
+
+conflicting-latches-law : Bool
+conflicting-latches-law =
+  capture-scalars 512 (latch-fixture 2)
+    | Left _ = False
+    | Right snapshot =
+        query-scalar snapshot 10 100
+          | Nothing = True
+          | Just _  = False
+
+
+;;; The checker rejects a forged stride and stale source
+
+forged-stride-law : Bool
+forged-stride-law =
+  capture-scalars 512 motion-fixture
+    | Left _ = False
+    | Right (SnapshotScalars loops claims) =
+        find-scalar-claim 10 100 claims
+          | Nothing = False
+          | Just (ScalarWitness h p seed (AddRec initial _) facts) =
+              not (scalar-relation? loops
+                (ScalarWitness h p seed (AddRec initial word-one) facts))
+
+
+forged-initial-law : Bool
+forged-initial-law =
+  capture-scalars 512 motion-fixture
+    | Left _ = False
+    | Right (SnapshotScalars loops claims) =
+        find-scalar-claim 10 100 claims
+          | Nothing = False
+          | Just (ScalarWitness h p seed (AddRec _ d) facts) =
+              not (scalar-relation? loops (ScalarWitness h p seed (AddRec (LiteralAtom 0) d) facts))
+
+
+stale-revision-law : Bool
+stale-revision-law =
+  capture-scalars 512 (latch-fixture 1)
+    | Left _ = False
+    | Right snapshot =
+        readback-scalars 512 (latch-fixture 2) snapshot
+          | Left ScalarRevisionChanged = True
+          | _ = False
+
+
+| A valid snapshot can be read back without re-running affine discovery.
+scalar-readback-law : Bool
+scalar-readback-law =
+  capture-scalars 512 motion-fixture
+    | Left _ = False
+    | Right snapshot =
+        readback-scalars 512 motion-fixture snapshot
+          | Right _ = True
+          | Left _  = False
+
+
+| The integration boundary must attach the facts to the actual motion
+| target, even when previous optimization stages changed the source.
+prepared-analysis-law : Bool
+prepared-analysis-law =
+  analyse-invariant-scalars 512 4 8 4 motion-fixture
+    | Left _ = False
+    | Right (InvariantAnalysed (InvariantPrepared _ motion) scalars) =
+        runtime-source-identical? (motion-target motion) (scalar-source scalars)
+
+
+scalar-cycle30-laws : List Bool
+scalar-cycle30-laws =
+  [ composition-law, recurrence-wrap-law, nonlinear-law, derived-sequence-law
+  , counter-law, invariant-recurrence-law, transported-expression-law
+  , matching-latches-law, conflicting-latches-law, forged-stride-law
+  , forged-initial-law, stale-revision-law, scalar-readback-law, prepared-analysis-law ]

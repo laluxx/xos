@@ -1,0 +1,529 @@
+;;; Canonical.mon --- Total mathematical model of the admitted 64-bit ABI word
+
+:author Laluxx
+:version 0.12.0
+:keywords compiler bitvector modular semantics runtime word proof obligations
+
+;;; Commentary:
+
+| This module owns the executable *word* interpretation for the canonical
+| Compiler.IR.Operation algebra. It does not duplicate Operation or the HIR
+| primitive-signature function. The source language's Int is unbounded and
+| distinct from the signed interpretation of an eight-byte machine word.
+|
+| Every public constructor is treated as untrusted: accepted evaluation
+| canonicalizes or rejects its magnitude. No host overflow behavior is used.
+| Modulo is performed with Compiler.Support.Bytes.divide-positive, the
+| existing doubling division, rather than iterating 2^64 Peano successors.
+|
+| Agda Word64 uses conversion modulo 2^64; Lean 4 fixed precision words
+| likewise have wrapping arithmetic. Our supported subset is even narrower:
+| signed wrapping Add/Sub/Mul/Negate, unsigned And/Or/Xor, signed Eq/Lt,
+| and Copy of one nominal machine representation. Unsupported operations,
+| division by zero, shifts and constructor/projection forms do not acquire
+| semantics by falling through to an arbitrary integer evaluator.
+|
+| This is an executable mathematical model, not a proof that every Core
+| Global registered in a RepresentationWorld denotes it. The latter remains
+| an explicit assumption until justified by the primitive provider.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Data.Maybe
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Support.Bytes
+
+module Compiler.Semantics.Word.Canonical where
+
+
+;;; I. Canonical bounded values; no unchecked narrowing
+
+data Word64 :: Set
+  Word : Nat → Word64
+
+word-magnitude : Word64 → Nat
+word-magnitude (Word n) = n
+
+word-modulus : Nat
+word-modulus = power-256 8
+
+word-natural-add : Nat → Nat → Nat
+word-natural-add Z right = right
+word-natural-add (S left) right = S (word-natural-add left right)
+
+word-natural-multiply : Nat → Nat → Nat
+word-natural-multiply Z _ = Z
+word-natural-multiply (S left) right =
+  word-natural-add right (word-natural-multiply left right)
+
+word-natural-subtract : Nat → Nat → Nat
+word-natural-subtract left Z = left
+word-natural-subtract Z (S _) = Z
+word-natural-subtract (S left) (S right) =
+  word-natural-subtract left right
+
+word-natural-equal? : Nat → Nat → Bool
+word-natural-equal? Z Z = True
+word-natural-equal? Z (S _) = False
+word-natural-equal? (S _) Z = False
+word-natural-equal? (S left) (S right) =
+  word-natural-equal? left right
+
+word-natural-less? : Nat → Nat → Bool
+word-natural-less? Z Z = False
+word-natural-less? Z (S _) = True
+word-natural-less? (S _) Z = False
+word-natural-less? (S left) (S right) =
+  word-natural-less? left right
+
+word-sign-bit : Nat
+word-sign-bit = signed-upper 8
+
+word-max : Nat
+word-max = word-natural-subtract word-modulus (S Z)
+
+word-in-range? : Word64 → Bool
+word-in-range? (Word n) = word-natural-less? n word-modulus
+
+word-zero : Word64
+word-zero = Word 0
+
+word-one : Word64
+word-one = Word 1
+
+word-all-ones : Word64
+word-all-ones = Word word-max
+
+word-equal? : Word64 → Word64 → Bool
+word-equal? (Word x) (Word y) = word-natural-equal? x y
+
+word-list-equal? : List Word64 → List Word64 → Bool
+word-list-equal? [] [] = True
+word-list-equal? (x ∷ xs) (y ∷ ys) =
+  _∧_ (word-equal? x y) (word-list-equal? xs ys)
+word-list-equal? _ _ = False
+
+reduce-mod-word : Nat → Nat
+reduce-mod-word n = remainder-of (divide-positive n word-modulus)
+
+canonical-word : Nat → Word64
+canonical-word n = Word (reduce-mod-word n)
+
+| Int's negative form is -(n+1), even at MIN_INT where host negation
+| would be invalid. Reduce n+1 as a nonnegative natural first.
+word-from-negative-magnitude : Nat → Word64
+word-from-negative-magnitude Z = word-zero
+word-from-negative-magnitude (S magnitude) =
+  Word (word-natural-subtract word-modulus (S magnitude))
+
+word-of-int : Int → Word64
+word-of-int (pos n) = canonical-word n
+word-of-int (negsuc n) =
+  word-from-negative-magnitude (reduce-mod-word (S n))
+
+word-unsigned : Word64 → Nat
+word-unsigned (Word n) = reduce-mod-word n
+
+word-signed-magnitude-result : Nat → Bool → Int
+word-signed-magnitude-result n True = pos n
+word-signed-magnitude-result n False =
+  negsuc
+    (word-natural-subtract
+      (word-natural-subtract word-modulus n) (S Z))
+
+word-signed-magnitude : Nat → Int
+word-signed-magnitude n =
+  word-signed-magnitude-result n
+    (word-natural-less? n word-sign-bit)
+
+word-signed : Word64 → Int
+word-signed (Word n) = word-signed-magnitude (reduce-mod-word n)
+
+word-unsigned-int : Word64 → Int
+word-unsigned-int w = pos (word-unsigned w)
+
+word-signed-int : Word64 → Int
+word-signed-int = word-signed
+
+word-is-zero? : Word64 → Bool
+word-is-zero? w = word-natural-equal? (word-unsigned w) Z
+
+word-nonzero? : Word64 → Bool
+word-nonzero? w = not (word-is-zero? w)
+
+word-is-canonical-boolean? : Word64 → Bool
+word-is-canonical-boolean? w =
+  _∨_ (word-natural-equal? (word-unsigned w) Z)
+    (word-natural-equal? (word-unsigned w) (S Z))
+
+word-of-bool : Bool → Word64
+word-of-bool True = word-one
+word-of-bool False = word-zero
+
+word-bool-result : Nat → Bool → Bool → Maybe Bool
+word-bool-result _ True _ = Just False
+word-bool-result _ False True = Just True
+word-bool-result _ False False = Nothing
+
+word-bool : Word64 → Maybe Bool
+word-bool w =
+  word-bool-result (word-unsigned w)
+    (word-natural-equal? (word-unsigned w) Z)
+    (word-natural-equal? (word-unsigned w) (S Z))
+
+word-complement : Word64 → Word64
+word-complement w =
+  Word (word-natural-subtract word-max (word-unsigned w))
+
+
+;;; II. Audited typed values, distinct from ABI shape alone
+
+data TypedWord :: Set
+  Scalar : RuntimeType → Word64 → TypedWord
+
+typed-kind : TypedWord → RuntimeType
+typed-kind (Scalar kind _) = kind
+
+typed-bits : TypedWord → Word64
+typed-bits (Scalar _ bits) = bits
+
+data WordError :: Set
+  NoncanonicalWord : Nat → WordError
+  NoncanonicalBoolean : Nat → WordError
+  IllegalWordLiteral : RuntimeType → Int → WordError
+  WrongOperandKind : Nat → RuntimeType → RuntimeType → WordError
+  UnsupportedWordOperation : RuntimeType → Operation → WordError
+  WrongOperandCount : Nat → Nat → WordError
+  WrongPrimitiveResult : RuntimeType → RuntimeType → WordError
+  BitAlgorithmMismatch : Operation → WordError
+
+check-word-range : Nat → Bool → Either WordError Word64
+check-word-range n True = Right (Word n)
+check-word-range n False = Left (NoncanonicalWord n)
+
+check-word : Word64 → Either WordError Word64
+check-word (Word n) =
+  check-word-range n (word-natural-less? n word-modulus)
+
+check-typed-word : TypedWord → Either WordError TypedWord
+check-typed-word (Scalar Boolean64 bits) =
+  check-word bits
+    | Left err = Left err
+    | Right canonical =
+        check-typed-boolean-word canonical
+          (word-is-canonical-boolean? canonical)
+check-typed-word (Scalar typ bits) =
+  check-word bits
+    | Left err = Left err
+    | Right canonical = Right (Scalar typ canonical)
+
+check-typed-boolean-word : Word64 → Bool → Either WordError TypedWord
+check-typed-boolean-word canonical True =
+  Right (Scalar Boolean64 canonical)
+check-typed-boolean-word canonical False =
+  Left (NoncanonicalBoolean (word-unsigned canonical))
+
+check-typed-words : List TypedWord → Either WordError (List TypedWord)
+check-typed-words [] = Right []
+check-typed-words (head ∷ rest) =
+  check-typed-word head
+    | Left err = Left err
+    | Right valid =
+        check-typed-words rest
+          | Left err = Left err
+          | Right remaining = Right (valid ∷ remaining)
+
+| HIR literal admission is the source of truth for boundaries; a valid
+| Boolean is 0 or 1 and a literal Pointer64 is only the null address.
+check-word-literal : RuntimeType → Int → Either WordError TypedWord
+check-word-literal typ number =
+  check-literal-as 0 typ number
+    | Left _ = Left (IllegalWordLiteral typ number)
+    | Right _ = check-typed-word (Scalar typ (word-of-int number))
+
+check-typed-argument : Nat → RuntimeType → TypedWord →
+                       Either WordError TypedWord
+check-typed-argument index expected original =
+  check-typed-word original
+    | Left err = Left err
+    | Right valid = check-typed-argument-kind index expected valid
+
+check-typed-argument-kind : Nat → RuntimeType → TypedWord →
+                            Either WordError TypedWord
+check-typed-argument-kind index expected valid =
+  check-typed-argument-kind-result index expected valid
+    (runtime-type=? expected (typed-kind valid))
+
+check-typed-argument-kind-result : Nat → RuntimeType → TypedWord → Bool →
+                                   Either WordError TypedWord
+check-typed-argument-kind-result index expected valid True =
+  Right valid
+check-typed-argument-kind-result index expected valid False =
+  Left (WrongOperandKind index expected (typed-kind valid))
+
+check-typed-arguments : Nat → List RuntimeType → List TypedWord →
+                        Either WordError (List TypedWord)
+check-typed-arguments _ [] [] = Right []
+check-typed-arguments index (typeHead ∷ typeTail)
+                      (wordHead ∷ wordTail) =
+  check-typed-argument index typeHead wordHead
+    | Left err = Left err
+    | Right valid =
+        check-typed-arguments (S index) typeTail wordTail
+          | Left err = Left err
+          | Right rest = Right (valid ∷ rest)
+check-typed-arguments _ expected actual =
+  Left (WrongOperandCount (length expected) (length actual))
+
+
+;;; III. Finite bit operations independent of the host's word width
+
+| The quotient/remainder recursion is bounded by the fixed 64-bit index.
+| Bits are read least-significant first: index 0 is the low-order bit.
+bit-at : Nat → Word64 → Nat
+bit-at index word =
+  remainder-2 (quotient-of
+    (divide-positive (word-unsigned word) (power-2 index)))
+
+word-bits-little : Nat → Word64 → List Nat
+word-bits-little Z _ = []
+word-bits-little (S count) word =
+  (∷
+    (remainder-2 (word-unsigned word))
+    (word-bits-little count
+      (Word (quotient-2 (word-unsigned word)))))
+
+build-word-bits : Nat → Nat → List Nat → Nat
+build-word-bits _ accumulator [] = accumulator
+build-word-bits scale accumulator (head ∷ rest) =
+  build-word-bits (word-natural-add scale scale)
+    (word-natural-add accumulator (word-natural-multiply head scale)) rest
+
+word-from-bits : List Nat → Word64
+word-from-bits bits = canonical-word (build-word-bits 1 0 bits)
+
+bit-and : Nat → Nat → Nat
+bit-and 1 1 = 1
+bit-and _ _ = 0
+
+bit-or : Nat → Nat → Nat
+bit-or 0 0 = 0
+bit-or _ _ = 1
+
+bit-xor : Nat → Nat → Nat
+bit-xor 0 0 = 0
+bit-xor 1 1 = 0
+bit-xor _ _ = 1
+
+zip-bit-and : List Nat → List Nat → List Nat
+zip-bit-and [] [] = []
+zip-bit-and (a ∷ as) (b ∷ bs) =
+  bit-and a b ∷ zip-bit-and as bs
+zip-bit-and _ _ = []
+
+zip-bit-or : List Nat → List Nat → List Nat
+zip-bit-or [] [] = []
+zip-bit-or (a ∷ as) (b ∷ bs) =
+  bit-or a b ∷ zip-bit-or as bs
+zip-bit-or _ _ = []
+
+zip-bit-xor : List Nat → List Nat → List Nat
+zip-bit-xor [] [] = []
+zip-bit-xor (a ∷ as) (b ∷ bs) =
+  bit-xor a b ∷ zip-bit-xor as bs
+zip-bit-xor _ _ = []
+
+and-word : Word64 → Word64 → Word64
+and-word x y =
+  word-from-bits (zip-bit-and (word-bits-little 64 x)
+                              (word-bits-little 64 y))
+
+or-word : Word64 → Word64 → Word64
+or-word x y =
+  word-from-bits (zip-bit-or (word-bits-little 64 x)
+                             (word-bits-little 64 y))
+
+xor-word : Word64 → Word64 → Word64
+xor-word x y =
+  word-from-bits (zip-bit-xor (word-bits-little 64 x)
+                              (word-bits-little 64 y))
+
+
+;;; IV. Exact modular arithmetic
+
+add-word : Word64 → Word64 → Word64
+add-word x y =
+  canonical-word (word-natural-add (word-unsigned x) (word-unsigned y))
+
+subtract-word : Word64 → Word64 → Word64
+subtract-word x y =
+  canonical-word
+    (word-natural-subtract
+      (word-natural-add (word-unsigned x) word-modulus)
+      (word-unsigned y))
+
+multiply-word : Word64 → Word64 → Word64
+multiply-word x y =
+  canonical-word
+    (word-natural-multiply (word-unsigned x) (word-unsigned y))
+
+negate-word : Word64 → Word64
+negate-word x = subtract-word word-zero x
+
+word-negative? : Word64 → Bool
+word-negative? word =
+  not (word-natural-less? (word-unsigned word) word-sign-bit)
+
+signed-less-by-signs : Word64 → Word64 → Bool → Bool → Word64
+signed-less-by-signs x y True True =
+  word-of-bool (word-natural-less? (word-unsigned y) (word-unsigned x))
+signed-less-by-signs _ _ True False = word-one
+signed-less-by-signs _ _ False True = word-zero
+signed-less-by-signs x y False False =
+  word-of-bool (word-natural-less? (word-unsigned x) (word-unsigned y))
+
+signed-less-word : Word64 → Word64 → Word64
+signed-less-word x y =
+  signed-less-by-signs x y (word-negative? x) (word-negative? y)
+
+word-equal-word : Word64 → Word64 → Word64
+word-equal-word x y = word-of-bool (word-equal? x y)
+
+
+;;; V. One operation algebra, one canonical HIR signature
+
+| A word evaluator must not invent a signature for an unsupported target
+| operation. Copy can carry a pointer but arithmetic cannot manufacture one.
+| In particular, Equal and Less have *signed* operands and Bool64 result.
+evaluate-primitive-bits : Operation → List Word64 → Maybe Word64
+evaluate-primitive-bits Copy (x ∷ []) = Just x
+evaluate-primitive-bits Add (x ∷ y ∷ []) = Just (add-word x y)
+evaluate-primitive-bits Sub (x ∷ y ∷ []) = Just (subtract-word x y)
+evaluate-primitive-bits Mul (x ∷ y ∷ []) = Just (multiply-word x y)
+evaluate-primitive-bits Negate (x ∷ []) = Just (negate-word x)
+evaluate-primitive-bits BitAnd (x ∷ y ∷ []) = Just (and-word x y)
+evaluate-primitive-bits BitOr (x ∷ y ∷ []) = Just (or-word x y)
+evaluate-primitive-bits BitXor (x ∷ y ∷ []) = Just (xor-word x y)
+evaluate-primitive-bits Equal (x ∷ y ∷ []) = Just (word-equal-word x y)
+evaluate-primitive-bits Less (x ∷ y ∷ []) = Just (signed-less-word x y)
+evaluate-primitive-bits _ _ = Nothing
+
+collect-word-bits : List TypedWord → List Word64
+collect-word-bits [] = []
+collect-word-bits (head ∷ rest) = typed-bits head ∷ collect-word-bits rest
+
+| All externally supplied TypedWord constructors are validated again.
+| The result and formals are obtained from primitive-signature, not from
+| an independently replicated operation table.
+evaluate-word-primitive : RuntimeType → Operation → List TypedWord →
+                          Either WordError TypedWord
+evaluate-word-primitive resultType operation operands =
+  primitive-signature resultType operation
+    | Nothing = Left (UnsupportedWordOperation resultType operation)
+    | Just signature =
+        evaluate-word-primitive-signature resultType operation operands
+          signature
+          (runtime-type=? resultType (signature-result signature))
+
+evaluate-word-primitive-signature : RuntimeType → Operation →
+  List TypedWord → PrimitiveSignature → Bool → Either WordError TypedWord
+evaluate-word-primitive-signature resultType operation operands signature True =
+  check-typed-arguments 0 (signature-arguments signature) operands
+    | Left err = Left err
+    | Right canonical =
+        evaluate-primitive-bits operation (collect-word-bits canonical)
+          | Nothing = Left (UnsupportedWordOperation resultType operation)
+          | Just bits = check-typed-word (Scalar resultType bits)
+evaluate-word-primitive-signature resultType operation _ signature False =
+  Left (WrongPrimitiveResult resultType (signature-result signature))
+
+| This restricted bridge is for the previous symbolic trace interpreter.
+| The operation determines its signature only within the currently admitted
+| fragment. An arbitrary Int is interpreted modulo 2^64, never as an
+| unbounded machine integer. Unchecked pointer literals are not admitted.
+primitive-result-kind : Operation → Maybe RuntimeType
+primitive-result-kind Add = Just Signed64
+primitive-result-kind Sub = Just Signed64
+primitive-result-kind Mul = Just Signed64
+primitive-result-kind Negate = Just Signed64
+primitive-result-kind BitAnd = Just Unsigned64
+primitive-result-kind BitOr = Just Unsigned64
+primitive-result-kind BitXor = Just Unsigned64
+primitive-result-kind Equal = Just Boolean64
+primitive-result-kind Less = Just Boolean64
+primitive-result-kind _ = Nothing
+
+| Copy is polymorphic and cannot be resolved from Operation alone.
+| The typed evaluator above is the authoritative implementation.
+evaluate-concrete-operation : Operation → List Int → Maybe Int
+evaluate-concrete-operation operation numbers =
+  primitive-result-kind operation
+    | Nothing = Nothing
+    | Just resultType =
+        primitive-signature resultType operation
+          | Nothing = Nothing
+          | Just signature =
+              words-with-types (signature-arguments signature) numbers
+                | Nothing = Nothing
+                | Just operands =
+                    evaluate-word-primitive resultType operation operands
+                      | Left _ = Nothing
+                      | Right answer =
+                          Just (decode-result answer)
+
+words-with-types : List RuntimeType → List Int → Maybe (List TypedWord)
+words-with-types [] [] = Just []
+words-with-types (typ ∷ types) (number ∷ numbers) =
+  check-word-literal typ number
+    | Left _ = Nothing
+    | Right word =
+        words-with-types types numbers
+          | Nothing = Nothing
+          | Just rest = Just (word ∷ rest)
+words-with-types _ _ = Nothing
+
+decode-result : TypedWord → Int
+decode-result (Scalar Signed64 bits) = word-signed bits
+decode-result (Scalar Unsigned64 bits) = word-unsigned-int bits
+decode-result (Scalar Boolean64 bits) = word-unsigned-int bits
+decode-result (Scalar Pointer64 bits) = word-unsigned-int bits
+
+
+;;; VI. Basic mathematical contract observations
+
+word-roundtrip? : Word64 → Bool
+word-roundtrip? w =
+  _∧_ (word-in-range? w)
+    (word-equal? w (word-of-int (word-signed w)))
+
+word-involution? : Word64 → Bool
+word-involution? w =
+  _∧_ (word-in-range? w)
+    (word-equal? w (negate-word (negate-word w)))
+
+word-additive-inverse? : Word64 → Bool
+word-additive-inverse? w =
+  _∧_ (word-in-range? w)
+    (word-is-zero? (add-word w (negate-word w)))
+
+word-xor-self? : Word64 → Bool
+word-xor-self? w =
+  _∧_ (word-in-range? w) (word-is-zero? (xor-word w w))
+
+word-complement-law? : Word64 → Bool
+word-complement-law? w =
+  word-in-range? w and
+  word-equal? (xor-word w word-all-ones) (word-complement w)
+
+word-boolean-domain? : TypedWord → Bool
+word-boolean-domain? (Scalar Boolean64 bits) =
+  _∧_ (word-in-range? bits) (word-is-canonical-boolean? bits)
+word-boolean-domain? _ = False

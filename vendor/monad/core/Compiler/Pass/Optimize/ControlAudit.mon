@@ -1,0 +1,328 @@
+;;; ControlAudit.mon --- Independent local simulation checks for CFG edits
+
+:author   Laluxx
+:version  0.25.0
+:keywords compiler simulation translation validation stuttering block arguments
+
+;;; Commentary:
+
+ The verifier is deliberately relational. It never constructs a rewritten
+ function, and imports neither the finite substitution map nor the proposal
+ algorithm. It compares the actual candidate against an original redex.
+
+ Let sigma be a predecessor valuation, x the successor's formals and a
+ the incoming atoms. The edge establishes rho(x_i) = eval(sigma,a_i).
+ For every successor operand b, the checker establishes
+
+                 eval(rho,b) = eval(sigma,b[a/x]).
+
+ In a fused body, sigma is extended by the corresponding instruction results;
+ this equation therefore extends inductively to every subsequent operand.
+ In a tunneled block there are no instruction results to consider.
+
+ The control simulation preserves the instruction/observable-event
+ correspondence and allows a silent jump to stutter. For a single edit,
+ no two consecutive source transitions can both stutter: the removed
+ block is not its own successor. In fusion, the removed entry transition
+ is paired with the containing block's execution. Infinite execution
+ therefore cannot be collapsed into a finite execution by an accepted
+ edit. Function entry, observable calls, trap reasons and returns are fixed.
+ This argument assumes the admitted lexical, typed word semantics, not
+ arbitrary machine states. It is a proof sketch, not a kernel theorem.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Control.Contract
+import Compiler.Driver.RuntimeHIR
+import Compiler.Pass.Optimize.Audit
+import Compiler.Pass.Erasure.Construct
+import Compiler.Pass.Erasure.Verify
+
+module Compiler.Pass.Optimize.ControlAudit where
+
+
+;;; I. The independent substitution relation reads original argument slots
+
+| In strict mode an unbound local is an error. In extension mode an
+| instruction-local name remains unchanged. Admission excludes forward
+| references, duplicate binders and nonlocal uses in either program.
+slot-agrees? : Bool → LocalId → List RuntimeBinder → List RuntimeAtom → RuntimeAtom → Bool
+slot-agrees? strict name [] [] proposed =
+  not strict and same-runtime-atom? (LocalAtom name) proposed
+slot-agrees? strict name (formal ∷ formals) (actual ∷ actuals) proposed =
+  nat-equal? name (binder-identity formal)
+    | True = same-runtime-atom? actual proposed
+    | False = slot-agrees? strict name formals actuals proposed
+slot-agrees? _ _ _ _ _ = False
+
+
+atom-substitution? : Bool → List RuntimeBinder → List RuntimeAtom → RuntimeAtom → RuntimeAtom →
+                     Bool
+atom-substitution? strict formals actuals (LocalAtom name) proposed =
+  slot-agrees? strict name formals actuals proposed
+atom-substitution? _ _ _ original proposed = same-runtime-atom? original proposed
+
+
+vector-substitution? : Bool → List RuntimeBinder → List RuntimeAtom →
+                       List RuntimeAtom → List RuntimeAtom → Bool
+vector-substitution? _ _ _ [] [] = True
+vector-substitution? strict formals actuals (atom ∷ atoms) (proposed ∷ rest) =
+  atom-substitution? strict formals actuals atom proposed and
+  vector-substitution? strict formals actuals atoms rest
+vector-substitution? _ _ _ _ _ = False
+
+
+arity-agrees? : List RuntimeBinder → List RuntimeAtom → Bool
+arity-agrees? [] [] = True
+arity-agrees? (_ ∷ formals) (_ ∷ actuals) = arity-agrees? formals actuals
+arity-agrees? _ _ = False
+
+
+transfer-substitution? : Bool → List RuntimeBinder → List RuntimeAtom →
+                         RuntimeTarget → RuntimeTarget → Bool
+transfer-substitution? strict formals actuals (HTarget name atoms) (HTarget other proposed) =
+  nat-equal? name other and arity-agrees? formals actuals and
+  vector-substitution? strict formals actuals atoms proposed
+
+
+;;; II. Tunneling admits only the original silent transfer
+
+redirect-agrees? : BlockId → List RuntimeBinder → RuntimeTarget → RuntimeTarget → RuntimeTarget →
+                   Bool
+redirect-agrees? removed formals outgoing original proposed =
+  nat-equal? removed (runtime-target-name original)
+    | False = same-runtime-target? original proposed
+    | True = transfer-substitution? True formals (runtime-target-arguments original)
+        outgoing proposed
+
+
+redirect-term-agrees? : BlockId → List RuntimeBinder → RuntimeTarget →
+                        RuntimeTerminator → RuntimeTerminator → Bool
+redirect-term-agrees? removed formals outgoing (HJump target) (HJump proposed) =
+  redirect-agrees? removed formals outgoing target proposed
+redirect-term-agrees? removed formals outgoing (HBranch test yes no) (HBranch other left right) =
+  same-runtime-atom? test other and
+  not (nat-equal? (runtime-target-name left) (runtime-target-name right)) and
+  redirect-agrees? removed formals outgoing yes left and
+  redirect-agrees? removed formals outgoing no right
+redirect-term-agrees? removed formals outgoing (HBranch _ yes no) (HJump proposed) =
+  redirect-agrees? removed formals outgoing yes proposed and
+  redirect-agrees? removed formals outgoing no proposed
+redirect-term-agrees? _ _ _ (HReturn original) (HReturn proposed) =
+  same-runtime-atom? original proposed
+redirect-term-agrees? _ _ _ (HTrap reason) (HTrap proposed) = nat-equal? reason proposed
+redirect-term-agrees? _ _ _ _ _ = False
+
+
+same-block-prefix? : RuntimeBlock → RuntimeBlock → Bool
+same-block-prefix? original proposed =
+  nat-equal? (runtime-block-name original) (runtime-block-name proposed) and
+  same-runtime-binders? (runtime-block-parameters original) (runtime-block-parameters proposed) and
+  same-runtime-instructions? (runtime-block-instructions original) (runtime-block-instructions proposed)
+
+
+check-tunnel-blocks? : BlockId → List RuntimeBinder → RuntimeTarget →
+                       List RuntimeBlock → List RuntimeBlock → Bool
+check-tunnel-blocks? _ _ _ [] [] = True
+check-tunnel-blocks? removed formals outgoing (block ∷ rest) proposed =
+  nat-equal? removed (runtime-block-name block)
+    | True = check-tunnel-blocks? removed formals outgoing rest proposed
+    | False = check-tunnel-head? removed formals outgoing block rest proposed
+check-tunnel-blocks? _ _ _ [] (_ ∷ _) = False
+
+
+check-tunnel-head? : BlockId → List RuntimeBinder → RuntimeTarget → RuntimeBlock →
+                     List RuntimeBlock → List RuntimeBlock → Bool
+check-tunnel-head? _ _ _ _ _ [] = False
+check-tunnel-head? removed formals outgoing block rest (candidate ∷ tail) =
+  same-block-prefix? block candidate and
+  redirect-term-agrees? removed formals outgoing
+    (runtime-block-terminator block) (runtime-block-terminator candidate) and
+  check-tunnel-blocks? removed formals outgoing rest tail
+
+
+check-tunnel? : RuntimeFunction → RuntimeFunction → BlockId → Bool
+check-tunnel? original proposed removed =
+  find-runtime-block removed (runtime-blocks original)
+    | Just (HBlock name formals [] (HJump outgoing)) =
+        not (nat-equal? name (runtime-entry original)) and
+        not (nat-equal? name (runtime-target-name outgoing)) and
+        check-tunnel-blocks? removed formals outgoing
+          (runtime-blocks original) (runtime-blocks proposed)
+    | _ = False
+
+
+;;; III. Fusion checks a unique edge and the lexical concatenation law
+
+| Read predecessor membership directly from the original terminators.
+| We do not trust the producer's incoming-count or a supplied CFG index.
+no-target? : BlockId → RuntimeTerminator → Bool
+no-target? name (HJump target) = not (nat-equal? name (runtime-target-name target))
+no-target? name (HBranch _ yes no) =
+  not (nat-equal? name (runtime-target-name yes)) and
+  not (nat-equal? name (runtime-target-name no))
+no-target? _ _ = True
+
+
+exclusive-predecessor? : BlockId → BlockId → List RuntimeBlock → Bool
+exclusive-predecessor? _ _ [] = True
+exclusive-predecessor? predecessor removed (block ∷ rest) =
+  (nat-equal? predecessor (runtime-block-name block) or
+    no-target? removed (runtime-block-terminator block)) and
+  exclusive-predecessor? predecessor removed rest
+
+
+instruction-substitution? : List RuntimeBinder → List RuntimeAtom → RuntimeInstruction →
+                            RuntimeInstruction → Bool
+instruction-substitution? formals actuals (HPrimitive binder operation args)
+  (HPrimitive other op proposed) =
+    same-runtime-binder? binder other and operation-equal operation op and
+    vector-substitution? False formals actuals args proposed
+instruction-substitution? formals actuals (HCall binder symbol args)
+  (HCall other name proposed) =
+    same-runtime-binder? binder other and primStringEquality symbol name and
+    vector-substitution? False formals actuals args proposed
+instruction-substitution? _ _ _ _ = False
+
+
+body-substitution? : List RuntimeBinder → List RuntimeAtom →
+                     List RuntimeInstruction → List RuntimeInstruction → Bool
+body-substitution? _ _ [] [] = True
+body-substitution? formals actuals (instruction ∷ rest) (candidate ∷ tail) =
+  instruction-substitution? formals actuals instruction candidate and
+  body-substitution? formals actuals rest tail
+body-substitution? _ _ _ _ = False
+
+
+| Strip the exact predecessor prefix before checking the substituted suffix.
+concatenation-agrees? : List RuntimeBinder → List RuntimeAtom → List RuntimeInstruction →
+                        List RuntimeInstruction → List RuntimeInstruction → Bool
+concatenation-agrees? formals actuals [] suffix proposed =
+  body-substitution? formals actuals suffix proposed
+concatenation-agrees? formals actuals (instruction ∷ rest) suffix (candidate ∷ tail) =
+  same-runtime-instruction? instruction candidate and
+  concatenation-agrees? formals actuals rest suffix tail
+concatenation-agrees? _ _ (_ ∷ _) _ [] = False
+
+
+terminal-substitution? : List RuntimeBinder → List RuntimeAtom → RuntimeTerminator →
+                         RuntimeTerminator → Bool
+terminal-substitution? formals actuals (HJump target) (HJump proposed) =
+  transfer-substitution? False formals actuals target proposed
+terminal-substitution? formals actuals (HBranch test yes no) (HBranch other left right) =
+  atom-substitution? False formals actuals test other and
+  transfer-substitution? False formals actuals yes left and
+  transfer-substitution? False formals actuals no right
+terminal-substitution? formals actuals (HReturn atom) (HReturn proposed) =
+  atom-substitution? False formals actuals atom proposed
+terminal-substitution? _ _ (HTrap reason) (HTrap proposed) = nat-equal? reason proposed
+terminal-substitution? _ _ _ _ = False
+
+
+fused-block-agrees? : RuntimeBlock → RuntimeBlock → List RuntimeAtom → RuntimeBlock → Bool
+fused-block-agrees? (HBlock predecessor binders prefix _) (HBlock _ formals suffix terminal)
+  actuals (HBlock name parameters body proposed) =
+    nat-equal? predecessor name and same-runtime-binders? binders parameters and
+    arity-agrees? formals actuals and
+    concatenation-agrees? formals actuals prefix suffix body and
+    terminal-substitution? formals actuals terminal proposed
+
+
+check-fusion-blocks? : BlockId → RuntimeBlock → List RuntimeAtom →
+                       List RuntimeBlock → List RuntimeBlock → Bool
+check-fusion-blocks? _ _ _ [] [] = True
+check-fusion-blocks? predecessor successor actuals (block ∷ rest) proposed =
+  nat-equal? (runtime-block-name successor) (runtime-block-name block)
+    | True = check-fusion-blocks? predecessor successor actuals rest proposed
+    | False = check-fusion-head? predecessor successor actuals block rest proposed
+check-fusion-blocks? _ _ _ [] (_ ∷ _) = False
+
+
+check-fusion-head? : BlockId → RuntimeBlock → List RuntimeAtom → RuntimeBlock →
+                     List RuntimeBlock → List RuntimeBlock → Bool
+check-fusion-head? _ _ _ _ _ [] = False
+check-fusion-head? predecessor successor actuals block rest (candidate ∷ tail) =
+  fusion-head-agrees? predecessor successor actuals block candidate and
+  check-fusion-blocks? predecessor successor actuals rest tail
+
+
+fusion-head-agrees? : BlockId → RuntimeBlock → List RuntimeAtom → RuntimeBlock → RuntimeBlock →
+                      Bool
+fusion-head-agrees? predecessor successor actuals block candidate =
+  nat-equal? predecessor (runtime-block-name block)
+    | True = fused-block-agrees? block successor actuals candidate
+    | False = same-runtime-block? block candidate
+
+
+check-fusion? : RuntimeFunction → RuntimeFunction → BlockId → BlockId → Bool
+check-fusion? original proposed predecessor removed =
+  find-runtime-block predecessor (runtime-blocks original)
+    | Just (HBlock _ _ _ (HJump (HTarget name actuals))) =
+        nat-equal? name removed and not (nat-equal? predecessor removed) and
+        not (nat-equal? removed (runtime-entry original)) and
+        exclusive-predecessor? predecessor removed (runtime-blocks original) and
+        check-fusion-successor? original proposed predecessor removed actuals
+    | _ = False
+
+
+check-fusion-successor? : RuntimeFunction → RuntimeFunction → BlockId → BlockId → List RuntimeAtom →
+                          Bool
+check-fusion-successor? original proposed predecessor removed actuals =
+  find-runtime-block removed (runtime-blocks original)
+    | Nothing = False
+    | Just successor = check-fusion-blocks? predecessor successor actuals
+        (runtime-blocks original) (runtime-blocks proposed)
+
+
+;;; IV. Publication requires semantic shape AND fresh typed admission
+
+control-edit-agrees? : RuntimeFunction → ControlEdit → RuntimeFunction → Bool
+control-edit-agrees? original edit proposed =
+  same-signature? original proposed and
+  nat-equal? (length (runtime-blocks original)) (S (length (runtime-blocks proposed))) and
+  local-edit-agrees? original edit proposed
+
+
+local-edit-agrees? : RuntimeFunction → ControlEdit → RuntimeFunction → Bool
+local-edit-agrees? original (Tunnel removed) proposed = check-tunnel? original proposed removed
+local-edit-agrees? original (Fuse predecessor removed) proposed =
+  check-fusion? original proposed predecessor removed
+
+
+data ControlAuditError :: Set
+  ControlConstructionFailed : ConstructError → ControlAuditError
+  ControlAdmissionFailed : RuntimeAuditError → ControlAuditError
+  ControlInvalidEdit : ControlAuditError
+  ControlBudgetExhausted : ControlAuditError
+
+
+admit-control : Nat → RuntimeFunction → Either ControlAuditError ()
+admit-control fuel source =
+  propose-runtime-lowering source
+    | Left failure = Left (ControlConstructionFailed failure)
+    | Right erased =
+        verify-runtime-lowering fuel source erased
+          | Left failure = Left (ControlAdmissionFailed failure)
+          | Right _ = Right ()
+
+
+verify-control-edit : Nat → RuntimeFunction → ControlEdit → RuntimeFunction →
+                      Either ControlAuditError ()
+verify-control-edit fuel original edit proposed =
+  admit-control fuel original
+    | Left failure = Left failure
+    | Right _ =
+        control-edit-agrees? original edit proposed
+          | False = Left ControlInvalidEdit
+          | True = admit-control fuel proposed

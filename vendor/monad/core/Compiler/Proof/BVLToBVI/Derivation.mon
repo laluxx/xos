@@ -1,0 +1,157 @@
+;;; Derivation.mon --- Indexed BVL-to-BVI structural translation judgments
+
+:author Laluxx
+:version 0.6.0
+:keywords CakeML bvl_to_bviProof dependent GADT structural derivation
+
+;;; Commentary:
+
+| Inspired by Syntax.Agda.Core.Rules.Typing, these GADTs state exactly
+| which source declaration, step and code table a transformed BVI artifact
+| is permitted to represent. Constructor premises carry the transformation
+| shape, so a derivation cannot relate an arbitrary changed foreign call,
+| changed code body, substituted capture or forged label to its original.
+|
+| Structural translation and operational preservation are different claims.
+| InstalledCode and InstalledSteps express the former. The latter currently
+| relies on independent symbolic interpretation and source-directed checks;
+| it is not yet inhabited by a native universal simulation theorem.
+|
+| A candidate received across an external plugin, disk or optimizer boundary
+| must still be inspected by Translation.verify-bvl-to-bvi; these witness
+| constructors are not a replacement for validating an untrusted artifact.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.IR.BVI
+
+module Compiler.Proof.BVLToBVI.Derivation where
+
+
+;;; I. An installed declaration is indexed by its entire unmodified body
+
+| The target code label is determined by the original CodeId. All formals,
+| result types, instruction bodies and return atoms are index-equal.
+data InstalledCode :: FirstOrderCode → BVICode → Set
+  CodeInstalled :
+    (owner : CodeId) →
+    (captures : List RuntimeParameter) →
+    (arguments : List RuntimeParameter) →
+    (result : RuntimeType) →
+    (instructions : List RuntimeInstruction) →
+    (returned : RuntimeAtom) →
+    InstalledCode
+      (LiftedCode owner captures arguments result instructions returned)
+      (BCode owner (bvi-user-label owner)
+        captures arguments result instructions returned)
+
+
+;;; II. Code-table derivations preserve length and order
+
+data InstalledCodes :: List FirstOrderCode → List BVICode → Set
+  CodesNil : InstalledCodes [] []
+  CodesCons : InstalledCode source target →
+              InstalledCodes sources targets →
+              InstalledCodes (source ∷ sources) (target ∷ targets)
+
+
+;;; III. Environment construction and direct calls have distinct rules
+
+| Capturing the original values is not the same as resolving them at call.
+| Each environment step stays in the original program order.
+data InstalledStep :: FirstOrderStep → BVIInstruction → Set
+  StoreInstalled :
+    (owner : ClosureId) → (code : CodeId) →
+    (values : List RuntimeAtom) →
+    InstalledStep
+      (DeclareEnvironment (MakeEnvironment owner code values))
+      (BStore owner (bvi-user-label code) values)
+
+  WordInstalled :
+    (instruction : RuntimeInstruction) →
+    InstalledStep (ExecuteWord instruction) (BWord instruction)
+
+  CallInstalled :
+    (binder : RuntimeBinder) →
+    (code : CodeId) → (environment : ClosureId) →
+    (arguments : List RuntimeAtom) →
+    InstalledStep
+      (InvokeFirstOrder binder code environment arguments)
+      (BDirect binder (bvi-user-label code) environment arguments)
+
+
+;;; IV. Instruction-sequence judgments cannot drop or reorder effects
+
+data InstalledSteps :: List FirstOrderStep → List BVIInstruction → Set
+  StepsNil : InstalledSteps [] []
+  StepsCons : InstalledStep source target →
+              InstalledSteps sources targets →
+              InstalledSteps (source ∷ sources) (target ∷ targets)
+
+
+;;; V. The complete phase relation retains entry and code identity
+
+| Layouts intentionally disappear from the BVI representation. The original
+| source retains them so the standalone validator can verify their typed
+| capture fields and parameter order before translation is accepted.
+data BVIShape :: FirstOrderProgram → BVIProgram → Set
+  ProgramShape :
+    (owner : String) →
+    (parameters : List RuntimeParameter) →
+    (foreigns : List RuntimeForeign) →
+    (result : RuntimeType) →
+    (layouts : List EnvironmentLayout) →
+    (sources : List FirstOrderCode) →
+    (targets : List BVICode) →
+    (steps : List FirstOrderStep) →
+    (instructions : List BVIInstruction) →
+    (returned : RuntimeAtom) →
+    InstalledCodes sources targets →
+    InstalledSteps steps instructions →
+    BVIShape
+      (FirstOrderFunction owner parameters foreigns result
+        layouts sources steps returned)
+      (BProgram owner parameters foreigns result
+        targets instructions returned)
+
+
+;;; VI. Concrete proof constructors for the empty and singleton cases
+
+empty-code-installation : InstalledCodes [] []
+empty-code-installation = CodesNil
+
+
+empty-step-installation : InstalledSteps [] []
+empty-step-installation = StepsNil
+
+
+single-word-step : (instruction : RuntimeInstruction) →
+                   InstalledSteps [ExecuteWord instruction] [BWord instruction]
+single-word-step instruction =
+  StepsCons (WordInstalled instruction) StepsNil
+
+
+single-code-installation :
+  (owner : CodeId) →
+  (captures : List RuntimeParameter) →
+  (args : List RuntimeParameter) →
+  (result : RuntimeType) →
+  (body : List RuntimeInstruction) →
+  (returned : RuntimeAtom) →
+  InstalledCodes
+    [LiftedCode owner captures args result body returned]
+    [BCode owner (bvi-user-label owner) captures args result body returned]
+single-code-installation owner captures args result body returned =
+  CodesCons (CodeInstalled owner captures args result body returned) CodesNil
+
+
+| Importantly, there is no constructor proving that *all* first-order
+| programs preserve observations without assumptions. That theorem needs
+| an operational relation and machine-checked induction on evaluation.

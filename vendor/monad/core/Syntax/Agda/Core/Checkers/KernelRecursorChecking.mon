@@ -1,0 +1,187 @@
+;;; KernelRecursorChecking.mon --- Native method checking and finite induction unfolding
+
+:author Laluxx
+:version 0.1.0
+:keywords proof-producing-recursor original-signature bounded-iteration typed-computation
+
+;;; Commentary:
+
+  The checker recovers an original constructor inventory, generates each
+  induction method goal, checks all methods and checks the ordinary term
+  =step : R → R=, where =R = Π x : D. P x=. Functional recursive fields
+  contribute pointwise hypotheses. Source names and proposed goal types
+  supply no admission authority.
+
+  Finite iteration is explicit: =fold zero seed = seed= and
+  =fold (suc depth) seed = step (fold depth seed)=. A seed is always checked,
+  even if evaluation would ignore it. The iteration budget limits expansion;
+  the head budget limits an independent typed reduction trace. Neither is a
+  termination proof or a license to publish an unbounded recursive global.
+
+  Primary reference for generic pointwise induction hypotheses:
+  https://jmchapman.io/papers/levitation.pdf
+  Termination is a distinct declaration obligation:
+  https://agda.readthedocs.io/en/latest/language/termination-checking.html
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Syntax.RecursorSchemes
+import Syntax.Agda.Core.Rules.RecursorGuard
+import Syntax.Agda.Core.Rules.KernelRecursorFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelWeakHeadNormalization
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelRecursorChecking where
+
+
+;;; I. Failures distinguish generation, typing, exact endpoints and budgets
+
+data RecursorError :: Set
+  RecursorGuardRejected : GuardError → RecursorError
+  RecursorUnknownFamily : Nat → RecursorError
+  RecursorUnsupportedOwner : RecursorError
+  RecursorOwnerIdentity : RecursorError
+  RecursorMotiveContext : NativeCheckError → RecursorError
+  RecursorMotiveRejected : NativeCheckError → RecursorError
+  RecursorMissingMethod : RecursorError
+  RecursorExtraMethod : RecursorError
+  RecursorMethodOrder : Nat → Nat → RecursorError
+  RecursorMethodScheme : Nat → RecursorSchemeError → RecursorError
+  RecursorMethodSort : Nat → NativeCheckError → RecursorError
+  RecursorMethodRejected : Nat → NativeCheckError → RecursorError
+  RecursorStepScheme : RecursorSchemeError → RecursorError
+  RecursorStepRejected : NativeCheckError → RecursorError
+  RecursorSeedRejected : NativeCheckError → RecursorError
+  RecursorInputRejected : NativeCheckError → RecursorError
+  RecursorExpansionRejected : RecursorSchemeError → RecursorError
+  RecursorFunctionRejected : NativeCheckError → RecursorError
+  RecursorWrongFibre : RecursorError
+  RecursorComputationRejected : WeakHeadError → RecursorError
+
+
+;;; II. No indexed staging or external constructor list can acquire ownership
+
+find-recursor-owner : (kernel : KernelSignature Σ keys) → (family : Nat) →
+  Either RecursorError (SomeRecursorOwner kernel family)
+find-recursor-owner kernel family =
+  lookup-kernel-data kernel family
+    | Just (FoundData (DataBody id mid name universe constructors) formed member) →
+        same-identifier family id
+          | Nothing → Left RecursorOwnerIdentity
+          | Just refl → Right (RecursorOwnerFound constructors (RecursorData member formed))
+    | Just _ → Left RecursorUnsupportedOwner
+    | Nothing →
+        lookup-kernel-linked kernel family
+          | Just (FoundLinked (DataBody id mid name universe constructors) formed member) →
+              same-identifier family id
+                | Nothing → Left RecursorOwnerIdentity
+                | Just refl →
+                    Right (RecursorOwnerFound constructors (RecursorLinked member formed))
+          | Just _ → Left RecursorUnsupportedOwner
+          | Nothing → Left (RecursorUnknownFamily family)
+
+
+;;; III. Original constructor order and generated goals determine all methods
+
+check-recursor-methods : (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (family : Nat) → (constructors : List (Constructor 0)) →
+  (motive : Term 1) → (methods : List (Nat, Term 0)) →
+  Either RecursorError (CheckedRecursorMethods kernel family constructors motive methods)
+check-recursor-methods _ _ _ [] _ [] = Right RecursorMethodsNil
+check-recursor-methods _ _ _ [] _ (_ ∷ _) = Left RecursorExtraMethod
+check-recursor-methods _ _ _ (_ ∷ _) _ [] = Left RecursorMissingMethod
+check-recursor-methods fuel kernel family (c ∷ cs) motive ((wanted, method) ∷ methods) =
+  same-identifier wanted (constructor-id c)
+    | Nothing → Left (RecursorMethodOrder (constructor-id c) wanted)
+    | Just refl →
+        constructor-method-goal family c motive
+          | Left err → Left (RecursorMethodScheme wanted err)
+          | Right goal →
+              native-sort fuel kernel Empty KernelContextEmpty goal
+                | Left err → Left (RecursorMethodSort wanted err)
+                | Right (SortInKernel level formed) →
+                    check-native-term fuel kernel Empty method goal
+                      | Left err → Left (RecursorMethodRejected wanted err)
+                      | Right (NativeDone typed) →
+                          check-recursor-methods fuel kernel family cs motive methods
+                            | Left err → Left err
+                            | Right rest → Right
+                                (RecursorMethodsCons goal level refl formed typed rest)
+
+
+check-recursor : (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (family : Nat) → (motive : Term 1) → (methods : List (Nat, Term 0)) →
+  Either RecursorError (CheckedRecursor kernel family motive methods)
+check-recursor fuel kernel family motive methods =
+  find-recursor-owner kernel family
+    | Left err → Left err
+    | Right (RecursorOwnerFound constructors owner) →
+        check-native-context fuel kernel (Extend Empty (Global family))
+          | Left err → Left (RecursorMotiveContext err)
+          | Right valid →
+              native-sort fuel kernel (Extend Empty (Global family)) valid motive
+                | Left err → Left (RecursorMotiveRejected err)
+                | Right (SortInKernel level formed) →
+                    check-recursor-methods fuel kernel family constructors motive methods
+                      | Left err → Left err
+                      | Right checked →
+                          recursor-step family constructors motive methods
+                            | Left err → Left (RecursorStepScheme err)
+                            | Right step →
+                                check-native-term fuel kernel Empty step
+                                  (recursor-step-type family motive)
+                                  | Left err → Left (RecursorStepRejected err)
+                                  | Right (NativeDone typed) →
+                                      check-recursor-guard family constructors motive methods step
+                                        | Left err → Left (RecursorGuardRejected err)
+                                        | Right guarded → Right
+                                            (RecursorChecked constructors owner level formed
+                                              checked step refl guarded typed)
+
+
+;;; IV. A checked finite unfolding applied to one checked original scrutinee
+
+check-recursor-approximation : (fuel unfoldBudget headBudget depth : Nat) →
+  (kernel : KernelSignature Σ keys) → (family : Nat) →
+  (motive : Term 1) → (methods : List (Nat, Term 0)) →
+  (seed input target expectedType : Term 0) →
+  Either RecursorError
+    (CheckedRecursorApproximation kernel family motive methods seed input depth target expectedType)
+check-recursor-approximation fuel unfoldBudget headBudget depth kernel family
+  motive methods seed input target expectedType =
+  check-recursor fuel kernel family motive methods
+    | Left err → Left err
+    | Right plan →
+        let R = recursor-type family motive
+            A = instantiate 0 motive input
+        in same-scoped A expectedType
+          | Nothing → Left RecursorWrongFibre
+          | Just refl →
+              check-native-term fuel kernel Empty seed R
+                | Left err → Left (RecursorSeedRejected err)
+                | Right (NativeDone seedTyped) →
+                    check-native-term fuel kernel Empty input (Global family)
+                      | Left err → Left (RecursorInputRejected err)
+                      | Right (NativeDone inputTyped) →
+                          unfold-recursor unfoldBudget depth (recursor-checked-step plan) seed
+                            | Left err → Left (RecursorExpansionRejected err)
+                            | Right (RecursorUnfolded function expanded) →
+                                check-native-term fuel kernel Empty function R
+                                  | Left err → Left (RecursorFunctionRejected err)
+                                  | Right (NativeDone functionTyped) →
+                                      replay-exact-weak-head fuel headBudget kernel Empty
+                                        (App function input) target A
+                                        | Left err → Left (RecursorComputationRejected err)
+                                        | Right replay → Right
+                                            (RecursorApproximationChecked plan function
+                                              expanded seedTyped inputTyped functionTyped refl replay)

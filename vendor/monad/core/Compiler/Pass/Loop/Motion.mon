@@ -1,0 +1,180 @@
+;;; Motion.mon --- Hoisting through explicit lexical SSA transport
+
+:author   Laluxx
+:version  0.29.0
+:keywords compiler LICM preheader lexical SSA construction
+
+;;; Commentary:
+
+ Traditional SSA permits a dominating definition to be named anywhere
+ in its dominance subtree. RuntimeHIR is deliberately more restrictive:
+ local names belong to a block. Hoisting consequently requires an explicit
+ transport parameter on each loop member and a corresponding actual on
+ each internal edge. The preheader evaluates the expression once and
+ introduces its value at the header. All internal edges forward that
+ value unchanged; exits retain their original payloads.
+
+ Moving one instruction at a time keeps the semantic relation small.
+ Repeated application exposes dependency chains because the old result
+ becomes a header parameter with an invariant recurrence. The producer
+ is deterministic but its choice of fresh names is not authoritative.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Control.Edge
+import Compiler.Analysis.Loop.Invariant
+import Compiler.Analysis.Loop.InvariantContract
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Queries
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Pass.Loop.Factor
+import Compiler.Pass.Loop.MotionContract
+
+module Compiler.Pass.Loop.Motion where
+
+
+;;; I. Allocate a result at the preheader and a transport slot per member
+
+allocate-carries : BlockId → LocalId → LocalId → List BlockId → List TransportSlot
+allocate-carries _ _ _ [] = []
+allocate-carries header original fresh (owner ∷ rest) =
+  nat-equal? owner header
+    | True = CarrySlot owner original ∷ allocate-carries header original fresh rest
+    | False = CarrySlot owner fresh ∷ allocate-carries header original (S fresh) rest
+
+
+append-carry : List BlockId → LocalId → RuntimeTarget → RuntimeTarget
+append-carry members value (HTarget dest args) =
+  _∈?_ dest members
+    | True = HTarget dest (_++_ args [LocalAtom value])
+    | False = HTarget dest args
+
+
+carry-terminal : List BlockId → LocalId → RuntimeTerminator → RuntimeTerminator
+carry-terminal members value (HJump target) = HJump (append-carry members value target)
+carry-terminal members value (HBranch test yes no) =
+  HBranch test (append-carry members value yes) (append-carry members value no)
+carry-terminal _ _ terminal = terminal
+
+
+remove-result : LocalId → List RuntimeInstruction → List RuntimeInstruction
+remove-result _ [] = []
+remove-result name (instruction ∷ rest) =
+  nat-equal? name (binder-identity (runtime-instruction-binder instruction))
+    | True = rest
+    | False = instruction ∷ remove-result name rest
+
+
+;;; II. Rebuild only the affected block bodies and edge payloads
+
+move-block : List BlockId → BlockId → RuntimeBinder → RuntimeInstruction →
+             List TransportSlot → RuntimeBlock → RuntimeBlock
+move-block members preheader old hoisted slots (HBlock name formals body terminal) =
+  nat-equal? name preheader
+    | True = HBlock name formals (_++_ body [hoisted])
+        (carry-terminal members (binder-identity (runtime-instruction-binder hoisted)) terminal)
+    | False =
+        find-carry name slots
+          | Nothing = HBlock name formals body terminal
+          | Just local = HBlock name
+              (_++_ formals [RuntimeBind local (binder-representation old)])
+              (remove-result (binder-identity old) body) (carry-terminal members local terminal)
+
+
+move-blocks : List BlockId → BlockId → RuntimeBinder → RuntimeInstruction →
+              List TransportSlot → List RuntimeBlock → List RuntimeBlock
+move-blocks _ _ _ _ _ [] = []
+move-blocks members preheader old hoisted slots (block ∷ rest) =
+  move-block members preheader old hoisted slots block ∷
+  move-blocks members preheader old hoisted slots rest
+
+
+materialize-motion : RuntimeFunction → NaturalLoop → BlockId → RuntimeInstruction →
+                     List OperandOrigin → Maybe MotionProposal
+materialize-motion (HFunction name entry params foreigns result blocks) row preheader
+  (HPrimitive binder op _) origins =
+    build-motion name entry params foreigns result blocks row preheader binder op origins
+      (fresh-local-label 0 (runtime-all-binders blocks))
+materialize-motion _ _ _ _ _ = Nothing
+
+
+build-motion : String → BlockId → List RuntimeParameter → List RuntimeForeign → RuntimeType →
+               List RuntimeBlock → NaturalLoop → BlockId → RuntimeBinder → Operation →
+               List OperandOrigin → LocalId → Maybe MotionProposal
+build-motion name entry params foreigns result blocks row preheader binder op origins fresh =
+  finish-motion name entry params foreigns result blocks row preheader binder op origins fresh
+    (allocate-carries (loop-header row) (binder-identity binder) (S fresh) (loop-members row))
+
+
+finish-motion : String → BlockId → List RuntimeParameter → List RuntimeForeign → RuntimeType →
+                List RuntimeBlock → NaturalLoop → BlockId → RuntimeBinder → Operation →
+                List OperandOrigin → LocalId → List TransportSlot → Maybe MotionProposal
+finish-motion name entry params foreigns result blocks row preheader binder op origins fresh slots =
+  Just (MotionCandidate (HoistWord (loop-header row) preheader (binder-identity binder)
+    fresh origins slots)
+    (HFunction name entry params foreigns result (move-blocks (loop-members row) preheader binder
+      (HPrimitive (RuntimeBind fresh (binder-representation binder)) op (origin-vector origins))
+      slots blocks)))
+
+
+;;; III. The search is conservative: only header primitives are considered
+
+choose-instruction : RuntimeFunction → NaturalLoop → BlockId → List EdgeBinding →
+                     List RuntimeInstruction → Maybe MotionProposal
+choose-instruction _ _ _ _ [] = Nothing
+choose-instruction source row preheader bindings (HPrimitive binder op args ∷ rest) =
+  speculatable-word? op
+    | False = choose-instruction source row preheader bindings rest
+    | True =
+        classify-operands source row bindings args
+          | Nothing = choose-instruction source row preheader bindings rest
+          | Just origins = materialize-motion source row preheader (HPrimitive binder op args) origins
+choose-instruction source row preheader bindings (_ ∷ rest) =
+  choose-instruction source row preheader bindings rest
+
+
+choose-header : RuntimeFunction → NaturalLoop → BlockId → RuntimeBlock → RuntimeBlock →
+                Maybe MotionProposal
+choose-header source row preheader (HBlock _ _ _ (HJump (HTarget dest args))) header =
+  nat-equal? dest (loop-header row)
+    | False = Nothing
+    | True =
+        bind-edge (runtime-block-parameters header) args
+          | Nothing = Nothing
+          | Just bindings = choose-instruction source row preheader bindings
+              (runtime-block-instructions header)
+choose-header _ _ _ _ _ = Nothing
+
+
+choose-loop-motion : RuntimeFunction → NaturalLoop → Maybe MotionProposal
+choose-loop-motion source row =
+  loop-preheader source row
+    | Nothing = Nothing
+    | Just preheader = choose-found-header source row preheader
+        (find-runtime-block preheader (runtime-blocks source))
+        (find-runtime-block (loop-header row) (runtime-blocks source))
+
+
+choose-found-header : RuntimeFunction → NaturalLoop → BlockId → Maybe RuntimeBlock →
+                      Maybe RuntimeBlock → Maybe MotionProposal
+choose-found-header source row preheader (Just owner) (Just header) =
+  choose-header source row preheader owner header
+choose-found-header _ _ _ _ _ = Nothing
+
+
+choose-motion : RuntimeFunction → List NaturalLoop → Maybe MotionProposal
+choose-motion _ [] = Nothing
+choose-motion source (row ∷ rest) =
+  choose-loop-motion source row
+    | Nothing = choose-motion source rest
+    | Just candidate = Just candidate

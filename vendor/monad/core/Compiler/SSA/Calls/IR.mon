@@ -1,0 +1,402 @@
+;;; IR.mon --- First-class, effect-ordered SSA calls
+
+:author   Laluxx
+:version  0.6.0
+:keywords compiler SSA foreign-call effects provenance first-class
+
+;;; Commentary:
+
+ A foreign call is not an arithmetic Operation, an annotation on a source
+ instruction, nor a post-allocation manifest. It defines a value; its
+ arguments are read at one program point, and its observable effect occurs
+ before the next source instruction. Consequently it is represented among
+ ordinary SSA instructions and participates in dominance, liveness, and
+ register-definition accounting.
+
+ This intermediate representation consumes already-elaborated, erased,
+ machine-word programs. It does not confer a kernel typing judgment on the
+ original source. The frontend must prove that each call signature has the
+ supported external ABI representation. Until then, the following IR is a
+ checked backend language, not a replacement for the kernel's elaborator.
+
+ Every call is an external, direct, nonvariadic System V AMD64 invocation,
+ returning precisely one 64-bit integer/pointer word. Calls may have effects;
+ their ordering is lexical and never inferred from a purity annotation.
+
+ A conventional Phi belongs at block entry and is executed conceptually on
+ the incoming edge. Incoming assignments are *simultaneous*, including
+ backedges and phi cycles. No call may be speculatively moved across a phi,
+ branch, another call, or ordinary instruction by this representation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Builtin.String
+import Data.Either
+import Data.Nat
+import Compiler.IR.Operation
+import Compiler.SSA.Graph
+
+module Compiler.SSA.Calls.IR where
+
+
+;;; I. Instructions, effects, terms, and blocks
+
+| Original SSAOperand and Phi are intentionally reused. The pure instruction
+| retains the original Operation constructor, while a call has its own
+| constructor; no distinguished Operation value masquerades as a call.
+
+data EffectInstruction :: Set
+  Compute : ValueId → Operation → List SSAOperand → EffectInstruction
+  Invoke : ValueId → String → List SSAOperand → EffectInstruction
+
+
+data EffectBlock :: Set
+  EffectBasicBlock : BlockId → List Phi → List EffectInstruction →
+                     SSATerminator → EffectBlock
+
+
+data EffectCFG :: Set
+  EffectGraph : BlockId → List ParamId → List EffectBlock → EffectCFG
+
+
+data EffectKind :: Set
+  PureEffect : EffectKind
+  ForeignEffect : String → EffectKind
+
+
+data EffectSite :: Set
+  AtEffect : BlockId → Nat → EffectSite
+
+
+data EffectOccurrence :: Set
+  Occurs : EffectSite → ValueId → EffectKind → EffectOccurrence
+
+
+;;; II. Identity and ownership
+
+effect-entry : EffectCFG → BlockId
+effect-entry (EffectGraph entry _ _) = entry
+
+effect-parameters : EffectCFG → List ParamId
+effect-parameters (EffectGraph _ parameters _) = parameters
+
+effect-blocks : EffectCFG → List EffectBlock
+effect-blocks (EffectGraph _ _ blocks) = blocks
+
+effect-name : EffectBlock → BlockId
+effect-name (EffectBasicBlock id _ _ _) = id
+
+effect-phis : EffectBlock → List Phi
+effect-phis (EffectBasicBlock _ phis _ _) = phis
+
+effect-instructions : EffectBlock → List EffectInstruction
+effect-instructions (EffectBasicBlock _ _ instructions _) = instructions
+
+effect-terminal : EffectBlock → SSATerminator
+effect-terminal (EffectBasicBlock _ _ _ terminal) = terminal
+
+effect-definition : EffectInstruction → ValueId
+effect-definition (Compute id _ _) = id
+effect-definition (Invoke id _ _) = id
+
+effect-operands : EffectInstruction → List SSAOperand
+effect-operands (Compute _ _ operands) = operands
+effect-operands (Invoke _ _ operands) = operands
+
+effect-kind : EffectInstruction → EffectKind
+effect-kind (Compute _ _ _) = PureEffect
+effect-kind (Invoke _ name _) = ForeignEffect name
+
+effect-call-name : EffectInstruction → Maybe String
+effect-call-name (Invoke _ name _) = Just name
+effect-call-name _ = Nothing
+
+effect-is-call? : EffectInstruction → Bool
+effect-is-call? (Invoke _ _ _) = True
+effect-is-call? _ = False
+
+
+;;; III. The finite graph retains exact names and successors
+
+effect-block-names : List EffectBlock → List BlockId
+effect-block-names [] = []
+effect-block-names (head ∷ rest) =
+  effect-name head ∷ effect-block-names rest
+
+find-effect-block : BlockId → List EffectBlock → Maybe EffectBlock
+find-effect-block _ [] = Nothing
+find-effect-block wanted (block ∷ rest) =
+  (if (_≡ᵇ_ wanted (effect-name block))
+    (Just block)
+    (find-effect-block wanted rest))
+
+effect-successors : EffectBlock → List BlockId
+effect-successors block = ssa-successors (effect-terminal block)
+
+effect-predecessors : BlockId → List EffectBlock → List BlockId
+effect-predecessors _ [] = []
+effect-predecessors target (block ∷ rest) =
+  effect-predecessor-step (effect-name block)
+    (effect-predecessors target rest)
+    (_∈?_ target (effect-successors block))
+
+effect-predecessor-step : BlockId → List BlockId → Bool → List BlockId
+effect-predecessor-step name predecessors True =
+  insertⁿ name predecessors
+effect-predecessor-step _ predecessors False = predecessors
+
+effect-edges : List EffectBlock → List (BlockId, BlockId)
+effect-edges [] = []
+effect-edges (block ∷ rest) =
+  _++_
+    (directed-edge-pairs (effect-name block) (effect-successors block))
+    (effect-edges rest)
+
+directed-edge-pairs : BlockId → List BlockId → List (BlockId, BlockId)
+directed-edge-pairs _ [] = []
+directed-edge-pairs source (target ∷ rest) =
+  (source, target) ∷ directed-edge-pairs source rest
+
+
+;;; IV. Use, definition, and parameter inventories
+
+effect-operand-values : SSAOperand → List ValueId
+effect-operand-values (Register id) = [id]
+effect-operand-values _ = []
+
+effect-operands-values : List SSAOperand → List ValueId
+effect-operands-values [] = []
+effect-operands-values (head ∷ rest) =
+  _∪_ (effect-operand-values head) (effect-operands-values rest)
+
+effect-instruction-uses : EffectInstruction → List ValueId
+effect-instruction-uses instruction =
+  effect-operands-values (effect-operands instruction)
+
+effect-instruction-parameters : EffectInstruction → List ParamId
+effect-instruction-parameters instruction =
+  operands-parameters (effect-operands instruction)
+
+operands-parameters : List SSAOperand → List ParamId
+operands-parameters [] = []
+operands-parameters (head ∷ rest) =
+  operand-parameter head (operands-parameters rest)
+
+operand-parameter : SSAOperand → List ParamId → List ParamId
+operand-parameter (Parameter name) parameters = insertⁿ name parameters
+operand-parameter _ parameters = parameters
+
+terminal-values : SSATerminator → List ValueId
+terminal-values (SSABranch value _ _) = effect-operand-values value
+terminal-values (SSASwitch value _ _) = effect-operand-values value
+terminal-values (SSAReturn value) = effect-operand-values value
+terminal-values _ = []
+
+terminal-parameters : SSATerminator → List ParamId
+terminal-parameters (SSABranch (Parameter id) _ _) = [id]
+terminal-parameters (SSASwitch (Parameter id) _ _) = [id]
+terminal-parameters (SSAReturn (Parameter id)) = [id]
+terminal-parameters _ = []
+
+phi-output : Phi → ValueId
+phi-output (Merge _ version _) = version
+
+phi-inputs : Phi → List (BlockId, SSAOperand)
+phi-inputs (Merge _ _ incoming) = incoming
+
+phi-parameters : Phi → List ParamId
+phi-parameters (Merge _ _ incoming) = incoming-parameters incoming
+
+incoming-parameters : List (BlockId, SSAOperand) → List ParamId
+incoming-parameters [] = []
+incoming-parameters (head ∷ rest) =
+  incoming-parameter head (incoming-parameters rest)
+
+incoming-parameter : (BlockId, SSAOperand) → List ParamId → List ParamId
+incoming-parameter (_ , Parameter name) parameters =
+  insertⁿ name parameters
+incoming-parameter _ parameters = parameters
+
+phi-used-values : Phi → List ValueId
+phi-used-values (Merge _ _ incoming) = incoming-values incoming
+
+incoming-values : List (BlockId, SSAOperand) → List ValueId
+incoming-values [] = []
+incoming-values ((_ , operand) ∷ rest) =
+  _∪_ (effect-operand-values operand) (incoming-values rest)
+
+phi-definitions : List Phi → List ValueId
+phi-definitions [] = []
+phi-definitions (head ∷ rest) =
+  insertⁿ (phi-output head) (phi-definitions rest)
+
+instruction-definitions : List EffectInstruction → List ValueId
+instruction-definitions [] = []
+instruction-definitions (head ∷ rest) =
+  insertⁿ (effect-definition head) (instruction-definitions rest)
+
+block-definitions : EffectBlock → List ValueId
+block-definitions block =
+  _∪_ (phi-definitions (effect-phis block))
+    (instruction-definitions (effect-instructions block))
+
+all-effect-definitions : List EffectBlock → List ValueId
+all-effect-definitions [] = []
+all-effect-definitions (block ∷ rest) =
+  _∪_ (block-definitions block) (all-effect-definitions rest)
+
+all-effect-uses : List EffectBlock → List ValueId
+all-effect-uses [] = []
+all-effect-uses (block ∷ rest) =
+  _∪_ (effect-block-uses block) (all-effect-uses rest)
+
+effect-block-uses : EffectBlock → List ValueId
+effect-block-uses (EffectBasicBlock _ phis instructions terminal) =
+  _∪_ (phis-values phis)
+    (_∪_ (instructions-values instructions) (terminal-values terminal))
+
+phis-values : List Phi → List ValueId
+phis-values [] = []
+phis-values (head ∷ rest) =
+  _∪_ (phi-used-values head) (phis-values rest)
+
+instructions-values : List EffectInstruction → List ValueId
+instructions-values [] = []
+instructions-values (head ∷ rest) =
+  _∪_ (effect-instruction-uses head) (instructions-values rest)
+
+all-effect-parameters : List EffectBlock → List ParamId
+all-effect-parameters [] = []
+all-effect-parameters (block ∷ rest) =
+  _∪_ (effect-block-parameters block) (all-effect-parameters rest)
+
+effect-block-parameters : EffectBlock → List ParamId
+effect-block-parameters (EffectBasicBlock _ phis instructions terminal) =
+  _∪_ (phis-parameters phis)
+    (_∪_ (instructions-parameters instructions)
+      (terminal-parameters terminal))
+
+phis-parameters : List Phi → List ParamId
+phis-parameters [] = []
+phis-parameters (head ∷ rest) =
+  _∪_ (phi-parameters head) (phis-parameters rest)
+
+instructions-parameters : List EffectInstruction → List ParamId
+instructions-parameters [] = []
+instructions-parameters (head ∷ rest) =
+  _∪_ (effect-instruction-parameters head)
+    (instructions-parameters rest)
+
+
+;;; V. Ordered effects are a projection, not a scheduling permission
+
+effect-occurrences : BlockId → Nat → List EffectInstruction →
+                     List EffectOccurrence
+effect-occurrences _ _ [] = []
+effect-occurrences block index (head ∷ rest) =
+  Occurs (AtEffect block index) (effect-definition head)
+         (effect-kind head) ∷
+  effect-occurrences block (S index) rest
+
+block-occurrences : EffectBlock → List EffectOccurrence
+block-occurrences block =
+  effect-occurrences (effect-name block) 0 (effect-instructions block)
+
+all-effect-occurrences : List EffectBlock → List EffectOccurrence
+all-effect-occurrences [] = []
+all-effect-occurrences (block ∷ rest) =
+  _++_ (block-occurrences block) (all-effect-occurrences rest)
+
+call-symbols : List EffectInstruction → List String
+call-symbols [] = []
+call-symbols (instruction ∷ rest) =
+  call-symbol-step instruction (call-symbols rest)
+
+call-symbol-step : EffectInstruction → List String → List String
+call-symbol-step (Invoke _ symbol _) rest = symbol ∷ rest
+call-symbol-step _ rest = rest
+
+block-call-symbols : EffectBlock → List String
+block-call-symbols block = call-symbols (effect-instructions block)
+
+all-call-symbols : List EffectBlock → List String
+all-call-symbols [] = []
+all-call-symbols (block ∷ rest) =
+  _++_ (block-call-symbols block) (all-call-symbols rest)
+
+string-in? : String → List String → Bool
+string-in? _ [] = False
+string-in? name (head ∷ rest) =
+  primStringEquality name head or string-in? name rest
+
+unique-call-symbols : List String → List String
+unique-call-symbols [] = []
+unique-call-symbols (head ∷ rest) =
+  unique-call-symbols-result head rest (string-in? head rest)
+
+unique-call-symbols-result : String → List String → Bool → List String
+unique-call-symbols-result _ rest True = unique-call-symbols rest
+unique-call-symbols-result head rest False =
+  head ∷ unique-call-symbols rest
+
+effect-imports : EffectCFG → List String
+effect-imports graph = unique-call-symbols
+  (all-call-symbols (effect-blocks graph))
+
+call-count : List EffectInstruction → Nat
+call-count [] = 0
+call-count (instruction ∷ rest) =
+  call-count-step instruction (call-count rest)
+
+call-count-step : EffectInstruction → Nat → Nat
+call-count-step (Invoke _ _ _) count = S count
+call-count-step _ count = count
+
+program-call-count : List EffectBlock → Nat
+program-call-count [] = 0
+program-call-count (block ∷ rest) =
+  nat-add (call-count (effect-instructions block))
+    (program-call-count rest)
+
+
+;;; VI. Structural comparison supporting precise counterexamples
+
+effect-operand-equal : SSAOperand → SSAOperand → Bool
+effect-operand-equal (Register a) (Register b) = _≡ᵇ_ a b
+effect-operand-equal (Parameter a) (Parameter b) = _≡ᵇ_ a b
+effect-operand-equal (Constant a) (Constant b) = integer-equal a b
+effect-operand-equal _ _ = False
+
+integer-equal : Int → Int → Bool
+integer-equal (pos a) (pos b) = _≡ᵇ_ a b
+integer-equal (negsuc a) (negsuc b) = _≡ᵇ_ a b
+integer-equal _ _ = False
+
+effect-operand-list-equal : List SSAOperand → List SSAOperand → Bool
+effect-operand-list-equal [] [] = True
+effect-operand-list-equal (a ∷ as) (b ∷ bs) =
+  and (effect-operand-equal a b) (effect-operand-list-equal as bs)
+effect-operand-list-equal _ _ = False
+
+effect-instruction-equal : EffectInstruction → EffectInstruction → Bool
+effect-instruction-equal (Compute a op xs) (Compute b other ys) =
+  and (_≡ᵇ_ a b)
+    (and (operation-equal op other) (effect-operand-list-equal xs ys))
+effect-instruction-equal (Invoke a f xs) (Invoke b g ys) =
+  and (_≡ᵇ_ a b)
+    (and (primStringEquality f g) (effect-operand-list-equal xs ys))
+effect-instruction-equal _ _ = False
+
+effect-instructions-equal : List EffectInstruction → List EffectInstruction →
+                            Bool
+effect-instructions-equal [] [] = True
+effect-instructions-equal (a ∷ as) (b ∷ bs) =
+  and (effect-instruction-equal a b)
+    (effect-instructions-equal as bs)
+effect-instructions-equal _ _ = False

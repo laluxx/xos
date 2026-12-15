@@ -1,0 +1,393 @@
+;;; Erase.mon --- Checked relevance-directed projection to canonical RuntimeHIR
+
+:author Laluxx
+:version 0.10.0
+:keywords compiler structural erasure relevance proof-param core-runtime
+
+;;; Commentary:
+
+ This pass constructs ONE proposed RuntimeFunction from an original source
+ annotated with Core terms. It never checks its own output for acceptance.
+ Every erased parameter, local, and FFI argument is eliminated only after
+ all its possible runtime uses have been ruled out structurally. The pass
+ does not implement type inference for dependent terms, does not construct
+ Core typing judgments, and does not bless source primitive semantics.
+
+ An important invariant is *lexical erased-variable availability*. Proof
+ variables from a predecessor block can only be used through a proof-only
+ block parameter of the successor. There are no mysterious global locals.
+ Unlike machine values, proof-only definitions cannot have side effects.
+ Source-goal replay will independently check each annotation, even if a
+ definition was removed. This pass only checks relevance and CFG shape.
+
+ Machine-word scope, types, conditional Boolean interpretation, signedness,
+ x86-64 capability and SSA dominance are delegated to the existing
+ RuntimeHIR and EffectSSA validators. They are never reimplemented here.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Frontend.Kernel.Source
+
+module Compiler.Frontend.Kernel.Erase where
+
+
+;;; I. Fail-closed phase errors
+
+data KernelErasureError :: Set
+  DuplicateSourceParameter : ParamId → KernelErasureError
+  DuplicateSourceLocal : LocalId → KernelErasureError
+  DuplicateSourceBlock : BlockId → KernelErasureError
+  MissingSourceEntry : BlockId → KernelErasureError
+  EntryTakesSourceArguments : BlockId → KernelErasureError
+  MissingSourceTarget : BlockId → BlockId → KernelErasureError
+  SourceEdgeArity : BlockId → BlockId → Nat → Nat → KernelErasureError
+  SourceCallArity : BlockId → String → Nat → Nat → KernelErasureError
+  UnknownSourceCall : BlockId → String → KernelErasureError
+  ErasedProofUnbound : BlockId → ProofReference → KernelErasureError
+  ProofAtRuntimeUse : BlockId → KernelErasureError
+  RuntimeAtProofUse : BlockId → KernelErasureError
+  InvalidSourcePhiPhase : BlockId → BlockId → KernelErasureError
+  BranchTargetsCoincide : BlockId → KernelErasureError
+  SourceFailureInProjection : BlockId → KernelErasureError
+
+
+;;; II. Root uniqueness and source-scope inventory
+
+erase-source-uniqueness : SourceFunction n → Either KernelErasureError ()
+erase-source-uniqueness source =
+  first-repeated (source-parameter-ids (source-function-parameters source))
+    | Just name = Left (DuplicateSourceParameter name)
+    | Nothing =
+        first-repeated (source-block-ids (source-function-blocks source))
+          | Just name = Left (DuplicateSourceBlock name)
+          | Nothing =
+              first-repeated (source-local-ids (source-function-blocks source))
+                | Just name = Left (DuplicateSourceLocal name)
+                | Nothing =
+                    find-source-block (source-function-entry source)
+                                      (source-function-blocks source)
+                      | Nothing = Left (MissingSourceEntry
+                                         (source-function-entry source))
+                      | Just entry =
+                          if (_≡ᵇ_ (length (source-block-parameters entry)) Z)
+                          then Right ()
+                          else Left (EntryTakesSourceArguments
+                                       (source-function-entry source))
+
+
+;;; III. Lexical proof scope and source argument roles
+
+proof-known? : List ParamId → List LocalId → ProofReference → Bool
+proof-known? params locals (ProofParameter name) = _∈?_ name params
+proof-known? params locals (ProofLocal name) = _∈?_ name locals
+
+check-proof-reference : BlockId → List ParamId → List LocalId →
+                        ProofReference → Either KernelErasureError ()
+check-proof-reference owner params locals proof =
+  if proof-known? params locals proof
+  then Right ()
+  else Left (ErasedProofUnbound owner proof)
+
+check-proof-argument : BlockId → List ParamId → List LocalId →
+                       SourceArgument → Either KernelErasureError ()
+check-proof-argument owner params locals (ProofArgument proof) =
+  check-proof-reference owner params locals proof
+check-proof-argument owner _ _ (WordArgument _) =
+  Left (RuntimeAtProofUse owner)
+
+check-word-argument : BlockId → SourceArgument →
+                      Either KernelErasureError RuntimeAtom
+check-word-argument owner argument
+  | not (source-may-run? argument) -> Left (ProofAtRuntimeUse owner)
+check-word-argument _ (WordArgument word) = Right word
+check-word-argument owner (ProofArgument _) = Left (ProofAtRuntimeUse owner)
+
+check-word-arguments : BlockId → List SourceArgument →
+                       Either KernelErasureError (List RuntimeAtom)
+check-word-arguments _ [] = Right []
+check-word-arguments owner (argument ∷ rest) =
+  check-word-argument owner argument
+    | Left err = Left err
+    | Right word =
+        check-word-arguments owner rest
+          | Left err = Left err
+          | Right tail = Right (word ∷ tail)
+
+| Proof-only arguments are checked for lexical availability and are not
+| passed to a foreign function. The foreign signature is projected by
+| the exact same KEEP/ERASE mask, with no variance or reordering.
+check-call-arguments : BlockId → List ParamId → List LocalId →
+                       String → List (SourceFormal n) →
+                       List SourceArgument →
+                       Either KernelErasureError (List RuntimeAtom)
+check-call-arguments owner _ _ symbol [] [] = Right []
+check-call-arguments owner params locals symbol
+                     (WordFormal _ ∷ rest) (actual ∷ arguments) =
+  check-word-argument owner actual
+    | Left err = Left err
+    | Right word =
+        check-call-arguments owner params locals symbol rest arguments
+          | Left err = Left err
+          | Right tail = Right (word ∷ tail)
+check-call-arguments owner params locals symbol
+                     (ProofFormal _ ∷ rest) (actual ∷ arguments) =
+  check-proof-argument owner params locals actual
+    | Left err = Left err
+    | Right _ =
+        check-call-arguments owner params locals symbol rest arguments
+check-call-arguments owner _ _ symbol formals actual =
+  Left (SourceCallArity owner symbol (length formals) (length actual))
+
+
+;;; IV. Proof availability before/after every instruction
+
+| The lexical proof environment grows after an erased definition. A
+| runtime-producing instruction never binds a proof reference.
+check-instruction : SourceFunction n → BlockId →
+                    List ParamId → List LocalId → SourceInstruction n →
+                    Either KernelErasureError (Maybe RuntimeInstruction)
+check-instruction source owner params locals
+                  (SourcePrimitive binder _ opcode args) =
+  check-word-arguments owner args
+    | Left err = Left err
+    | Right words = Right (Just (HPrimitive binder opcode words))
+check-instruction source owner params locals
+                  (SourceCall binder _ symbol args) =
+  find-source-external symbol (source-function-foreigns source)
+    | Nothing = Left (UnknownSourceCall owner symbol)
+    | Just external =
+        check-call-arguments owner params locals symbol
+                             (source-foreign-formals external) args
+          | Left err = Left err
+          | Right words = Right (Just (HCall binder symbol words))
+check-instruction source owner params locals
+                  (SourceProofDefinition id _) = Right Nothing
+
+| Return both runtime code and the lexical scope at block exit.
+| The accumulator is built in reverse so neither calls nor proofs can
+| silently move across each other during erasure.
+data ErasedInstructionBatch :: Set
+  ErasedInstructions : List RuntimeInstruction → List LocalId →
+                       ErasedInstructionBatch
+
+check-instruction-sequence : SourceFunction n → BlockId →
+   List ParamId → List LocalId → List (SourceInstruction n) →
+   Either KernelErasureError ErasedInstructionBatch
+check-instruction-sequence _ _ _ locals [] =
+  Right (ErasedInstructions [] locals)
+check-instruction-sequence source owner params locals (head ∷ rest) =
+  check-instruction source owner params locals head
+    | Left err = Left err
+    | Right maybeWord =
+        check-instruction-tail source owner params locals head maybeWord rest
+
+check-instruction-tail : SourceFunction n → BlockId →
+   List ParamId → List LocalId → SourceInstruction n →
+   Maybe RuntimeInstruction → List (SourceInstruction n) →
+   Either KernelErasureError ErasedInstructionBatch
+check-instruction-tail source owner params locals
+                       (SourceProofDefinition id _) maybeWord rest =
+  check-instruction-sequence source owner params (id ∷ locals) rest
+    | Left err = Left err
+    | Right (ErasedInstructions output finalScope) =
+        Right (ErasedInstructions output finalScope)
+check-instruction-tail source owner params locals _ (Just word) rest =
+  check-instruction-sequence source owner params locals rest
+    | Left err = Left err
+    | Right (ErasedInstructions output finalScope) =
+        Right (ErasedInstructions (word ∷ output) finalScope)
+check-instruction-tail source owner params locals _ Nothing rest =
+  check-instruction-sequence source owner params locals rest
+
+
+;;; V. Source edges: both proof and word arguments are mandatory
+
+check-target-arguments : BlockId → BlockId → List ParamId → List LocalId →
+  List (SourceBinder n) → List SourceArgument →
+  Either KernelErasureError (List RuntimeAtom)
+check-target-arguments owner target params locals [] [] = Right []
+check-target-arguments owner target params locals
+  (SourceWordBinder _ _ ∷ binders) (actual ∷ rest) =
+  check-word-argument owner actual
+    | Left err = Left err
+    | Right word =
+        check-target-arguments owner target params locals binders rest
+          | Left err = Left err
+          | Right tail = Right (word ∷ tail)
+check-target-arguments owner target params locals
+  (SourceErasedBinder _ _ ∷ binders) (actual ∷ rest) =
+  check-proof-argument owner params locals actual
+    | Left err = Left err
+    | Right _ = check-target-arguments owner target params locals binders rest
+check-target-arguments owner target params locals binders actual =
+  Left (SourceEdgeArity owner target (length binders) (length actual))
+
+check-target : SourceFunction n → BlockId →
+  List ParamId → List LocalId → SourceTarget →
+  Either KernelErasureError RuntimeTarget
+check-target source owner params locals (TargetWithEvidence target args) =
+  find-source-block target (source-function-blocks source)
+    | Nothing = Left (MissingSourceTarget owner target)
+    | Just destination =
+        check-target-arguments owner target params locals
+                               (source-block-parameters destination) args
+          | Left err = Left err
+          | Right words = Right (HTarget target words)
+
+
+;;; VI. Terminators retain exact branch and return semantics
+
+check-terminal : SourceFunction n → BlockId →
+  List ParamId → List LocalId → SourceTerminator →
+  Either KernelErasureError RuntimeTerminator
+check-terminal source owner params locals (SourceJump target) =
+  check-target source owner params locals target
+    | Left err = Left err
+    | Right edge = Right (HJump edge)
+check-terminal source owner params locals (SourceBranch condition yes no)
+  | source-target-name yes == source-target-name no =
+      Left (BranchTargetsCoincide owner)
+check-terminal source owner params locals (SourceBranch condition yes no) =
+  check-word-argument owner condition
+    | Left err = Left err
+    | Right word =
+        check-target source owner params locals yes
+          | Left err = Left err
+          | Right yesEdge =
+              check-target source owner params locals no
+                | Left err = Left err
+                | Right noEdge = Right (HBranch word yesEdge noEdge)
+check-terminal source owner params locals (SourceReturn argument) =
+  check-word-argument owner argument
+    | Left err = Left err
+    | Right word = Right (HReturn word)
+check-terminal _ _ _ _ (SourceTrap reason) = Right (HTrap reason)
+
+
+;;; VII. Exact projection of parameters, formals, and block binders
+
+project-parameters : List (SourceParameter n) → List RuntimeParameter
+project-parameters [] = []
+project-parameters (SourceWordParameter parameter _ ∷ rest) =
+  parameter ∷ project-parameters rest
+project-parameters (SourceErasedParameter _ _ ∷ rest) =
+  project-parameters rest
+
+project-formals : List (SourceFormal n) → List RuntimeType
+project-formals [] = []
+project-formals (WordFormal typ ∷ rest) = typ ∷ project-formals rest
+project-formals (ProofFormal _ ∷ rest) = project-formals rest
+
+project-foreign : SourceForeign n → RuntimeForeign
+project-foreign (SourceExternal symbol formals result) =
+  ForeignWord symbol (project-formals formals) result
+
+project-foreigns : List (SourceForeign n) → List RuntimeForeign
+project-foreigns [] = []
+project-foreigns (head ∷ rest) =
+  project-foreign head ∷ project-foreigns rest
+
+project-binders : List (SourceBinder n) → List RuntimeBinder
+project-binders [] = []
+project-binders (SourceWordBinder binder _ ∷ rest) =
+  binder ∷ project-binders rest
+project-binders (SourceErasedBinder _ _ ∷ rest) = project-binders rest
+
+source-initial-proof-locals : SourceBlock n → List LocalId
+source-initial-proof-locals block =
+  source-proof-binder-ids (source-block-parameters block)
+
+
+;;; VIII. CFG traversal and proposed runtime HIR
+
+project-source-block : SourceFunction n → SourceBlock n →
+                       Either KernelErasureError RuntimeBlock
+project-source-block source (SourceBasicBlock owner binders instructions term) =
+  check-instruction-sequence source owner
+    (source-proof-parameter-ids (source-function-parameters source))
+    (source-proof-binder-ids binders) instructions
+    | Left err = Left err
+    | Right (ErasedInstructions code finalScope) =
+        check-terminal source owner
+          (source-proof-parameter-ids (source-function-parameters source))
+          finalScope term
+          | Left err = Left err
+          | Right terminal = Right
+              (HBlock owner (project-binders binders) code terminal)
+
+project-source-blocks : SourceFunction n → List (SourceBlock n) →
+                        Either KernelErasureError (List RuntimeBlock)
+project-source-blocks _ [] = Right []
+project-source-blocks source (block ∷ rest) =
+  project-source-block source block
+    | Left err = Left err
+    | Right lowered =
+        project-source-blocks source rest
+          | Left err = Left err
+          | Right tail = Right (lowered ∷ tail)
+
+| This function is *not* kernel admission and its result is not certified.
+| It is a deterministic proposal, checked independently in Verify.mon.
+propose-kernel-erasure : SourceFunction n →
+                         Either KernelErasureError RuntimeFunction
+propose-kernel-erasure source =
+  erase-source-uniqueness source
+    | Left err = Left err
+    | Right _ =
+        project-source-blocks source (source-function-blocks source)
+          | Left err = Left err
+          | Right blocks = Right
+              (HFunction (source-function-name source)
+                         (source-function-entry source)
+                         (project-parameters
+                           (source-function-parameters source))
+                         (project-foreigns (source-function-foreigns source))
+                         (source-function-result source) blocks)
+
+
+;;; IX. Quantitative bookkeeping (non-authoritative observations)
+
+source-machine-parameter-count : SourceFunction n → Nat
+source-machine-parameter-count source =
+  length (project-parameters (source-function-parameters source))
+
+source-machine-foreign-count : SourceFunction n → Nat
+source-machine-foreign-count source =
+  length (project-foreigns (source-function-foreigns source))
+
+source-proof-argument-count : List SourceArgument → Nat
+source-proof-argument-count [] = 0
+source-proof-argument-count (ProofArgument _ ∷ rest) =
+  S (source-proof-argument-count rest)
+source-proof-argument-count (_ ∷ rest) = source-proof-argument-count rest
+
+source-machine-argument-count : List SourceArgument → Nat
+source-machine-argument-count [] = 0
+source-machine-argument-count (WordArgument _ ∷ rest) =
+  S (source-machine-argument-count rest)
+source-machine-argument-count (_ ∷ rest) =
+  source-machine-argument-count rest
+
+source-erased-local-count : SourceFunction n → Nat
+source-erased-local-count source =
+  length (source-proof-local-ids (source-function-blocks source))
+
+source-machine-local-count : SourceFunction n → Nat
+source-machine-local-count source =
+  length (source-local-ids (source-function-blocks source)) -
+  source-erased-local-count source
+
+| The subtraction above is diagnostic only. A successful erased program is
+| required to pass full instruction-level correspondence in Verify.mon.
+| No counter or digest has authority to discharge the source-goal replay.

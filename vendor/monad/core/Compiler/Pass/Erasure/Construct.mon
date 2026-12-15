@@ -1,0 +1,216 @@
+;;; Construct.mon --- Deterministic typed HIR to effect SSA erasure
+
+:author Laluxx
+:version 0.1.0
+:keywords typed-HIR SSA phi erasure value-provenance self-hosting
+
+;;; Commentary:
+
+| Elaborator/kernal admission is NOT performed here. This pass only translates
+| the already-checked machine-word RuntimeHIR into the existing EffectSSA.
+| The transformation has no fresh-name oracle: a source LocalId remains the
+| SSA ValueId, so independent readback can compare names and entire edge maps.
+|
+| A target's block arguments become one Merge per destination binder. Each
+| Merge is indexed by the actual SOURCE predecessor, not by block order.
+| Branches with two differently labelled edges to the same destination are
+| rejected: ordinary predecessor-labelled SSA cannot distinguish those edges.
+| We must not discard either input and pretend there is a valid simulation.
+|
+| This is intentionally separate from the validator, following Lean 4's
+| untrusted elaboration-to-kernel boundary: conversion proposes a graph,
+| a second component must reconstruct it from original typed source.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.CFG
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.EffectSSA
+import Compiler.Analysis.Validate.RuntimeHIR
+
+module Compiler.Pass.Erasure.Construct where
+
+
+;;; I. The only operand conversion; no implicit casts or hidden call effects
+
+lower-atom : RuntimeAtom → SSAOperand
+lower-atom (ParamAtom p) = Parameter p
+lower-atom (LocalAtom v) = Register v
+lower-atom (LiteralAtom n) = Constant n
+
+lower-atoms : List RuntimeAtom → List SSAOperand
+lower-atoms [] = []
+lower-atoms (a ∷ rest) = lower-atom a ∷ lower-atoms rest
+
+lower-instruction : RuntimeInstruction → EffectInstruction
+lower-instruction (HPrimitive (RuntimeBind id _) op args) =
+  Compute id op (lower-atoms args)
+lower-instruction (HCall (RuntimeBind id _) foreign args) =
+  Invoke id foreign (lower-atoms args)
+
+lower-instructions : List RuntimeInstruction → List EffectInstruction
+lower-instructions [] = []
+lower-instructions (head ∷ rest) =
+  lower-instruction head ∷ lower-instructions rest
+
+lower-terminator : RuntimeTerminator → SSATerminator
+lower-terminator (HJump (HTarget target _)) = SSAJump target
+lower-terminator (HBranch test (HTarget yes _) (HTarget no _)) =
+  SSABranch (lower-atom test) yes no
+lower-terminator (HReturn atom) = SSAReturn (lower-atom atom)
+lower-terminator (HTrap reason) = SSATrap reason
+
+runtime-parameter-names : List RuntimeParameter → List ParamId
+runtime-parameter-names [] = []
+runtime-parameter-names (parameter ∷ rest) =
+  parameter-identity parameter ∷ runtime-parameter-names rest
+
+
+;;; II. Recover actual incoming edges before constructing any Phi nodes
+
+| The source's edge arguments MUST be recovered from each terminator.
+| There is no default operand and no padding for missing block parameters.
+data SourceEdge :: Set
+  FromSource : BlockId → RuntimeTarget → SourceEdge
+
+source-edge-owner : SourceEdge → BlockId
+source-edge-owner (FromSource block _) = block
+
+source-edge-destination : SourceEdge → BlockId
+source-edge-destination (FromSource _ target) = runtime-target-name target
+
+source-edge-arguments : SourceEdge → List RuntimeAtom
+source-edge-arguments (FromSource _ target) =
+  runtime-target-arguments target
+
+source-term-edges : BlockId → RuntimeTerminator → List SourceEdge
+source-term-edges owner (HJump target) = [FromSource owner target]
+source-term-edges owner (HBranch _ yes no) =
+  [FromSource owner yes, FromSource owner no]
+source-term-edges _ (HReturn _) = []
+source-term-edges _ (HTrap _) = []
+
+source-block-edges : RuntimeBlock → List SourceEdge
+source-block-edges block = source-term-edges (runtime-block-name block)
+  (runtime-block-terminator block)
+
+source-edges : List RuntimeBlock → List SourceEdge
+source-edges [] = []
+source-edges (block ∷ rest) =
+  source-block-edges block ++ source-edges rest
+
+edges-into : BlockId → List SourceEdge → List SourceEdge
+edges-into _ [] = []
+edges-into target (edge ∷ rest)
+  | _≡ᵇ_ target (source-edge-destination edge) =
+      edge ∷ edges-into target rest
+  | otherwise = edges-into target rest
+
+same-edge-key? : SourceEdge → SourceEdge → Bool
+same-edge-key? a b =
+  _∧_ (_≡ᵇ_ (source-edge-owner a) (source-edge-owner b))
+      (_≡ᵇ_ (source-edge-destination a) (source-edge-destination b))
+
+edge-key-present? : SourceEdge → List SourceEdge → Bool
+edge-key-present? _ [] = False
+edge-key-present? edge (candidate ∷ rest) =
+  same-edge-key? edge candidate or edge-key-present? edge rest
+
+source-edges-unambiguous? : List SourceEdge → Bool
+source-edges-unambiguous? [] = True
+source-edges-unambiguous? (edge ∷ rest) =
+  not (edge-key-present? edge rest) and
+  source-edges-unambiguous? rest
+
+
+;;; III. Nominal block arguments are turned into simultaneous phi inputs
+
+| The HIR checker ensures matching arity and types of target arguments.
+| This function never invents a value in response to a mismatching edge.
+operand-at : Nat → List RuntimeAtom → Maybe SSAOperand
+operand-at _ [] = Nothing
+operand-at 0 (atom ∷ _) = Just (lower-atom atom)
+operand-at (S index) (_ ∷ rest) = operand-at index rest
+
+incoming-at : Nat → List SourceEdge → List (BlockId,SSAOperand)
+incoming-at _ [] = []
+incoming-at index (edge ∷ rest) =
+  operand-at index (source-edge-arguments edge)
+    | Nothing = incoming-at index rest
+    | Just value =
+        _++_ [incoming-pair (source-edge-owner edge) value] (incoming-at index rest)
+
+incoming-pair : BlockId → SSAOperand → (BlockId,SSAOperand)
+incoming-pair owner value = (owner,value)
+
+make-block-phi : Nat → RuntimeBinder → List SourceEdge → Phi
+make-block-phi index binder incoming =
+  (Merge (binder-identity binder) (binder-identity binder)
+    (incoming-at index incoming))
+
+make-block-phis : Nat → List RuntimeBinder → List SourceEdge → List Phi
+make-block-phis _ [] _ = []
+make-block-phis index (binder ∷ rest) incoming =
+  _++_ [make-block-phi index binder incoming] (make-block-phis (S index) rest incoming)
+
+lower-block : List SourceEdge → RuntimeBlock → EffectBlock
+lower-block edges block =
+  EffectBasicBlock (runtime-block-name block)
+    (make-block-phis 0 (runtime-block-parameters block)
+      (edges-into (runtime-block-name block) edges))
+    (lower-instructions (runtime-block-instructions block))
+    (lower-terminator (runtime-block-terminator block))
+
+lower-blocks : List SourceEdge → List RuntimeBlock → List EffectBlock
+lower-blocks _ [] = []
+lower-blocks edges (block ∷ rest) =
+  lower-block edges block ∷ lower-blocks edges rest
+
+lower-runtime-graph : RuntimeFunction → EffectCFG
+lower-runtime-graph source =
+  runtime-blocks source
+    | blocks =
+        EffectGraph (runtime-entry source)
+          (runtime-parameter-names (runtime-parameters source))
+          (lower-blocks (source-edges blocks) blocks)
+
+
+;;; IV. Phase boundary: checked HIR + injective predecessor key policy
+
+data ConstructError :: Set
+  ConstructIllTyped : RuntimeError → ConstructError
+  ConstructAmbiguousPredecessor : ConstructError
+
+runtime-edges-unambiguous? : RuntimeFunction → Bool
+runtime-edges-unambiguous? source =
+  source-edges-unambiguous? (source-edges (runtime-blocks source))
+
+finish-runtime-lowering : RuntimeFunction → Bool →
+                          Either ConstructError EffectCFG
+finish-runtime-lowering source True = Right (lower-runtime-graph source)
+finish-runtime-lowering _ False = Left ConstructAmbiguousPredecessor
+
+propose-runtime-lowering : RuntimeFunction → Either ConstructError EffectCFG
+propose-runtime-lowering source =
+  check-runtime-hir source
+    | Left fault = Left (ConstructIllTyped fault)
+    | Right _ =
+        finish-runtime-lowering source (runtime-edges-unambiguous? source)
+
+runtime-lowering-proposes? : RuntimeFunction → Bool
+runtime-lowering-proposes? source =
+  propose-runtime-lowering source
+    | Left _ = False
+    | Right _ = True
+
+| Proposal is never certification. Graph structure, dominance, predecessor
+| coverage and typed source-to-SSA agreement require independent verification.

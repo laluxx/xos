@@ -1,0 +1,414 @@
+;;; CFGProductiveProof.mon --- Cycle 16 microstep and periodic-loop canaries
+
+:author   Laluxx
+:version  0.16.0
+:keywords compiler test periodic orbits independent replay simulation
+
+;;; Commentary:
+
+| All fixtures reuse the executable allocated/selected CFGs from the
+| Cycle 15 tests. Both original languages are interpreted via the new
+| Microstep and Prefix checkers, not an alternative opcode evaluator.
+|
+| The positive lasso is a self-loop with unchanged *complete states*.
+| The negative loop changes a native resource on each iteration and must
+| not be accepted as a closed orbit simply because labels recur.
+|
+| These definitions are Monad-side test propositions. Unless the Monad
+| kernel/compiler executes them, they are NOT counted as passing tests.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Universal.Microstep
+import Compiler.Semantics.Word.X64.CFG.Universal.Prefix
+import Compiler.Semantics.Word.X64.CFG.Universal.Lasso
+import Compiler.Semantics.Word.X64.CFG.Universal.OrbitSearch
+import Compiler.Test.X64.CFGForwardSimulation
+
+module Compiler.Test.X64.CFGProductiveProof where
+
+
+;;; I. A genuine one-block control-flow cycle
+
+loop-start-s : AbstractConfiguration
+loop-start-s = abstract-initial loop-source empty-symbolic
+
+loop-start-t : NativeConfiguration
+loop-start-t = native-initial loop-target empty-target
+
+one-lap-micro : Either PrefixFault MicroCFGPrefix
+one-lap-micro =
+  check-micro-prefix 1 empty-valuation empty-bindings
+    loop-source loop-target loop-start-s loop-start-t
+
+one-lap-micro-pass? : Bool
+one-lap-micro-pass? =
+  one-lap-micro
+    | Left _ = False
+    | Right p =
+        prefix-blocks p == 1 and
+        prefix-source-steps p == 1 and
+        prefix-target-steps p == 1 and
+        suspended-at-budget? 1 p and
+        same-actions? (prefix-visible p) [Traverse 7 7]
+
+many-lap-micro : Either PrefixFault MicroCFGPrefix
+many-lap-micro =
+  check-micro-prefix 17 empty-valuation empty-bindings
+    loop-source loop-target loop-start-s loop-start-t
+
+many-lap-micro-pass? : Bool
+many-lap-micro-pass? =
+  many-lap-micro
+    | Left _ = False
+    | Right p =
+        prefix-blocks p == 17 and
+        prefix-source-steps p == 17 and
+        prefix-target-steps p == 17 and
+        suspended-at-budget? 17 p
+
+
+;;; II. A closed orbit and its reusable measured microstep proof
+
+one-lap-orbit : Either LassoFault CheckedLasso
+one-lap-orbit =
+  check-lasso 0 1 empty-valuation empty-bindings
+    loop-source loop-target loop-start-s loop-start-t
+
+cycle-accepted? : Bool
+cycle-accepted? =
+  one-lap-orbit
+    | Left _ = False
+    | Right orbit =
+        lasso-block-period orbit == 1 and
+        lasso-source-period orbit == 1 and
+        lasso-target-period orbit == 1 and
+        cycle-valid? (lasso-cycle orbit)
+
+seven-periods : Either LassoFault RepeatCertificate
+seven-periods =
+  one-lap-orbit
+    | Left fault = Left fault
+    | Right orbit =
+        check-repetitions 7 empty-bindings loop-source loop-target orbit
+
+seven-periods-accepted? : Bool
+seven-periods-accepted? =
+  seven-periods
+    | Left _ = False
+    | Right repetition =
+        repeat-certificate-count repetition == 7 and
+        repeat-certificate-source repetition == 7 and
+        repeat-certificate-target repetition == 7 and
+        same-actions? (repeat-certificate-actions repetition)
+          [ Traverse 7 7 , Traverse 7 7 , Traverse 7 7
+          , Traverse 7 7 , Traverse 7 7 , Traverse 7 7
+          , Traverse 7 7 ]
+
+zero-period-rejected? : Bool
+zero-period-rejected? =
+  check-lasso 0 0 empty-valuation empty-bindings
+    loop-source loop-target loop-start-s loop-start-t
+    | Left _ = True
+    | Right _ = False
+
+
+;;; III. The search may discover a certificate, but not invent one
+
+found-loop : Either SearchFailure SearchDisposition
+found-loop =
+  search-recurrent-state 5 empty-valuation empty-bindings
+    loop-source loop-target loop-start-s loop-start-t
+
+search-finds-loop? : Bool
+search-finds-loop? =
+  found-loop
+    | Left _ = False
+    | Right result = found-lasso? result and not (unknown-after-search? result)
+
+budget-zero-is-not-divergence? : Bool
+budget-zero-is-not-divergence? =
+  search-recurrent-state 0 empty-valuation empty-bindings
+    loop-source loop-target loop-start-s loop-start-t
+    | Left _ = False
+    | Right result = unknown-after-search? result
+
+
+;;; IV. An infinite execution must not be confused with completion
+
+loop-is-suspended? : Bool
+loop-is-suspended? =
+  many-lap-micro
+    | Left _ = False
+    | Right p = not (prefix-complete? p)
+
+loop-rejects-termination? : Bool
+loop-rejects-termination? =
+  many-lap-micro
+    | Left _ = False
+    | Right p =
+        require-termination p
+          | Left _ = True
+          | Right _ = False
+
+
+;;; V. The original return edge executes one source step and two native
+
+return-start-s : AbstractConfiguration
+return-start-s = abstract-initial return-source empty-symbolic
+
+return-start-t : NativeConfiguration
+return-start-t = native-initial return-target empty-target
+
+return-micro : Either PrefixFault MicroCFGPrefix
+return-micro =
+  check-micro-prefix 1 empty-valuation empty-bindings
+    return-source return-target return-start-s return-start-t
+
+return-micro-pass? : Bool
+return-micro-pass? =
+  return-micro
+    | Left _ = False
+    | Right p =
+        prefix-complete? p and
+        prefix-blocks p == 1 and
+        prefix-source-steps p == 1 and
+        prefix-target-steps p == 2 and
+        same-actions? (prefix-visible p) [YieldWord (word-of-int 7)]
+
+return-does-not-lasso? : Bool
+return-does-not-lasso? =
+  check-lasso 0 1 empty-valuation empty-bindings
+    return-source return-target return-start-s return-start-t
+    | Left _ = True
+    | Right _ = False
+
+
+;;; VI. A trap is a terminal observation, not a divergent loop
+
+trap-start-s : AbstractConfiguration
+trap-start-s = abstract-initial trap-source empty-symbolic
+
+trap-start-t : NativeConfiguration
+trap-start-t = native-initial trap-target empty-target
+
+trap-micro : Either PrefixFault MicroCFGPrefix
+trap-micro =
+  check-micro-prefix 1 empty-valuation empty-bindings
+    trap-source trap-target trap-start-s trap-start-t
+
+trap-micro-pass? : Bool
+trap-micro-pass? =
+  trap-micro
+    | Left _ = False
+    | Right p =
+        prefix-complete? p and
+        same-actions? (prefix-visible p) [RaiseCode 77]
+
+trap-does-not-lasso? : Bool
+trap-does-not-lasso? =
+  check-lasso 0 1 empty-valuation empty-bindings
+    trap-source trap-target trap-start-s trap-start-t
+    | Left _ = True
+    | Right _ = False
+
+
+;;; VII. A real branch uses the target's TEST flags at the right index
+
+branch-start-s : AbstractConfiguration
+branch-start-s = abstract-initial branch-source empty-symbolic
+
+branch-start-t : NativeConfiguration
+branch-start-t = native-initial branch-target true-target
+
+branch-prefix : Either PrefixFault MicroCFGPrefix
+branch-prefix =
+  check-micro-prefix 2 empty-valuation empty-bindings
+    branch-source branch-target branch-start-s branch-start-t
+
+branch-micro-pass? : Bool
+branch-micro-pass? =
+  branch-prefix
+    | Left _ = False
+    | Right p =
+        prefix-complete? p and
+        prefix-blocks p == 2 and
+        prefix-source-steps p == 2 and
+        prefix-target-steps p == 3 and
+        same-actions? (prefix-visible p)
+          [Traverse 19 2 , RaiseCode 2]
+
+branch-is-not-lasso? : Bool
+branch-is-not-lasso? =
+  check-lasso 0 1 empty-valuation empty-bindings
+    branch-source branch-target branch-start-s branch-start-t
+    | Left _ = True
+    | Right _ = False
+
+
+;;; VIII. Changed branch direction must fail the shape or semantic gate
+
+altered-branch-rejected? : Bool
+altered-branch-rejected? =
+  check-micro-prefix 2 empty-valuation empty-bindings
+    branch-source branch-swapped branch-start-s
+    (native-initial branch-swapped true-target)
+    | Left _ = True
+    | Right _ = False
+
+missing-test-rejected? : Bool
+missing-test-rejected? =
+  check-micro-prefix 2 empty-valuation empty-bindings
+    branch-source branch-stale branch-start-s
+    (native-initial branch-stale true-target)
+    | Left _ = True
+    | Right _ = False
+
+missing-successor-rejected? : Bool
+missing-successor-rejected? =
+  check-micro-prefix 3 empty-valuation empty-bindings
+    loop-source missing-destination loop-start-s
+    (native-initial missing-destination empty-target)
+    | Left _ = True
+    | Right _ = False
+
+
+;;; IX. Mutating a *witness* after the run cannot bypass independent replay
+
+forged-loop-square : MicroSquare
+forged-loop-square =
+  ExactMicroSquare 7 empty-valuation
+    (AbstractMicro loop-start-s [] loop-start-s)
+    (NativeMicro loop-start-t [] loop-start-t)
+    (Traverse 7 999)
+
+forged-loop-prefix : MicroCFGPrefix
+forged-loop-prefix =
+  CoupledPrefix empty-valuation loop-start-s loop-start-t
+    [forged-loop-square] loop-start-s loop-start-t 1 1 False
+
+forged-prefix-rejected? : Bool
+forged-prefix-rejected? =
+  verify-micro-prefix empty-bindings loop-source loop-target
+    forged-loop-prefix
+    | Left _ = True
+    | Right _ = False
+
+zero-step-cycle-rejected? : Bool
+zero-step-cycle-rejected? =
+  accept-lasso
+    (CoupledPrefix empty-valuation loop-start-s loop-start-t []
+      loop-start-s loop-start-t 0 0 False)
+    (CoupledPrefix empty-valuation loop-start-s loop-start-t []
+      loop-start-s loop-start-t 0 0 False)
+    | Left _ = True
+    | Right _ = False
+
+
+;;; IX.b. A trace with a forged intermediate target state is rejected
+
+forged-native-step : NativeWitness
+forged-native-step =
+  ObservedNative loop-start-t (Traverse 7 7)
+    (NativeAt (AtNative 999 0) empty-target)
+
+forged-intermediate-square : MicroSquare
+forged-intermediate-square =
+  ExactMicroSquare 7 empty-valuation
+    (AbstractMicro loop-start-s
+      [ObservedAbstract loop-start-s (Traverse 7 7) loop-start-s]
+      loop-start-s)
+    (NativeMicro loop-start-t [forged-native-step] loop-start-t)
+    (Traverse 7 7)
+
+forged-intermediate-prefix : MicroCFGPrefix
+forged-intermediate-prefix =
+  CoupledPrefix empty-valuation loop-start-s loop-start-t
+    [forged-intermediate-square] loop-start-s loop-start-t 1 1 False
+
+forged-intermediate-rejected? : Bool
+forged-intermediate-rejected? =
+  verify-micro-prefix empty-bindings loop-source loop-target
+    forged-intermediate-prefix
+    | Left _ = True
+    | Right _ = False
+
+
+;;; X. Source labels without exact state equality are not enough
+
+changed-register-target : NativeProgram
+changed-register-target = NativeCFG 7 [] empty-frame []
+  [NativeBasicBlock 7 [] [MoveImmediate64 RAX 17] (JumpBlock 7)]
+
+changed-state-no-lasso? : Bool
+changed-state-no-lasso? =
+  check-lasso 0 1 empty-valuation empty-bindings
+    loop-source changed-register-target loop-start-s
+    (native-initial changed-register-target empty-target)
+    | Left _ = True
+    | Right _ = False
+
+
+;;; XI. Exact prefix extension across distinct budgets
+
+short-prefix : Either PrefixFault MicroCFGPrefix
+short-prefix =
+  check-micro-prefix 2 empty-valuation empty-bindings
+    loop-source loop-target loop-start-s loop-start-t
+
+long-prefix : Either PrefixFault MicroCFGPrefix
+long-prefix =
+  check-micro-prefix 9 empty-valuation empty-bindings
+    loop-source loop-target loop-start-s loop-start-t
+
+prefix-extension-pass? : Bool
+prefix-extension-pass? =
+  short-prefix
+    | Left _ = False
+    | Right short =
+        long-prefix
+          | Left _ = False
+          | Right long =
+              check-prefix-extension empty-bindings loop-source loop-target
+                short long
+                | Left _ = False
+                | Right _ = True
+
+
+;;; XII. Test aggregation has no magic axiom or external verifier bypass
+
+all-productive-positive? : Bool
+all-productive-positive? =
+  one-lap-micro-pass? and many-lap-micro-pass? and
+  cycle-accepted? and seven-periods-accepted? and
+  search-finds-loop? and budget-zero-is-not-divergence? and
+  loop-is-suspended? and return-micro-pass? and
+  trap-micro-pass? and branch-micro-pass? and
+  prefix-extension-pass?
+
+all-productive-adversarial? : Bool
+all-productive-adversarial? =
+  zero-period-rejected? and loop-rejects-termination? and
+  return-does-not-lasso? and trap-does-not-lasso? and
+  branch-is-not-lasso? and altered-branch-rejected? and
+  missing-test-rejected? and missing-successor-rejected? and
+  forged-prefix-rejected? and forged-intermediate-rejected? and
+  zero-step-cycle-rejected? and changed-state-no-lasso?
+
+;;; End of CFGProductiveProof.mon

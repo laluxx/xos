@@ -1,0 +1,723 @@
+;;; KernelBidirectional.mon --- A native proof-producing λΠ/ADT checker
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core bidirectional-typing dependent-functions self-host
+
+;;; Commentary:
+
+ A typed compiler must check an arbitrary well-scoped SCExpr, not merely
+ separately tagged constructors and eliminators. This module supplies a
+ kernel-native bidirectional checker over ONE syntax and ONE immutable
+ KernelSignature. Its recursive premises produce the SAME KernelHasType
+ derivations consumed by the earlier atomic admission/replay machinery.
+
+ The key new case is application: a function over an admitted family can
+ consume a constructor whose typing evidence exists ONLY in the kernel.
+ Ordinary Derivations.synth-proof cannot construct this application.
+
+ Scope is intrinsic; type formation is independent; local context validity
+ is checked before the public entrypoint. Constructor origin is recovered
+ from certified declarations. Failed conversion is NOT an equality proof.
+
+ We remain intentionally conservative. No general indexed elimination,
+ recursive induction, eta completeness, automatic lambda synthesis, or
+ conversion from evaluator output is inferred by this implementation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Maybe
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Checkers.DependentBranches
+import Syntax.Agda.Core.Rules.RecordFormation
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelConversion
+import Syntax.Agda.Core.Rules.ClosedCaseElimination
+import Syntax.Agda.Core.Rules.KernelNativeLookup
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.Converter
+import Syntax.Agda.Core.Checkers.CanonicalValues
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+
+module Syntax.Agda.Core.Checkers.KernelBidirectional where
+
+
+;;; I. Judgments and the shape of a successful native computation
+
+| Γ ⊢ t ⇒ A synthesizes A, while Γ ⊢ t ⇐ A checks the demanded A.
+| They share the EXACT same object-language KernelHasType proof.
+data NativeSynthesized :: KernelSignature Σ keys → Context n → Term n → Set
+  NativeInferred : (A : Term n) → KernelHasType kernel Γ term A →
+                   NativeSynthesized kernel Γ term
+
+data NativeChecked :: KernelSignature Σ keys → Context n →
+                      Term n → Term n → Set
+  NativeDone : KernelHasType kernel Γ term A →
+               NativeChecked kernel Γ term A
+
+| Failures retain the failing operation, never a partial accepted proof.
+data NativeCheckError :: Set
+  NativeOutOfFuel      : NativeCheckError
+  NativeContextInvalid : Nat → NativeCheckError → NativeCheckError
+  NativeOrdinaryError  : DerivationError → NativeCheckError
+  NativeTypeError      : KernelSortError → NativeCheckError
+  NativeHeadMissing    : Nat → NativeCheckError
+  NativeConstructorBad : CanonicalValueError → NativeCheckError
+  NativePairNeedsSigma : NativeCheckError
+  NativeProjectionNeedsSigma : NativeCheckError
+  NativeRecordWrongField : Nat → NativeCheckError
+  NativeRecordFieldMissing : Nat → NativeCheckError
+  NativeRecordFieldExtra : Nat → NativeCheckError
+  NativeRecordProjectionMissing : Nat → NativeCheckError
+  NativeRecordNeedsFamily : NativeCheckError
+  NativeFieldMissing : Nat → NativeCheckError
+  NativeFieldExtra : Nat → NativeCheckError
+  NativeFieldRejected : Nat → NativeCheckError → NativeCheckError
+  NativeBadReturnFamily : Nat → NativeCheckError
+  NativeMotiveRejected : NativeCheckError → NativeCheckError
+  NativeBranchRejected : Nat → NativeCheckError → NativeCheckError
+  NativeMissingBranch : Nat → NativeCheckError
+  NativeCoverageRejected : CaseError → NativeCheckError
+  NativeCaseBad        : ClosedEliminationError → NativeCheckError
+  NativeNotAFunction   : NativeCheckError
+  NativeLambdaNeedsPi  : NativeCheckError
+  NativeLambdaDomain   : NativeCheckError
+  NativeTypeMismatch   : NativeCheckError
+  NativeConversionBad  : KernelConversionError → NativeCheckError
+  NativeCaseNeedsFamily : NativeCheckError
+  NativeUnsupported    : NativeCheckError
+
+
+;;; II. A kernel-valid context is established in the ORIGINAL binder order
+
+| Every declaration Γ,A is checked under Γ. Thus KVariable can only be
+| returned by this public checker after the complete prefix is admitted.
+check-native-context : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  Either NativeCheckError (KernelValidContext kernel Γ)
+check-native-context _ _ Empty = Right KernelContextEmpty
+check-native-context fuel kernel (Extend Γ A) =
+  check-native-context fuel kernel Γ
+    | Left err → Left err
+    | Right valid →
+        native-sort fuel kernel Γ valid A
+          | Left err → Left (NativeContextInvalid (context-length Γ) err)
+          | Right (SortInKernel ℓ type-A) →
+              Right (KernelContextExtend valid type-A)
+
+
+;;; III. Existential field evidence and one kernel-owned branch inventory
+
+| Result and field types are computed, not read from a source annotation.
+| The original Constructor index persists across each recursive proof.
+data NativeCheckedConstructorFields ::
+  KernelSignature Σ keys → Context n →
+  Constructor n → List (Term n) → Set
+  NativeFieldsDone : (result : Term n) →
+    KernelCheckedFields kernel Γ constructor args result →
+    NativeCheckedConstructorFields kernel Γ constructor args
+
+| The source arms may be unordered, but the resulting evidence is ordered
+| *only* by the unique original certified constructor inventory.
+| exact-coverage rejects duplicates, missing arms and foreign heads before
+| the first branch body is evaluated.
+data NativeCheckedCase :: KernelSignature Σ keys → Context n → Set
+  NativeCaseDone : (case : KernelNativeCase kernel Γ) →
+    NativeCheckedCase kernel Γ
+
+
+;;; IV. A type may expose a Π only through original conversion evidence
+
+| The exposed function type is not guessed from application syntax.
+| Ordinary δ/β normalization may expose Pi A B; if it does, the witness
+| is carried through KKernelConversion and a formed target Π-type.
+data NativeFunction :: KernelSignature Σ keys → Context n → Term n → Set
+  NativePi : (A : Term n) → (B : Term (S n)) →
+             KernelHasType kernel Γ f (Pi A B) →
+             NativeFunction kernel Γ f
+
+expose-native-function : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  KernelValidContext kernel Γ → (f : Term n) → (T : Term n) → KernelHasType kernel Γ f T →
+  Either NativeCheckError (NativeFunction kernel Γ f)
+expose-native-function _ _ _ _ f (Pi A B) proof =
+  Right (NativePi A B proof)
+expose-native-function fuel kernel Γ valid f T proof =
+  expose-head fuel (kernel-globals kernel) Γ T
+    | Right (HeadPi A B conversion) →
+        native-sort fuel kernel Γ valid (Pi A B)
+          | Left err → Left err
+          | Right (SortInKernel _ pi-formed) →
+              Right (NativePi A B
+                (KKernelConversion proof pi-formed (KCOrdinary conversion)))
+    | _ → Left NativeNotAFunction
+
+
+;;; V. Mutually recursive synthesis, checking and dependent telescope checking
+
+| The outer term is *always* the original SCExpr. In particular Con is
+| not recoded to a Global, and Pi substitution uses the established
+| capture-avoiding instantiate rather than textual replacement.
+mutual
+  | Extend the existing kernel universe checker compositionally while
+  | using native field checking for constructor and case inhabitants.
+  | A constructor binder is discharged only after the field is checked
+  | at its CURRENT domain. Its actual value is substituted into the tail,
+  | so nested kernel-owned inductive values are admitted compositionally.
+  check-native-fields : (fuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ →
+    (constructor : Constructor n) → (args : List (Term n)) →
+    Either NativeCheckError
+      (NativeCheckedConstructorFields kernel Γ constructor args)
+  check-native-fields Z _ _ _ _ _ = Left NativeOutOfFuel
+  check-native-fields (S fuel) kernel Γ valid (Returns id name result) [] =
+    Right (NativeFieldsDone result KFieldsEnd)
+  check-native-fields (S fuel) kernel Γ valid (Returns id name result) (_ ∷ _) =
+    Left (NativeFieldExtra id)
+  check-native-fields (S fuel) kernel Γ valid (Takes p rest) [] =
+    Left (NativeFieldMissing (constructor-id rest))
+  check-native-fields (S fuel) kernel Γ valid (Takes p rest) (x ∷ xs) =
+    check-native fuel kernel Γ valid x (parameter-type p)
+      | Left err → Left (NativeFieldRejected (constructor-id rest) err)
+      | Right (NativeDone checked) →
+          check-native-fields fuel kernel Γ valid
+            (substitute-constructor (single n x) rest) xs
+            | Left err → Left err
+            | Right (NativeFieldsDone result tail) →
+                Right (NativeFieldsDone result (KFieldsTake checked tail))
+
+  | Original record IDs and the dependent telescope are checked together.
+  check-native-record-values : (fuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (fields : RecordFields n) →
+    (values : List (Nat, Term n)) →
+    Either NativeCheckError (KernelRecordValues kernel Γ fields values)
+  check-native-record-values Z _ _ _ _ _ = Left NativeOutOfFuel
+  check-native-record-values (S fuel) _ _ _ FieldEnd [] = Right KRecordValuesEnd
+  check-native-record-values (S fuel) _ _ _ FieldEnd [(id, _)|_] =
+    Left (NativeRecordFieldExtra id)
+  check-native-record-values (S fuel) _ _ _ (FieldBind id _ _) [] =
+    Left (NativeRecordFieldMissing id)
+  check-native-record-values (S fuel) kernel Γ valid (FieldBind id p rest)
+      [(other, value)|values] =
+    equal-nat other id
+      | Nothing → Left (NativeRecordWrongField other)
+      | Just refl →
+          check-native fuel kernel Γ valid value (parameter-type p)
+            | Left err → Left (NativeFieldRejected id err)
+            | Right (NativeDone typed) →
+                check-native-record-values fuel kernel Γ valid
+                  (instantiate-record-fields n value rest) values
+                  | Left err → Left err
+                  | Right tail → Right (KRecordValuesTake typed tail)
+
+
+  | Branch bodies may mention ADT-valued fields and native dependent
+  | applications. The old ClosedEliminator's HasType-only checker cannot
+  | establish such bodies; this one checks the SAME branch-goal n c P.
+  check-native-branches : (fuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ →
+    (cs : List (Constructor n)) → (P : Term (S n)) →
+    List (Nat, Term n) →
+    Either NativeCheckError (KernelCheckedBranches kernel Γ cs P)
+  check-native-branches Z _ _ _ _ _ _ = Left NativeOutOfFuel
+  check-native-branches (S fuel) _ _ _ [] P arms = Right KNoBranches
+  check-native-branches (S fuel) kernel Γ valid (c ∷ cs) P arms =
+    branch-for (constructor-id c) arms
+      | Nothing → Left (NativeMissingBranch (constructor-id c))
+      | Just body →
+          check-native fuel kernel Γ valid body (branch-goal n c P)
+            | Left err → Left (NativeBranchRejected (constructor-id c) err)
+            | Right (NativeDone proof) →
+                check-native-branches fuel kernel Γ valid cs P arms
+                  | Left err → Left err
+                  | Right rest →
+                      Right (KMoreBranches (KCheckedBranch body proof) rest)
+
+  | Motive formation, scrutinee typing, original constructor lookup and
+  | complete branch coverage all share ONE kernel. Nothing here is an
+  | independent case-AST or a Boolean-to-typing-proof shortcut.
+  check-native-case : (fuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ →
+    (family : Nat) → (s : Term n) →
+    KernelHasType kernel Γ s (Global family) →
+    (P : Term (S n)) → List (Nat, Term n) →
+    Either NativeCheckError (NativeCheckedCase kernel Γ)
+  check-native-case Z _ _ _ _ _ _ _ _ = Left NativeOutOfFuel
+  check-native-case (S fuel) kernel Γ valid family s typed P arms =
+    lookup-kernel-data kernel family
+      | Nothing →
+          check-native-linked-case fuel kernel Γ valid family s typed P arms
+      | Just (FoundData declaration certified member) →
+          check-kernel-global-sort fuel kernel Γ family
+            | Left _ → Left (NativeCaseNeedsFamily)
+            | Right (SortInKernel ℓ family-formed) →
+                native-sort fuel kernel
+                  (Extend Γ (Global family))
+                  (KernelContextExtend valid family-formed) P
+                  | Left err → Left (NativeMotiveRejected err)
+                  | Right (SortInKernel motive-level motive-formed) →
+                      let constructors = rename-closed-constructors n
+                        (closed-constructors declaration)
+                      in exact-coverage (constructor-identifiers constructors) arms
+                        | Left err → Left (NativeCoverageRejected err)
+                        | Right _ →
+                            check-native-branches fuel kernel Γ valid
+                              constructors P arms
+                              | Left err → Left err
+                              | Right branches →
+                                  Right (NativeCaseDone
+                                    (KernelCaseRule declaration member certified
+                                      s P typed motive-level motive-formed branches))
+
+  ;;; V.a. Linked case elimination against the original ordered prefix
+
+  | Unlike a generic fallback, this branch does not let a formed indexed
+  | family masquerade as an eliminable closed datatype. The predecessor-
+  | relative LinkedClosedFormation stays accessible through the member.
+  | The full branch inventory is rechecked at its original dependent types.
+  check-native-linked-case : (fuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ →
+    (family : Nat) → (s : Term n) →
+    KernelHasType kernel Γ s (Global family) →
+    (P : Term (S n)) → List (Nat, Term n) →
+    Either NativeCheckError (NativeCheckedCase kernel Γ)
+  check-native-linked-case Z _ _ _ _ _ _ _ _ = Left NativeOutOfFuel
+  check-native-linked-case (S fuel) kernel Γ valid family s typed P arms =
+    lookup-kernel-linked kernel family
+      | Nothing → Left (NativeHeadMissing family)
+      | Just (FoundLinked declaration formation member) →
+          check-kernel-global-sort fuel kernel Γ family
+            | Left _ → Left NativeCaseNeedsFamily
+            | Right (SortInKernel ℓ family-formed) →
+                native-sort fuel kernel
+                  (Extend Γ (Global family))
+                  (KernelContextExtend valid family-formed) P
+                  | Left err → Left (NativeMotiveRejected err)
+                  | Right (SortInKernel motive-level motive-formed) →
+                      let constructors = rename-closed-constructors n
+                        (closed-constructors declaration)
+                      in exact-coverage (constructor-identifiers constructors) arms
+                        | Left err → Left (NativeCoverageRejected err)
+                        | Right _ →
+                            check-native-branches fuel kernel Γ valid
+                              constructors P arms
+                              | Left err → Left err
+                              | Right branches →
+                                  Right (NativeCaseDone
+                                    (KernelLinkedCaseRule declaration member
+                                      s P typed motive-level motive-formed branches))
+
+  | Extend the existing kernel universe checker compositionally, rather
+  | than letting the old ordinary checker reject identity over new ADTs.
+  native-sort : (fuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (A : Term n) →
+    Either NativeCheckError (KernelSort kernel Γ A)
+  native-sort Z _ _ _ _ = Left NativeOutOfFuel
+  native-sort (S fuel) kernel Γ valid (Pi A B) =
+    native-sort fuel kernel Γ valid A
+      | Left err → Left err
+      | Right (SortInKernel ℓ domain) →
+          native-sort fuel kernel (Extend Γ A)
+            (KernelContextExtend valid domain) B
+            | Left err → Left err
+            | Right (SortInKernel k codomain) →
+                Right (SortInKernel (DCMaximum ℓ k)
+                  (KPiFormation domain codomain))
+  | A record field may itself be a dependent sum over an earlier type
+  | projection. Delegating that sum to the ordinary root loses its carrier.
+  native-sort (S fuel) kernel Γ valid (Sigma A B) =
+    native-sort fuel kernel Γ valid A
+      | Left err → Left err
+      | Right (SortInKernel ℓ domain) →
+          native-sort fuel kernel (Extend Γ A)
+            (KernelContextExtend valid domain) B
+            | Left err → Left err
+            | Right (SortInKernel k codomain) →
+                Right (SortInKernel (DCMaximum ℓ k)
+                  (KSigmaFormation domain codomain))
+  native-sort (S fuel) kernel Γ valid (Equal A x y) =
+    native-sort fuel kernel Γ valid A
+      | Left err → Left err
+      | Right (SortInKernel ℓ formed) →
+          check-native fuel kernel Γ valid x A
+            | Left err → Left err
+            | Right (NativeDone first) →
+                check-native fuel kernel Γ valid y A
+                  | Left err → Left err
+                  | Right (NativeDone second) →
+                      Right (SortInKernel ℓ
+                        (KIdentity formed first second))
+  | A type-level beta redex can mention a kernel-owned family which the
+  | ordinary signature cannot type. Synthesize its application in this
+  | same native checker; only an actual universe result forms a type.
+  | Calls consume fuel through the existing mutually recursive checker.
+  native-sort (S fuel) kernel Γ valid (App f x) =
+    synth-native fuel kernel Γ valid (App f x)
+      | Left err → Left err
+      | Right (NativeInferred (U ℓ) formed) → Right (SortInKernel ℓ formed)
+      | Right _ → Left NativeTypeMismatch
+  | A projection of a type-valued field is itself a type. Recover its
+  | sort from original declaration membership and its dependent path.
+  native-sort (S fuel) kernel Γ valid (Proj field receiver) =
+    synth-native fuel kernel Γ valid (Proj field receiver)
+      | Left err → Left err
+      | Right (NativeInferred (U ℓ) formed) → Right (SortInKernel ℓ formed)
+      | Right _ → Left NativeTypeMismatch
+  native-sort (S fuel) kernel Γ valid A =
+    check-kernel-sort fuel kernel Γ A
+      | Left err → Left (NativeTypeError err)
+      | Right proof → Right proof
+
+  synth-native : (fuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (t : Term n) →
+    Either NativeCheckError (NativeSynthesized kernel Γ t)
+  synth-native Z _ _ _ _ = Left NativeOutOfFuel
+
+  synth-native (S fuel) kernel Γ valid (V i) =
+    Right (NativeInferred (lookup-type n Γ i) (KVariable i))
+
+  synth-native (S fuel) kernel Γ valid (Global id) =
+    lookup-kernel-data kernel id
+      | Just _ →
+          check-kernel-global-sort fuel kernel Γ id
+            | Left err → Left (NativeTypeError err)
+            | Right (SortInKernel ℓ proof) →
+                Right (NativeInferred (U ℓ) proof)
+      | Nothing →
+          lookup-kernel-linked kernel id
+            | Just _ →
+                check-kernel-global-sort fuel kernel Γ id
+                  | Left err → Left (NativeTypeError err)
+                  | Right (SortInKernel ℓ proof) →
+                      Right (NativeInferred (U ℓ) proof)
+            | Nothing →
+                lookup-kernel-record kernel id
+                  | Just _ →
+                      check-kernel-global-sort fuel kernel Γ id
+                        | Left err → Left (NativeTypeError err)
+                        | Right (SortInKernel ℓ proof) →
+                            Right (NativeInferred (U ℓ) proof)
+                  | Nothing →
+                      lookup-kernel-definition kernel id
+                        | Just (FoundDefinition definition member) →
+                            Right (NativeInferred
+                              (embed-closed n (declared-type definition))
+                              (KDefinedGlobal member))
+                        | Nothing →
+                            synth-proof fuel (kernel-globals kernel) Γ (Global id)
+                              | Left err → Left (NativeOrdinaryError err)
+                              | Right (Synth A proof) →
+                                  Right (NativeInferred A (KOld proof))
+
+  synth-native (S fuel) kernel Γ valid (Pi A B) =
+    native-sort fuel kernel Γ valid (Pi A B)
+      | Left err → Left err
+      | Right (SortInKernel ℓ formed) →
+          Right (NativeInferred (U ℓ) formed)
+
+  synth-native (S fuel) kernel Γ valid (Sigma A B) =
+    native-sort fuel kernel Γ valid (Sigma A B)
+      | Left err → Left err
+      | Right (SortInKernel ℓ formed) →
+          Right (NativeInferred (U ℓ) formed)
+
+  synth-native (S fuel) kernel Γ valid (Pair x y (Sigma A B)) =
+    native-sort fuel kernel Γ valid (Sigma A B)
+      | Left err → Left err
+      | Right (SortInKernel _ formed) →
+          check-native fuel kernel Γ valid x A
+            | Left err → Left err
+            | Right (NativeDone first) →
+                check-native fuel kernel Γ valid y (instantiate n B x)
+                  | Left err → Left err
+                  | Right (NativeDone second) →
+                      Right (NativeInferred (Sigma A B)
+                        (KDependentPair first second formed))
+  synth-native (S fuel) kernel Γ valid (Pair _ _ _) = Left NativePairNeedsSigma
+
+  synth-native (S fuel) kernel Γ valid (First pair) =
+    synth-native fuel kernel Γ valid pair
+      | Left err → Left err
+      | Right (NativeInferred (Sigma A B) typed) →
+          Right (NativeInferred A (KFirstProjection typed))
+      | Right _ → Left NativeProjectionNeedsSigma
+
+  synth-native (S fuel) kernel Γ valid (Second pair) =
+    synth-native fuel kernel Γ valid pair
+      | Left err → Left err
+      | Right (NativeInferred (Sigma A B) typed) →
+          Right (NativeInferred (instantiate n B (First pair)) (KSecondProjection typed))
+      | Right _ → Left NativeProjectionNeedsSigma
+
+  synth-native (S fuel) kernel Γ valid (Equal A x y) =
+    native-sort fuel kernel Γ valid (Equal A x y)
+      | Left err → Left err
+      | Right (SortInKernel ℓ formed) →
+          Right (NativeInferred (U ℓ) formed)
+
+  synth-native (S fuel) kernel Γ valid (Refl A x) =
+    native-sort fuel kernel Γ valid A
+      | Left err → Left err
+      | Right (SortInKernel ℓ formed) →
+          check-native fuel kernel Γ valid x A
+            | Left err → Left err
+            | Right (NativeDone inhabitant) →
+                Right (NativeInferred (Equal A x x)
+                  (KReflexivity formed inhabitant))
+
+  synth-native (S fuel) kernel Γ valid (Ascribe t A) =
+    native-sort fuel kernel Γ valid A
+      | Left err → Left err
+      | Right _ →
+          check-native fuel kernel Γ valid t A
+            | Left err → Left err
+            | Right (NativeDone typed) →
+                Right (NativeInferred A (KAscription typed))
+
+  synth-native (S fuel) kernel Γ valid (Record id values) =
+    lookup-kernel-record kernel id
+      | Nothing → Left (NativeHeadMissing id)
+      | Just (FoundRecord (RecordBind _ _) _ _) → Left NativeRecordNeedsFamily
+      | Just (FoundRecord (RecordBody id mid name ctor level fields) formed member) →
+          check-native-record-values fuel kernel Γ valid (open-record-fields n fields) values
+            | Left err → Left err
+            | Right checked →
+                Right (NativeInferred (Global id) (KRecordValue member checked))
+
+  synth-native (S fuel) kernel Γ valid (Proj field receiver) =
+    synth-native fuel kernel Γ valid receiver
+      | Left err → Left err
+      | Right (NativeInferred (Global id) typed) →
+          lookup-kernel-record kernel id
+            | Nothing → Left (NativeHeadMissing id)
+            | Just (FoundRecord (RecordBind _ _) _ _) → Left NativeRecordNeedsFamily
+            | Just (FoundRecord (RecordBody id mid name ctor level fields) formed member) →
+                find-record-projection fuel (open-record-fields n fields) receiver field
+                  | Nothing → Left (NativeRecordProjectionMissing field)
+                  | Just (RecordProjectionFound A path) →
+                      Right (NativeInferred A (KRecordProjection member typed path))
+      | Right _ → Left NativeRecordNeedsFamily
+
+  synth-native (S fuel) kernel Γ valid (Con c args) =
+    resolve-native-head kernel c
+      | Nothing →
+          lookup-linked-head kernel c
+            | Nothing → Left (NativeHeadMissing c)
+            | Just head →
+                check-native-fields fuel kernel Γ valid
+                  (rename-constructor (empty-renaming n)
+                    (linked-head-constructor head)) args
+                  | Left err → Left err
+                  | Right (NativeFieldsDone result fields) →
+                      same-scoped (Con (linked-head-id head) args) (Con c args)
+                        | Nothing → Left (NativeHeadMissing c)
+                        | Just refl →
+                            same-scoped result (Global (linked-head-family head))
+                              | Nothing → Left (NativeBadReturnFamily c)
+                              | Just refl →
+                                  Right (NativeInferred result
+                                    (KLinkedConstructor head args fields))
+      | Just (NativeHead certified) →
+          check-native-fields fuel kernel Γ valid
+            (rename-constructor (empty-renaming n) (head-constructor certified)) args
+            | Right (NativeFieldsDone result fields) →
+                | Admission of the family establishes that the constructor
+                | returns this family; the concrete instantiated result is
+                | still compared, never replaced by a supplied claim.
+                same-scoped result (Global (closed-head-family certified))
+                  | Nothing → Left (NativeBadReturnFamily c)
+                  | Just refl →
+                      Right (NativeInferred result
+                        (KNativeConstructor certified args fields))
+            | Left native-error →
+                | Retain Cycle85's legacy derivation as a conservative
+                | compatibility path for the ordinary-only subfragment.
+                let head = NativeHead certified
+                in check-canonical-value fuel kernel Γ (resolved-family head) c args
+                  | Left _ → Left native-error
+                  | Right (FoundCanonicalValue term A certified) →
+                      same-scoped term (Con c args)
+                        | Nothing → Left NativeTypeMismatch
+                        | Just refl →
+                            Right (NativeInferred A (KConstructor certified))
+
+  synth-native (S fuel) kernel Γ valid (Case scrutinee motive branches) =
+    synth-native fuel kernel Γ valid scrutinee
+      | Left err → Left err
+      | Right (NativeInferred (Global family) scrutinee-proof) →
+          check-native-case fuel kernel Γ valid family scrutinee
+            scrutinee-proof motive branches
+            | Left err → Left err
+            | Right (NativeCaseDone checked) →
+                same-scoped (kernel-native-term checked)
+                  (Case scrutinee motive branches)
+                  | Nothing → Left NativeTypeMismatch
+                  | Just refl →
+                      Right (NativeInferred (kernel-native-type checked)
+                        (KNativeCase checked))
+      | Right _ → Left NativeCaseNeedsFamily
+
+  synth-native (S fuel) kernel Γ valid (App f x) =
+    synth-native fuel kernel Γ valid f
+      | Left err → Left err
+      | Right (NativeInferred T function) →
+          expose-native-function fuel kernel Γ valid f T function
+            | Left err → Left err
+            | Right (NativePi A B fn) →
+                check-native fuel kernel Γ valid x A
+                  | Left err → Left err
+                  | Right (NativeDone argument) →
+                      Right (NativeInferred (instantiate n B x)
+                        (KApplication fn argument))
+
+  | Ordinary non-inductive constructs continue to use the EXISTING
+  | derivation-producing checker, including Universe, Σ, equality and J.
+  | If they contain a nested kernel-owned construct unsupported by that
+  | checker, no unsafe fallback or proof reconstruction occurs.
+  | An explicitly annotated λ can synthesize its dependent Π type.
+  | This is essential when ι reduction produces a branch-application
+  | spine headed by a λ, and when that reduct is independently rechecked.
+  | Formation of the inferred Π is established rather than presumed:
+  |
+  |    K;Γ ⊢ A : U ℓ      K;Γ,x:A ⊢ body ⇒ B      K;Γ,x:A ⊢ B : U k
+  |    --------------------------------------------------------------
+  |                K;Γ ⊢ λ(x:A).body ⇒ Π(x:A).B
+  |
+  | The annotation fixes the domain; we do NOT infer an unannotated
+  | lambda or permit an ill-formed inferred codomain to escape.
+  synth-native (S fuel) kernel Γ valid (Lam A body) =
+    native-sort fuel kernel Γ valid A
+      | Left err → Left err
+      | Right (SortInKernel ℓ formed) →
+          let extended = KernelContextExtend valid formed
+          in synth-native fuel kernel (Extend Γ A) extended body
+            | Left err → Left err
+            | Right (NativeInferred B body-proof) →
+                native-sort fuel kernel (Extend Γ A) extended B
+                  | Left err → Left err
+                  | Right (SortInKernel k codomain-formed) →
+                      Right (NativeInferred (Pi A B)
+                        (KLambda formed body-proof))
+  synth-native (S fuel) kernel Γ valid t =
+    synth-proof fuel (kernel-globals kernel) Γ t
+      | Left err → Left (NativeOrdinaryError err)
+      | Right (Synth A proof) → Right (NativeInferred A (KOld proof))
+
+
+  | Identical annotated domains use direct body checking. A different
+  | annotation must synthesize its own lambda type, form the demanded Pi,
+  | and produce explicit conversion between those two product types.
+  check-native : (fuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (t A : Term n) →
+    Either NativeCheckError (NativeChecked kernel Γ t A)
+  check-native Z _ _ _ _ _ = Left NativeOutOfFuel
+
+  check-native (S fuel) kernel Γ valid (Lam domain body) (Pi A B) =
+    same-scoped domain A
+      | Nothing →
+          check-converted-native-lambda fuel kernel Γ valid domain body A B
+      | Just refl →
+          | Both the domain and codomain must be types BEFORE the binder
+          | is admitted. Checking only the domain is too weak for an
+          | independently replayable dependent lambda certificate.
+          native-sort fuel kernel Γ valid (Pi A B)
+            | Left err → Left err
+            | Right _ →
+                native-sort fuel kernel Γ valid A
+                  | Left err → Left err
+                  | Right (SortInKernel _ formed) →
+                      check-native fuel kernel (Extend Γ A)
+                        (KernelContextExtend valid formed) body B
+                        | Left err → Left err
+                        | Right (NativeDone typed) →
+                            Right (NativeDone (KLambda formed typed))
+
+  check-native (S fuel) kernel Γ valid (Lam _ _) _ =
+    Left NativeLambdaNeedsPi
+
+  check-native (S fuel) kernel Γ valid t A =
+    synth-native fuel kernel Γ valid t
+      | Left err → Left err
+      | Right (NativeInferred inferred proof) →
+          same-scoped inferred A
+            | Just refl → Right (NativeDone proof)
+            | Nothing →
+                native-sort fuel kernel Γ valid A
+                  | Left err → Left err
+                  | Right (SortInKernel _ formed) →
+                      check-old-kernel-conversion fuel kernel Γ inferred A
+                        | Left err → Left (NativeConversionBad err)
+                        | Right conversion →
+                            Right (NativeDone
+                              (KKernelConversion proof formed conversion))
+
+
+  | No general-converter import is needed: the existing ordinary converter
+  | produces a kernel conversion of the independently formed product types.
+  | Source reference: upstream TyLam/CLam, with Monad's explicit annotation.
+  | https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L74-L76
+  check-converted-native-lambda : (fuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (D : Term n) → (body : Term (S n)) →
+    (A : Term n) → (B : Term (S n)) →
+    Either NativeCheckError (NativeChecked kernel Γ (Lam D body) (Pi A B))
+  check-converted-native-lambda Z _ _ _ _ _ _ _ = Left NativeOutOfFuel
+  check-converted-native-lambda (S fuel) kernel Γ valid D body A B =
+    synth-native fuel kernel Γ valid (Lam D body)
+      | Left err → Left err
+      | Right (NativeInferred inferred original) →
+          native-sort fuel kernel Γ valid (Pi A B)
+            | Left err → Left err
+            | Right (SortInKernel _ formed) →
+                check-old-kernel-conversion fuel kernel Γ inferred (Pi A B)
+                  | Left err → Left (NativeConversionBad err)
+                  | Right conversion →
+                      Right (NativeDone (KKernelConversion original formed conversion))
+
+
+;;; VI. Public, independently checked goal acceptance
+
+| A caller gives untrusted Γ and an expected type, NOT a context proof.
+| For repeated goals KernelProgramAdmission checks the same prefix once;
+| the standalone operation repeats it to close its own trust boundary.
+check-native-term : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (t A : Term n) →
+  Either NativeCheckError (NativeChecked kernel Γ t A)
+check-native-term Z _ _ _ _ = Left NativeOutOfFuel
+check-native-term (S fuel) kernel Γ t A =
+  check-native-context fuel kernel Γ
+    | Left err → Left err
+    | Right context → check-native fuel kernel Γ context t A
+
+| A synthesized type is still only an existential. There is no general
+| equation that lets the caller replace it with an unrelated expected A.
+public-synth-native : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) → (t : Term n) →
+  Either NativeCheckError (NativeSynthesized kernel Γ t)
+public-synth-native Z _ _ _ = Left NativeOutOfFuel
+public-synth-native (S fuel) kernel Γ t =
+  check-native-context fuel kernel Γ
+    | Left err → Left err
+    | Right context → synth-native fuel kernel Γ context t
+
+| A native runner must evaluate the accepting and rejecting programs.
+| Without that run, these are source specifications and typechecking
+| candidates, NOT a demonstrated bootstrapped Monad compiler.

@@ -1,0 +1,524 @@
+;;; Solver.mon --- Least stratified universe assignments and independent replay
+
+:author   Laluxx
+:version  0.1.0
+:keywords metavariable solver universe constraints fixed-point elaboration
+
+;;; Commentary:
+
+  This is a partial elaboration algorithm, not a replacement for the
+  kernel's universe checker.  A batch is first classified into monotone
+  lower bounds, then sorted into acyclic dependency layers.  Each flexible
+  hole receives the LEAST rigid polynomial satisfying its lower bounds
+  once the earlier layers have been fixed.
+
+  Remaining upper bounds, equality reverses, and disjunctive constraints
+  are NOT guessed.  Every source constraint is independently replayed
+  through LevelConstraints after the provisional assignment is complete.
+
+  Outcomes have deliberately asymmetric meanings:
+
+    Accepted : a concrete, rechecked solution to every input constraint;
+    Impossible : a contradiction containing no flexible metavariables;
+    Blocked : this conservative algorithm did not establish either fact.
+
+  In particular, failure of the LEAST candidate is not a proof that no
+  larger assignment might work.  A cyclic bound is Blocked, not Impossible.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Logic.Derivation.DependentCore
+import Logic.Derivation.LevelConstraints
+import Logic.Derivation.Universe.Polynomial
+import Logic.Derivation.Universe.Constraints
+
+module Logic.Derivation.Universe.Solver where
+
+
+;;; I. Rigid candidate bindings are elaboration data, not theorem evidence
+
+data GroundBinding :: Set
+  _↦ᵘ_ : Nat → Polynomial → GroundBinding
+
+
+data GroundEnvironment :: Set
+  Ground : List GroundBinding → GroundEnvironment
+
+
+data GroundError :: Set
+  MissingPredecessor : Nat → GroundError
+  DuplicateAssignment : Nat → GroundError
+  NonRigidAssignment : Nat → GroundError
+  UnknownFlexible : Nat → GroundError
+  BadAssignmentShape : Nat → GroundError
+  GroundFuelExhausted : GroundError
+
+
+binding-name : GroundBinding → Nat
+binding-name (id ↦ᵘ _) = id
+
+
+binding-value : GroundBinding → Polynomial
+binding-value (_ ↦ᵘ p) = p
+
+
+lookup-ground : Nat → List GroundBinding → Maybe Polynomial
+lookup-ground _ [] = Nothing
+lookup-ground id ((key ↦ᵘ value) :: rest)
+  | id == key = Just value
+  | otherwise = lookup-ground id rest
+
+
+assigned? : Nat → List GroundBinding → Bool
+assigned? id env =
+  lookup-ground id env
+    | Nothing = False
+    | Just _ = True
+
+
+all-ground? : List GroundBinding → Bool
+all-ground? [] = True
+all-ground? ((id ↦ᵘ p) :: rest) =
+  closed-rigid? p and canonical-input? p and all-ground? rest
+
+
+unique-bindings? : List GroundBinding → Bool
+unique-bindings? [] = True
+unique-bindings? ((id ↦ᵘ p) :: rest) =
+  not (assigned? id rest) and unique-bindings? rest
+
+
+binding-domain : List GroundBinding → List Nat
+binding-domain [] = []
+binding-domain ((id ↦ᵘ _) :: rest) = insert-nat id (binding-domain rest)
+
+
+check-exact-domain? : List Nat → List GroundBinding → Bool
+check-exact-domain? ids env =
+  same-set? ids (binding-domain env) and unique-bindings? env
+
+
+;;; II. Homomorphic substitution in the free max-plus algebra
+
+| A rigid generator is preserved.  A flexible generator is replaced by
+| a previously established rigid polynomial.  Offsets act uniformly on
+| EVERY term in that polynomial, not merely on its leading constant.
+resolve-monomial : List GroundBinding → Monomial →
+                   Either GroundError Polynomial
+resolve-monomial _ (Rigid x +ᵘ offset) =
+  Right (shiftᵘ offset (rigidᵘ x))
+resolve-monomial env (Flexible id +ᵘ offset) =
+  lookup-ground id env
+    | Nothing = Left (MissingPredecessor id)
+    | Just p =
+        if closed-rigid? p
+          then Right (shiftᵘ offset p)
+          else Left (NonRigidAssignment id)
+
+
+resolve-monomials : List GroundBinding → List Monomial →
+                    Either GroundError Polynomial
+resolve-monomials _ [] = Right zeroᵘ
+resolve-monomials env (x :: xs) =
+  resolve-monomial env x
+    | Left err = Left err
+    | Right head → resolve-monomials env xs
+        | Left err = Left err
+        | Right tail = Right (head ⊔ tail)
+
+
+resolve-polynomial : List GroundBinding → Polynomial →
+                     Either GroundError Polynomial
+resolve-polynomial env (constant ⊔ᵘ terms) =
+  resolve-monomials env terms
+    | Left err = Left err
+    | Right p = Right ((constant ⊔ᵘ []) ⊔ p)
+
+
+| Reification is performed only after every meta has disappeared.
+| No unassigned hole can escape as a guessed rigid universe parameter.
+resolve-source : List GroundBinding → DCLevel →
+                 Either GroundError DCLevel
+resolve-source env source =
+  polynomial-of source
+    | Left _ = Left (BadAssignmentShape Z)
+    | Right p → resolve-polynomial env p
+        | Left err = Left err
+        | Right rigid = Right (reify rigid)
+
+
+;;; III. Collect all lower bounds for ONE requested metavariable
+
+bounds-for : Nat → List Bound → List Bound
+bounds-for _ [] = []
+bounds-for id (b :: bs)
+  | id == bound-target b = b :: bounds-for id bs
+  | otherwise = bounds-for id bs
+
+
+other-bounds : Nat → List Bound → List Bound
+other-bounds _ [] = []
+other-bounds id (b :: bs)
+  | id == bound-target b = other-bounds id bs
+  | otherwise = b :: other-bounds id bs
+
+
+solve-bound : List GroundBinding → Bound →
+              Either GroundError Polynomial
+solve-bound env (Lower _ body _ _) = resolve-polynomial env body
+
+
+solve-bounds : List GroundBinding → List Bound →
+               Either GroundError Polynomial
+solve-bounds _ [] = Right zeroᵘ
+solve-bounds env (b :: bs) =
+  solve-bound env b
+    | Left err = Left err
+    | Right p → solve-bounds env bs
+        | Left err = Left err
+        | Right q = Right (p ⊔ q)
+
+
+| The LEAST candidate is the join of all instantiated lower bounds.
+| The bottom element is level zero, and may be selected for an unconstrained
+| meta.  It remains merely a candidate until the full ledger is replayed.
+solve-meta : Nat → List Bound → List GroundBinding →
+             Either GroundError GroundBinding
+solve-meta id bounds env =
+  if assigned? id env
+    then Left (DuplicateAssignment id)
+    else solve-bounds env (bounds-for id bounds)
+      | Left err = Left err
+      | Right p =
+          if closed-rigid? p
+            then Right (id ↦ᵘ (canonicalize p))
+            else Left (NonRigidAssignment id)
+
+
+;;; IV. Topologically scheduled construction
+
+solve-row : List Nat → List Bound → List GroundBinding →
+            Either GroundError (List GroundBinding)
+solve-row [] _ env = Right env
+solve-row (id :: ids) bounds env =
+  solve-meta id bounds env
+    | Left err = Left err
+    | Right binding = solve-row ids bounds (env ++ [binding])
+
+
+solve-rows : List (List Nat) → List Bound → List GroundBinding →
+             Either GroundError GroundEnvironment
+solve-rows [] _ env = Right (Ground env)
+solve-rows (row :: rows) bounds env =
+  solve-row row bounds env
+    | Left err = Left err
+    | Right next = solve-rows rows bounds next
+
+
+solve-stratified : TopologicalLayers → CompiledConstraints →
+                   Either GroundError GroundEnvironment
+solve-stratified (Layers rows) (Compiled ids bounds _) =
+  solve-rows rows bounds []
+    | Left err = Left err
+    | Right (Ground env) =
+        if check-exact-domain? ids env and all-ground? env
+          then Right (Ground env)
+          else Left (BadAssignmentShape Z)
+
+
+;;; V. Independent replay of EVERY original directed inequality
+
+| The source ledger, not the compiled bounds, is the authority for replay.
+| A bound alone cannot authorize an equality; its other direction matters.
+data CheckedObligation :: Set
+  CheckedBelow : ConstraintOrigin → Direction →
+                 DCLevel → DCLevel → CheckedObligation
+
+
+data ReplayIssue :: Set
+  RigidFailure : ConstraintOrigin → Direction → ReplayIssue
+  Undetermined : ConstraintOrigin → Direction → ReplayIssue
+  ReplayGroundError : GroundError → ReplayIssue
+  ReplayFuelExhausted : ReplayIssue
+  ReplayMalformed : ConstraintOrigin → ReplayIssue
+
+
+data ReplayOutcome :: Set
+  ReplayAccepted : List CheckedObligation → ReplayOutcome
+  ReplayBlocked : ReplayIssue → ReplayOutcome
+
+
+replay-one : Nat → List GroundBinding → Obligation →
+             Either ReplayIssue CheckedObligation
+replay-one fuel env (MustBeBelow lhs rhs origin direction) =
+  resolve-polynomial env lhs
+    | Left err = Left (ReplayGroundError err)
+    | Right p → resolve-polynomial env rhs
+        | Left err = Left (ReplayGroundError err)
+        | Right q =
+            if not (closed-rigid? p and closed-rigid? q)
+              then Left (Undetermined origin direction)
+              else rigid-below p q
+                | Solved = Right (CheckedBelow origin direction
+                                      (reify p) (reify q))
+                | Rejected = Left (RigidFailure origin direction)
+                | Unknown = Left (Undetermined origin direction)
+
+
+replay-obligations : Nat → List GroundBinding → List Obligation →
+                     ReplayOutcome
+replay-obligations _ _ [] = ReplayAccepted []
+replay-obligations Z _ (_ :: _) = ReplayBlocked ReplayFuelExhausted
+replay-obligations (S fuel) env (o :: rest) =
+  replay-one fuel env o
+    | Left err = ReplayBlocked err
+    | Right evidence → replay-obligations fuel env rest
+        | ReplayBlocked err = ReplayBlocked err
+        | ReplayAccepted tail = ReplayAccepted (evidence :: tail)
+
+
+| A SECOND replay goes through the original rigid LevelConstraints module,
+| using its own meta-expander.  This catches disagreement between the
+| symbolic polynomial solver and the existing kernel-facing algebra.
+to-level-assignment : GroundBinding → LevelAssignment
+to-level-assignment (id ↦ᵘ polynomial) = AssignLevel id (reify polynomial)
+
+
+to-level-assignments : GroundEnvironment → List LevelAssignment
+to-level-assignments (Ground bindings) = map to-level-assignment bindings
+
+
+source-origin : SourcedConstraint → ConstraintOrigin
+source-origin (Stated origin _) = origin
+
+
+source-formula : SourcedConstraint → LevelConstraint
+source-formula (Stated _ formula) = formula
+
+
+source-direction : LevelConstraint → Direction
+source-direction (SameLevel _ _) = LeftToRight
+source-direction (BelowLevel _ _) = LeftToRight
+
+
+data SourceReplay :: Set
+  SourceReplayed : List ConstraintOrigin → SourceReplay
+  SourceBlocked : ConstraintOrigin → SourceReplay
+  SourceRejected : ConstraintOrigin → SourceReplay
+
+
+replay-original : Nat → List LevelAssignment → List SourcedConstraint → SourceReplay
+replay-original _ _ [] = SourceReplayed []
+replay-original Z _ (x :: _) = SourceBlocked (source-origin x)
+replay-original (S fuel) env (Stated origin formula :: rest) =
+  decide-with-assignments fuel env formula
+    | Solved → replay-original fuel env rest
+        | SourceReplayed origins = SourceReplayed (origin :: origins)
+        | SourceBlocked issue = SourceBlocked issue
+        | SourceRejected issue = SourceRejected issue
+    | Unknown = SourceBlocked origin
+    | Rejected = SourceRejected origin
+
+
+;;; VI. Distinguish a solution from failure of a conservative search
+
+data UniverseBlocker :: Set
+  GraphBlocked : TopologyError → UniverseBlocker
+  GroundBlocked : GroundError → UniverseBlocker
+  ObligationBlocked : ReplayIssue → UniverseBlocker
+  OriginalReplayBlocked : ConstraintOrigin → UniverseBlocker
+  OriginalReplayDisagreed : ConstraintOrigin → UniverseBlocker
+  CompileBlocked : CompileError → UniverseBlocker
+  BudgetBlocked : UniverseBlocker
+
+
+data UniverseImpossibility :: Set
+  GroundRigidContradiction : ConstraintOrigin → UniverseImpossibility
+  MalformedRigidConstraint : ConstraintOrigin → UniverseImpossibility
+
+
+| An accepted result includes BOTH independent replay products.  It is
+| nevertheless an ELABORATOR PROPOSAL, not a checked Monad term or axiom.
+data UniverseOutcome :: Set
+  UniversesAccepted : GroundEnvironment → List CheckedObligation →
+                      SourceReplay → UniverseOutcome
+  UniversesBlocked : UniverseBlocker → UniverseOutcome
+  UniversesImpossible : UniverseImpossibility → UniverseOutcome
+
+
+solve-universes : (fuel : Nat) → List SourcedConstraint → UniverseOutcome
+solve-universes Z _ = UniversesBlocked BudgetBlocked
+solve-universes (S fuel) input =
+  compile-batch input
+    | Left err = UniversesBlocked (CompileBlocked err)
+    | Right compiled →
+        precheck-compiled compiled
+          | RigidContradictionAt origin =
+              UniversesImpossible (GroundRigidContradiction origin)
+          | RigidMalformedAt origin =
+              UniversesImpossible (MalformedRigidConstraint origin)
+          | RigidPrecheckOk →
+              let graph = graph-of compiled in
+              topological-layers fuel graph
+                | Left err = UniversesBlocked (GraphBlocked err)
+                | Right order =
+                    if not (valid-layering? graph order)
+                      then UniversesBlocked (GraphBlocked
+                                           (CyclicBounds (graph-vertices graph)))
+                      else solve-stratified order compiled
+                        | Left err = UniversesBlocked (GroundBlocked err)
+                        | Right env →
+                            replay-obligations fuel (ground-bindings env)
+                              (compiled-obligations compiled)
+                              | ReplayBlocked err =
+                                  UniversesBlocked (ObligationBlocked err)
+                              | ReplayAccepted checks =
+                                  replay-original fuel (to-level-assignments env)
+                                    input
+                                    | SourceReplayed origins =
+                                        UniversesAccepted env checks
+                                          (SourceReplayed origins)
+                                    | SourceBlocked origin =
+                                        UniversesBlocked
+                                          (OriginalReplayBlocked origin)
+                                    | SourceRejected origin =
+                                        UniversesBlocked
+                                          (OriginalReplayDisagreed origin)
+
+
+| The graph and compiled ledgers remain inspectable, not hidden inside
+| an opaque solver branch.  Any compiler consumer can independently recheck.
+graph-vertices : DependencyGraph → List Nat
+graph-vertices (Graph ids _) = ids
+
+
+ground-bindings : GroundEnvironment → List GroundBinding
+ground-bindings (Ground env) = env
+
+
+compiled-obligations : CompiledConstraints → List Obligation
+compiled-obligations (Compiled _ _ os) = os
+
+
+data PrecheckResult :: Set
+  RigidPrecheckOk : PrecheckResult
+  RigidContradictionAt : ConstraintOrigin → PrecheckResult
+  RigidMalformedAt : ConstraintOrigin → PrecheckResult
+
+
+precheck-compiled : CompiledConstraints → PrecheckResult
+precheck-compiled (Compiled _ _ obligations) =
+  precheck-all obligations
+    | RigidConsistent = RigidPrecheckOk
+    | RigidContradiction origin = RigidContradictionAt origin
+    | RigidMalformed origin = RigidMalformedAt origin
+
+
+;;; VII. Replay acceptance is never a global kernel proof
+
+| A solver's result is elaboration state.  A later kernel may decide
+| to check a closed source term at a universe, but that checker must
+| recheck the instantiated level and the term itself.  No operation
+| UniverseOutcome → KernelHasType, Proof, or Checked is supplied here.
+accepted-environment : UniverseOutcome → Maybe GroundEnvironment
+accepted-environment (UniversesAccepted env _ _) = Just env
+accepted-environment _ = Nothing
+
+
+accepted? : UniverseOutcome → Bool
+accepted? (UniversesAccepted _ _ _) = True
+accepted? _ = False
+
+
+blocked? : UniverseOutcome → Bool
+blocked? (UniversesBlocked _) = True
+blocked? _ = False
+
+
+impossible? : UniverseOutcome → Bool
+impossible? (UniversesImpossible _) = True
+impossible? _ = False
+
+
+| A rigid contradiction really is unsatisfiable under all assignments:
+| neither endpoint contains flexible holes and rigid comparison is exact.
+| We do NOT infer impossibility from a failed candidate with metas.
+rejection-has-rigid-origin? : UniverseOutcome → Bool
+rejection-has-rigid-origin? (UniversesImpossible _) = True
+rejection-has-rigid-origin? _ = False
+
+
+;;; VIII. Multi-batch solve without stale assignments
+
+| Recomputing from the full source ledger is deliberate.  Incremental
+| implementations may cache intermediate polynomials, but are not allowed
+| to retain a solution if a newly added constraint invalidates it.
+solve-appended : Nat → List SourcedConstraint → List SourcedConstraint →
+                 UniverseOutcome
+solve-appended fuel old fresh = solve-universes fuel (old ++ fresh)
+
+
+| A candidate compiled from fewer constraints must never be reused as a
+| positive answer for a larger ledger.  An independent replay of *all*
+| constraints is required even when the bindings happen to be unchanged.
+recheck-candidate : Nat → List SourcedConstraint → GroundEnvironment →
+                    UniverseOutcome
+recheck-candidate Z _ _ = UniversesBlocked BudgetBlocked
+recheck-candidate (S fuel) input (Ground env) =
+  compile-batch input
+    | Left err = UniversesBlocked (CompileBlocked err)
+    | Right compiled =
+        if not (check-exact-domain? (compiled-metas compiled) env)
+          then UniversesBlocked (GroundBlocked (BadAssignmentShape Z))
+          else if not (unique-bindings? env and all-ground? env)
+            then UniversesBlocked (GroundBlocked (BadAssignmentShape Z))
+            else replay-obligations fuel env (compiled-obligations compiled)
+              | ReplayBlocked err = UniversesBlocked (ObligationBlocked err)
+              | ReplayAccepted checks →
+                  replay-original fuel (map to-level-assignment env) input
+                    | SourceReplayed origins =
+                        UniversesAccepted (Ground env) checks
+                          (SourceReplayed origins)
+                    | SourceBlocked origin =
+                        UniversesBlocked (OriginalReplayBlocked origin)
+                    | SourceRejected origin =
+                        UniversesBlocked (OriginalReplayDisagreed origin)
+
+
+compiled-metas : CompiledConstraints → List Nat
+compiled-metas (Compiled ids _ _) = ids
+
+
+;;; IX. Deterministic normalization of the accepted substitution
+
+| The mapping is sorted by original flexible ID, not by dependency rank;
+| rank is an implementation detail and must not affect generated source.
+insert-binding : GroundBinding → List GroundBinding → List GroundBinding
+insert-binding binding [] = [binding]
+insert-binding (id ↦ᵘ p) ((j ↦ᵘ q) :: rest)
+  | id == j = (id ↦ᵘ p) :: rest
+  | id < j = (id ↦ᵘ p) :: (j ↦ᵘ q) :: rest
+  | otherwise = (j ↦ᵘ q) :: insert-binding (id ↦ᵘ p) rest
+
+
+canonical-environment : GroundEnvironment → GroundEnvironment
+canonical-environment (Ground bindings) =
+  Ground (foldl (λ acc b → insert-binding b acc) [] bindings)
+
+
+same-bindings? : List GroundBinding → List GroundBinding → Bool
+same-bindings? [] [] = True
+same-bindings? [] (_ :: _) = False
+same-bindings? (_ :: _) [] = False
+same-bindings? ((i ↦ᵘ p) :: xs) ((j ↦ᵘ q) :: ys) =
+  i == j and polynomial-same? p q and same-bindings? xs ys
+
+
+same-environment? : GroundEnvironment → GroundEnvironment → Bool
+same-environment? e f =
+  let Ground xs = canonical-environment e in
+  let Ground ys = canonical-environment f in
+  same-bindings? xs ys

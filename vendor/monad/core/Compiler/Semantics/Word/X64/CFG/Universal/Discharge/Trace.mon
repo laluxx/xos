@@ -1,0 +1,287 @@
+;;; Trace.mon --- Failure-localizing instruction simulation for real bodies
+
+:author Laluxx
+:version 0.17.0
+:keywords forward simulation trace recursion instruction correspondence
+
+;;; Commentary:
+
+| A proof of source-to-machine preservation cannot be obtained by checking
+| one equality after a long body. Two errors can cancel at the endpoint,
+| and the native program may read a forged comparison flag in between.
+|
+| We therefore make each instruction's intermediate source/target states
+| available and reconstruct them by separate symbolic and concrete steps.
+| `LocalSquare` is merely the inspected record; it is never reinterpreted
+| as a term of `Refines` or `CoupledTrace`. This is the computational half
+| of a translation validator. The proof-theoretic half is in Proof.mon.
+|
+| A trace includes its *exact* starting states, valuation, ordered code,
+| individual local obligations, and final states. The replay verifier
+| checks every intermediate record, the original instruction sequence,
+| and the final states; no digest or mutable compiler pass result is a
+| trusted substitute for the interpreter.
+|
+| A source can use the canonical memory model and word-algebra interfaces
+| from previous cycles. We neither normalize away real machine flags nor
+| reorder independent writes merely because they commute as sets.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Footprint
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Obligation
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Trace where
+
+
+;;; I. A checked trace is not just its start and end state
+
+data LocalTrace :: Set
+  TraceWitness : Valuation → List Instruction →
+                 MachineState → ConcreteState →
+                 List CheckedLocal →
+                 MachineState → ConcreteState → LocalTrace
+
+trace-rho : LocalTrace → Valuation
+trace-rho (TraceWitness rho _ _ _ _ _ _) = rho
+
+trace-code : LocalTrace → List Instruction
+trace-code (TraceWitness _ code _ _ _ _ _) = code
+
+trace-symbolic-start : LocalTrace → MachineState
+trace-symbolic-start (TraceWitness _ _ state _ _ _ _) = state
+
+trace-concrete-start : LocalTrace → ConcreteState
+trace-concrete-start (TraceWitness _ _ _ state _ _ _) = state
+
+trace-steps : LocalTrace → List CheckedLocal
+trace-steps (TraceWitness _ _ _ _ steps _ _) = steps
+
+trace-symbolic-end : LocalTrace → MachineState
+trace-symbolic-end (TraceWitness _ _ _ _ _ state _) = state
+
+trace-concrete-end : LocalTrace → ConcreteState
+trace-concrete-end (TraceWitness _ _ _ _ _ _ state) = state
+
+trace-work : LocalTrace → Nat
+trace-work trace = length (trace-code trace)
+
+
+;;; II. Replay walks BOTH original operational semantics
+
+data TraceFault :: Set
+  TraceLocalFailed : Nat → LocalFault → TraceFault
+  TraceIncorrectHead : Nat → TraceFault
+  TraceWrongInitial : TraceFault
+  TraceWrongFinal : TraceFault
+  TraceWrongStepCount : Nat → Nat → TraceFault
+  TraceWrongSourceState : Nat → TraceFault
+  TraceWrongTargetState : Nat → TraceFault
+  TraceIncorrectOrder : Nat → TraceFault
+  TraceMissingWitness : Nat → TraceFault
+  TraceUnexpectedWitness : Nat → TraceFault
+  TraceFlagHistoryFailed : OriginFault → TraceFault
+  TraceObservedBodyFrame : Nat → TraceFault
+  TraceAttemptedEpilogue : Nat → TraceFault
+  TraceInconsistentValuation : Nat → TraceFault
+  TraceWrongEffect : Nat → TraceFault
+
+
+data LocalTraceResult :: Set
+  TraceEnd : List CheckedLocal → MachineState → ConcreteState →
+             LocalTraceResult
+
+result-steps : LocalTraceResult → List CheckedLocal
+result-steps (TraceEnd steps _ _) = steps
+
+result-source : LocalTraceResult → MachineState
+result-source (TraceEnd _ state _) = state
+
+result-target : LocalTraceResult → ConcreteState
+result-target (TraceEnd _ _ state) = state
+
+run-local-trace : Nat → Valuation → List Instruction →
+                  MachineState → ConcreteState →
+                  Either TraceFault LocalTraceResult
+run-local-trace _ _ [] symbolic concrete = Right (TraceEnd [] symbolic concrete)
+run-local-trace index rho (instruction ∷ rest) symbolic concrete
+  | not (body-instruction? instruction) = Left (TraceAttemptedEpilogue index)
+  | otherwise =
+      check-local rho instruction symbolic concrete
+        | Left fault = Left (TraceLocalFailed index fault)
+        | Right accepted =
+            run-local-trace (S index) rho rest
+              (local-after-symbolic accepted) (local-after-concrete accepted)
+              | Left fault = Left fault
+              | Right (TraceEnd suffix finalSymbolic finalConcrete) =
+                  Right (TraceEnd (accepted ∷ suffix)
+                    finalSymbolic finalConcrete)
+
+make-local-trace : Valuation → List Instruction →
+                   MachineState → ConcreteState →
+                   Either TraceFault LocalTrace
+make-local-trace rho code source target =
+  run-local-trace 0 rho code source target
+    | Left fault = Left fault
+    | Right result =
+        Right (TraceWitness rho code source target
+          (result-steps result) (result-source result)
+          (result-target result))
+
+
+;;; III. Exact per-step readback checks original order and data
+
+same-local-record? : CheckedLocal → CheckedLocal → Bool
+same-local-record? first second =
+  local-metadata-equal? first second and
+  local-configurations-equal? first second and
+  machine-states-equal? (local-before-symbolic first)
+                        (local-before-symbolic second) and
+  machine-states-equal? (local-after-symbolic first)
+                        (local-after-symbolic second)
+
+check-step-list : Nat → List Instruction → List CheckedLocal →
+                  List CheckedLocal → Either TraceFault ()
+check-step-list _ [] [] [] = Right ()
+check-step-list index (instruction ∷ code)
+                (claimed ∷ rest) (actual ∷ others)
+  | not (instruction=? instruction (local-instruction claimed)) =
+      Left (TraceIncorrectHead index)
+  | not (same-local-record? claimed actual) =
+      Left (TraceWrongTargetState index)
+  | otherwise = check-step-list (S index) code rest others
+check-step-list index [] (_ ∷ _) _ = Left (TraceUnexpectedWitness index)
+check-step-list index [] [] (_ ∷ _) = Left (TraceUnexpectedWitness index)
+check-step-list index (_ ∷ _) [] _ = Left (TraceMissingWitness index)
+check-step-list index (_ ∷ _) _ [] = Left (TraceMissingWitness index)
+
+verify-local-trace : LocalTrace → Either TraceFault LocalTrace
+verify-local-trace claimed =
+  make-local-trace (trace-rho claimed) (trace-code claimed)
+    (trace-symbolic-start claimed) (trace-concrete-start claimed)
+    | Left fault = Left fault
+    | Right actual =
+        check-step-list 0 (trace-code claimed) (trace-steps claimed)
+          (trace-steps actual)
+          | Left fault = Left fault
+          | Right _
+            | not (machine-states-equal? (trace-symbolic-end claimed)
+                                          (trace-symbolic-end actual)) =
+                Left TraceWrongFinal
+            | not (concrete-state-equal? (trace-concrete-end claimed)
+                                         (trace-concrete-end actual)) =
+                Left TraceWrongFinal
+            | otherwise = Right actual
+
+
+;;; IV. Frame validation on the entire actual execution
+
+trace-concrete-states : LocalTrace → List ConcreteState
+trace-concrete-states trace =
+  trace-concrete-start trace ∷ local-target-successors (trace-steps trace)
+
+local-target-successors : List CheckedLocal → List ConcreteState
+local-target-successors [] = []
+local-target-successors (step ∷ rest) =
+  local-after-concrete step ∷ local-target-successors rest
+
+trace-symbolic-states : LocalTrace → List MachineState
+trace-symbolic-states trace =
+  trace-symbolic-start trace ∷ local-source-successors (trace-steps trace)
+
+local-source-successors : List CheckedLocal → List MachineState
+local-source-successors [] = []
+local-source-successors (step ∷ rest) =
+  local-after-symbolic step ∷ local-source-successors rest
+
+validate-trace-frames : LocalTrace → Either TraceFault LocalTrace
+validate-trace-frames proposed =
+  verify-local-trace proposed
+    | Left fault = Left fault
+    | Right checked =
+        check-frame-trace 0
+          (origin-of-knowledge
+            (concrete-flags (trace-concrete-start checked)))
+          (trace-code checked) (trace-concrete-states checked)
+          | Left _ = Left (TraceObservedBodyFrame 0)
+          | Right _ = Right checked
+
+
+;;; V. Conservative trace slices are exact, without fictional snapshots
+
+last-target : ConcreteState → List CheckedLocal → ConcreteState
+last-target starting [] = starting
+last-target _ (head ∷ rest) =
+  last-target (local-after-concrete head) rest
+
+last-source : MachineState → List CheckedLocal → MachineState
+last-source starting [] = starting
+last-source _ (head ∷ rest) =
+  last-source (local-after-symbolic head) rest
+
+trace-final-state-agrees? : LocalTrace → Bool
+trace-final-state-agrees? trace =
+  concrete-state-equal? (trace-concrete-end trace)
+    (last-target (trace-concrete-start trace) (trace-steps trace)) and
+  machine-states-equal? (trace-symbolic-end trace)
+    (last-source (trace-symbolic-start trace) (trace-steps trace))
+
+trace-every-step-refines? : LocalTrace → Bool
+trace-every-step-refines? trace =
+  all-step-refine? (trace-steps trace)
+
+all-step-refine? : List CheckedLocal → Bool
+all-step-refine? [] = True
+all-step-refine? (step ∷ tail) =
+  local-word-refinement? step and all-step-refine? tail
+
+trace-every-step-progresses? : LocalTrace → Bool
+trace-every-step-progresses? trace =
+  all-step-progress? (trace-steps trace)
+
+all-step-progress? : List CheckedLocal → Bool
+all-step-progress? [] = True
+all-step-progress? (step ∷ tail) =
+  local-concrete-progress? step and
+  local-symbolic-progress? step and
+  all-step-progress? tail
+
+
+;;; VI. A batch of independent traces is NEVER a universal quantifier
+
+data RegressionBatch :: Set
+  CompletedSamples : List LocalTrace → RegressionBatch
+
+batch-size : RegressionBatch → Nat
+batch-size (CompletedSamples traces) = length traces
+
+batch-valid? : RegressionBatch → Bool
+batch-valid? (CompletedSamples traces) = all-valid-traces? traces
+
+all-valid-traces? : List LocalTrace → Bool
+all-valid-traces? [] = True
+all-valid-traces? (trace ∷ tail) =
+  verify-local-trace trace
+    | Left _ = False
+    | Right _ = all-valid-traces? tail
+
+batch-has-samples? : RegressionBatch → Bool
+batch-has-samples? (CompletedSamples []) = False
+batch-has-samples? (CompletedSamples (_ ∷ _)) = True
+
+| Critically, there is no function
+|   RegressionBatch → UniversalProgram code
+| or
+|   RegressionBatch → UniversalCFGStep rho bindings cfg native
+| A universal compiler theorem needs equality-typed operational laws, not
+| an arbitrarily large sample count.
+
+;;; End of Trace.mon

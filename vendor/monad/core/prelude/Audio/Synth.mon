@@ -1,0 +1,183 @@
+;;; Synth.mon --- Pure PCM synthesis primitives
+
+:author Laluxx
+:version 0.1.0
+:keywords audio synthesis oscillator pcm typewriter
+
+;;; Commentary:
+
+ Audio.Synth is the engine-independent source of scalar synthesized PCM.
+ Samples are signed 16-bit mono values at 48 kHz; device-format conversion and
+ playback belong to the host. The scalar renderer uses a short attack/release
+ so generated notes do not click at either edge.
+
+;;; Code:
+
+import Math
+
+module Audio.Synth
+  [sample-rate
+   sine-note-sample-at
+   typewriter-frequency
+   typewriter-note-frames
+   typewriter-sample-at
+   typewriter-packed-sample]
+
+
+define sample-rate :: Int
+  48000
+
+
+define typing-note-frames :: Int
+  1680
+
+
+define typewriter-note-frames :: Int
+  typing-note-frames
+
+
+define typing-amplitude :: Float
+  0.18
+
+
+;;; Bounded sine approximation
+
+| Fixed Taylor evaluation on [-pi, pi]; no recursive dependency at runtime.
+define synth-sine-radians :: Float -> Float
+  angle ->
+    def x (if angle > π then angle - τ else angle)
+    def square (x * x)
+    def term3 (0.0 - (x * square / 6.0))
+    def term5 (0.0 - (term3 * square / 20.0))
+    def term7 (0.0 - (term5 * square / 42.0))
+    def term9 (0.0 - (term7 * square / 72.0))
+    def term11 (0.0 - (term9 * square / 110.0))
+    def term13 (0.0 - (term11 * square / 156.0))
+    def term15 (0.0 - (term13 * square / 210.0))
+    def term17 (0.0 - (term15 * square / 272.0))
+    def term19 (0.0 - (term17 * square / 342.0))
+    def sum3 (x + term3)
+    def sum5 (sum3 + term5)
+    def sum7 (sum5 + term7)
+    def sum9 (sum7 + term9)
+    def sum11 (sum9 + term11)
+    def sum13 (sum11 + term13)
+    def sum15 (sum13 + term15)
+    def sum17 (sum15 + term17)
+    sum17 + term19
+
+
+;;; Note rendering
+
+define note-envelope :: Int -> Int -> Float
+  frame frames
+    | frame >= frames - 240 -> Float (frames - 1 - frame) / 239.0
+    | frame < 48            -> Float frame / 48.0
+    | otherwise             -> 1.0
+
+
+define sine-pcm-sample :: Float -> Int -> Int -> Int
+  frequency frame frames ->
+    def cycles ((frequency * (Float frame)) / (Float sample-rate))
+    def phase ((cycles - (Float (Int cycles))) * τ)
+    def shaped ((synth-sine-radians phase) * (note-envelope frame frames) * typing-amplitude)
+    Int (shaped * 32767.0)
+
+
+| Random-access rendering of one bounded 20-20000 Hz mono PCM sample.
+define sine-note-sample-at :: Float -> Int -> Int -> Int
+  frequency _ _ | < 20.0 -> 0
+  frequency _ _ | > 20000.0 -> 0
+  _ frame _  | frame < 0 -> 0
+  _ _ frames | frames <= 0 -> 0
+  _ _ frames | frames > sample-rate / 2 -> 0
+  _ frame frames | frame >= frames -> 0
+  frequency frame frames -> sine-pcm-sample frequency frame frames
+
+
+;;; Typing instrument
+
+define typewriter-pitch-frequency :: Int -> Float
+  0  -> 261.626
+  1  -> 277.183
+  2  -> 293.665
+  3  -> 311.127
+  4  -> 329.628
+  5  -> 349.228
+  6  -> 369.994
+  7  -> 391.995
+  8  -> 415.305
+  9  -> 440.000
+  10 -> 466.164
+  11 -> 493.883
+  12 -> 523.252
+  13 -> 554.366
+  14 -> 587.330
+  15 -> 622.254
+  16 -> 659.256
+  17 -> 698.456
+  18 -> 739.988
+  19 -> 783.990
+  20 -> 830.610
+  21 -> 880.000
+  22 -> 932.328
+  23 -> 987.766
+  _  -> 261.626
+
+
+| Map every Unicode codepoint to one of 24 pitches without recursive descent.
+define typewriter-frequency :: Int -> Float
+  codepoint -> typewriter-pitch-frequency (mod codepoint 24)
+
+
+| Return one generated typing sample; out-of-range frames are silent.
+define typewriter-sample-at :: Int -> Int -> Int
+  _ frame | frame < 0 -> 0
+  _ frame | frame >= typing-note-frames -> 0
+  codepoint frame ->
+    sine-note-sample-at (typewriter-frequency codepoint) frame typing-note-frames
+
+
+| Engine scalar ABI: pack codepoint * 2048 + frame into one signed integer.
+define typewriter-packed-sample :: Int -> Int
+  packed ->
+    def codepoint (packed / 2048)
+    def frame (packed - codepoint * 2048)
+    typewriter-sample-at codepoint frame
+
+
+;;; Executable contracts
+
+tests
+  assert-eq (> (synth-sine-radians 0.1) 0.0) True
+    "Audio.Synth sine approximation is positive for positive phase"
+  assert-eq (> (synth-sine-radians half-pi) 0.0) True
+    "Audio.Synth sine approximation remains positive near its peak"
+  assert-eq (typewriter-frequency 105) 440.0
+    "Audio.Synth maps a codepoint to its deterministic pitch"
+  assert-eq (typewriter-frequency 117) 880.0
+    "Audio.Synth exposes a second octave"
+  assert-eq (typewriter-frequency 129) 440.0
+    "Audio.Synth pitch mapping repeats every 24 codepoints"
+  assert-eq (typewriter-frequency 1114111) 391.995
+    "Audio.Synth bounds the maximum Unicode codepoint without recursion"
+  assert-eq typewriter-note-frames 1680
+    "Audio.Synth exposes the typing sample count to native hosts"
+  assert-eq (!= (typewriter-sample-at 105 300) 0) True
+    "Audio.Synth generates a deterministic non-silent interior sample"
+  assert-eq (typewriter-sample-at 105 0) 0
+    "Audio.Synth random-access first typewriter sample is silent"
+  assert-eq (typewriter-sample-at 105 1679) 0
+    "Audio.Synth random-access last typewriter sample is silent"
+  assert-eq (typewriter-sample-at 105 1680) 0
+    "Audio.Synth random-access rejects frames past the note"
+  assert-eq (typewriter-packed-sample (105 * 2048)) 0
+    "Audio.Synth packed native sample ABI decodes the codepoint"
+  assert-eq (sine-note-sample-at 440.0 0 0) 0
+    "Audio.Synth rejects a zero-frame note as silence"
+  assert-eq (sine-note-sample-at 10.0 10 480) 0
+    "Audio.Synth rejects frequencies below its audible range"
+  assert-eq (sine-note-sample-at 20001.0 10 480) 0
+    "Audio.Synth rejects frequencies above its audible range"
+  assert-eq (sine-note-sample-at 440.0 480 480) 0
+    "Audio.Synth rejects samples beyond a note"

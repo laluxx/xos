@@ -1,0 +1,469 @@
+;;; Converter.mon --- A proof-producing bounded βδζJ conversion checker
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core proof-producing-conversion delta judgmental-equality
+
+;;; Commentary:
+
+ Every successful result INHABITS Converts Σ Γ A B. It does not return a
+ Boolean and then reinterpret True as a certificate. A syntactic identity
+ result is obtained by matching Just refl; each reduction step is justified
+ by a constructor of Converts, including δ for a certified global prefix.
+
+ The procedure exposes WHNF along evaluation positions and then recursively
+ checks admissible congruence of applications, pairs, projections, Π, Σ, λ,
+ identity, reflexivity and J. Dependent binder bodies are compared in a shared
+ scope only after a conversion witness for the binder domains has been
+ constructed. It supports Agda Core's two function-η directions; record
+ congruence remains incomplete.
+
+ Reference: Agda.Core.Checkers.Converter and Agda.Core.Rules.Conversion.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Maybe
+import Data.Either
+import Data.Fin
+import Data.Maybe
+import Logic.Derivation.DependentCore
+import Logic.Derivation.ScopedKernel
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.LevelSemantics
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.ConversionEvidence
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.Converter where
+
+
+;;; I. Distinguish non-convertibility from an exhausted computation budget
+
+data ConversionError :: Set
+  ConversionFuel : ConversionError
+  DifferentHeads : ConversionError
+
+| The output type *is* the propositional conversion judgment. A caller
+| cannot provide a claimed result type in place of the actual witness.
+| Repackage the option and fuel failure into explicit conversion errors.
+| Keeping these adapters outside the proof-producing cases makes the
+| dependent do-patterns ordinary Either pattern matching, not unchecked
+| Maybe-to-Either coercions.
+exact-or-error : (a : Term n) → (b : Term n) →
+                 Either ConversionError (a ≡ b)
+exact-or-error a b =
+  same-scoped a b
+    | Just refl → Right refl
+    | Nothing   → Left DifferentHeads
+
+head-or-error : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                (Γ : Context n) → (t : Term n) →
+                Either ConversionError (HeadResult Σ Γ t)
+head-or-error fuel valid Γ t =
+  head-evidence fuel valid Γ t
+    | Right outcome → Right outcome
+    | Left _ → Left ConversionFuel
+
+universe-level-conversion : (a : Term n) → (b : Term n) →
+                            Maybe (Converts Σ Γ a b)
+universe-level-conversion (U left) (U right) =
+  level-equality left right
+    | Just witness → Just (ConvUniverse witness)
+    | Nothing → Nothing
+universe-level-conversion _ _ = Nothing
+
+combine-head-paths : (a : Term n) → (b : Term n) →
+                     (anormal : Term n) → (bnormal : Term n) →
+                     ReductionPath Σ Γ a anormal →
+                     ReductionPath Σ Γ b bnormal →
+                     Either ConversionError
+                       (Converts Σ Γ anormal bnormal) →
+                     Either ConversionError (Converts Σ Γ a b)
+combine-head-paths _ _ _ _ leftpath rightpath (Right middle) =
+  Right (ConvTrans (path-conversion leftpath)
+    (ConvTrans middle (ConvSym (path-conversion rightpath))))
+combine-head-paths _ _ _ _ _ _ (Left error) = Left error
+
+combine-conversion-pi :
+  Either ConversionError (Converts Σ Γ A C) →
+  Either ConversionError (Converts Σ (Extend Γ A) B D) →
+  Either ConversionError (Converts Σ Γ (Pi A B) (Pi C D))
+combine-conversion-pi (Left error) _ = Left error
+combine-conversion-pi (Right _) (Left error) = Left error
+combine-conversion-pi (Right domain) (Right codomain) =
+  Right (ConvPi domain codomain)
+
+combine-conversion-sigma :
+  Either ConversionError (Converts Σ Γ A C) →
+  Either ConversionError (Converts Σ (Extend Γ A) B D) →
+  Either ConversionError (Converts Σ Γ (Sigma A B) (Sigma C D))
+combine-conversion-sigma (Left error) _ = Left error
+combine-conversion-sigma (Right _) (Left error) = Left error
+combine-conversion-sigma (Right domain) (Right codomain) =
+  Right (ConvSigma domain codomain)
+
+combine-conversion-identity :
+  Either ConversionError (Converts Σ Γ A B) →
+  Either ConversionError (Converts Σ Γ a b) →
+  Either ConversionError (Converts Σ Γ c d) →
+  Either ConversionError (Converts Σ Γ (Equal A a c) (Equal B b d))
+combine-conversion-identity (Left error) _ _ = Left error
+combine-conversion-identity (Right _) (Left error) _ = Left error
+combine-conversion-identity (Right _) (Right _) (Left error) = Left error
+combine-conversion-identity (Right carrier) (Right left) (Right right) =
+  Right (ConvIdentity carrier left right)
+
+combine-conversion-reflexivity :
+  Either ConversionError (Converts Σ Γ A B) →
+  Either ConversionError (Converts Σ Γ a b) →
+  Either ConversionError (Converts Σ Γ (Refl A a) (Refl B b))
+combine-conversion-reflexivity (Left error) _ = Left error
+combine-conversion-reflexivity (Right _) (Left error) = Left error
+combine-conversion-reflexivity (Right carrier) (Right value) =
+  Right (ConvReflexivity carrier value)
+
+combine-conversion-lambda :
+  Either ConversionError (Converts Σ Γ A B) →
+  Either ConversionError (Converts Σ (Extend Γ A) t u) →
+  Either ConversionError (Converts Σ Γ (Lam A t) (Lam B u))
+combine-conversion-lambda (Left error) _ = Left error
+combine-conversion-lambda (Right _) (Left error) = Left error
+combine-conversion-lambda (Right domain) (Right body) =
+  Right (ConvLam domain body)
+
+combine-conversion-eta-left :
+  (f : Term n) → (domain : Term n) → (body : Term (S n)) →
+  Either ConversionError
+    (Converts Σ (Extend Γ domain) body (App (weaken n f) (V FZ))) →
+  Either ConversionError (Converts Σ Γ f (Lam domain body))
+combine-conversion-eta-left f domain body (Right proof) =
+  Right (ConvEtaFunctionLeft f domain body proof)
+combine-conversion-eta-left _ _ _ (Left error) = Left error
+
+combine-conversion-eta-right :
+  (f : Term n) → (domain : Term n) → (body : Term (S n)) →
+  Either ConversionError
+    (Converts Σ (Extend Γ domain) body (App (weaken n f) (V FZ))) →
+  Either ConversionError (Converts Σ Γ (Lam domain body) f)
+combine-conversion-eta-right f domain body (Right proof) =
+  Right (ConvEtaFunctionRight f domain body proof)
+combine-conversion-eta-right _ _ _ (Left error) = Left error
+
+combine-conversion-app :
+  Either ConversionError (Converts Σ Γ f g) →
+  Either ConversionError (Converts Σ Γ a b) →
+  Either ConversionError (Converts Σ Γ (App f a) (App g b))
+combine-conversion-app (Left error) _ = Left error
+combine-conversion-app (Right _) (Left error) = Left error
+combine-conversion-app (Right function) (Right argument) =
+  Right (ConvApp function argument)
+
+combine-conversion-pair :
+  Either ConversionError (Converts Σ Γ a b) →
+  Either ConversionError (Converts Σ Γ c d) →
+  Either ConversionError (Converts Σ Γ T U) →
+  Either ConversionError (Converts Σ Γ (Pair a c T) (Pair b d U))
+combine-conversion-pair (Left error) _ _ = Left error
+combine-conversion-pair (Right _) (Left error) _ = Left error
+combine-conversion-pair (Right _) (Right _) (Left error) = Left error
+combine-conversion-pair (Right first) (Right second) (Right pairtype) =
+  Right (ConvPair first second pairtype)
+
+combine-conversion-first :
+  Either ConversionError (Converts Σ Γ p q) →
+  Either ConversionError (Converts Σ Γ (First p) (First q))
+combine-conversion-first (Right proof) = Right (ConvFirstCongruence proof)
+combine-conversion-first (Left error) = Left error
+
+combine-conversion-second :
+  Either ConversionError (Converts Σ Γ p q) →
+  Either ConversionError (Converts Σ Γ (Second p) (Second q))
+combine-conversion-second (Right proof) = Right (ConvSecondCongruence proof)
+combine-conversion-second (Left error) = Left error
+
+combine-conversion-j :
+  Either ConversionError (Converts Σ Γ A B) →
+  Either ConversionError (Converts Σ Γ a b) →
+  Either ConversionError
+    (Converts Σ (Extend (Extend Γ A)
+      (Equal (weaken n A) (weaken n a) (V FZ))) P Q) →
+  Either ConversionError (Converts Σ Γ d e) →
+  Either ConversionError (Converts Σ Γ y z) →
+  Either ConversionError (Converts Σ Γ p q) →
+  Either ConversionError (Converts Σ Γ
+    (ElimJ A a P d y p) (ElimJ B b Q e z))
+combine-conversion-j (Left error) _ _ _ _ _ = Left error
+combine-conversion-j (Right _) (Left error) _ _ _ _ = Left error
+combine-conversion-j (Right _) (Right _) (Left error) _ _ _ = Left error
+combine-conversion-j (Right _) (Right _) (Right _) (Left error) _ _ =
+  Left error
+combine-conversion-j (Right _) (Right _) (Right _) (Right _) (Left error) _ =
+  Left error
+combine-conversion-j (Right _) (Right _) (Right _) (Right _) (Right _)
+  (Left error) = Left error
+combine-conversion-j (Right typeproof) (Right anchorproof) (Right motiveproof)
+  (Right baseproof) (Right targetproof) (Right pathproof) =
+  Right (ConvJCongruence typeproof anchorproof motiveproof baseproof
+    targetproof pathproof)
+
+mutual
+  convert-evidence : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                     (Γ : Context n) → (a : Term n) → (b : Term n) →
+                     Either ConversionError (Converts Σ Γ a b)
+  convert-evidence fuel valid Γ a b =
+    same-scoped a b
+      | Just refl → Right ConvRefl
+      | Nothing →
+          universe-level-conversion a b
+            | Just witness → Right witness
+            | Nothing →
+                fuel
+                  | Z → Left ConversionFuel
+                  | S smaller →
+                      finish-heads smaller valid Γ a b
+                        (head-or-error smaller valid Γ a)
+                        (head-or-error smaller valid Γ b)
+
+  finish-heads : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                 (Γ : Context n) → (a : Term n) → (b : Term n) →
+                 Either ConversionError (HeadResult Σ Γ a) →
+                 Either ConversionError (HeadResult Σ Γ b) →
+                 Either ConversionError (Converts Σ Γ a b)
+  finish-heads fuel valid Γ a b
+    (Right (Head anormal leftpath)) (Right (Head bnormal rightpath)) =
+      combine-head-paths a b anormal bnormal leftpath rightpath
+        (convert-heads fuel valid Γ anormal bnormal)
+  finish-heads _ _ _ _ _ (Left error) _ = Left error
+  finish-heads _ _ _ _ _ _ (Left error) = Left error
+
+  | Dependent congruence carries a conversion witness for each binder domain
+  | before comparing codomains in the shared extended scope.
+  convert-heads : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                  (Γ : Context n) → (a : Term n) → (b : Term n) →
+                  Either ConversionError (Converts Σ Γ a b)
+  convert-heads fuel valid Γ a b =
+    same-scoped a b
+      | Just refl → Right ConvRefl
+      | Nothing → convert-congruent fuel valid Γ a b
+
+  convert-congruent : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                      (Γ : Context n) → (a : Term n) → (b : Term n) →
+                      Either ConversionError (Converts Σ Γ a b)
+  convert-congruent Z _ _ _ _ = Left ConversionFuel
+  convert-congruent (S fuel) valid Γ (Pi leftdomain leftcodomain)
+                                      (Pi rightdomain rightcodomain) =
+    combine-conversion-pi
+      (convert-evidence fuel valid Γ leftdomain rightdomain)
+      (convert-evidence fuel valid (Extend Γ leftdomain)
+        leftcodomain rightcodomain)
+  convert-congruent (S fuel) valid Γ (Sigma leftdomain leftcodomain)
+                                      (Sigma rightdomain rightcodomain) =
+    combine-conversion-sigma
+      (convert-evidence fuel valid Γ leftdomain rightdomain)
+      (convert-evidence fuel valid (Extend Γ leftdomain)
+        leftcodomain rightcodomain)
+  convert-congruent (S fuel) valid Γ (Equal lefttype a b)
+                                      (Equal righttype c d) =
+    combine-conversion-identity
+      (convert-evidence fuel valid Γ lefttype righttype)
+      (convert-evidence fuel valid Γ a c)
+      (convert-evidence fuel valid Γ b d)
+  convert-congruent (S fuel) valid Γ (Refl lefttype a) (Refl righttype b) =
+    combine-conversion-reflexivity
+      (convert-evidence fuel valid Γ lefttype righttype)
+      (convert-evidence fuel valid Γ a b)
+  convert-congruent (S fuel) valid Γ (Lam lefttype leftbody)
+                                      (Lam righttype rightbody) =
+    combine-conversion-lambda
+      (convert-evidence fuel valid Γ lefttype righttype)
+      (convert-evidence fuel valid (Extend Γ lefttype)
+        leftbody rightbody)
+  convert-congruent (S fuel) valid Γ f (Lam domain body) =
+    combine-conversion-eta-left f domain body
+      (convert-evidence fuel valid (Extend Γ domain) body
+        (App (weaken (context-length Γ) f) (V FZ)))
+  convert-congruent (S fuel) valid Γ (Lam domain body) f =
+    combine-conversion-eta-right f domain body
+      (convert-evidence fuel valid (Extend Γ domain) body
+        (App (weaken (context-length Γ) f) (V FZ)))
+  convert-congruent (S fuel) valid Γ (App f a) (App g b) =
+    combine-conversion-app
+      (convert-evidence fuel valid Γ f g)
+      (convert-evidence fuel valid Γ a b)
+  convert-congruent (S fuel) valid Γ (Pair a b leftpairtype)
+                                      (Pair c d rightpairtype) =
+    combine-conversion-pair
+      (convert-evidence fuel valid Γ a c)
+      (convert-evidence fuel valid Γ b d)
+      (convert-evidence fuel valid Γ leftpairtype rightpairtype)
+  convert-congruent (S fuel) valid Γ (First p) (First q) =
+    combine-conversion-first
+      (convert-evidence fuel valid Γ p q)
+  convert-congruent (S fuel) valid Γ (Second p) (Second q) =
+    combine-conversion-second
+      (convert-evidence fuel valid Γ p q)
+  convert-congruent (S fuel) valid Γ
+      (ElimJ lefttype leftanchor leftmotive leftbase lefttarget leftpath)
+      (ElimJ righttype rightanchor rightmotive rightbase righttarget rightpath) =
+    combine-conversion-j
+      (convert-evidence fuel valid Γ lefttype righttype)
+      (convert-evidence fuel valid Γ leftanchor rightanchor)
+      (convert-evidence fuel valid
+        (Extend (Extend Γ lefttype)
+          (Equal (weaken (context-length Γ) lefttype)
+            (weaken (context-length Γ) leftanchor) (V FZ)))
+        leftmotive rightmotive)
+      (convert-evidence fuel valid Γ leftbase rightbase)
+      (convert-evidence fuel valid Γ lefttarget righttarget)
+      (convert-evidence fuel valid Γ leftpath rightpath)
+  convert-congruent _ _ _ _ _ = Left DifferentHeads
+
+
+;;; II. Directional conversion is useful for exposing expected head forms
+
+data HeadProof :: (Σ : Signature k) → (Γ : Context n) → (t : Term n) → Set
+  HeadPi       : (A : Term n) → (B : Term (S n)) →
+                 Converts Σ Γ t (Pi A B) → HeadProof Σ Γ t
+  HeadSigma    : (A : Term n) → (B : Term (S n)) →
+                 Converts Σ Γ t (Sigma A B) → HeadProof Σ Γ t
+  HeadUniverse : (ℓ : Level) →
+                 Converts Σ Γ t (U ℓ) → HeadProof Σ Γ t
+  HeadNeutral  : (t : Term n) → Converts Σ Γ t t → HeadProof Σ Γ t
+
+expose-head : (fuel : Nat) → (valid : CheckedSignature Σ) →
+              (Γ : Context n) → (t : Term n) →
+              Either ConversionError (HeadProof Σ Γ t)
+expose-head fuel valid Γ t =
+  head-evidence fuel valid Γ t
+    | Left _ → Left ConversionFuel
+    | Right (Head (Pi domain codomain) trace) →
+        Right (HeadPi domain codomain (path-conversion trace))
+    | Right (Head (Sigma domain codomain) trace) →
+        Right (HeadSigma domain codomain (path-conversion trace))
+    | Right (Head (U ℓ) trace) →
+        Right (HeadUniverse ℓ (path-conversion trace))
+    | Right (Head t PathRefl) → Right (HeadNeutral t ConvRefl)
+    | Right _ → Left DifferentHeads
+
+
+;;; III. Useful algebra, all witnessed by genuine conversion derivations
+
+convert-symmetric : Converts Σ Γ a b → Converts Σ Γ b a
+convert-symmetric = ConvSym
+
+convert-compose : Converts Σ Γ a b → Converts Σ Γ b c → Converts Σ Γ a c
+convert-compose = ConvTrans
+
+convert-application : Converts Σ Γ f g → Converts Σ Γ a b →
+                      Converts Σ Γ (App f a) (App g b)
+convert-application = ConvApp
+
+convert-first : Converts Σ Γ p q → Converts Σ Γ (First p) (First q)
+convert-first = ConvFirstCongruence
+
+convert-second : Converts Σ Γ p q → Converts Σ Γ (Second p) (Second q)
+convert-second = ConvSecondCongruence
+
+| Function η requires a conversion derivation for the body in the extended
+| binder scope. Equality reflection is not a conversion rule, and the checker
+| makes no assumption of confluence.
+
+
+tests
+  :cycle87-pi-eta-conversion:
+  assert-eq (match (convert-evidence 32 CheckedNil
+    (Extend Empty (Pi Unit Unit)) (V FZ)
+    (Lam Unit (App (V (FS FZ)) (V FZ)))) with
+      | Right (ConvTrans _ (ConvTrans
+          (ConvEtaFunctionLeft _ _ _ ConvRefl) _)) → True
+      | _ → False) True
+    "Function eta converts a neutral function to its annotated lambda expansion"
+  assert-eq (match (convert-evidence 32 CheckedNil
+    (Extend Empty (Pi Unit Unit))
+    (Lam Unit (App (V (FS FZ)) (V FZ))) (V FZ)) with
+      | Right (ConvTrans _ (ConvTrans
+          (ConvEtaFunctionRight _ _ _ ConvRefl) _)) → True
+      | _ → False) True
+    "Function eta conversion carries evidence in both directions"
+  assert-eq (match (convert-evidence 32 CheckedNil
+    (Extend Empty (Pi Unit Unit)) (V FZ)
+    (Lam Unit
+      (App (Lam Unit (V FZ)) (App (V (FS FZ)) (V FZ))))) with
+      | Right (ConvTrans _ (ConvTrans
+          (ConvEtaFunctionLeft _ _ _ _) _)) → True
+      | _ → False) True
+    "Function eta accepts a body convertible to the application form"
+  assert-eq (match (convert-evidence 0 CheckedNil
+    (Extend Empty (Pi Unit Unit)) (V FZ)
+    (Lam Unit (App (V (FS FZ)) (V FZ)))) with
+      | Left ConversionFuel → True
+      | _ → False) True
+    "Function eta search preserves conversion fuel exhaustion"
+  :cycle87-pi-eta-conversion:
+
+  :cycle83-universe-conversion:
+  assert-eq (match (convert-evidence 8 CheckedNil Empty
+    (U (DCMaximum DCZero (DCSuccessor DCZero)))
+    (U (DCSuccessor DCZero))) with
+      | Right (ConvUniverse _) → True
+      | _ → False) True
+    "Closed max/successor equality returns proof-relevant universe conversion"
+  assert-eq (match (convert-evidence 8 CheckedNil Empty
+    (U (DCParameter "ℓ")) (U (DCParameter "κ"))) with
+      | Left DifferentHeads → True
+      | _ → False) True
+    "Distinct unresolved level parameters do not produce conversion evidence"
+  :cycle83-universe-conversion:
+  :cycle85-pi-sigma-identity-j-conversion:
+  assert-eq (match (convert-evidence 32 CheckedNil Empty
+    (Pi (Ascribe Unit (U DCZero)) (V FZ))
+    (Pi Unit (V FZ))) with
+      | Right (ConvTrans _ (ConvTrans (ConvPi _ _) _)) → True
+      | _ → False) True
+    "Pi conversion carries convertible domains and dependent codomains"
+  assert-eq (match (convert-evidence 32 CheckedNil Empty
+    (Sigma (Ascribe Unit (U DCZero)) (V FZ))
+    (Sigma Unit (V FZ))) with
+      | Right (ConvTrans _ (ConvTrans (ConvSigma _ _) _)) → True
+      | _ → False) True
+    "Sigma conversion carries convertible domains and dependent codomains"
+  assert-eq (match (convert-evidence 32 CheckedNil Empty
+    (Equal Unit (Ascribe Trivial Unit) Trivial)
+    (Equal Unit Trivial Trivial)) with
+      | Right (ConvTrans _ (ConvTrans (ConvIdentity _ _ _) _)) → True
+      | _ → False) True
+    "Identity conversion checks carrier and both endpoints"
+  assert-eq (match (convert-evidence 32 CheckedNil Empty
+    (Refl Unit (Ascribe Trivial Unit))
+    (Refl Unit Trivial)) with
+      | Right (ConvTrans _ (ConvTrans (ConvReflexivity _ _) _)) → True
+      | _ → False) True
+    "Reflexivity conversion checks its carrier and witness"
+  assert-eq (match (convert-evidence 32 CheckedNil Empty
+    (Pair (Ascribe Trivial Unit) Trivial (Sigma Unit Unit))
+    (Pair Trivial Trivial (Sigma Unit Unit))) with
+      | Right (ConvTrans _ (ConvTrans (ConvPair _ _ _) _)) → True
+      | _ → False) True
+    "Pair conversion checks both components and the indicated Sigma type"
+  assert-eq (match (convert-evidence 32 CheckedNil Empty
+    (ElimJ Unit Trivial Unit Trivial Unit Trivial)
+    (ElimJ Unit Trivial (Ascribe Unit (U DCZero)) Trivial Unit Trivial)) with
+      | Right (ConvTrans _ (ConvTrans (ConvJCongruence _ _ _ _ _ _) _)) → True
+      | _ → False) True
+    "J conversion compares the motive and all eliminator arguments"
+  assert-eq (match (convert-evidence 32 CheckedNil Empty
+    (Pi Unit (V FZ)) (Pi Trivial (V FZ))) with
+      | Left DifferentHeads → True
+      | _ → False) True
+    "Pi conversion rejects domains that are not definitionally convertible"
+  assert-eq (match (convert-evidence 32 CheckedNil Empty
+    (ElimJ Unit Trivial Unit Trivial Trivial (Refl Unit Trivial))
+    Trivial) with
+      | Right (ConvTrans (ConvTrans ConvJ _) _) → True
+      | _ → False) True
+    "J conversion includes its reflexive computation rule"
+  :cycle85-pi-sigma-identity-j-conversion:

@@ -1,0 +1,208 @@
+;;; TransactionalElaboration.mon --- Typed, hygienic, transactional TC
+
+:author   Laluxx
+:version  0.1.0
+:keywords agda reflection contextual modal theory tc rollback hygiene
+
+;;; Commentary:
+
+ Elaboration is a compiler-owned effectful *attempt*, not evaluation and not
+ theorem introduction. Typed source may be quoted and transported; reflected
+ syntax, declaration plans and speculative successes are NEVER proof terms.
+
+ Agda.Builtin.Reflection, especially runSpeculative / catchTC / commitTC:
+ https://agda.github.io/agda-stdlib/v2.2/Agda.Builtin.Reflection.html
+
+ Lean 4 saved-state, transaction and environment integrity:
+ https://github.com/leanprover/lean4/blob/master/src/Lean/Meta/Basic.lean
+ https://github.com/leanprover/lean4/blob/master/src/Lean/Environment.lean
+
+ Background: Hu and Pientka, DeLaM, https://arxiv.org/abs/2404.17065
+ Liesnikov and Cockx, correct-by-construction type checking:
+ https://jesper.sikanda.be/files/building-a-cbc-type-checker.pdf
+
+ This is an executable *target language* for monadc, independent of the
+ currently accepted syntax. See docs/Monad-Transactional-Dependent-Elaboration.org.
+
+;;; Navigation:
+
+  TransactionalElaboration · compiler-owned contextual execution
+  ├─ candidate declaration ≠ checked declaration ≠ theorem
+  ├─ hygienic binders and provenance-preserving contextual quotation
+  ├─ atomic declaration groups, rollback and speculative execution
+  ├─ constraints with UNKNOWN rather than unverified success
+  ├─ checked unquotation, normalization and independent kernel replay
+  └─ no public TC → Proof, Eval → Proof or IO → TC coercion
+
+;;; Code:
+
+import Primitive
+import Builtin.Reflection
+import Builtin.Equality
+import Builtin.Sigma
+import Logic.Derivation.ScopedKernel
+import Logic.Derivation.DependentModal
+import Logic.Derivation.TypedContextMorphisms
+
+module Logic.Derivation.TransactionalElaboration where
+
+
+;;; I. User-authored declarations are candidates, not proof authority
+
+| A draft is syntactically available BEFORE successful elaboration.
+| The constructor stores a claimed type; it DOES NOT validate that claim.
+data DeclarationDraft :: Set
+  draft : Name → ReflectedType → Term → DeclarationDraft
+
+
+| A source span records UTF-8 byte offsets as distinct from display columns.
+| A binder hint is not an identity. Names and marks are compiler-owned.
+data SourceProvenance :: Set
+  origin : String → Nat → Nat → Nat → SourceProvenance
+
+
+| The actual scope token and provenance key are sealed compiler values.
+| They cannot be manufactured from a string, hash, Bool or reflected Name.
+opaque primitive ScopeMark : Set
+opaque primitive newScopeMarkTC : String → TC ScopeMark
+opaque primitive sameScopeMark : ScopeMark → ScopeMark → Bool
+
+
+data ScopedBinder :: Set
+  bound : ScopeMark → String → Arg ReflectedType → ScopedBinder
+
+
+| The telescope stores both the type AND the original hygiene mark.
+| Quotation never changes the meaning of de Bruijn variable #i.
+data HygienicTelescope :: Set
+  εᴴ   : HygienicTelescope
+  _,ᴴ_ : HygienicTelescope → ScopedBinder → HygienicTelescope
+
+
+;;; II. The result type distinguishes accepted code from observations
+
+| None of these constructors is evidence of Γ ⊢ t : A. They are diagnostics.
+data TCObservation :: Set
+  AcceptedCandidate : TCObservation
+  RejectedCandidate : List ErrorPart → TCObservation
+  BlockedCandidate  : Blocker → TCObservation
+  UnknownCandidate  : String → TCObservation
+
+
+| Only a trusted checker may issue DMTyping Γ t A, as in DependentModal.
+| Transaction success never implies normalization, totality or axiom-freedom.
+opaque primitive KernelAdmission : (Γ : SCTelescope n) →
+                                   (t A : SCExpr n) → Set
+
+
+;;; III. Typed quotation and rechecking are TC computations
+
+| Quote preserves the complete dependent term and both binders of J.
+| The checker must verify Γ ⊢ t : A before constructing the box.
+quote-contextᴰ : (Γ : SCTelescope n) → (t A : SCExpr n) →
+                 TC (□[ Γ ⊢ t ∶ A ])
+quote-contextᴰ Γ t A =
+  bindTC (check-dependent-judgment Γ t A)
+    (λ checked → returnTC (boxᴰ checked))
+
+
+| This is not unquoteTC : ReflectedTerm → A. Unquotation passes through
+| independent dependent checking against its EXPECTED result type.
+recheck-contextᴰ : (Γ : SCTelescope n) → (t A : SCExpr n) →
+                   TC (DMTyping Γ t A)
+recheck-contextᴰ Γ t A = check-dependent-judgment Γ t A
+
+
+| The source and target types differ by A[σ], including the J motive.
+splice-contextᴰ :
+  □[ Δ ⊢ t ∶ A ] → (Γ : SCTelescope m) → (σ : CMSubstitution n m) →
+  TC (□[ Γ ⊢ substitute-expression σ t ∶ substitute-expression σ A ])
+splice-contextᴰ q Γ σ = spliceᴰ q Γ σ
+
+
+;;; IV. Typed transactional primitives are compiler-owned
+
+| The compiler snapshots declarations, meta assignments, universe equations,
+| instance caches, hygiene scopes, generated names and diagnostics as ONE
+| atomic state. Rollback must invalidate state-derived references too.
+|
+| transactionTC is a new Monad primitive, not an Agda builtin alias.
+| No successful transaction automatically grants KernelAdmission.
+primitive transactionTC : TC A → TC A
+
+
+| Execute and discard ALL speculative writes (including constraints), while
+| returning its result. A returned Term must be rechecked in the outer state.
+speculate-discard : TC A → TC A
+speculate-discard action =
+  runSpeculative (bindTC action (λ result → returnTC (result , False)))
+
+
+| Keep the state ONLY when the action succeeds and asks to keep it.
+| Agda's runSpeculative returns the first component of the pair.
+speculate-keep : TC A → TC A
+speculate-keep action =
+  runSpeculative (bindTC action (λ result → returnTC (result , True)))
+
+
+| Catch only ordinary type errors. Blockers suspend rather than being
+| converted into successful fallback proofs. Restore failed assignments.
+catch-rollback : TC A → TC A → TC A
+catch-rollback primary fallback = catchTC primary fallback
+
+
+| Agda's commitTC is specifically about meta-assignment persistence across
+| blocking; it is NOT an unconditional declaration publication primitive.
+request-meta-commit : TC ⊤
+request-meta-commit = commitTC
+
+
+;;; V. Declaration staging must be checked before publication
+
+| These are compiler primitives because ordinary programs MUST NOT be able
+| to publish checked definitions or bypass the independent verifier.
+| Drafts are freely constructible syntax, never checked declarations.
+opaque primitive stageDeclarationTC : DeclarationDraft → TC ⊤
+opaque primitive verifyStagedTC     : TC ⊤
+opaque primitive publishStagedTC    : TC ⊤
+
+
+| All-or-nothing publication: a signature without a checked body fails.
+| The production implementation must also verify positivity, termination,
+| universe consistency and the axiom policy before publishStagedTC.
+publish-definitions : List DeclarationDraft → TC ⊤
+publish-definitions drafts =
+  transactionTC
+    (bindTC (stage-all drafts)
+      (λ _ → bindTC verifyStagedTC
+        (λ _ → publishStagedTC)))
+
+
+stage-all : List DeclarationDraft → TC ⊤
+stage-all [] = returnTC tt
+stage-all (d ∷ ds) =
+  bindTC (stageDeclarationTC d) (λ _ → stage-all ds)
+
+
+;;; VI. Axiom-free theorem policy and modal phase boundaries
+
+| declarePostulate is NOT disabled at the syntax level: Agda includes it.
+| The axiom-free compilation profile rejects its execution when the result
+| would become an unchecked theorem dependency. No declaration metadata,
+| reflected Quote, runSpeculative success or external-command result can
+| issue KernelAdmission or DMTyping on its own.
+|
+| The runtime evaluator remains:
+|
+|   eval-dependent : □[ Γ ⊢ t ∶ A ] → DEnv Γ → DMEvaluation t[ρ] A[ρ]
+|
+| and is deliberately NOT:
+|
+|   eval : Term → A
+|   runTC : TC A → A
+|   certificate : Bool → KernelAdmission Γ t A
+|
+| Only the independent native kernel may admit CLOSED proof terms; TC and
+| HIR are untrusted elaboration infrastructure, never independent issuers.
+
+;;; End:

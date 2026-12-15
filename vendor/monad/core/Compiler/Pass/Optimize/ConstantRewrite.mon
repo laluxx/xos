@@ -1,0 +1,98 @@
+;;; ConstantRewrite.mon --- Typed substitution and conditional CFG projection
+
+:author   Laluxx
+:version  0.23.0
+:keywords compiler SCCP rewriting block arguments effects
+
+;;; Commentary:
+
+ The candidate is a projection of the original inventory, not a freshly
+ invented graph. A constant definition may become a typed Copy and its
+ uses become literals. Calls are never folded or reordered. An exact
+ Boolean condition permits selection of the original corresponding edge;
+ varying conditions retain both original arms, with their argument order.
+ Blocks outside the executable set are omitted. The signature is fixed.
+
+ The caller must validate the original and independently certify the
+ candidate. Public facts and constructors are not authorization tokens.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Constant.Domain
+import Compiler.Analysis.Constant.Flow
+
+module Compiler.Pass.Optimize.ConstantRewrite where
+
+
+;;; I. Substitution preserves the nominal machine representation
+
+substitute-atom : List ConstantEntry → RuntimeAtom → RuntimeAtom
+substitute-atom facts (LocalAtom name) =
+  lookup-fact name facts
+    | Exact number = LiteralAtom number
+    | _ = LocalAtom name
+substitute-atom _ atom = atom
+
+
+substitute-atoms : List ConstantEntry → List RuntimeAtom → List RuntimeAtom
+substitute-atoms _ [] = []
+substitute-atoms facts (atom ∷ rest) =
+  substitute-atom facts atom ∷ substitute-atoms facts rest
+
+
+rewrite-instruction : List ConstantEntry → RuntimeInstruction → RuntimeInstruction
+rewrite-instruction facts (HCall binder symbol args) =
+  HCall binder symbol (substitute-atoms facts args)
+rewrite-instruction facts (HPrimitive binder operation args) =
+  lookup-fact (binder-identity binder) facts
+    | Exact number = HPrimitive binder Copy [LiteralAtom number]
+    | _ = HPrimitive binder operation (substitute-atoms facts args)
+
+
+rewrite-code : List ConstantEntry → List RuntimeInstruction → List RuntimeInstruction
+rewrite-code _ [] = []
+rewrite-code facts (instruction ∷ rest) =
+  rewrite-instruction facts instruction ∷ rewrite-code facts rest
+
+
+;;; II. Control projection keeps the exact selected original edge
+
+rewrite-target : List ConstantEntry → RuntimeTarget → RuntimeTarget
+rewrite-target facts (HTarget name args) = HTarget name (substitute-atoms facts args)
+
+
+rewrite-terminator : List ConstantEntry → RuntimeTerminator → RuntimeTerminator
+rewrite-terminator facts (HJump target) = HJump (rewrite-target facts target)
+rewrite-terminator facts (HBranch test yes no) =
+  atom-fact facts test
+    | Exact (pos Z) = HJump (rewrite-target facts no)
+    | Exact (pos (S Z)) = HJump (rewrite-target facts yes)
+    | _ = HBranch (substitute-atom facts test)
+                  (rewrite-target facts yes) (rewrite-target facts no)
+rewrite-terminator facts (HReturn atom) = HReturn (substitute-atom facts atom)
+rewrite-terminator _ (HTrap reason) = HTrap reason
+
+
+rewrite-block : List ConstantEntry → RuntimeBlock → RuntimeBlock
+rewrite-block facts (HBlock name binders code terminal) =
+  HBlock name binders (rewrite-code facts code) (rewrite-terminator facts terminal)
+
+
+rewrite-blocks : ConstantState → List RuntimeBlock → List RuntimeBlock
+rewrite-blocks _ [] = []
+rewrite-blocks state (block ∷ rest) =
+  (_∈?_ (runtime-block-name block) (flow-blocks state))
+    | True = rewrite-block (flow-facts state) block ∷ rewrite-blocks state rest
+    | False = rewrite-blocks state rest
+
+
+rewrite-constant : ConstantState → RuntimeFunction → RuntimeFunction
+rewrite-constant state (HFunction owner entry params foreigns result blocks) =
+  HFunction owner entry params foreigns result (rewrite-blocks state blocks)

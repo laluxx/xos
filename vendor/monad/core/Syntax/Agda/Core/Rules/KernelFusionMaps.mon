@@ -1,0 +1,202 @@
+;;; KernelFusionMaps.mon --- Pointwise substitution equality and binder fusion
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-substitution fin extensionality binder-fusion
+
+;;; Commentary:
+
+ Abstract.  A substitution Γ ⇒ Δ is a finite, intrinsically scoped list of
+ images indexed by Fin. Equality at EVERY image establishes equality of
+ substitutions, without function extensionality, UIP, or equality reflection.
+ In particular, if two maps agree image by image, they act identically on
+ EVERY SCExpr in Γ. No recursive inspection of that expression is needed.
+
+                 ∀ i : Fin n,  σ(i) ≡ τ(i)
+                 --------------------------
+                    σ ≡ τ : Sub n m
+
+ A binder preserves this extensional equality by weakening each old image
+ and assigning the newly bound variable to itself. The same argument can
+ be iterated for the two binders of J, without identifying the proof
+ variable with the endpoint. This supplies a missing structural bridge to
+ the older Cycle 93 per-term interchange checks.
+
+ The separately certified composition-lift squares are concrete equalities
+ of FINITE substitution maps. This module does not assume they exist for
+ arbitrary maps; executable construction belongs to KernelFusionMapsChecking.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Equality
+import Data.Fin
+import Logic.Derivation.ContextMorphisms
+import Logic.Derivation.ScopedKernel
+import Syntax.Agda.Core.Syntax.Term
+
+module Syntax.Agda.Core.Rules.KernelFusionMaps where
+
+
+;;; I. Finite extensionality is constructive, not an axiom
+
+| Substitution images are stored newest first. The source scope of the
+| tail decreases at every step, giving a structurally total eliminator.
+data EqualImages :: CMSubstitution n m → CMSubstitution n m → Set
+  ImagesEmpty : EqualImages CMEmptySubstitution CMEmptySubstitution
+
+  ImagesCons : a ≡ b → EqualImages sigma tau →
+    EqualImages (CMConsSubstitution a sigma) (CMConsSubstitution b tau)
+
+prepend-image : SCExpr m → CMSubstitution n m → CMSubstitution (S n) m
+prepend-image image tail = CMConsSubstitution image tail
+
+substitution-extensionality : (sigma : CMSubstitution n m) → (tau : CMSubstitution n m) → EqualImages sigma tau → sigma ≡ tau
+substitution-extensionality CMEmptySubstitution CMEmptySubstitution ImagesEmpty = refl
+substitution-extensionality (CMConsSubstitution a sigma) (CMConsSubstitution _ tau) (ImagesCons refl tail) =
+    cong (prepend-image a) (substitution-extensionality sigma tau tail)
+
+| Equality of whole substitution maps makes their actions equal on every
+| term; the result is not restricted to a finite test corpus.
+reindex-at : SCExpr n → CMSubstitution n m → SCExpr m
+reindex-at term substitution = substitute-expression substitution term
+
+substitution-action-extensionality :
+          (sigma : CMSubstitution n m) → (tau : CMSubstitution n m) →
+          EqualImages sigma tau → (t : SCExpr n) →
+          substitute-expression sigma t ≡ substitute-expression tau t
+substitution-action-extensionality sigma tau witness t =
+  cong (reindex-at t) (substitution-extensionality sigma tau witness)
+
+image-extensionality : (sigma : CMSubstitution n m) → (tau : CMSubstitution n m) →
+                       EqualImages sigma tau → (i : Fin n) →
+                       Maybe (lookup-substitution sigma i ≡ lookup-substitution tau i)
+image-extensionality (CMConsSubstitution a sigma) (CMConsSubstitution _ tau) (ImagesCons refl _) FZ = Just refl
+image-extensionality (CMConsSubstitution _ sigma) (CMConsSubstitution _ tau) (ImagesCons _ rest) (FS i) = image-extensionality sigma tau rest i
+image-extensionality _ _ ImagesEmpty _ = Nothing
+
+
+;;; II. Lift is a map homomorphism for pointwise equality
+
+| The newest image is literally V FZ on BOTH sides. Earlier images are
+| weakened by renaming, so their identity is preserved by congruence.
+| A shift acts on every image, never on the length of the source context.
+shift-image-equality : (sigma : CMSubstitution n m) → (tau : CMSubstitution n m) →
+                       EqualImages sigma tau →
+                       EqualImages (shift-substitution sigma) (shift-substitution tau)
+shift-image-equality CMEmptySubstitution CMEmptySubstitution ImagesEmpty =
+  ImagesEmpty
+shift-image-equality (CMConsSubstitution a sigma) (CMConsSubstitution b tau) (ImagesCons refl rest) =
+    ImagesCons refl (shift-image-equality sigma tau rest)
+
+lift-image-equality : (sigma : CMSubstitution n m) → (tau : CMSubstitution n m) →
+                      EqualImages sigma tau →
+                      EqualImages (lift-substitution sigma) (lift-substitution tau)
+lift-image-equality CMEmptySubstitution CMEmptySubstitution ImagesEmpty =
+  ImagesCons refl ImagesEmpty
+lift-image-equality (CMConsSubstitution a sigma) (CMConsSubstitution b tau) (ImagesCons refl rest) =
+    ImagesCons refl (shift-image-equality sigma tau rest)
+
+lift-twice-map : CMSubstitution n m →
+  CMSubstitution (S (S n)) (S (S m))
+lift-twice-map sigma = lift-substitution (lift-substitution sigma)
+
+lift-twice-image-equality : (sigma : CMSubstitution n m) → (tau : CMSubstitution n m) →
+                            EqualImages sigma tau →
+                            EqualImages (lift-twice-map sigma) (lift-twice-map tau)
+lift-twice-image-equality CMEmptySubstitution CMEmptySubstitution ImagesEmpty =
+  ImagesCons refl (ImagesCons refl ImagesEmpty)
+lift-twice-image-equality (CMConsSubstitution a sigma) (CMConsSubstitution b tau) (ImagesCons refl rest) =
+  ImagesCons refl
+    (shift-image-equality sigma tau (shift-image-equality sigma tau rest))
+
+
+;;; III. The two commuting squares needed by dependent binders
+
+| Source: Γ --σ--> Δ --τ--> Θ. The first route composes under the
+| binder. The second route composes first and then extends that map.
+data OneBinderSquare :: CMSubstitution n m → CMSubstitution m k → Set
+  OneBinderCommutes :
+    EqualImages
+      (compose-substitution (S n) (S m) (S k)
+        (lift-substitution sigma) (lift-substitution tau))
+      (lift-substitution (compose-substitution n m k sigma tau)) →
+    OneBinderSquare sigma tau
+
+one-binder-square-equality :
+          (sigma : CMSubstitution n m) → (tau : CMSubstitution m k) →
+          OneBinderSquare sigma tau →
+          compose-substitution (S n) (S m) (S k)
+            (lift-substitution sigma) (lift-substitution tau) ≡
+          lift-substitution (compose-substitution n m k sigma tau)
+one-binder-square-equality sigma tau (OneBinderCommutes images) =
+  substitution-extensionality
+    (compose-substitution (S n) (S m) (S k)
+      (lift-substitution sigma) (lift-substitution tau))
+    (lift-substitution (compose-substitution n m k sigma tau))
+    images
+
+one-binder-action :
+          (sigma : CMSubstitution n m) → (tau : CMSubstitution m k) →
+          OneBinderSquare sigma tau → (body : SCExpr (S n)) →
+          substitute-expression
+            (compose-substitution (S n) (S m) (S k)
+              (lift-substitution sigma) (lift-substitution tau)) body ≡
+          substitute-expression
+            (lift-substitution (compose-substitution n m k sigma tau)) body
+one-binder-action sigma tau (OneBinderCommutes images) body =
+  substitution-action-extensionality
+    (compose-substitution (S n) (S m) (S k)
+      (lift-substitution sigma) (lift-substitution tau))
+    (lift-substitution (compose-substitution n m k sigma tau))
+    images body
+
+| This square is NOT inferred from the one-binder square by confusing
+| scopes: it explicitly compares two fully lifted substitutions.
+data TwoBinderSquare :: CMSubstitution n m → CMSubstitution m k → Set
+  TwoBinderCommutes :
+    EqualImages
+      (compose-substitution (S (S n)) (S (S m)) (S (S k))
+        (lift-twice-map sigma) (lift-twice-map tau))
+      (lift-twice-map (compose-substitution n m k sigma tau)) →
+    TwoBinderSquare sigma tau
+
+two-binder-square-equality :
+          (sigma : CMSubstitution n m) → (tau : CMSubstitution m k) →
+          TwoBinderSquare sigma tau →
+          compose-substitution (S (S n)) (S (S m)) (S (S k))
+            (lift-twice-map sigma) (lift-twice-map tau) ≡
+          lift-twice-map (compose-substitution n m k sigma tau)
+two-binder-square-equality sigma tau (TwoBinderCommutes images) =
+  substitution-extensionality
+    (compose-substitution (S (S n)) (S (S m)) (S (S k))
+      (lift-twice-map sigma) (lift-twice-map tau))
+    (lift-twice-map (compose-substitution n m k sigma tau))
+    images
+
+two-binder-action :
+          (sigma : CMSubstitution n m) → (tau : CMSubstitution m k) →
+          TwoBinderSquare sigma tau → (motive : SCExpr (S (S n))) →
+          substitute-expression
+            (compose-substitution (S (S n)) (S (S m)) (S (S k))
+              (lift-twice-map sigma) (lift-twice-map tau)) motive ≡
+          substitute-expression
+            (lift-twice-map (compose-substitution n m k sigma tau)) motive
+two-binder-action sigma tau (TwoBinderCommutes images) motive =
+  substitution-action-extensionality
+    (compose-substitution (S (S n)) (S (S m)) (S (S k))
+      (lift-twice-map sigma) (lift-twice-map tau))
+    (lift-twice-map (compose-substitution n m k sigma tau))
+    images motive
+
+
+;;; IV. Closed family names cannot be rewritten by morphisms
+
+| Finite map equality preserves the original nominal family identities,
+| because the only substitution action on a Global is the identity.
+nominal-action-invariant : (sigma : CMSubstitution n m) → (name : Nat) →
+  substitute-expression sigma (Global name) ≡ Global name
+nominal-action-invariant _ _ = refl
+
+| These projections are useful for motive and branch telescope transport.
+| They do not make an ill-typed raw substitution a typed morphism.

@@ -1,0 +1,60 @@
+{ pkgs, source, manifest }:
+let
+  lib = pkgs.lib;
+  theme = manifest.theme // lib.mapAttrs' (name: value:
+    lib.nameValuePair "${name}_hex" (lib.removePrefix "#" value)) manifest.theme;
+  render = file: builtins.replaceStrings
+    (map (name: "@${name}@") (builtins.attrNames theme))
+    (builtins.attrValues theme)
+    (builtins.readFile (source + "/desktop/${file}"));
+  lua = lib.versionAtLeast pkgs.hyprland.version "0.55";
+  configName = if lua then "hyprland.lua" else "hyprland.conf";
+  assets = pkgs.runCommand "xos-desktop-${manifest.version}" { } ''
+    mkdir -p $out/emacs
+    cp ${pkgs.writeText "shell.qml" (render "shell.qml.in")} $out/shell.qml
+    cp ${pkgs.writeText "kitty.conf" (render "kitty.conf.in")} $out/kitty.conf
+    cp ${pkgs.writeText "hyprland.lua" (render "hyprland.lua.in")} $out/hyprland.lua
+    cp ${pkgs.writeText "hyprland.conf" (render "hyprland.conf.in")} $out/hyprland.conf
+    cp ${pkgs.writeText "init.el" (render "init.el.in")} $out/emacs/init.el
+    cp ${source}/desktop/early-init.el $out/emacs/early-init.el
+  '';
+  runtime = map (package: lib.getAttrFromPath (lib.splitString "." package.nix) pkgs) manifest.packages;
+  cli = pkgs.writeShellApplication {
+    name = "xos";
+    runtimeInputs = [ pkgs.python3 pkgs.gnumake pkgs.nix ];
+    text = ''
+      export PYTHONPATH=${source}
+      export PYTHONDONTWRITEBYTECODE=1
+      if [ "$#" -eq 0 ]; then set -- run; fi
+      exec python3 -B -m xos "$@"
+    '';
+  };
+  sessionConfig = pkgs.writeText configName ((render "${configName}.in") +
+    (if lua then ''
+      hl.on("hyprland.start", function()
+        hl.exec_cmd("${pkgs.quickshell}/bin/quickshell -p ${assets}/shell.qml")
+        hl.exec_cmd("${pkgs.kitty}/bin/kitty --config ${assets}/kitty.conf --directory ${source} -e ${pkgs.gnumake}/bin/make run")
+      end)
+    '' else ''
+      exec-once = ${pkgs.quickshell}/bin/quickshell -p ${assets}/shell.qml
+      exec-once = ${pkgs.kitty}/bin/kitty --config ${assets}/kitty.conf --directory ${source} -e ${pkgs.gnumake}/bin/make run
+    ''));
+  session = pkgs.writeShellApplication {
+    name = "xos-session";
+    runtimeInputs = runtime;
+    text = ''
+      export XDG_CURRENT_DESKTOP=Hyprland
+      export XDG_SESSION_TYPE=wayland
+      exec start-hyprland --no-nixgl -- --config ${sessionConfig}
+    '';
+  };
+  playground = pkgs.writeShellApplication {
+    name = "xos-playground";
+    runtimeInputs = runtime;
+    text = ''
+      export PYTHONPATH=${source}
+      export PYTHONDONTWRITEBYTECODE=1
+      exec python3 -B -m xos run --playground --local
+    '';
+  };
+in { inherit assets cli configName runtime session playground; }

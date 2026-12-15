@@ -1,0 +1,106 @@
+;;; KernelOptimized.mon --- Original kernel replay followed by checked optimization
+
+:author   Laluxx
+:version  0.34.0
+:keywords compiler dependent core representation erasure checked optimization
+
+;;; Commentary:
+
+ The kernel source grammar already has explicit runtime operations and
+ proof-only positions. The representation world relates those operations
+ to nominal Core applications under stated host assumptions. We do not
+ lower arbitrary Core terms here, nor infer relevance from their types.
+ The new route connects that existing boundary to the reducing optimizer.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Data.Either
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Checkers.KernelAdmission
+import Syntax.Agda.Core.Checkers.KernelProgramAdmission
+import Compiler.Frontend.Kernel.Source
+import Compiler.Frontend.Kernel.Driver
+import Compiler.Frontend.Kernel.Representation.World
+import Compiler.Frontend.Kernel.Representation.Witness
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.OptimizedRuntime
+import Compiler.Support.Bytes
+
+module Compiler.Driver.KernelOptimized where
+
+
+data KernelOptimizedError :: Set
+  KernelAdmissionFailed : KernelCompilerError → KernelOptimizedError
+  KernelOptimizationFailed : OptimizedRuntimeError → KernelOptimizedError
+  KernelOptimizationReadbackFailed : OptimizedReadbackError → KernelOptimizedError
+
+
+| The two witnesses describe different relations. The admission relates
+| Core anchors to the original runtime presentation; the optimization
+| history begins at exactly that runtime presentation. The latter does
+| not replace the former or establish the representation assumptions.
+data KernelOptimizedObject :: Signature k → Context n → Set
+  KernelOptimized : AdmittedKernelSource Σ Γ → OptimizedRuntimeObject →
+                    KernelOptimizedObject Σ Γ
+
+
+kernel-optimized-admission : KernelOptimizedObject Σ Γ → AdmittedKernelSource Σ Γ
+kernel-optimized-admission (KernelOptimized admission _) = admission
+
+
+kernel-optimized-backend : KernelOptimizedObject Σ Γ → OptimizedRuntimeObject
+kernel-optimized-backend (KernelOptimized _ backend) = backend
+
+
+kernel-optimized-original : KernelOptimizedObject Σ Γ → RuntimeFunction
+kernel-optimized-original object =
+  represented-runtime (admitted-representation (kernel-optimized-admission object))
+
+
+kernel-optimized-target : KernelOptimizedObject Σ Γ → RuntimeFunction
+kernel-optimized-target object = optimized-function (kernel-optimized-backend object)
+
+
+kernel-optimized-bytes : KernelOptimizedObject Σ Γ → ByteVector
+kernel-optimized-bytes object = optimized-object-bytes (kernel-optimized-backend object)
+
+
+| The count describes explicit host assumptions, not discharged theorems.
+kernel-optimized-assumptions : KernelOptimizedObject Σ Γ → Nat
+kernel-optimized-assumptions object =
+  represented-host-assumptions (admitted-representation (kernel-optimized-admission object))
+
+
+| Admission is intentionally before optimization. A malformed Core anchor
+| in dead runtime code must still cause original kernel replay to fail.
+compile-kernel-optimized :
+  (fuel : Nat) → (Σ : Signature k) → (Γ : Context n) →
+  List KernelRequest → RepresentationWorld n → SourceFunction n →
+  Either KernelOptimizedError (KernelOptimizedObject Σ Γ)
+compile-kernel-optimized fuel Σ Γ requests world source =
+  admit-kernel-source fuel Σ Γ requests world source
+    | Left err = Left (KernelAdmissionFailed err)
+    | Right admitted =
+        compile-optimized-runtime fuel (represented-runtime (admitted-representation admitted))
+          | Left err = Left (KernelOptimizationFailed err)
+          | Right object = Right (KernelOptimized admitted object)
+
+
+| Readback accepts a backend claim only against fresh admission of the raw
+| inputs. There is no claim of identity of a supplied kernel proof ledger:
+| the API does not receive one. The returned evidence is newly replayed.
+readback-kernel-optimized :
+  (fuel : Nat) → (Σ : Signature k) → (Γ : Context n) →
+  List KernelRequest → RepresentationWorld n → SourceFunction n →
+  OptimizedRuntimeObject → Either KernelOptimizedError (KernelOptimizedObject Σ Γ)
+readback-kernel-optimized fuel Σ Γ requests world source claimed =
+  admit-kernel-source fuel Σ Γ requests world source
+    | Left err = Left (KernelAdmissionFailed err)
+    | Right admitted =
+        readback-optimized-runtime fuel (represented-runtime (admitted-representation admitted))
+          claimed
+          | Left err = Left (KernelOptimizationReadbackFailed err)
+          | Right rebuilt = Right (KernelOptimized admitted rebuilt)

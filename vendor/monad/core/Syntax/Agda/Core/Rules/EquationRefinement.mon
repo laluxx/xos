@@ -1,0 +1,140 @@
+;;; EquationRefinement.mon --- Proof-relevant refinement of typed equations
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core proof-relevant-unification typed-equations refinements
+
+;;; Commentary:
+
+ This is the computational, constructive part of a dependent unifier.
+ A flat reflexive equation may be marked discharged as a WORKLIST
+ observation; an unresolved equation MUST remain. Removing a genuine
+ dependent identity-proof binder is a separate equivalence theorem.
+ A flexible-variable proposal may be inspected but NOT substituted into
+ the context until a checked equivalence of telescopes is available.
+
+ The output preserves the input equation proofs and their signature.
+ No Python or compiler primitive makes the decision. The only evidence
+ used for deletion is a structural equality witness; a future conversion
+ deletion rule must instead construct a typed conversion derivation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.IndexConstraints
+import Syntax.Agda.Core.Rules.CheckedIndexEquations
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Rules.EquationRefinement where
+
+
+;;; I. One step carries exactly its input premise
+
+data RefinedEquation :: Signature k → Context n → Set
+  DeletedReflexive : (A t : Term n) →
+                     WellTypedEquation Σ Γ A t t →
+                     RefinedEquation Σ Γ
+  RetainedEquation : SomeEquation Σ Γ →
+                     RefinedEquation Σ Γ
+
+refine-one : SomeEquation Σ Γ → RefinedEquation Σ Γ
+refine-one (MakeEquation A lhs rhs proof) =
+  same-scoped lhs rhs
+    | Just refl → DeletedReflexive A lhs proof
+    | Nothing → RetainedEquation (MakeEquation A lhs rhs proof)
+
+
+;;; II. A trace never drops an open constraint
+
+data RefinementTrace :: Signature k → Context n → Set
+  TraceDone : RefinementTrace Σ Γ
+  TraceStep : RefinedEquation Σ Γ → RefinementTrace Σ Γ →
+              RefinementTrace Σ Γ
+
+refine-telescope : EquationTelescope Σ Γ → RefinementTrace Σ Γ
+refine-telescope NoEquations = TraceDone
+refine-telescope (MoreEquations equation rest) =
+  TraceStep (refine-one equation) (refine-telescope rest)
+
+trace-length : RefinementTrace Σ Γ → Nat
+trace-length TraceDone = Z
+trace-length (TraceStep _ rest) = S (trace-length rest)
+
+open-equation-count : RefinementTrace Σ Γ → Nat
+open-equation-count TraceDone = Z
+open-equation-count (TraceStep (DeletedReflexive _ _ _) rest) =
+  open-equation-count rest
+open-equation-count (TraceStep (RetainedEquation _) rest) =
+  S (open-equation-count rest)
+
+trace-complete : RefinementTrace Σ Γ → Bool
+trace-complete TraceDone = True
+trace-complete (TraceStep (DeletedReflexive _ _ _) rest) = trace-complete rest
+trace-complete (TraceStep (RetainedEquation _) _) = False
+
+
+;;; III. Positive certificate: all equations are deleted constructively
+
+data ReflexiveTrace :: RefinementTrace Σ Γ → Set
+  AllDeleted : ReflexiveTrace TraceDone
+  DeletedAnd : ReflexiveTrace rest →
+               ReflexiveTrace (TraceStep (DeletedReflexive A t proof) rest)
+
+certify-reflexive : (trace : RefinementTrace Σ Γ) →
+                    Maybe (ReflexiveTrace trace)
+certify-reflexive TraceDone = Just AllDeleted
+certify-reflexive (TraceStep (DeletedReflexive A t proof) rest) =
+  certify-reflexive rest
+    | Just certified → Just (DeletedAnd certified)
+    | Nothing → Nothing
+certify-reflexive (TraceStep (RetainedEquation _) _) = Nothing
+
+
+;;; IV. A substitution proposal is not automatically an equivalence
+
+| This states the full obligation that ordinary first-order unifiers omit.
+| A checked map alone is insufficient: every later dependent equation
+| must be transported, and both directions must preserve the telescope.
+data EquationEquivalence :: Signature k → Context n → Context m → Set
+  SameContextEquivalence : EquationEquivalence Σ Γ Γ
+
+compose-equation-equivalence : EquationEquivalence Σ Γ Δ →
+                               EquationEquivalence Σ Δ Θ →
+                               EquationEquivalence Σ Γ Θ
+compose-equation-equivalence SameContextEquivalence SameContextEquivalence =
+  SameContextEquivalence
+
+| There is no constructor from a mere RefinedEquation or source Bool.
+| A future implementation can add proved identity/composition and typed
+| transformations when their substitution laws are mechanically checked.
+
+data RefinementOutcome :: Signature k → Context n → Set
+  ReflexiveSuccess  : (trace : RefinementTrace Σ Γ) →
+                      ReflexiveTrace trace →
+                      RefinementOutcome Σ Γ
+  AwaitingEquations : RefinementTrace Σ Γ →
+                      RefinementOutcome Σ Γ
+
+refine-problem : EquationTelescope Σ Γ → RefinementOutcome Σ Γ
+refine-problem equations =
+  let trace = refine-telescope equations
+  certify-reflexive trace
+    | Just evidence → ReflexiveSuccess trace evidence
+    | Nothing → AwaitingEquations trace
+
+| The result is total, covers empty telescopes, and cannot misreport a
+| blocked variable equation as an impossible constructor pattern.
+
+
+;;; V. Compatibility boundary with dependent equation telescopes
+
+| trace-complete means only: every FLAT input is syntactically
+| reflexive. It does not claim the corresponding dependent proof
+| telescope is contractible. Cycle 78 instead checks such telescopes
+| with check-dependent-equations, preserving every proof binder.
+| A constructor `ReflexiveSuccess` must never authorize TyCase alone.

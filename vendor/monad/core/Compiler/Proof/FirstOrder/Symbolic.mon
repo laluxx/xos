@@ -1,0 +1,524 @@
+;;; Symbolic.mon --- Executable first-order runtime semantics for compiler proofs
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler symbolic execution runtime semantics
+
+;;; Commentary:
+
+ This is the shared, executable value-and-effect semantics used by the
+ independent compiler-phase evaluators. Primitive operations fold only when
+ all operands are concrete and the canonical Word64 model supports them;
+ otherwise the operation remains symbolic. Foreign calls are uninterpreted,
+ but their arguments and ordered occurrence are observable.
+
+ Local environments are frame-local. Calls inherit the caller's effect
+ history and occurrence counter, then return those two fields without
+ leaking callee locals into the caller frame.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Semantics.Word.Canonical
+
+module Compiler.Proof.FirstOrder.Symbolic where
+
+
+;;; I. Values, effects, frames, and observable results
+
+data SymbolicWord :: Set
+  SymbolicInput : Nat → SymbolicWord
+  SymbolicLiteral : Int → SymbolicWord
+  SymbolicOperation : Operation → List SymbolicWord → SymbolicWord
+  SymbolicForeignResult : Nat → String → List SymbolicWord → SymbolicWord
+
+data SymbolicFormal :: Set
+  SymbolicParam : ParamId → SymbolicWord → SymbolicFormal
+
+data SymbolicLocal :: Set
+  SymbolicBind : LocalId → SymbolicWord → SymbolicLocal
+
+data SymbolicEffect :: Set
+  SymbolicExternal : Nat → String → List SymbolicWord → SymbolicEffect
+
+data SymbolicMachine :: Set
+  SymbolicAt : List SymbolicFormal → List SymbolicLocal →
+               List SymbolicEffect → Nat → SymbolicMachine
+
+data SymbolicObservation :: Set
+  SymbolicObserved : SymbolicWord → List SymbolicEffect →
+                     SymbolicObservation
+
+data SymbolicCalleeResult :: Set
+  CalleeResult : SymbolicWord → SymbolicMachine → SymbolicCalleeResult
+
+data SymbolicError :: Set
+  SymbolicMissingLocal : LocalId → SymbolicError
+  SymbolicMissingParameter : ParamId → SymbolicError
+  SymbolicWrongArity : Nat → Nat → SymbolicError
+  SymbolicMissingEnvironment : Nat → SymbolicError
+  SymbolicCodeMismatch : SymbolicError
+  SymbolicMissingCode : Nat → SymbolicError
+  SymbolicMalformedBody : SymbolicError
+
+
+machine-formals : SymbolicMachine → List SymbolicFormal
+machine-formals (SymbolicAt formals _ _ _) = formals
+
+
+machine-locals : SymbolicMachine → List SymbolicLocal
+machine-locals (SymbolicAt _ locals _ _) = locals
+
+
+machine-effects : SymbolicMachine → List SymbolicEffect
+machine-effects (SymbolicAt _ _ effects _) = effects
+
+
+machine-next-effect : SymbolicMachine → Nat
+machine-next-effect (SymbolicAt _ _ _ next) = next
+
+
+symbolic-initial-formals : List RuntimeParameter → List SymbolicFormal
+symbolic-initial-formals [] = []
+symbolic-initial-formals (RuntimeParam name _ ∷ rest) =
+  (SymbolicParam name (SymbolicInput name)) ∷
+    (symbolic-initial-formals rest)
+
+
+initial-symbolic-machine : List RuntimeParameter → SymbolicMachine
+initial-symbolic-machine parameters =
+  SymbolicAt (symbolic-initial-formals parameters) [] [] 0
+
+
+formal-name : SymbolicFormal → ParamId
+formal-name (SymbolicParam name _) = name
+
+
+formal-value : SymbolicFormal → SymbolicWord
+formal-value (SymbolicParam _ value) = value
+
+
+local-name : SymbolicLocal → LocalId
+local-name (SymbolicBind name _) = name
+
+
+local-value : SymbolicLocal → SymbolicWord
+local-value (SymbolicBind _ value) = value
+
+
+;;; II. Structural equality for values and effect traces
+
+symbolic-word-equal : SymbolicWord → SymbolicWord → Bool
+symbolic-word-equal (SymbolicInput left) (SymbolicInput right) =
+  nat-equal? left right
+symbolic-word-equal (SymbolicLiteral left) (SymbolicLiteral right) =
+  (= left right)
+symbolic-word-equal (SymbolicOperation operation operands)
+                    (SymbolicOperation other values) =
+  and (operation-equal operation other)
+    (symbolic-words-equal operands values)
+symbolic-word-equal (SymbolicForeignResult site name arguments)
+                    (SymbolicForeignResult other symbol values) =
+  and (nat-equal? site other)
+    (and (primStringEquality name symbol)
+      (symbolic-words-equal arguments values))
+symbolic-word-equal _ _ = False
+
+
+symbolic-words-equal : List SymbolicWord → List SymbolicWord → Bool
+symbolic-words-equal [] [] = True
+symbolic-words-equal (word ∷ rest) (other ∷ remaining) =
+  and (symbolic-word-equal word other)
+    (symbolic-words-equal rest remaining)
+symbolic-words-equal _ _ = False
+
+
+symbolic-effect-site : SymbolicEffect → Nat
+symbolic-effect-site (SymbolicExternal site _ _) = site
+
+
+symbolic-effect-name : SymbolicEffect → String
+symbolic-effect-name (SymbolicExternal _ name _) = name
+
+
+symbolic-effect-arguments : SymbolicEffect → List SymbolicWord
+symbolic-effect-arguments (SymbolicExternal _ _ arguments) = arguments
+
+
+symbolic-effects-equal : List SymbolicEffect → List SymbolicEffect → Bool
+symbolic-effects-equal [] [] = True
+symbolic-effects-equal (event ∷ rest) (other ∷ remaining) =
+  and (nat-equal? (symbolic-effect-site event)
+                  (symbolic-effect-site other))
+    (and (primStringEquality (symbolic-effect-name event)
+                             (symbolic-effect-name other))
+      (and (symbolic-words-equal
+              (symbolic-effect-arguments event)
+              (symbolic-effect-arguments other))
+        (symbolic-effects-equal rest remaining)))
+symbolic-effects-equal _ _ = False
+
+
+observation-result : SymbolicObservation → SymbolicWord
+observation-result (SymbolicObserved result _) = result
+
+
+observation-effects : SymbolicObservation → List SymbolicEffect
+observation-effects (SymbolicObserved _ effects) = effects
+
+
+symbolic-observation-equal : SymbolicObservation →
+                             SymbolicObservation → Bool
+symbolic-observation-equal left right =
+  and (symbolic-word-equal (observation-result left)
+                           (observation-result right))
+      (symbolic-effects-equal (observation-effects left)
+                              (observation-effects right))
+
+
+symbolic-effect-count : SymbolicObservation → Nat
+symbolic-effect-count (SymbolicObserved _ effects) = length effects
+
+
+;;; III. Symbolic values and canonical concrete folding
+
+symbolic-concrete-operands : List SymbolicWord → Maybe (List Int)
+symbolic-concrete-operands [] = Just []
+symbolic-concrete-operands (SymbolicLiteral value ∷ rest) =
+  symbolic-concrete-operands rest
+    | Nothing = Nothing
+    | Just remaining = Just (value ∷ remaining)
+symbolic-concrete-operands _ = Nothing
+
+
+symbolic-apply-result : Operation → List SymbolicWord → Maybe Int →
+                        SymbolicWord
+symbolic-apply-result operation operands Nothing =
+  SymbolicOperation operation operands
+symbolic-apply-result _ _ (Just result) = SymbolicLiteral result
+
+
+symbolic-apply-known : Operation → List SymbolicWord → Maybe (List Int) →
+                       SymbolicWord
+symbolic-apply-known operation operands Nothing =
+  SymbolicOperation operation operands
+symbolic-apply-known operation operands (Just concrete) =
+  symbolic-apply-result operation operands
+    (evaluate-concrete-operation operation concrete)
+
+
+symbolic-apply : Operation → List SymbolicWord → SymbolicWord
+symbolic-apply Copy (value ∷ []) = value
+symbolic-apply operation operands =
+  symbolic-apply-known operation operands
+    (symbolic-concrete-operands operands)
+
+
+;;; IV. Formal and local lookup, including frame-local rebinding
+
+symbolic-find-formal : ParamId → List SymbolicFormal →
+                       Maybe SymbolicWord
+symbolic-find-formal _ [] = Nothing
+symbolic-find-formal wanted (formal ∷ rest)
+  | nat-equal? wanted (formal-name formal) = Just (formal-value formal)
+  | otherwise = symbolic-find-formal wanted rest
+
+
+symbolic-find-local : LocalId → List SymbolicLocal →
+                      Maybe SymbolicWord
+symbolic-find-local _ [] = Nothing
+symbolic-find-local wanted (binding ∷ rest)
+  | nat-equal? wanted (local-name binding) = Just (local-value binding)
+  | otherwise = symbolic-find-local wanted rest
+
+
+symbolic-set-local : LocalId → SymbolicWord → List SymbolicLocal →
+                     List SymbolicLocal
+symbolic-set-local name value [] = [ SymbolicBind name value ]
+symbolic-set-local name value (binding ∷ rest)
+  | nat-equal? name (local-name binding) =
+      SymbolicBind name value ∷ rest
+  | otherwise = binding ∷ symbolic-set-local name value rest
+
+
+symbolic-write-local : LocalId → SymbolicWord → SymbolicMachine →
+                       SymbolicMachine
+symbolic-write-local name value (SymbolicAt formals locals effects next) =
+  SymbolicAt formals (symbolic-set-local name value locals) effects next
+
+
+machine-atom : SymbolicMachine → RuntimeAtom →
+               Either SymbolicError SymbolicWord
+machine-atom machine (LocalAtom name) =
+  symbolic-find-local name (machine-locals machine)
+    | Nothing = Left (SymbolicMissingLocal name)
+    | Just value = Right value
+machine-atom machine (ParamAtom name) =
+  symbolic-find-formal name (machine-formals machine)
+    | Nothing = Left (SymbolicMissingParameter name)
+    | Just value = Right value
+machine-atom _ (LiteralAtom literal) = Right (SymbolicLiteral literal)
+
+
+machine-atoms : SymbolicMachine → List RuntimeAtom →
+                Either SymbolicError (List SymbolicWord)
+machine-atoms _ [] = Right []
+machine-atoms machine (atom ∷ rest) =
+  symbolic-machine-atoms-rest machine rest (machine-atom machine atom)
+
+
+symbolic-machine-atoms-rest :
+  SymbolicMachine → List RuntimeAtom →
+  Either SymbolicError SymbolicWord →
+  Either SymbolicError (List SymbolicWord)
+symbolic-machine-atoms-rest _ _ (Left failure) = Left failure
+symbolic-machine-atoms-rest machine rest (Right value) =
+  symbolic-machine-atoms-values value (machine-atoms machine rest)
+
+
+symbolic-machine-atoms-values :
+  SymbolicWord → Either SymbolicError (List SymbolicWord) →
+  Either SymbolicError (List SymbolicWord)
+symbolic-machine-atoms-values _ (Left failure) = Left failure
+symbolic-machine-atoms-values value (Right remaining) =
+  Right (value ∷ remaining)
+
+
+;;; V. Instructions and ordered uninterpreted foreign calls
+
+symbolic-concrete-words : List SymbolicWord → Maybe (List Int)
+symbolic-concrete-words = symbolic-concrete-operands
+
+
+symbolic-primitive-result : Operation → List SymbolicWord →
+                            Either SymbolicError SymbolicWord
+symbolic-primitive-result operation operands
+  | not (nat-equal? (operation-arity operation) (length operands)) =
+      Left (SymbolicWrongArity (operation-arity operation)
+        (length operands))
+  | otherwise =
+      Right (symbolic-apply operation operands)
+
+
+symbolic-instruction-primitive :
+  RuntimeBinder → Operation → List RuntimeAtom → SymbolicMachine →
+  Either SymbolicError SymbolicMachine
+symbolic-instruction-primitive binder operation operands machine =
+  symbolic-instruction-primitive-result binder operation machine
+    (machine-atoms machine operands)
+
+
+symbolic-instruction-primitive-result :
+  RuntimeBinder → Operation → SymbolicMachine →
+  Either SymbolicError (List SymbolicWord) →
+  Either SymbolicError SymbolicMachine
+symbolic-instruction-primitive-result _ _ _ (Left failure) =
+  Left failure
+symbolic-instruction-primitive-result binder operation machine
+  (Right values) =
+  symbolic-instruction-value-result binder machine
+    (symbolic-primitive-result operation values)
+
+
+symbolic-instruction-value-result :
+  RuntimeBinder → SymbolicMachine →
+  Either SymbolicError SymbolicWord →
+  Either SymbolicError SymbolicMachine
+symbolic-instruction-value-result _ _ (Left failure) = Left failure
+symbolic-instruction-value-result binder machine (Right value) =
+  Right (symbolic-write-local (binder-identity binder) value machine)
+
+
+symbolic-instruction-call :
+  RuntimeBinder → String → List RuntimeAtom → SymbolicMachine →
+  Either SymbolicError SymbolicMachine
+symbolic-instruction-call binder symbol operands machine =
+  symbolic-instruction-call-result binder symbol machine
+    (machine-atoms machine operands)
+
+
+symbolic-instruction-call-result :
+  RuntimeBinder → String → SymbolicMachine →
+  Either SymbolicError (List SymbolicWord) →
+  Either SymbolicError SymbolicMachine
+symbolic-instruction-call-result _ _ _ (Left failure) = Left failure
+symbolic-instruction-call-result binder symbol
+  (SymbolicAt formals locals effects next) (Right arguments) =
+  Right (SymbolicAt formals
+    (symbolic-set-local (binder-identity binder)
+      (SymbolicForeignResult next symbol arguments) locals)
+    ((SymbolicExternal next symbol arguments) ∷ effects)
+    (S next))
+
+
+;;; VI. Callee frames and ordered effect-history transfer
+
+| Keep the original lengths in the diagnostic. Reporting the unmatched
+| suffix lengths is misleading at a call with a long common prefix.
+symbolic-bind-arguments :
+  List RuntimeParameter → List SymbolicWord →
+  Either SymbolicError (List SymbolicFormal)
+symbolic-bind-arguments parameters values =
+  nat-equal? (length parameters) (length values)
+    | False = Left (SymbolicWrongArity (length parameters) (length values))
+    | True  = bind-symbolic-slots parameters values
+
+
+| The recursive worker still rejects a mismatched telescope rather than
+| relying on a precondition enforced only at its primary caller.
+bind-symbolic-slots : List RuntimeParameter → List SymbolicWord →
+                      Either SymbolicError (List SymbolicFormal)
+bind-symbolic-slots [] [] = Right []
+bind-symbolic-slots (RuntimeParam name _ ∷ rest) (value ∷ values) =
+  bind-symbolic-slots rest values
+    | Left failure = Left failure
+    | Right formals = Right (SymbolicParam name value ∷ formals)
+bind-symbolic-slots _ _ = Left SymbolicMalformedBody
+
+
+symbolic-enter-frame :
+  SymbolicMachine → Either SymbolicError (List SymbolicFormal) →
+  Either SymbolicError SymbolicMachine
+symbolic-enter-frame _ (Left failure) = Left failure
+symbolic-enter-frame (SymbolicAt _ _ effects next) (Right formals) =
+  Right (SymbolicAt formals [] effects next)
+
+
+enter-symbolic-callee : List RuntimeParameter → List SymbolicWord →
+                        SymbolicMachine →
+                        Either SymbolicError SymbolicMachine
+enter-symbolic-callee parameters arguments caller =
+  symbolic-enter-frame caller
+    (symbolic-bind-arguments parameters arguments)
+
+
+symbolic-run-instructions :
+  SymbolicMachine → List RuntimeInstruction →
+  Either SymbolicError SymbolicMachine
+symbolic-run-instructions machine [] = Right machine
+symbolic-run-instructions machine
+  (HPrimitive binder operation operands ∷ rest) =
+  symbolic-run-instructions-next rest
+    (symbolic-instruction-primitive binder operation operands machine)
+symbolic-run-instructions machine (HCall binder symbol operands ∷ rest) =
+  symbolic-run-instructions-next rest
+    (symbolic-instruction-call binder symbol operands machine)
+
+
+symbolic-run-instructions-next :
+  List RuntimeInstruction → Either SymbolicError SymbolicMachine →
+  Either SymbolicError SymbolicMachine
+symbolic-run-instructions-next _ (Left failure) = Left failure
+symbolic-run-instructions-next rest (Right machine) =
+  symbolic-run-instructions machine rest
+
+
+symbolic-return-word :
+  RuntimeAtom → Either SymbolicError SymbolicMachine →
+  Either SymbolicError (SymbolicWord, SymbolicMachine)
+symbolic-return-word _ (Left failure) = Left failure
+symbolic-return-word returned (Right machine) =
+  symbolic-return-value machine (machine-atom machine returned)
+
+
+symbolic-return-value :
+  SymbolicMachine → Either SymbolicError SymbolicWord →
+  Either SymbolicError (SymbolicWord, SymbolicMachine)
+symbolic-return-value _ (Left failure) = Left failure
+symbolic-return-value machine (Right value) = Right (value , machine)
+
+
+symbolic-callee-result :
+  Either SymbolicError (SymbolicWord, SymbolicMachine) →
+  Either SymbolicError SymbolicCalleeResult
+symbolic-callee-result (Left failure) = Left failure
+symbolic-callee-result (Right (value , machine)) =
+  Right (CalleeResult value machine)
+
+
+execute-symbolic-callee :
+  List RuntimeParameter → List RuntimeInstruction → RuntimeAtom →
+  List SymbolicWord → SymbolicMachine →
+  Either SymbolicError SymbolicCalleeResult
+execute-symbolic-callee parameters instructions returned arguments caller =
+  symbolic-enter-callee-result instructions returned
+    (enter-symbolic-callee parameters arguments caller)
+
+
+symbolic-enter-callee-result :
+  List RuntimeInstruction → RuntimeAtom →
+  Either SymbolicError SymbolicMachine →
+  Either SymbolicError SymbolicCalleeResult
+symbolic-enter-callee-result _ _ (Left failure) = Left failure
+symbolic-enter-callee-result instructions returned (Right machine) =
+  symbolic-callee-result
+    (symbolic-return-word returned
+      (symbolic-run-instructions machine instructions))
+
+
+symbolic-return-locals :
+  RuntimeBinder → SymbolicWord → SymbolicMachine → SymbolicMachine →
+  SymbolicMachine
+symbolic-return-locals binder value
+  (SymbolicAt formals locals _ _)
+  (SymbolicAt _ _ effects next) =
+  SymbolicAt formals
+    (symbolic-set-local (binder-identity binder) value locals)
+    effects next
+
+
+return-symbolic-callee : RuntimeBinder → SymbolicWord → SymbolicMachine →
+                         SymbolicMachine → SymbolicMachine
+return-symbolic-callee binder value caller callee =
+  symbolic-return-locals binder value caller callee
+
+
+;;; VII. Observation and effect-order normalization
+
+symbolic-reverse-effects : List SymbolicEffect → List SymbolicEffect
+symbolic-reverse-effects effects =
+  symbolic-reverse-effects-into effects []
+
+
+symbolic-reverse-effects-into : List SymbolicEffect → List SymbolicEffect →
+                                List SymbolicEffect
+symbolic-reverse-effects-into [] reversed = reversed
+symbolic-reverse-effects-into (event ∷ rest) reversed =
+  symbolic-reverse-effects-into rest (event ∷ reversed)
+
+
+symbolic-observe-value :
+  SymbolicMachine → Either SymbolicError SymbolicWord →
+  Either SymbolicError SymbolicObservation
+symbolic-observe-value _ (Left failure) = Left failure
+symbolic-observe-value (SymbolicAt _ _ effects _) (Right value) =
+  Right (SymbolicObserved value (symbolic-reverse-effects effects))
+
+
+observe-machine : RuntimeAtom → SymbolicMachine →
+                  Either SymbolicError SymbolicObservation
+observe-machine returned machine =
+  symbolic-observe-value machine (machine-atom machine returned)
+
+
+execute-symbolic-instruction : RuntimeInstruction → SymbolicMachine → Either SymbolicError SymbolicMachine
+execute-symbolic-instruction (HPrimitive binder operation operands) machine =
+  symbolic-instruction-primitive binder operation operands machine
+execute-symbolic-instruction (HCall binder symbol operands) machine =
+  symbolic-instruction-call binder symbol operands machine
+
+
+symbolic-observation-equal? : SymbolicObservation →
+                              SymbolicObservation → Bool
+symbolic-observation-equal? = symbolic-observation-equal

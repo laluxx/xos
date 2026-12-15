@@ -1,0 +1,266 @@
+;;; OrbitSearch.mon --- Bounded discovery of exact recurrent CFG states
+
+:author   Laluxx
+:version  0.16.0
+:keywords reachability cycle detection lasso search certificate replay
+
+;;; Commentary:
+
+| Searching labels alone unsoundly declares loops where the machine
+| state changes on each visit. We index visited records by their exact
+| source and target configurations, and only accept a cycle after
+| rerunning the original CFG interpreters over the proposed period.
+|
+| The search limit is a limit on completed source block transfers, not
+| on native instructions. Native cost is measured separately by Prefix.
+| Failure to find a lasso is UNKNOWN, not a proof of termination.
+|
+| The search algorithm never creates a proof-relevant LassoProof; it
+| returns a checked runtime witness. The separate constructive theorem
+| in Lasso.mon requires exact identity-typed operational premises.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Universal.Microstep
+import Compiler.Semantics.Word.X64.CFG.Universal.Prefix
+import Compiler.Semantics.Word.X64.CFG.Universal.Lasso
+
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.X64.Denotation
+module Compiler.Semantics.Word.X64.CFG.Universal.OrbitSearch where
+
+
+;;; I. A first-visit record contains full machine states and a step index
+
+data VisitedFrontier :: Set
+  VisitedAt : Nat → AbstractConfiguration → NativeConfiguration →
+              VisitedFrontier
+
+visited-index : VisitedFrontier → Nat
+visited-index (VisitedAt n _ _) = n
+
+visited-source : VisitedFrontier → AbstractConfiguration
+visited-source (VisitedAt _ s _) = s
+
+visited-target : VisitedFrontier → NativeConfiguration
+visited-target (VisitedAt _ _ t) = t
+
+same-frontier? : AbstractConfiguration → NativeConfiguration →
+                 VisitedFrontier → Bool
+same-frontier? source target record =
+  abstract-configuration-equal? source (visited-source record) and
+  native-configuration-equal? target (visited-target record)
+
+first-visit : AbstractConfiguration → NativeConfiguration →
+              List VisitedFrontier → Maybe Nat
+first-visit _ _ [] = Nothing
+first-visit source target (head ∷ rest)
+  | same-frontier? source target head = Just (visited-index head)
+  | otherwise = first-visit source target rest
+
+all-indices-below? : Nat → List VisitedFrontier → Bool
+all-indices-below? _ [] = True
+all-indices-below? n (entry ∷ tail) =
+  visited-index entry < n and all-indices-below? n tail
+
+has-visited-index? : Nat → List VisitedFrontier → Bool
+has-visited-index? _ [] = False
+has-visited-index? n (entry ∷ tail) =
+  visited-index entry == n or has-visited-index? n tail
+
+
+;;; II. Total natural difference with explicit underflow
+
+subtract-index : Nat → Nat → Maybe Nat
+subtract-index n 0 = Just n
+subtract-index 0 (S _) = Nothing
+subtract-index (S a) (S b) = subtract-index a b
+
+period-from : Nat → Nat → Maybe Nat
+period-from now earlier = subtract-index now earlier
+
+
+;;; III. Search results distinguish halt, witness and inconclusive
+
+data SearchDisposition :: Set
+  FoundRecurringState : CheckedLasso → SearchDisposition
+  CompletedBeforeRepeat : MicroCFGPrefix → SearchDisposition
+  NoRepetitionWithinBudget : MicroCFGPrefix → SearchDisposition
+
+
+data SearchFailure :: Set
+  SearchPrefixFailure : PrefixFault → SearchFailure
+  SearchCandidateFailure : LassoFault → SearchFailure
+  SearchInvalidPeriod : Nat → Nat → SearchFailure
+  SearchCorruptedInventory : SearchFailure
+  SearchChangedInput : SearchFailure
+  SearchUnsupportedState : SearchFailure
+  SearchInternalMismatch : SearchFailure
+  SearchMissingInitialRelation : SearchFailure
+  SearchTerminalAsCycle : SearchFailure
+
+
+;;; IV. Deterministic scan; the earliest complete-state recurrence wins
+
+scan-recurrence : Nat → Nat → Valuation → List RegisterBinding →
+                  MachineCFG → NativeProgram →
+                  AbstractConfiguration → NativeConfiguration →
+                  List VisitedFrontier →
+                  Either SearchFailure SearchDisposition
+scan-recurrence now 0 rho bindings machine native initialS initialT seen =
+  check-micro-prefix now rho bindings machine native initialS initialT
+    | Left err = Left (SearchPrefixFailure err)
+    | Right prefix
+      | prefix-complete? prefix = Right (CompletedBeforeRepeat prefix)
+      | otherwise =
+          first-visit (prefix-final-source prefix)
+                      (prefix-final-target prefix) seen
+            | Nothing = Right (NoRepetitionWithinBudget prefix)
+            | Just earlier =
+                period-from now earlier
+                  | Nothing = Left (SearchInvalidPeriod now earlier)
+                  | Just 0 = Left (SearchInvalidPeriod now earlier)
+                  | Just (S period) =
+                      check-lasso earlier (S period) rho bindings
+                        machine native initialS initialT
+                        | Left err = Left (SearchCandidateFailure err)
+                        | Right orbit = Right (FoundRecurringState orbit)
+scan-recurrence now (S remaining) rho bindings machine native
+                initialS initialT seen =
+  check-micro-prefix now rho bindings machine native initialS initialT
+    | Left err = Left (SearchPrefixFailure err)
+    | Right prefix
+      | prefix-complete? prefix = Right (CompletedBeforeRepeat prefix)
+      | otherwise =
+          first-visit (prefix-final-source prefix)
+                      (prefix-final-target prefix) seen
+            | Just earlier =
+                period-from now earlier
+                  | Nothing = Left (SearchInvalidPeriod now earlier)
+                  | Just 0 = Left (SearchInvalidPeriod now earlier)
+                  | Just (S period) =
+                      check-lasso earlier (S period) rho bindings
+                        machine native initialS initialT
+                        | Left err = Left (SearchCandidateFailure err)
+                        | Right orbit = Right (FoundRecurringState orbit)
+            | Nothing =
+                scan-recurrence (S now) remaining rho bindings machine native
+                  initialS initialT
+                  (VisitedAt now (prefix-final-source prefix)
+                                   (prefix-final-target prefix) ∷ seen)
+
+search-recurrent-state : Nat → Valuation → List RegisterBinding →
+                         MachineCFG → NativeProgram →
+                         AbstractConfiguration → NativeConfiguration →
+                         Either SearchFailure SearchDisposition
+search-recurrent-state budget rho bindings machine native initialS initialT =
+  scan-recurrence 0 budget rho bindings machine native
+    initialS initialT []
+
+
+;;; V. Verify the witness again after search; never trust the found index
+
+recheck-search-result : List RegisterBinding → MachineCFG → NativeProgram →
+                        SearchDisposition →
+                        Either SearchFailure SearchDisposition
+recheck-search-result bindings machine native (FoundRecurringState orbit) =
+  verify-lasso bindings machine native orbit
+    | Left err = Left (SearchCandidateFailure err)
+    | Right checked = Right (FoundRecurringState checked)
+recheck-search-result bindings machine native (CompletedBeforeRepeat prefix) =
+  verify-micro-prefix bindings machine native prefix
+    | Left err = Left (SearchPrefixFailure err)
+    | Right checked
+      | prefix-complete? checked = Right (CompletedBeforeRepeat checked)
+      | otherwise = Left SearchTerminalAsCycle
+recheck-search-result bindings machine native (NoRepetitionWithinBudget p) =
+  verify-micro-prefix bindings machine native p
+    | Left err = Left (SearchPrefixFailure err)
+    | Right checked
+      | not (prefix-complete? checked) =
+          Right (NoRepetitionWithinBudget checked)
+      | otherwise = Left SearchTerminalAsCycle
+
+
+;;; VI. Inconclusiveness is a first-class outcome
+
+found-lasso? : SearchDisposition → Bool
+found-lasso? (FoundRecurringState _) = True
+found-lasso? _ = False
+
+proved-termination? : SearchDisposition → Bool
+proved-termination? (CompletedBeforeRepeat _) = True
+proved-termination? _ = False
+
+unknown-after-search? : SearchDisposition → Bool
+unknown-after-search? (NoRepetitionWithinBudget _) = True
+unknown-after-search? _ = False
+
+extract-lasso : SearchDisposition → Maybe CheckedLasso
+extract-lasso (FoundRecurringState orbit) = Just orbit
+extract-lasso _ = Nothing
+
+search-block-count : SearchDisposition → Nat
+search-block-count (FoundRecurringState orbit) =
+  prefix-blocks (lasso-stem orbit) + lasso-block-period orbit
+search-block-count (CompletedBeforeRepeat prefix) = prefix-blocks prefix
+search-block-count (NoRepetitionWithinBudget prefix) = prefix-blocks prefix
+
+search-target-cost : SearchDisposition → Nat
+search-target-cost (FoundRecurringState orbit) =
+  prefix-target-steps (lasso-stem orbit) + lasso-target-period orbit
+search-target-cost (CompletedBeforeRepeat prefix) = prefix-target-steps prefix
+search-target-cost (NoRepetitionWithinBudget prefix) = prefix-target-steps prefix
+
+search-observations : SearchDisposition → List ControlAction
+search-observations (FoundRecurringState orbit) =
+  prefix-visible (lasso-stem orbit) ++ lasso-observable-period orbit
+search-observations (CompletedBeforeRepeat prefix) = prefix-visible prefix
+search-observations (NoRepetitionWithinBudget prefix) = prefix-visible prefix
+
+
+;;; VII. Search-order invariants, checked independently of candidate replay
+
+check-index-inventory : Nat → List VisitedFrontier → Bool
+check-index-inventory _ [] = True
+check-index-inventory upper (visited ∷ rest) =
+  visited-index visited < upper and
+  not (has-visited-index? (visited-index visited) rest) and
+  check-index-inventory upper rest
+
+correct-period-arithmetic? : Nat → Nat → Bool
+correct-period-arithmetic now earlier =
+  period-from now earlier
+    | Nothing = now < earlier
+    | Just difference = earlier + difference == now
+
+valid-search-classification? : SearchDisposition → Bool
+valid-search-classification? (FoundRecurringState orbit) =
+  cycle-valid? (lasso-cycle orbit)
+valid-search-classification? (CompletedBeforeRepeat prefix) =
+  prefix-complete? prefix
+valid-search-classification? (NoRepetitionWithinBudget prefix) =
+  not (prefix-complete? prefix)
+
+
+;;; VIII. Completeness boundary
+
+| Exact lasso search is complete only for recurring configurations within
+| its supplied finite budget. Nonperiodic divergence, a cycle beyond that
+| budget, or a machine state that never repeats yields Unknown. Treating
+| Unknown as termination (or as divergence) is unsound. The proof of
+| repeat-lap in Lasso.mon is independent of the search heuristic.
+
+;;; End of OrbitSearch.mon

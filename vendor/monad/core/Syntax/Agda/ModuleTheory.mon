@@ -1,0 +1,355 @@
+;;; ModuleTheory.mon --- Scoped mutaform module interfaces for Agda compatibility
+
+:author   Laluxx
+:version  0.1.0
+:keywords agda modules mutaform category theory dependent reindexing scopes
+
+;;; Commentary:
+
+ Cycle 53 / 73. This module is a *compiler-facing mathematical interface*.
+ Its pure operations express what opening and renaming do to already resolved
+ declarations. A source directive cannot invent a certified declaration:
+ the actual signatures and module substitutions must be checked by the
+ compiler, then independently rechecked by the trusted kernel.
+
+ Agda Core (jespercockx/agda-core) motivates separating a well-scoped term
+ representation, a signature, judgments, and a derivation-producing checker.
+ The complete surface module system is instead specified by Agda's language
+ manual. In particular, opening changes presentations, NOT declaration
+ identities, and two opens may introduce ambiguous names until lookup.
+
+ Monad's mutaform principle is that module syntax and module semantics
+ denote the SAME typed operations. It does not turn raw syntax into a proof.
+
+ This is not yet native-accepted: monadc + true Agda-compatible module
+ elaboration and certified telescope application remain acceptance gates.
+
+;;; Navigation:
+
+  ModuleTheory · pure representations and semantic operations
+  ├─ separate term/module namespaces; nominal declaration provenance
+  ├─ resolved candidates, scope frames, and explicit open specifications
+  ├─ presentation changes preserve underlying origin and (dependent) type
+  ├─ dependent reindexing reuses the existing substitution calculus
+  ├─ scope lookup exposes missing/ambiguous states, never arbitrary picks
+  ├─ effectful loading and typed application have explicit TC boundaries
+  └─ reference testing ≠ proof-producing native kernel certification
+
+;;; Code:
+
+import Primitive
+import Builtin.Bool
+import Data.Bool
+import Builtin.List
+import Builtin.Nat
+import Builtin.Maybe
+import Builtin.Reflection
+import Builtin.String
+import Logic.Derivation.ScopedKernel
+import Logic.Derivation.ContextMorphisms
+import Syntax.Agda
+
+module Syntax.Agda.ModuleTheory where
+
+
+;;; I. Mathematical presentations retain the underlying resolved identity
+
+| A declaration and a module may have identical printed names. They remain
+| different objects; record/data definitions may inhabit BOTH namespaces.
+data AgdaNamespace :: Set
+  object-space : AgdaNamespace
+  module-space : AgdaNamespace
+
+
+| A selectable name refers either to one namespace or both namespaces.
+data AgdaSelector :: Set
+  object-only : String → AgdaSelector
+  module-only : String → AgdaSelector
+  both-spaces : String → AgdaSelector
+
+
+| These are candidates, not certified global declarations. An origin is a
+| stable nominal identity supplied by native signature resolution. Raw input
+| is never allowed to choose a trusted kernel identity merely by spelling it.
+| Closed SCExpr carries scope, not proof of a well-formed dependent type.
+data ModuleCandidate :: Set
+  candidate-object : String → String → SCExpr 0 → ModuleCandidate
+  candidate-module : String → String → List ModuleCandidate → ModuleCandidate
+
+
+candidate-name : ModuleCandidate → String
+candidate-name (candidate-object name _ _) = name
+candidate-name (candidate-module name _ _) = name
+
+candidate-origin : ModuleCandidate → String
+candidate-origin (candidate-object _ origin _) = origin
+candidate-origin (candidate-module _ origin _) = origin
+
+candidate-namespace : ModuleCandidate → AgdaNamespace
+candidate-namespace (candidate-object _ _ _) = object-space
+candidate-namespace (candidate-module _ _ _) = module-space
+
+
+| A module's name may vary, but its nominal identity and closed dependent
+| type (or nested signature) must survive every view/relabel operation.
+rename-presentation : String → ModuleCandidate → ModuleCandidate
+rename-presentation name (candidate-object _ origin ty) =
+  candidate-object name origin ty
+rename-presentation name (candidate-module _ origin members) =
+  candidate-module name origin members
+
+
+same-namespace : AgdaNamespace → AgdaNamespace → Bool
+same-namespace object-space object-space = True
+same-namespace module-space module-space = True
+same-namespace _            _            = False
+
+
+| No Boolean returned by these functions is a proof of typing or equality.
+same-presentation : ModuleCandidate → ModuleCandidate → Bool
+same-presentation left right =
+  and? (primStringEquality (candidate-name left) (candidate-name right))
+       (same-namespace (candidate-namespace left) (candidate-namespace right))
+
+
+match-selector : AgdaSelector → ModuleCandidate → Bool
+match-selector (object-only name) entry =
+  and? (primStringEquality name (candidate-name entry))
+       (same-namespace object-space (candidate-namespace entry))
+match-selector (module-only name) entry =
+  and? (primStringEquality name (candidate-name entry))
+       (same-namespace module-space (candidate-namespace entry))
+match-selector (both-spaces name) entry =
+  primStringEquality name (candidate-name entry)
+
+
+any-selector : List AgdaSelector → ModuleCandidate → Bool
+any-selector [] _ = False
+any-selector (s ∷ ss) entry =
+  or? (match-selector s entry) (any-selector ss entry)
+
+
+;;; I.a. Parameter scopes remain intrinsic even before typing
+
+| An Agda module telescope is a context-extension chain. The declared type
+| of the newest binder lives in the preceding scope, not in an unindexed
+| list or a flattened string. This is what makes dependent instantiation
+| a genuine ordered judgment rather than a set of independent arguments.
+data AgdaModuleBinder :: Nat → Set
+  module-binder : String → SCExpr n → AgdaModuleBinder n
+
+
+data AgdaModuleTelescope :: Nat → Set
+  module-empty  : AgdaModuleTelescope 0
+  module-extend : AgdaModuleTelescope n → AgdaModuleBinder n →
+                  AgdaModuleTelescope (S n)
+
+
+| The *candidate* signature stores expressions indexed by that telescope.
+| It is not a kernel-certified signature until the compiler verifies the
+| formation of every binder, body and declared type in dependency order.
+data AgdaSignatureEntry :: Nat → Set
+  signature-object : String → String → SCExpr n → SCExpr n →
+                     AgdaSignatureEntry n
+
+
+data AgdaModuleSignature :: Nat → Set
+  module-signature : AgdaModuleTelescope n → List (AgdaSignatureEntry n) →
+                     AgdaModuleSignature n
+
+
+| An environment with n arguments is a scoped candidate. The checked
+| application must validate each argument at its successively instantiated
+| fibre using conversion in the native dependent calculus.
+data AgdaModuleEnvironment :: Nat → Set
+  module-no-arguments : AgdaModuleEnvironment 0
+  module-argument     : AgdaModuleEnvironment n → SCExpr 0 →
+                        AgdaModuleEnvironment (S n)
+
+
+;;; II. Pure, total selection and view construction
+
+| Compiler validation checks unknown names, overlaps, conflicting renamed
+| outputs, inappropriate fixity and namespace selectors BEFORE this algebra.
+| The native elaborator MUST NOT silently ignore a non-existent selection.
+data OpenSelection :: Set
+  all-except : List AgdaSelector → OpenSelection
+  only-these : List AgdaSelector → OpenSelection
+
+
+data PresentationRename :: Set
+  rename-object : String → String → PresentationRename
+  rename-module : String → String → PresentationRename
+  rename-both   : String → String → PresentationRename
+
+
+source-selector : PresentationRename → AgdaSelector
+source-selector (rename-object source _) = object-only source
+source-selector (rename-module source _) = module-only source
+source-selector (rename-both source _)   = both-spaces source
+
+rename-target : PresentationRename → String
+rename-target (rename-object _ target) = target
+rename-target (rename-module _ target) = target
+rename-target (rename-both _ target)   = target
+
+
+source-renamed? : List PresentationRename → ModuleCandidate → Bool
+source-renamed? [] _ = False
+source-renamed? (rename ∷ rest) entry =
+  or? (match-selector (source-selector rename) entry)
+      (source-renamed? rest entry)
+
+
+selected? : OpenSelection → List PresentationRename → ModuleCandidate → Bool
+selected? (only-these names) _ entry = any-selector names entry
+selected? (all-except hidden) changes entry =
+  not? (or? (any-selector hidden entry) (source-renamed? changes entry))
+
+
+filter-presentations : OpenSelection → List PresentationRename →
+                       List ModuleCandidate → List ModuleCandidate
+filter-presentations _ _ [] = []
+filter-presentations selection renames (entry ∷ rest)
+  | selected? selection renames entry =
+      entry ∷ filter-presentations selection renames rest
+  _ = filter-presentations selection renames rest
+
+
+rename-presentations : List PresentationRename → List ModuleCandidate →
+                       List ModuleCandidate
+rename-presentations [] _ = []
+rename-presentations (rename ∷ rest) members =
+  renamed-source rename members ++ rename-presentations rest members
+
+renamed-source : PresentationRename → List ModuleCandidate → List ModuleCandidate
+renamed-source _ [] = []
+renamed-source rename (entry ∷ rest)
+  | match-selector (source-selector rename) entry =
+      rename-presentation (rename-target rename) entry ∷ renamed-source rename rest
+  _ = renamed-source rename rest
+
+
+open-view : OpenSelection → List PresentationRename → List ModuleCandidate →
+            List ModuleCandidate
+open-view selected renames members =
+  filter-presentations selected renames members ++ rename-presentations renames members
+
+
+;;; III. Scope and deterministic ambiguity observations
+
+| Entries from independent openings may have the same visible name but
+| distinct underlying identities. Reject at lookup, not at insertion.
+data ModuleScope :: Set
+  scope-view : List ModuleCandidate → List ModuleCandidate →
+               List ModuleCandidate → ModuleScope
+
+
+data ModuleObservation :: Set
+  ModuleFound      : ModuleCandidate → ModuleObservation
+  ModuleMissing    : String → ModuleObservation
+  ModuleAmbiguous  : String → AgdaNamespace → ModuleObservation
+  ModuleBlocked    : String → ModuleObservation
+  NoModuleEvidence : ModuleObservation
+
+
+| Deliberately conservative: duplicate presentations are marked ambiguous
+| even if they denote one origin. Compiler scope resolution may canonicalize
+| independently verified identical origins before invoking this operation.
+lookup-candidates : String → AgdaNamespace → List ModuleCandidate →
+                    ModuleObservation
+lookup-candidates name space entries =
+  unique-candidate name space entries NoModuleEvidence
+
+unique-candidate : String → AgdaNamespace → List ModuleCandidate →
+                   ModuleObservation → ModuleObservation
+unique-candidate name _ [] NoModuleEvidence = ModuleMissing name
+unique-candidate _ _ [] current = current
+unique-candidate name space (entry ∷ rest) current
+  | and? (primStringEquality name (candidate-name entry))
+         (same-namespace space (candidate-namespace entry)) =
+      inspect-candidate name space entry rest current
+  _ = unique-candidate name space rest current
+
+inspect-candidate : String → AgdaNamespace → ModuleCandidate →
+                    List ModuleCandidate → ModuleObservation → ModuleObservation
+inspect-candidate name space entry rest NoModuleEvidence =
+  unique-candidate name space rest (ModuleFound entry)
+inspect-candidate name space _ _ (ModuleFound _) =
+  ModuleAmbiguous name space
+inspect-candidate name space _ _ (ModuleAmbiguous _ _) =
+  ModuleAmbiguous name space
+inspect-candidate name space _ _ (ModuleBlocked _) =
+  ModuleBlocked name
+inspect-candidate name space _ _ (ModuleMissing _) =
+  ModuleBlocked name
+
+
+| Local names win; openings accumulate candidates without dropping provenance.
+lookup-scope : String → AgdaNamespace → ModuleScope → ModuleObservation
+lookup-scope name space (scope-view local opened _) =
+  lookup-with-shadowing name space (lookup-candidates name space local)
+    (lookup-candidates name space opened)
+
+lookup-with-shadowing : String → AgdaNamespace → ModuleObservation →
+                        ModuleObservation → ModuleObservation
+lookup-with-shadowing _ _ (ModuleFound entry) _ = ModuleFound entry
+lookup-with-shadowing _ _ (ModuleAmbiguous n s) _ = ModuleAmbiguous n s
+lookup-with-shadowing _ _ (ModuleBlocked reason) _ = ModuleBlocked reason
+lookup-with-shadowing _ _ (ModuleMissing _) opened = opened
+lookup-with-shadowing _ _ NoModuleEvidence opened = opened
+
+
+| Public opening only extends the exported view. Existing private/local
+| entries cannot be implicitly promoted into the interface.
+open-resolved : Bool → List ModuleCandidate → ModuleScope → ModuleScope
+open-resolved public new (scope-view local opened exported)
+  | public = scope-view local (opened ++ new) (exported ++ new)
+  _ = scope-view local (opened ++ new) exported
+
+
+;;; IV. Reindexing and qualified module application
+
+| For Γ ⊢ t : A and Δ ⊢ σ : Γ, substitution MUST transport A as well as t:
+|
+|    Γ ⊢ t : A       Δ ⊢ σ : Γ
+|    ───────────────────────────
+|      Δ ⊢ t[σ] : A[σ]
+|
+| This operation only performs the raw SCExpr substitution. It does not
+| discharge dependent typing preservation, which remains a kernel obligation.
+module-reindex : CMSubstitution n m → SCExpr n → SCExpr m
+module-reindex σ ty = substitute-expression σ ty
+
+
+| Native signature lookup, arity, dependent telescope checking, positivity,
+| termination, universes, and the coherent application of substitutions to
+| exported definition bodies are *compiler-owned and independently checked*.
+| The TC result cannot be coerced into a sealed proof or global declaration.
+opaque primitive AgdaResolvedModule : Set
+opaque primitive AgdaModuleApplication : Set
+
+opaque primitive check-module-applicationTC :
+  AgdaResolvedModule → AgdaModuleApplication → TC AgdaResolvedModule
+
+opaque primitive elaborate-module-directiveTC :
+  AgdaSource → ModuleScope → TC ModuleScope
+
+
+;;; V. The mutaform law and kernel boundary
+
+| Every accepted declaration presentation has a corresponding identity-
+| preserving module-scope morphism. Its identity, composition, weakening,
+| substitution and naturality laws MUST be checked in the native calculus:
+|
+|    id ∘ f ≡ f ≡ f ∘ id
+|    (h ∘ g) ∘ f ≡ h ∘ (g ∘ f)
+|    view(t[σ]) ≡ view(t)[σ]   when σ is admissible in the telescope
+|
+| Do NOT turn these conjectured obligations into `law : Bool` or provide
+| an implicit assumed proof. The finite reference ScopeView category
+| checks these equations on examples but cannot issue kernel admission.
+| The first production integration gate is AgdaSource → resolved scope →
+| typed HIR with preserved origin → independent checked signature.
+
+;;; End:

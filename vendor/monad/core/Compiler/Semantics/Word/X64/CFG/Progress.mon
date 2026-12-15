@@ -1,0 +1,204 @@
+;;; Progress.mon --- Productive native block expansion and loop cost
+
+:author   Laluxx
+:version  0.15.0
+:keywords compiler simulation no-stuttering block cost loops productivity
+
+;;; Commentary:
+
+| The x86-64 selector expands each allocated instruction into a finite
+| native list. An accepted CFG transfer is never target stuttering: it
+| executes the selected body and at least one terminal transition.
+|
+| This is a stronger property than an arbitrary optimizing pass needs.
+| Its target cost is the structural successor of the executable body
+| length, so even an EMPTY block consumes a terminal transition. Infinite
+| source loop traversals cannot disappear into finitely many native steps
+| provided every visited block has an accepted, executable local square.
+|
+| A generic pass may still remove source transitions; Proof.StrictDrop
+| keeps the well-founded alternative available for such passes. This
+| module does not duplicate that type or construct it from a Boolean.
+|
+| Cost correctness and semantic success are distinct. These certificates
+| concern the amount of target work demanded by a block. The Bridge and
+| original native selector gates independently determine whether that
+| work is semantically admitted and executable.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Machine
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.X64.CFG.Shape
+import Compiler.Semantics.Word.X64.CFG.Proof
+
+module Compiler.Semantics.Word.X64.CFG.Progress where
+
+
+;;; I. A positive count has a constructor, not a Boolean flag
+
+data PositiveWork :: Nat → Set
+  HasWork : (extra : Nat) → PositiveWork (S extra)
+
+work-is-positive : (extra : Nat) → PositiveWork (S extra)
+work-is-positive extra = HasWork extra
+
+work-of-instructions : List Instruction → Nat
+work-of-instructions instructions = S (length instructions)
+
+proof-of-instruction-work : (instructions : List Instruction) →
+                             PositiveWork (work-of-instructions instructions)
+proof-of-instruction-work instructions = HasWork (length instructions)
+
+
+;;; II. A validated native block has a witnessed executable body
+
+data NativeBlockCost :: NativeBlock → Nat → Set
+  CountNativeBody : {block : NativeBlock} →
+                    (body : List Instruction) →
+                    body-without-epilogue block ≡ Just body →
+                    NativeBlockCost block (S (length body))
+
+
+data CostError :: Set
+  InvalidNativeBlockExit : CostError
+  NativeBodyCostMismatch : Nat → Nat → CostError
+  NativePositiveCountForged : CostError
+  NativeCostInventoryMismatch : CostError
+
+data CheckedNativeCost (block : NativeBlock) :: Set
+  AcceptedNativeCost : (body : List Instruction) →
+                       body-without-epilogue block ≡ Just body →
+                       CheckedNativeCost block
+
+check-native-block-cost : (block : NativeBlock) →
+                          Either CostError (CheckedNativeCost block)
+check-native-block-cost block =
+  body-without-epilogue block
+    | Nothing = Left InvalidNativeBlockExit
+    | Just body = Right (AcceptedNativeCost body refl)
+
+block-cost-positive :
+  {block : NativeBlock} {n : Nat} →
+  NativeBlockCost block (S n) → PositiveWork (S n)
+block-cost-positive (CountNativeBody body _) = HasWork (length body)
+
+
+;;; III. These are the exact costs of semantics, not byte lengths
+
+| Branch displacement widths, external call relocations, and ELF padding
+| are not semantic steps. A selected primitive can generate multiple x86
+| instructions but the terminal control action always contributes one.
+
+source-block-cost : MachineBlock → Nat
+source-block-cost block = S (length (machine-instructions block))
+
+target-block-cost : NativeBlock → Either CostError Nat
+target-block-cost block =
+  body-without-epilogue block
+    | Nothing = Left InvalidNativeBlockExit
+    | Just instructions = Right (S (length instructions))
+
+
+;;; IV. Exact cost sums for finite CFG paths
+
+| The list below is an execution path, not a set of visited labels.
+| Backedges may repeat the same block any number of times; the cost for
+| each traversal is paid independently.
+
+data PathCost :: List NativeBlock → Nat → Set
+  EmptyPathCost : PathCost [] Z
+  ExtendPathCost :
+    {block : NativeBlock} {rest : List NativeBlock}
+    {n m : Nat} →
+    NativeBlockCost block (S n) →
+    PathCost rest m →
+    PathCost (block ∷ rest) (S n + m)
+
+path-cost-zero : PathCost [] 0
+path-cost-zero = EmptyPathCost
+
+path-cost-singleton :
+  {block : NativeBlock} {n : Nat} →
+  NativeBlockCost block (S n) → PathCost [block] (S n + Z)
+path-cost-singleton cost = ExtendPathCost cost EmptyPathCost
+
+
+;;; V. Executable count, independent of any claimed proof witness
+
+compute-path-cost : List NativeBlock → Either CostError Nat
+compute-path-cost [] = Right Z
+compute-path-cost (block ∷ rest) =
+  target-block-cost block
+    | Left err = Left err
+    | Right first =
+        compute-path-cost rest
+          | Left err = Left err
+          | Right total = Right (first + total)
+
+path-cost-at-least-blocks? : List NativeBlock → Nat → Bool
+path-cost-at-least-blocks? blocks steps =
+  length blocks <= steps
+
+check-path-budget : List NativeBlock → Nat → Either CostError Nat
+check-path-budget blocks claim =
+  compute-path-cost blocks
+    | Left err = Left err
+    | Right expected
+      | claim == expected and path-cost-at-least-blocks? blocks expected ->
+          Right expected
+      | otherwise -> Left (NativeBodyCostMismatch expected claim)
+
+
+;;; VI. A whole block is a productive CompCert simulation alternative
+
+| When a local square holds, its native instruction list is finite and
+| its terminal transfer is one additional step. This constructs the
+| POSITIVE alternative, with no stuttering or unverifiable rank claim.
+
+progress-for-block :
+  {block : NativeBlock} {n : Nat} →
+  (beforeRank afterRank : Nat) →
+  NativeBlockCost block (S n) →
+  TargetProgress beforeRank afterRank (S n)
+progress-for-block before after (CountNativeBody body _) =
+  DidTargetWork before after (length body)
+
+
+;;; VII. Positive-cost algebra for backedges and empty blocks
+
+zero-body-progress : (label : BlockId) →
+                     NativeBlockCost
+                       (NativeBasicBlock label [] [] (JumpBlock label)) 1
+zero-body-progress label = CountNativeBody [] refl
+
+zero-body-cost-is-positive : (label : BlockId) →
+                              PositiveWork 1
+zero-body-cost-is-positive label = HasWork 0
+
+one-body-count : (instruction : Instruction) →
+                 work-of-instructions [instruction] ≡ 2
+one-body-count _ = refl
+
+empty-body-count : work-of-instructions [] ≡ 1
+empty-body-count = refl
+
+
+;;; VIII. Important boundary of the productivity theorem
+
+| Given infinitely many source block traversals and accepted local
+| squares, the corresponding target execution must have at least one
+| target step per source block, by NativeBlockCost. Proving this formally
+| for infinite traces requires a coinductive or stream semantics and
+| its productivity principle. The finite PathCost witness proves every
+| finite prefix bound. It MUST NOT be presented as a machine-checked
+| theorem about all diverging programs until that final extension exists.
+
+;;; End of Progress.mon

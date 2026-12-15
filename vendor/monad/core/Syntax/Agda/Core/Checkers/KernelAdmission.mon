@@ -1,0 +1,226 @@
+;;; KernelAdmission.mon --- One transactional admission path for language objects
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core atomic-signatures data indexed GADT record compiler-admission
+
+;;; Commentary:
+
+ A language declaration is an ordinary first-class Monad value.  The same
+ immutable kernel spine handles closed datatypes, indexed-family formation,
+ and dependent records; there is no independent parser registry with the
+ authority to grant constructor typing or projection conversion.
+
+ Indexed formations are explicitly *staged*.  They are never implicitly
+ upgraded to complete dependent elimination or constructor disjointness.
+ A failed batch returns only an error.  In particular, no successfully
+ checked prefix of a failed batch is exposed as a published kernel.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.IndexedFamilies
+import Syntax.Agda.Core.Syntax.InductiveSignature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.RecordFormation
+import Syntax.Agda.Core.Checkers.InductiveAdmission
+import Syntax.Agda.Core.Checkers.IndexedParameters
+import Syntax.Agda.Core.Checkers.IndexedAdmission
+import Syntax.Agda.Core.Checkers.KernelLinkedAdmission
+import Syntax.Agda.Core.Checkers.KernelRecursorPublication
+import Syntax.Agda.Core.Syntax.RecursorSchemes
+import Syntax.Agda.Core.Checkers.KernelDefinitionAdmission
+
+module Syntax.Agda.Core.Checkers.KernelAdmission where
+
+
+;;; I. A single declaration language, with explicit admission phases
+
+data KernelRequest :: Set
+  DeclareParameterizedIndexed : IndexedFamily 0 → List (Term 0) → KernelRequest
+  DeclareGuardedRecursor : (id family : Nat) → Term 1 →
+    List (Nat, Term 0) → Transparency → KernelRequest
+  DeclareDefinition : Definition → KernelRequest
+  DeclareClosedData   : DataFamily 0 → KernelRequest
+  DeclareLinkedData   : DataFamily 0 → KernelRequest
+  DeclareIndexedData  : AppliedIndexedFamily 0 → KernelRequest
+  DeclareClosedRecord : RecordFamily 0 → KernelRequest
+
+request-keys : KernelRequest → List Nat
+request-keys (DeclareParameterizedIndexed family _) = indexed-keys family
+request-keys (DeclareGuardedRecursor id _ _ _ _) = [id]
+request-keys (DeclareDefinition definition) = [identifier definition]
+request-keys (DeclareClosedData family) = family-keys family
+request-keys (DeclareLinkedData family) = family-keys family
+request-keys (DeclareIndexedData family) = applied-keys family
+request-keys (DeclareClosedRecord record) = record-keys record
+
+data KernelAdmissionError :: Set
+  IndexedParametersRejected : IndexedParameterError → KernelAdmissionError
+  GuardedRecursorRejected : RecursorPublicationError → KernelAdmissionError
+  DefinitionRejected : DefinitionAdmissionError → KernelAdmissionError
+  DefinitionOrdinaryClash : Nat → KernelAdmissionError
+  ClosedDataRejected  : InductiveError → KernelAdmissionError
+  LinkedDataRejected  : LinkedFormationError → KernelAdmissionError
+  IndexedDataRejected : IndexedAdmissionError → KernelAdmissionError
+  RecordRejected      : RecordFormationError → KernelAdmissionError
+  CollisionWithKernel : Nat → KernelAdmissionError
+  BadInputBatch       : Nat → KernelAdmissionError
+
+| An indexed family may contribute a *formed* signature entry.  This is
+| useful for generating syntax and collecting coverage obligations, but
+| it does not publish an unchecked TyCase theorem or type constructor.
+data KernelTransaction :: Signature k → Set
+  Transaction : (occupied : List Nat) → KernelSignature Σ occupied →
+                KernelTransaction Σ
+
+start-kernel : CheckedSignature Σ → KernelTransaction Σ
+start-kernel checked = Transaction [] (KernelRoot checked)
+
+transaction-keys : KernelTransaction Σ → List Nat
+transaction-keys (Transaction keys _) = keys
+
+| Compatibility projection of the certified ordinary ROOT only. New
+| definitions belong to the transaction kernel and its intrinsic membership.
+transaction-signature : KernelTransaction Σ → CheckedSignature Σ
+transaction-signature (Transaction _ kernel) = kernel-globals kernel
+
+
+;;; II. Total admission, replaying each certificate in its original prefix
+
+admit-one : (fuel : Nat) → KernelTransaction Σ → KernelRequest →
+            Either KernelAdmissionError (KernelTransaction Σ)
+admit-one fuel (Transaction occupied kernel) (DeclareDefinition definition) =
+  fresh-checked (kernel-globals kernel) (identifier definition)
+    | Nothing → Left (DefinitionOrdinaryClash (identifier definition))
+    | Just fresh →
+        disjoint-keys [identifier definition] occupied
+          | Nothing → Left (CollisionWithKernel (identifier definition))
+          | Just distinct →
+              certify-kernel-definition fuel kernel definition
+                | Left err → Left (DefinitionRejected err)
+                | Right certificate →
+                    Right (Transaction (identifier definition ∷ occupied)
+                      (KernelDefine kernel definition certificate fresh distinct))
+
+| Freshness is checked against BOTH the ordinary root and the entire spine.
+| Failed quotation, guarding or typing returns no successor transaction.
+admit-one fuel (Transaction occupied kernel)
+  (DeclareGuardedRecursor id family motive methods policy) =
+  fresh-checked (kernel-globals kernel) id
+    | Nothing → Left (DefinitionOrdinaryClash id)
+    | Just fresh →
+        disjoint-keys [id] occupied
+          | Nothing → Left (CollisionWithKernel id)
+          | Just distinct →
+              certify-guarded-recursor fuel kernel id family motive methods policy
+                | Left err → Left (GuardedRecursorRejected err)
+                | Right (GuardedRecursorDefinition step certificate) →
+                    Right (Transaction (id ∷ occupied)
+                      (KernelDefine kernel
+                        (Define id (recursor-type family motive) (App step (Global id)) (guarded-transparency policy))
+                        certificate fresh distinct))
+
+admit-one fuel (Transaction occupied kernel) (DeclareClosedData family) =
+  disjoint-keys (family-keys family) occupied
+    | Nothing → Left (CollisionWithKernel (family-id family))
+    | Just distinct →
+        certify-closed fuel (kernel-globals kernel) family
+          | Left err → Left (ClosedDataRejected err)
+          | Right certificate →
+              Right (Transaction (family-keys family ++ occupied)
+                (KernelData kernel family certificate distinct))
+
+| This constructor preserves the PREDECESSOR in the evidence, rather
+| than typechecking linked fields against the stale ordinary root.
+admit-one fuel (Transaction occupied kernel) (DeclareLinkedData family) =
+  disjoint-keys (family-keys family) occupied
+    | Nothing → Left (CollisionWithKernel (family-id family))
+    | Just distinct →
+        certify-linked fuel kernel family
+          | Left err → Left (LinkedDataRejected err)
+          | Right certificate →
+              Right (Transaction (family-keys family ++ occupied)
+                (KernelLinkedData kernel family certificate distinct))
+
+| The fully instantiated family is rechecked in the actual ordinary root.
+| Only the resulting original FormedIndexed can enter the existing spine.
+admit-one fuel (Transaction occupied kernel) (DeclareParameterizedIndexed source arguments) =
+  certify-indexed-application fuel (kernel-globals kernel) source arguments
+    | Left err → Left (IndexedParametersRejected err)
+    | Right (ParameterizedIndexedFormed family application formed) →
+        disjoint-keys (applied-keys family) occupied
+          | Nothing → Left (CollisionWithKernel (applied-family-id family))
+          | Just distinct → Right (Transaction (applied-keys family ++ occupied)
+              (KernelIndexed kernel family formed distinct))
+
+admit-one fuel (Transaction occupied kernel) (DeclareIndexedData family) =
+  disjoint-keys (applied-keys family) occupied
+    | Nothing → Left (CollisionWithKernel (applied-family-id family))
+    | Just distinct →
+        form-indexed fuel (kernel-globals kernel) family
+          | Left err → Left (IndexedDataRejected err)
+          | Right formed →
+              Right (Transaction (applied-keys family ++ occupied)
+                (KernelIndexed kernel family formed distinct))
+
+admit-one fuel (Transaction occupied kernel) (DeclareClosedRecord record) =
+  disjoint-keys (record-keys record) occupied
+    | Nothing → Left (CollisionWithKernel (record-id record))
+    | Just distinct →
+        form-closed-record fuel (kernel-globals kernel) record
+          | Left err → Left (RecordRejected err)
+          | Right formed →
+              Right (Transaction (record-keys record ++ occupied)
+                (KernelRecord kernel record formed distinct))
+
+
+;;; III. All-or-nothing checked transactions
+
+| This consumes the prior certified snapshot.  Neither errors nor input
+| grammar rules contain a kernel successor or a mutation capability.
+admit-kernel-batch : (fuel : Nat) → KernelTransaction Σ →
+                     List KernelRequest →
+                     Either KernelAdmissionError (KernelTransaction Σ)
+admit-kernel-batch _ kernel [] = Right kernel
+admit-kernel-batch fuel kernel (request ∷ rest) = do
+  next ← admit-one fuel kernel request
+  admit-kernel-batch fuel next rest
+
+| Erasure of a success cannot be reversed: these are observations, not
+| proofs.  Only the transaction returned by the checker may be published.
+data KernelBatchReport :: Set
+  BatchRejected : KernelAdmissionError → KernelBatchReport
+  BatchFormed   : List Nat → KernelBatchReport
+
+preview-kernel-batch : (fuel : Nat) → KernelTransaction Σ →
+                       List KernelRequest → KernelBatchReport
+preview-kernel-batch fuel kernel requests =
+  admit-kernel-batch fuel kernel requests
+    | Left err → BatchRejected err
+    | Right admitted → BatchFormed (transaction-keys admitted)
+
+
+;;; IV. Preserve the distinction between source registration and authority
+
+data DeclarationPhase :: Set
+  SourceParsed         : DeclarationPhase
+  TelescopeFormed      : DeclarationPhase
+  IntroductionAdmitted : DeclarationPhase
+  EliminationAdmitted  : DeclarationPhase
+
+request-phase : KernelRequest → DeclarationPhase
+request-phase (DeclareParameterizedIndexed _ _) = TelescopeFormed
+request-phase (DeclareGuardedRecursor _ _ _ _ _) = IntroductionAdmitted
+request-phase (DeclareDefinition _) = IntroductionAdmitted
+request-phase (DeclareClosedData _) = IntroductionAdmitted
+request-phase (DeclareLinkedData _) = IntroductionAdmitted
+request-phase (DeclareIndexedData _) = TelescopeFormed
+request-phase (DeclareClosedRecord _) = EliminationAdmitted
+
+| The phase is a diagnostic projection from a request; the admission object
+| itself is the proof-carrying KernelSignature, never this untrusted tag.

@@ -1,0 +1,271 @@
+;;; Witness.mon --- Checked conditional source-to-word correspondence
+
+:author Laluxx
+:version 0.11.0
+:keywords compiler kernel original typing trusted assumptions independent verifier
+
+;;; Commentary:
+
+ A representation witness is accepted only after four separate traversals:
+ the raw primitive world is checked, retained binders are type-audited,
+ original Core applications/edge types are reconstructed, and Cycle 10's
+ independent source-to-runtime erasure verifier confirms the projection.
+ The resulting RuntimeFunction still passes its canonical HIR type checker.
+
+ A second, authoritative kernel replay follows in the driver. Here we
+ construct its ENTIRE source ledger, including all representation primitives
+ that have their own typing obligations: word type globals, literal terms,
+ foreign source types and the result Core type. The original source anchors
+ are not replaced or abbreviated. Failure to type a literal or a registered
+ Core type aborts the same atomic replay transaction as every other goal.
+
+ The closed-world assumptions are made visible in the accepted artifact.
+ They are not smuggled in as HasType proofs. In particular the compiler
+ cannot prove semantics of an FFI implementation supplied by a dynamic
+ linker, or derive two's-complement laws for an arbitrary user-defined
+ datatype with a machine-looking name.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Rules.KernelProgramGoals
+import Syntax.Agda.Core.Checkers.KernelProgramAdmission
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Frontend.Kernel.Source
+import Compiler.Frontend.Kernel.Goals
+import Compiler.Frontend.Kernel.Erase
+import Compiler.Frontend.Kernel.Verify
+import Compiler.Frontend.Kernel.Representation.World
+import Compiler.Frontend.Kernel.Representation.Registry
+import Compiler.Frontend.Kernel.Representation.Types
+import Compiler.Frontend.Kernel.Representation.Correspondence
+
+module Compiler.Frontend.Kernel.Representation.Witness where
+
+
+;;; I. Stage-indexed errors, no unchecked fallback path
+
+data RepresentationError :: Set
+  RepresentationRegistryRejected : RegistryError → RepresentationError
+  RepresentationTypeRejected : RepresentationTypeError → RepresentationError
+  RepresentationMeaningRejected : CorrespondenceError → RepresentationError
+  RepresentationProjectionRejected : KernelErasureError → RepresentationError
+  RepresentationAuditRejected : KernelAuditError → RepresentationError
+  RepresentationRuntimeRejected : RuntimeError → RepresentationError
+
+
+;;; II. A value is paired with its original source and assumptions
+
+| It is a CONDITIONAL correspondence artifact, not a source semantics
+| theorem. The two separate accepted presentations cannot be swapped by
+| a caller that uses check-representation from raw SourceFunction and World.
+data CheckedRepresentation :: Nat → Set
+  RepresentationChecked :
+    SourceFunction n → RepresentationWorld n → CheckedWorld n →
+    RuntimeFunction → VerifiedKernelErasure n → CheckedRuntimeHIR →
+    CheckedRepresentation n
+
+represented-source : CheckedRepresentation n → SourceFunction n
+represented-source (RepresentationChecked source _ _ _ _ _) = source
+
+represented-world : CheckedRepresentation n → RepresentationWorld n
+represented-world (RepresentationChecked _ world _ _ _ _) = world
+
+represented-checked-world : CheckedRepresentation n → CheckedWorld n
+represented-checked-world (RepresentationChecked _ _ checked _ _ _) = checked
+
+represented-runtime : CheckedRepresentation n → RuntimeFunction
+represented-runtime (RepresentationChecked _ _ _ runtime _ _) = runtime
+
+represented-erasure : CheckedRepresentation n → VerifiedKernelErasure n
+represented-erasure (RepresentationChecked _ _ _ _ erased _) = erased
+
+represented-typed-runtime : CheckedRepresentation n → CheckedRuntimeHIR
+represented-typed-runtime (RepresentationChecked _ _ _ _ _ checked) = checked
+
+represented-host-assumptions : CheckedRepresentation n → Nat
+represented-host-assumptions checked =
+  world-assumption-count (represented-world checked)
+
+represented-parameter-count : CheckedRepresentation n → Nat
+represented-parameter-count checked =
+  length (runtime-parameters (represented-runtime checked))
+
+represented-block-count : CheckedRepresentation n → Nat
+represented-block-count checked =
+  length (runtime-blocks (represented-runtime checked))
+
+
+;;; III. The public check consumes only untrusted originals
+
+| Runtime erasure remains a separate stage, not a side effect of compiling
+| a bridge table. Critically the source projection is independently verified
+| against the ORIGINAL mixed phase source before publishing CheckedRuntimeHIR.
+check-representation : RepresentationWorld n → SourceFunction n →
+  Either RepresentationError (CheckedRepresentation n)
+check-representation world source =
+  check-world world
+    | Left err = Left (RepresentationRegistryRejected err)
+    | Right checkedWorld =
+        check-representation-types world source
+          | Left err = Left (RepresentationTypeRejected err)
+          | Right _ =
+              check-source-correspondence world source
+                | Left err = Left (RepresentationMeaningRejected err)
+                | Right _ =
+                    propose-kernel-erasure source
+                      | Left err = Left (RepresentationProjectionRejected err)
+                      | Right runtime =
+                          verify-kernel-erasure source runtime
+                            | Left err = Left (RepresentationAuditRejected err)
+                            | Right erased =
+                                check-runtime-hir runtime
+                                  | Left err =
+                                      Left (RepresentationRuntimeRejected err)
+                                  | Right typed = Right
+                                      (RepresentationChecked source world
+                                        checkedWorld runtime erased typed)
+
+
+;;; IV. Additional kernel goals for all primitive representation anchors
+
+| Each global type ID is independently checked as an actual small Core type.
+| This is deliberately conservative: a universe-polymorphic primitive needs
+| a more sophisticated kinding policy and must not pass by name alone.
+word-type-kernel-goals : List WordBridge → List (KernelGoal n)
+word-type-kernel-goals [] = []
+word-type-kernel-goals (bridge ∷ rest) =
+  GoalTerm (word-bridge-type bridge) (U DCZero) ∷
+  word-type-kernel-goals rest
+
+| Every literal witness is checked independently. The test of its numerical
+| denotation (e.g. that an imported primitive numeral is modulo 2^64) is
+| still an explicitly trusted primitive law, never a fabricated HasType.
+literal-kernel-goals : List (LiteralBridge n) → List (KernelGoal n)
+literal-kernel-goals [] = []
+literal-kernel-goals (bridge ∷ rest) =
+  GoalTerm (literal-bridge-term bridge) (literal-bridge-type bridge) ∷
+  literal-kernel-goals rest
+
+| The word type of a foreign formal and result must be formed as a Core type
+| in the ORIGINAL signature; the name of the dynamic symbol is not evidence.
+foreign-type-kernel-goals : List (ForeignBridge n) → List (KernelGoal n)
+foreign-type-kernel-goals [] = []
+foreign-type-kernel-goals (bridge ∷ rest) =
+  present-type-kernel-goals (foreign-bridge-formals bridge) ++
+  [GoalTerm (foreign-bridge-result bridge) (U DCZero)] ++
+  foreign-type-kernel-goals rest
+
+present-type-kernel-goals : List (Maybe (Term n)) → List (KernelGoal n)
+present-type-kernel-goals [] = []
+present-type-kernel-goals (Nothing ∷ rest) = present-type-kernel-goals rest
+present-type-kernel-goals (Just typ ∷ rest) =
+  GoalTerm typ (U DCZero) ∷ present-type-kernel-goals rest
+
+| Include even unused primitive registrations: their source identities and
+| typing assumptions must not silently enter the trusted compiler without
+| being present in the admitted global environment.
+representation-extra-goals : RepresentationWorld n → List (KernelGoal n)
+representation-extra-goals world =
+  word-type-kernel-goals (world-words world) ++
+  literal-kernel-goals (world-literals world) ++
+  foreign-type-kernel-goals (world-foreigns world) ++
+  [GoalTerm (world-result-type world) (U DCZero)]
+
+representation-program : List KernelRequest → CheckedRepresentation n →
+                         KernelProgram n
+representation-program requests checked =
+  Program requests
+    (source-evidence-goals (represented-source checked) ++
+     representation-extra-goals (represented-world checked))
+
+representation-goal-count : CheckedRepresentation n → Nat
+representation-goal-count checked =
+  length (source-evidence-goals (represented-source checked)) +
+  length (representation-extra-goals (represented-world checked))
+
+representation-source-goals : CheckedRepresentation n → Nat
+representation-source-goals checked =
+  source-proof-obligations (represented-source checked)
+
+representation-new-goals : CheckedRepresentation n → Nat
+representation-new-goals checked =
+  length (representation-extra-goals (represented-world checked))
+
+
+;;; V. Goal accounting protects against silently omitted witnesses
+
+required-word-goals : RepresentationWorld n → Nat
+required-word-goals world = length (world-words world)
+
+required-literal-goals : RepresentationWorld n → Nat
+required-literal-goals world = length (world-literals world)
+
+required-foreign-goals : List (ForeignBridge n) → Nat
+required-foreign-goals [] = 0
+required-foreign-goals (foreign ∷ rest) =
+  count-present (foreign-bridge-formals foreign) + 1 +
+  required-foreign-goals rest
+
+required-extra-goals : RepresentationWorld n → Nat
+required-extra-goals world =
+  required-word-goals world + required-literal-goals world +
+  required-foreign-goals (world-foreigns world) + 1
+
+representation-goals-complete? : CheckedRepresentation n → Bool
+representation-goals-complete? checked =
+  ledger-complete? (represented-source checked) and
+  (representation-new-goals checked ==
+    required-extra-goals (represented-world checked))
+
+representation-preserves-source-ledger? : CheckedRepresentation n → Bool
+representation-preserves-source-ledger? checked =
+  representation-goal-count checked ==
+  (representation-source-goals checked + representation-new-goals checked)
+
+
+;;; VI. Policy report for consumers that cannot run the native kernel yet
+
+data RepresentationReport :: Set
+  RejectedRepresentation : RepresentationError → RepresentationReport
+  ConditionallyRepresented : Nat → Nat → Nat → RepresentationReport
+
+representation-report : RepresentationWorld n → SourceFunction n →
+                        RepresentationReport
+representation-report world source =
+  check-representation world source
+    | Left err = RejectedRepresentation err
+    | Right checked =
+        ConditionallyRepresented
+          (represented-host-assumptions checked)
+          (represented-block-count checked)
+          (representation-goal-count checked)
+
+source-is-representable? : RepresentationWorld n → SourceFunction n → Bool
+source-is-representable? world source =
+  check-representation world source
+    | Left _ = False
+    | Right _ = True
+
+source-is-unrepresentable? : RepresentationWorld n → SourceFunction n → Bool
+source-is-unrepresentable? world source =
+  not (source-is-representable? world source)
+
+
+;;; VII. Publication contract
+
+| This artifact proves ONLY a checked conditional correspondence:
+|  - original binder types resolve to explicitly registered machine types;
+|  - all retained operations are the exact registered Core applications;
+|  - all source-to-runtime projections are independently checked;
+|  - additional Core anchors enter the *actual* kernel replay goal ledger.
+| Host axioms for machine arithmetic, numeral denotation and FFI effects
+| remain external. There is no general proof of source evaluation refinement.

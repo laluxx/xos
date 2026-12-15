@@ -1,0 +1,556 @@
+;;; Lower.mon --- Stack-homed, call-aware SSA to native instruction fragments
+
+:author   Laluxx
+:version  0.6.0
+:keywords compiler SSA calls phi simultaneous moves x64 lowering
+
+;;; Commentary:
+
+ This lowering consumes a verified call-bearing SSA graph, not a pure SSA
+ surrogate decorated with a call manifest. Each Invoke is processed at its
+ exact lexical position. Its arguments are copied from persistent SSA homes
+ to distinct snapshot slots *before* a single argument register is changed.
+ A return is captured from RAX into the result's persistent SSA slot before
+ the next user instruction can run. Calls cannot be dropped, reordered,
+ duplicated, or hoisted by the lowering algorithm.
+
+ Every φ input is staged on the incoming edge. We introduce nominal edge
+ blocks for all edges entering any block with φ definitions, not merely
+ critical edges. In each such block, *all* sources are copied to temporary
+ words before *any* destination is written. This handles loop-carried
+ parallel swaps, even when phi incoming values are other phi outputs.
+
+ Native values are intentionally stack-homed. RAX and R10 are temporary
+ arithmetic registers; R11 is a temporary argument/phi-copy register.
+ Their contents are assumed dead at instruction boundaries. This simple,
+ explicit placement ensures every external call may freely clobber all
+ caller-saved registers without losing any SSA value.
+
+ The produced CallBlock is reused from Cycle 5, as are the typed x86-64
+ instructions and relocation-carrying CallAtom. The absence of a Cycle 5
+ post-allocation CallRequest list is intentional: the CallAtom is generated
+ directly by the lexical SSA Invoke constructor.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.X64.ABI
+import Compiler.X64.ISA
+import Compiler.X64.Calls.IR
+import Compiler.SSA.Calls.IR
+import Compiler.SSA.Calls.Verify
+import Compiler.SSA.Calls.Frame
+
+module Compiler.SSA.Calls.Lower where
+
+
+;;; I. Failures are explicit, never translated to a valid machine word
+
+data EffectLowerError :: Set
+  BadFrameForEffects : EffectFrameError → EffectLowerError
+  MissingValueSlot : ValueId → EffectLowerError
+  MissingCallSnapshotSlot : Nat → EffectLowerError
+  MissingOutgoingSlot : Nat → EffectLowerError
+  MissingPhiSlot : Nat → EffectLowerError
+  MissingPhiSource : BlockId → BlockId → EffectLowerError
+  MissingPhiTarget : BlockId → EffectLowerError
+  MissingEdgeRoute : BlockId → BlockId → EffectLowerError
+  UnsupportedWordOperation : Operation → EffectLowerError
+  WrongWordArity : Operation → Nat → EffectLowerError
+  SwitchNeedsRuntime : BlockId → EffectLowerError
+  DuplicateGeneratedEdge : BlockId → BlockId → EffectLowerError
+
+
+;;; II. Native atoms are tagged explicitly; a call is not an instruction
+
+machine-atoms : List Instruction → List CallAtom
+machine-atoms [] = []
+machine-atoms (instruction ∷ rest) =
+  ExistingInstruction instruction ∷ machine-atoms rest
+
+load-effect-value : EffectFrame → GPR → SSAOperand →
+                    Either EffectLowerError (List Instruction)
+load-effect-value frame dest (Register id) =
+  value-slot frame id
+    | Left _ = Left (MissingValueSlot id)
+    | Right slot = Right [Move64 dest (FromMemory (LocalWord slot))]
+load-effect-value frame dest (Parameter id) =
+  parameter-slot frame id
+    | Left err = Left (BadFrameForEffects err)
+    | Right _ = Right [Move64 dest (FromMemory (ParameterWord id))]
+load-effect-value _ dest (Constant literal) =
+  Right [MoveImmediate64 dest literal]
+
+store-effect-value : EffectFrame → ValueId → GPR →
+                     Either EffectLowerError (List Instruction)
+store-effect-value frame value register =
+  value-slot frame value
+    | Left _ = Left (MissingValueSlot value)
+    | Right slot = Right [Move64ToMemory (LocalWord slot) register]
+
+
+;;; III. Word primitives are explicit ISA sequences, not opcode renaming
+
+emit-word-operation : Operation → Either EffectLowerError (List Instruction)
+emit-word-operation Add = Right [Add64 RAX (FromGPR R10)]
+emit-word-operation Sub = Right [Sub64 RAX (FromGPR R10)]
+emit-word-operation Mul = Right [Multiply64 RAX (FromGPR R10)]
+emit-word-operation BitAnd = Right [And64 RAX (FromGPR R10)]
+emit-word-operation BitOr = Right [Or64 RAX (FromGPR R10)]
+emit-word-operation BitXor = Right [Xor64 RAX (FromGPR R10)]
+emit-word-operation Equal =
+  Right [Compare64 RAX (FromGPR R10),
+         MoveImmediate64 RAX 0,
+         SetLowByte IfEqual RAX]
+emit-word-operation Less =
+  Right [Compare64 RAX (FromGPR R10),
+         MoveImmediate64 RAX 0,
+         SetLowByte IfSignedLess RAX]
+emit-word-operation operation = Left (UnsupportedWordOperation operation)
+
+lower-compute : EffectFrame → ValueId → Operation →
+                List SSAOperand → Either EffectLowerError (List CallAtom)
+lower-compute frame dest Copy [value] =
+  load-effect-value frame RAX value
+    | Left err = Left err
+    | Right first =
+        store-effect-value frame dest RAX
+          | Left err = Left err
+          | Right last = Right (machine-atoms (first ++ last))
+lower-compute frame dest Negate [value] =
+  load-effect-value frame RAX value
+    | Left err = Left err
+    | Right first =
+        store-effect-value frame dest RAX
+          | Left err = Left err
+          | Right last =
+              Right (machine-atoms (first ++ [Neg64 RAX] ++ last))
+lower-compute frame dest op [first , second] =
+  load-effect-value frame RAX first
+    | Left err = Left err
+    | Right leftCode =
+        load-effect-value frame R10 second
+          | Left err = Left err
+          | Right rightCode =
+              emit-word-operation op
+                | Left err = Left err
+                | Right arithmetic =
+                    store-effect-value frame dest RAX
+                      | Left err = Left err
+                      | Right save =
+                          Right (machine-atoms
+                            (leftCode ++ rightCode ++ arithmetic ++ save))
+lower-compute _ _ op operands =
+  Left (WrongWordArity op (length operands))
+
+
+;;; IV. Foreign arguments are transferred simultaneously by snapshotting
+
+snapshot-effect-argument : EffectFrame → Nat → SSAOperand →
+                           Either EffectLowerError (List Instruction)
+snapshot-effect-argument frame index argument =
+  argument-snapshot-slot frame index
+    | Left _ = Left (MissingCallSnapshotSlot index)
+    | Right slot =
+        load-effect-value frame R11 argument
+          | Left err = Left err
+          | Right code =
+              Right (code ++ [Move64ToMemory (LocalWord slot) R11])
+
+snapshot-effect-arguments : EffectFrame → Nat → List SSAOperand →
+                            Either EffectLowerError (List Instruction)
+snapshot-effect-arguments _ _ [] = Right []
+snapshot-effect-arguments frame index (head ∷ rest) =
+  snapshot-effect-argument frame index head
+    | Left err = Left err
+    | Right first =
+        snapshot-effect-arguments frame (S index) rest
+          | Left err = Left err
+          | Right tail = Right (first ++ tail)
+
+install-effect-register-argument : EffectFrame → Nat →
+                                   Either EffectLowerError (List Instruction)
+install-effect-register-argument frame index =
+  argument-register index
+    | Nothing = Left (MissingCallSnapshotSlot index)
+    | Just register =
+        argument-snapshot-slot frame index
+          | Left _ = Left (MissingCallSnapshotSlot index)
+          | Right slot = Right [Move64 register (FromMemory (LocalWord slot))]
+
+install-effect-registers : EffectFrame → Nat → Nat →
+                           Either EffectLowerError (List Instruction)
+install-effect-registers _ _ Z = Right []
+install-effect-registers frame index (S count) =
+  install-effect-register-argument frame index
+    | Left err = Left err
+    | Right first =
+        install-effect-registers frame (S index) count
+          | Left err = Left err
+          | Right tail = Right (first ++ tail)
+
+install-effect-stack-argument : EffectFrame → Nat →
+                                Either EffectLowerError (List Instruction)
+install-effect-stack-argument frame index =
+  argument-snapshot-slot frame (index + 6)
+    | Left _ = Left (MissingCallSnapshotSlot (index + 6))
+    | Right source =
+        outgoing-word-slot frame index
+          | Left _ = Left (MissingOutgoingSlot index)
+          | Right destination =
+              Right [Move64 R11 (FromMemory (LocalWord source)),
+                     Move64ToMemory (LocalWord destination) R11]
+
+install-effect-stack : EffectFrame → Nat → Nat →
+                       Either EffectLowerError (List Instruction)
+install-effect-stack _ _ Z = Right []
+install-effect-stack frame index (S count) =
+  install-effect-stack-argument frame index
+    | Left err = Left err
+    | Right first =
+        install-effect-stack frame (S index) count
+          | Left err = Left err
+          | Right tail = Right (first ++ tail)
+
+register-argument-count : Nat → Nat
+register-argument-count n
+  | n < 6 -> n
+register-argument-count _ = 6
+
+lower-effect-call : EffectFrame → ValueId → String →
+                    List SSAOperand → Either EffectLowerError (List CallAtom)
+lower-effect-call frame target symbol args =
+  snapshot-effect-arguments frame 0 args
+    | Left err = Left err
+    | Right snapshots =
+        install-effect-stack frame 0 (outgoing-argument-count (length args))
+          | Left err = Left err
+          | Right stackCode =
+              install-effect-registers frame 0
+                (register-argument-count (length args))
+                | Left err = Left err
+                | Right registerCode =
+                    store-effect-value frame target RAX
+                      | Left err = Left err
+                      | Right capture =
+                          Right (machine-atoms
+                            (snapshots ++ stackCode ++ registerCode) ++
+                            [ExternalJumpAndLink symbol] ++
+                            machine-atoms capture)
+
+
+;;; V. Lexical program order is preserved by fragment construction
+
+lower-effect-instruction : EffectFrame → EffectInstruction →
+                           Either EffectLowerError (List CallAtom)
+lower-effect-instruction frame (Compute id op operands) =
+  lower-compute frame id op operands
+lower-effect-instruction frame (Invoke id symbol operands) =
+  lower-effect-call frame id symbol operands
+
+lower-effect-instructions : EffectFrame → List EffectInstruction →
+                            Either EffectLowerError (List (List CallAtom))
+lower-effect-instructions _ [] = Right []
+lower-effect-instructions frame (head ∷ rest) =
+  lower-effect-instruction frame head
+    | Left err = Left err
+    | Right first =
+        lower-effect-instructions frame rest
+          | Left err = Left err
+          | Right tail = Right (first ∷ tail)
+
+
+;;; VI. A fresh bridge block is owned by one *directed* CFG edge
+
+data PhiRoute :: Set
+  RoutedPhi : BlockId → BlockId → BlockId → PhiRoute
+
+route-source : PhiRoute → BlockId
+route-source (RoutedPhi source _ _) = source
+
+route-target : PhiRoute → BlockId
+route-target (RoutedPhi _ target _) = target
+
+route-bridge : PhiRoute → BlockId
+route-bridge (RoutedPhi _ _ bridge) = bridge
+
+find-phi-route : BlockId → BlockId → List PhiRoute → Maybe BlockId
+find-phi-route _ _ [] = Nothing
+find-phi-route from to (RoutedPhi source target bridge ∷ rest)
+  | from == source and to == target -> Just bridge
+find-phi-route from to (_ ∷ rest) = find-phi-route from to rest
+
+highest-block : List BlockId → BlockId
+highest-block [] = 0
+highest-block (head ∷ rest) = max-nat head (highest-block rest)
+
+needs-phi-bridge? : BlockId → List EffectBlock → Bool
+needs-phi-bridge? target blocks =
+  find-effect-block target blocks
+    | Nothing = False
+    | Just block = length (effect-phis block) > 0
+
+| Generate one route per unique edge by forward fold. The next fresh
+| identifier advances only when a genuinely new edge is allocated.
+
+data RouteBuilder :: Set
+  BuiltRoutes : Nat → List PhiRoute → RouteBuilder
+
+extend-route : List EffectBlock → (BlockId, BlockId) →
+               RouteBuilder → RouteBuilder
+extend-route blocks (from , to) (BuiltRoutes fresh routes)
+  | not (needs-phi-bridge? to blocks) -> BuiltRoutes fresh routes
+  | route-exists? from to routes -> BuiltRoutes fresh routes
+  | otherwise -> BuiltRoutes (S fresh)
+                             (routes ++ [RoutedPhi from to fresh])
+
+build-routes : List EffectBlock → List (BlockId, BlockId) →
+               RouteBuilder → RouteBuilder
+build-routes _ [] state = state
+build-routes blocks (edge ∷ rest) state =
+  build-routes blocks rest (extend-route blocks edge state)
+
+routes-for-graph : EffectCFG → List PhiRoute
+routes-for-graph graph =
+  effect-blocks graph
+    | blocks =
+        build-routes blocks (effect-edges blocks)
+          (BuiltRoutes (S (highest-block (effect-block-names blocks))) [])
+          | BuiltRoutes _ routes = routes
+
+routed-successor : BlockId → BlockId → List PhiRoute → BlockId
+routed-successor from to routes =
+  find-phi-route from to routes
+    | Nothing = to
+    | Just bridge = bridge
+
+
+;;; VII. Simultaneous phi transfers: stage all sources, then commit
+
+phi-incoming-from : BlockId → Phi → Maybe SSAOperand
+phi-incoming-from predecessor (Merge _ _ incoming) =
+  find-incoming predecessor incoming
+
+stage-one-phi : EffectFrame → BlockId → BlockId → Nat → Phi →
+                Either EffectLowerError (List Instruction)
+stage-one-phi frame source target index phi =
+  phi-incoming-from source phi
+    | Nothing = Left (MissingPhiSource source target)
+    | Just value =
+        phi-scratch-slot frame index
+          | Left _ = Left (MissingPhiSlot index)
+          | Right scratch =
+              load-effect-value frame R11 value
+                | Left err = Left err
+                | Right code =
+                    Right (code ++ [Move64ToMemory (LocalWord scratch) R11])
+
+stage-all-phis : EffectFrame → BlockId → BlockId → Nat → List Phi →
+                 Either EffectLowerError (List Instruction)
+stage-all-phis _ _ _ _ [] = Right []
+stage-all-phis frame source target index (head ∷ rest) =
+  stage-one-phi frame source target index head
+    | Left err = Left err
+    | Right first =
+        stage-all-phis frame source target (S index) rest
+          | Left err = Left err
+          | Right tail = Right (first ++ tail)
+
+commit-one-phi : EffectFrame → Nat → Phi →
+                 Either EffectLowerError (List Instruction)
+commit-one-phi frame index phi =
+  phi-scratch-slot frame index
+    | Left _ = Left (MissingPhiSlot index)
+    | Right scratch =
+        value-slot frame (phi-output phi)
+          | Left _ = Left (MissingValueSlot (phi-output phi))
+          | Right destination =
+              Right [Move64 R11 (FromMemory (LocalWord scratch)),
+                     Move64ToMemory (LocalWord destination) R11]
+
+commit-all-phis : EffectFrame → Nat → List Phi →
+                  Either EffectLowerError (List Instruction)
+commit-all-phis _ _ [] = Right []
+commit-all-phis frame index (head ∷ rest) =
+  commit-one-phi frame index head
+    | Left err = Left err
+    | Right first =
+        commit-all-phis frame (S index) rest
+          | Left err = Left err
+          | Right tail = Right (first ++ tail)
+
+make-phi-bridge : EffectFrame → List EffectBlock → PhiRoute →
+                  Either EffectLowerError CallBlock
+make-phi-bridge frame blocks (RoutedPhi from to bridge) =
+  find-effect-block to blocks
+    | Nothing = Left (MissingPhiTarget to)
+    | Just target =
+        stage-all-phis frame from to 0 (effect-phis target)
+          | Left err = Left err
+          | Right snapshots =
+              commit-all-phis frame 0 (effect-phis target)
+                | Left err = Left err
+                | Right commits =
+                    Right (CallBasicBlock bridge
+                      [machine-atoms snapshots , machine-atoms commits]
+                      [] (JumpBlock to))
+
+make-phi-bridges : EffectFrame → List EffectBlock → List PhiRoute →
+                   Either EffectLowerError (List CallBlock)
+make-phi-bridges _ _ [] = Right []
+make-phi-bridges frame blocks (head ∷ rest) =
+  make-phi-bridge frame blocks head
+    | Left err = Left err
+    | Right first =
+        make-phi-bridges frame blocks rest
+          | Left err = Left err
+          | Right tail = Right (first ∷ tail)
+
+
+;;; VIII. Terminators may not bypass edge-specific phi transfers
+
+data LoweredEnd :: Set
+  NativeEnd : List Instruction → Terminal → LoweredEnd
+
+lower-effect-terminator : EffectFrame → List PhiRoute → BlockId →
+                          SSATerminator → Either EffectLowerError LoweredEnd
+lower-effect-terminator _ routes current (SSAJump target) =
+  Right (NativeEnd [] (JumpBlock (routed-successor current target routes)))
+lower-effect-terminator frame routes current (SSABranch test yes no) =
+  load-effect-value frame R10 test
+    | Left err = Left err
+    | Right prep =
+        Right (NativeEnd (prep ++ [Test64 R10 R10])
+          (BranchNonzero
+            (routed-successor current yes routes)
+            (routed-successor current no routes)))
+lower-effect-terminator frame _ _ (SSAReturn value) =
+  load-effect-value frame RAX value
+    | Left err = Left err
+    | Right prep = Right (NativeEnd (prep ++ [ReleaseFrame]) ReturnWord)
+lower-effect-terminator _ _ _ (SSATrap reason) =
+  Right (NativeEnd [] (RaiseTrap reason))
+lower-effect-terminator _ _ current (SSASwitch _ _ _) =
+  Left (SwitchNeedsRuntime current)
+
+lower-effect-block : EffectFrame → List PhiRoute → EffectBlock →
+                     Either EffectLowerError CallBlock
+lower-effect-block frame routes block =
+  lower-effect-instructions frame (effect-instructions block)
+    | Left err = Left err
+    | Right fragments =
+        lower-effect-terminator frame routes (effect-name block)
+                                (effect-terminal block)
+          | Left err = Left err
+          | Right (NativeEnd preparation terminal) =
+              Right (CallBasicBlock (effect-name block) fragments
+                (machine-atoms preparation) terminal)
+
+lower-effect-blocks : EffectFrame → List PhiRoute → List EffectBlock →
+                      Either EffectLowerError (List CallBlock)
+lower-effect-blocks _ _ [] = Right []
+lower-effect-blocks frame routes (block ∷ rest) =
+  lower-effect-block frame routes block
+    | Left err = Left err
+    | Right first =
+        lower-effect-blocks frame routes rest
+          | Left err = Left err
+          | Right tail = Right (first ∷ tail)
+
+
+;;; IX. Unified concrete plan with no external insertion manifest
+
+data EffectNativeProgram :: Set
+  EffectNative : VerifiedEffects → EffectFrame →
+                 List PhiRoute → List Instruction →
+                 List CallBlock → EffectNativeProgram
+
+effect-native-source : EffectNativeProgram → VerifiedEffects
+effect-native-source (EffectNative source _ _ _ _) = source
+
+effect-native-frame : EffectNativeProgram → EffectFrame
+effect-native-frame (EffectNative _ frame _ _ _) = frame
+
+effect-native-routes : EffectNativeProgram → List PhiRoute
+effect-native-routes (EffectNative _ _ routes _ _) = routes
+
+effect-native-prologue : EffectNativeProgram → List Instruction
+effect-native-prologue (EffectNative _ _ _ prologue _) = prologue
+
+effect-native-blocks : EffectNativeProgram → List CallBlock
+effect-native-blocks (EffectNative _ _ _ _ blocks) = blocks
+
+effect-native-entry : EffectNativeProgram → BlockId
+effect-native-entry program =
+  effect-entry (verified-effects-source (effect-native-source program))
+
+effect-native-imports : EffectNativeProgram → List String
+effect-native-imports program =
+  effect-imports (verified-effects-source (effect-native-source program))
+
+propose-effect-native : VerifiedEffects →
+                        Either EffectLowerError EffectNativeProgram
+propose-effect-native source =
+  frame-for-effects source
+    | Left err = Left (BadFrameForEffects err)
+    | Right frame =
+        validate-effect-frame frame
+          | Left err = Left (BadFrameForEffects err)
+          | Right _ =
+              verified-effects-source source
+                | graph =
+                    routes-for-graph graph
+                      | routes =
+                          make-effect-prologue frame (effect-parameters graph)
+                            | Left err = Left (BadFrameForEffects err)
+                            | Right prologue =
+                                lower-effect-blocks frame routes
+                                  (effect-blocks graph)
+                                  | Left err = Left err
+                                  | Right originals =
+                                      make-phi-bridges frame
+                                        (effect-blocks graph) routes
+                                        | Left err = Left err
+                                        | Right bridges =
+                                            Right (EffectNative source frame routes
+                                              prologue (originals ++ bridges))
+
+
+;;; X. Trace projections used by an independent replay checker
+
+count-foreign-atoms : List CallAtom → Nat
+count-foreign-atoms [] = 0
+count-foreign-atoms (ExternalJumpAndLink _ ∷ rest) =
+  S (count-foreign-atoms rest)
+count-foreign-atoms (_ ∷ rest) = count-foreign-atoms rest
+
+count-fragment-foreign : List (List CallAtom) → Nat
+count-fragment-foreign [] = 0
+count-fragment-foreign (head ∷ rest) =
+  count-foreign-atoms head + count-fragment-foreign rest
+
+count-native-calls : List CallBlock → Nat
+count-native-calls [] = 0
+count-native-calls (block ∷ rest) =
+  count-fragment-foreign (call-block-fragments block) +
+  count-foreign-atoms (call-block-preparation block) +
+  count-native-calls rest
+
+native-preserves-call-count? : EffectNativeProgram → Bool
+native-preserves-call-count? program =
+  count-native-calls (effect-native-blocks program) ==
+    accepted-call-count (effect-native-source program)
+
+native-has-correct-bridge-count? : EffectNativeProgram → Bool
+native-has-correct-bridge-count? program =
+  length (effect-native-blocks program) ==
+    length (effect-blocks (verified-effects-source
+      (effect-native-source program))) +
+    length (effect-native-routes program)

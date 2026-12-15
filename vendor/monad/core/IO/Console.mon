@@ -1,0 +1,146 @@
+;;; Console.mon --- structured standard-stream IO
+
+:author   Laluxx
+:version  0.3.0
+:keywords io console stdin stdout stderr lines effects
+
+;;; Commentary:
+
+ Console convenience remains descriptor-explicit underneath and never wraps
+ an ordinary value in an IO container. Each operation exposes the io effect
+ and preserves structured syscall failure through Either.
+
+ The structured line reader is a *byte* API: the returned list contains
+ unmodified 0..255 octets, not Unicode scalar values. It removes a trailing LF
+ delimiter and, only for CRLF-terminated lines, the adjacent CR; whitespace,
+ embedded NUL and lone CR are retained. A final nonempty line at EOF succeeds,
+ while EOF before any byte is IOEndOfInput. An actual read failure never turns
+ into a successful truncated line. The public descriptor-taking operation
+ borrows both descriptors, and a prompt must finish successfully before any
+ input is consumed. All prompt output uses exact-output retry semantics.
+
+ This intentionally uses the operating system's canonical line discipline on
+ an ordinary terminal and also works with pipes and redirected files. It
+ neither switches termios modes nor draws ANSI editor UI, and therefore has
+ no terminal state to restore. Call IO.Readline's historical editor separately
+ for cursor/history editing; that legacy surface still uses its old status
+ protocol. No byte sequence is implicitly decoded as UTF-8.
+
+;;; Code:
+
+import IO
+import Data.Either
+import Data.Bool
+import Numeric
+import Sequence
+
+module IO.Console
+  [read-stdin-byte write-stdout write-stderr write-line write-error-line
+   read-line-bytes-fd-result read-prompted-line-fd-result read-prompted-stdin-result]
+
+
+define read-stdin-byte :: () -io-> Either IOError Int
+  _ -> read-byte-result stdin
+
+
+define write-stdout :: String -io-> Either IOError Int
+  text -> write-text-all-result stdout text
+
+
+define write-stderr :: String -io-> Either IOError Int
+  text -> write-text-all-result stderr text
+
+
+define finish-line-write :: Int -> Either IOError Int -> Either IOError Int
+  _ [Left error] -> Left error
+  count [Right newline-count] ->
+    if (= newline-count 0) then Left IOWriteNoProgress else Right (count + newline-count)
+
+
+define write-line-after-text :: Int -> Either IOError Int -io-> Either IOError Int
+  _ [Left error] -> Left error
+  descriptor [Right count] -> finish-line-write count (write-byte-result descriptor 10)
+
+
+define write-line-to :: Int -> String -io-> Either IOError Int
+  descriptor text -> write-line-after-text descriptor (write-text-all-result descriptor text)
+
+
+define write-line :: String -io-> Either IOError Int
+  text -> write-line-to stdout text
+
+
+define write-error-line :: String -io-> Either IOError Int
+  text -> write-line-to stderr text
+
+
+;;; Structured line acquisition
+
+| A reversed accumulator makes each byte an O(1) cons operation. The only
+| reversal happens when completing the logical line, as in IO.File's reader.
+| CR is a delimiter component ONLY when followed immediately by LF.
+define finish-terminated-line :: [Int] -> Either IOError [Int]
+  [13|reversed] -> Right (reverse reversed)
+  reversed -> Right (reverse reversed)
+
+
+| Bare EOF after at least one octet ends a final unterminated line. In
+| particular, a trailing bare CR is data, not a stripped delimiter.
+define finish-eof-line :: [Int] -> Either IOError [Int]
+  [] -> Left IOEndOfInput
+  reversed -> Right (reverse reversed)
+
+
+| Do not throw away partial data when a real syscall fails. IOEndOfInput is
+| distinct from IOStatus; no errno is invented from a negative status.
+define finish-line-read-error :: IOError -> [Int] -> Either IOError [Int]
+  [IOEndOfInput] reversed -> finish-eof-line reversed
+  error _ -> Left error
+
+
+define read-line-byte-loop :: Int -> [Int] -io-> Either IOError [Int]
+  fd reversed -> read-line-byte-step fd reversed (read-byte-result fd)
+
+
+define read-line-byte-step :: Int -> [Int] -> Either IOError Int -io-> Either IOError [Int]
+  _ reversed [Left error] -> finish-line-read-error error reversed
+  _ reversed [Right byte] | (= byte 10) -> finish-terminated-line reversed
+  fd reversed [Right byte] -> read-line-byte-loop fd (prepend byte reversed)
+
+
+| Read exactly one LF- or CRLF-terminated line, or a final nonempty suffix.
+| The caller retains ownership of FD, including across EOF and read errors.
+| CR without LF is ordinary data; no bytes are decoded or modified otherwise.
+define read-line-bytes-fd-result :: Int -io-> Either IOError [Int]
+  fd -> read-line-byte-loop fd []
+
+
+| The prompt and input descriptors may differ (e.g. pipes in tests). Never
+| read input after a prompt write error, including zero-progress writes.
+define after-prompt-write :: Int -> Either IOError Int -io-> Either IOError [Int]
+  _ [Left error] -> Left error
+  input-fd [Right _] -> read-line-bytes-fd-result input-fd
+
+
+define read-prompted-line-fd-result :: Int -> Int -> String -io-> Either IOError [Int]
+  input-fd output-fd prompt ->
+    after-prompt-write input-fd (write-text-all-result output-fd prompt)
+
+
+| Prompt on stdout, read borrowed stdin. Works on canonical TTY or pipe.
+| On EOF before any byte return Left IOEndOfInput (not Right []).
+define read-prompted-stdin-result :: String -io-> Either IOError [Int]
+  prompt -> read-prompted-line-fd-result stdin stdout prompt
+
+
+tests
+  :line-framing:
+  assert-eq (show (finish-terminated-line (list 13 98 97))) "(Right (97 98))" "CRLF removes the adjacent CR only"
+  assert-eq (show (finish-terminated-line (list 98 97))) "(Right (97 98))" "LF leaves earlier bytes alone"
+  assert-eq (show (finish-terminated-line (list 13 13 65))) "(Right (65 13))" "Only one terminal CR is removed"
+  assert-eq (show (finish-terminated-line (list))) "(Right ())" "Blank line is a successful empty line"
+  assert-eq (show (finish-eof-line (list 13 32 65))) "(Right (65 32 13))" "Bare CR and whitespace survive unterminated EOF"
+  assert-eq (show (finish-eof-line (list 255 0))) "(Right (0 255))" "Binary line preserves NUL and non-UTF8 octets"
+  assert-eq (left? (finish-eof-line (list))) True "Immediate EOF differs from a blank line"
+  assert-eq (left? (finish-line-read-error (IOStatus -5) (list 65))) True "Read error cannot return a partial successful line"
+  :line-framing:

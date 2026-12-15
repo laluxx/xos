@@ -1,0 +1,159 @@
+;;; DependentCaseTyping.mon --- Certified constructor branches and dependent motives
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-elimination case-typing GADT branches
+
+;;; Commentary:
+
+ A case is not checked by counting source alternatives. Its branch inventory
+ is indexed by the ORIGINAL constructor telescope, its scrutinee and motive
+ both have typing witnesses, and its result is the instantiated motive.
+ Omitted indexed cases require a separately certified rigid clash. This
+ module implements the complete-branch fragment; it never infers absurdity
+ from an absent alternative.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.IndexedIntroductions
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.DependentBranches
+
+module Syntax.Agda.Core.Rules.DependentCaseTyping where
+
+
+;;; I. Motives and branch functions inhabit a single checked context
+
+data CheckedMotive :: Signature k → Context n → Term n → Term (S n) → Set
+  ValidMotive : HasType Σ (Extend Γ A) P (U ℓ) →
+                CheckedMotive Σ Γ A P
+
+data MotiveError :: Set
+  MotiveNotAType : DerivationError → MotiveError
+
+check-dependent-motive : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                         (Γ : Context n) → (A : Term n) →
+                         (P : Term (S n)) →
+                         Either MotiveError (CheckedMotive Σ Γ A P)
+check-dependent-motive fuel checked Γ A P =
+  sort-proof fuel checked (Extend Γ A) P
+    | Left err → Left (MotiveNotAType err)
+    | Right (SortDone _ premise) → Right (ValidMotive premise)
+
+
+;;; II. Branch membership carries the exact checked function body
+
+| The constructor telescope and branch proof are traversed together.
+| A foreign identity cannot produce a BranchInInventory witness.
+data BranchInInventory :: (Σ : Signature k) → (Γ : Context n) →
+                          (cs : List (Constructor n)) →
+                          Term (S n) → Constructor n → Set
+  FirstBranch : CheckedConstructorBranch Σ Γ c P →
+                BranchInInventory Σ Γ (c ∷ cs) P c
+  LaterBranch : BranchInInventory Σ Γ cs P c →
+                BranchInInventory Σ Γ (other ∷ cs) P c
+
+data SomeBranch :: Signature k → Context n →
+                   List (Constructor n) → Term (S n) → Set
+  FoundBranch : (constructor : Constructor n) →
+                BranchInInventory Σ Γ cs P constructor →
+                SomeBranch Σ Γ cs P
+
+data BranchLookupError :: Set
+  MissingCheckedBranch : Nat → BranchLookupError
+
+lookup-typed-branch : (id : Nat) →
+                      (cs : List (Constructor n)) →
+                      (typed : CheckedBranchTelescope Σ Γ cs P) →
+                      Either BranchLookupError (SomeBranch Σ Γ cs P)
+lookup-typed-branch id [] NoCheckedBranches = Left (MissingCheckedBranch id)
+lookup-typed-branch id (c ∷ cs) (MoreCheckedBranches body rest) =
+  equal-nat id (constructor-id c)
+    | Just refl → Right (FoundBranch c (FirstBranch body))
+    | Nothing →
+        lookup-typed-branch id cs rest
+          | Left err → Left err
+          | Right (FoundBranch found witness) →
+              Right (FoundBranch found (LaterBranch witness))
+
+branch-evidence : BranchInInventory Σ Γ cs P c →
+                  CheckedConstructorBranch Σ Γ c P
+branch-evidence (FirstBranch proof) = proof
+branch-evidence (LaterBranch rest) = branch-evidence rest
+
+branch-body : BranchInInventory Σ Γ cs P c → Term n
+branch-body witness = branch-term (branch-evidence witness)
+
+
+;;; III. A complete case is proof-indexed by its actual alternative list
+
+| This object is deliberately stronger than a list of BodyWellTyped flags:
+| the typing of each arm is indexed by its constructor's derived Π-type.
+data CheckedDependentCase :: (Σ : Signature k) → (Γ : Context n) →
+                             (cs : List (Constructor n)) →
+                             (s A : Term n) → (P : Term (S n)) → Set
+  FullDependentCase :
+                      HasType Σ Γ s A →
+                      CheckedMotive Σ Γ A P →
+                      CheckedBranchTelescope Σ Γ cs P →
+                      CheckedDependentCase Σ Γ cs s A P
+
+case-type : (n : Nat) → (s : Term n) → (P : Term (S n)) → Term n
+case-type n s P = instantiate n P s
+
+case-expression : CheckedDependentCase Σ Γ cs s A P → Term n
+case-expression (FullDependentCase _ _ arms) =
+  Case s P (checked-alternatives arms)
+
+| An exact-branch checker cannot silently drop a source alternative.
+| For indexed impossible patterns, use a different judgment with a proved
+| constructor clash; no such proof is manufactured here.
+data DependentCaseError :: Set
+  BadScrutinee : DerivationError → DependentCaseError
+  BadMotive    : MotiveError → DependentCaseError
+  BadArms      : BranchError → DependentCaseError
+
+check-dependent-case : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                       (Γ : Context n) →
+                       (cs : List (Constructor n)) →
+                       (s A : Term n) → (P : Term (S n)) →
+                       (source : List (Nat, Term n)) →
+                       Either DependentCaseError
+                         (CheckedDependentCase Σ Γ cs s A P)
+check-dependent-case fuel checked Γ cs s A P source =
+  check-proof fuel checked Γ s A
+    | Left err → Left (BadScrutinee err)
+    | Right (Done scrutinee-typing) →
+        check-dependent-motive fuel checked Γ A P
+          | Left err → Left (BadMotive err)
+          | Right motive-typing →
+              check-exact-branches fuel checked Γ cs P source
+                | Left err → Left (BadArms err)
+                | Right arms →
+                    Right (FullDependentCase scrutinee-typing motive-typing arms)
+
+
+;;; IV. Case witnesses remain attached to their original declaration owner
+
+| A proof of a typed case does NOT yet supply the missing typing rule
+| for indexed constructors in ordinary HasType. The final integration
+| must transport dependent index equations under every branch telescope.
+data IndexedCaseFormation :: Signature k → Context n → Nat →
+                             IndexTelescope n → List (Constructor n) →
+                             Term n → Term n → Term (S n) → Set
+  IndexedCaseFormation :
+                         IndexedConstructorInventory Σ family Γ Δ cs →
+                         CheckedDependentCase Σ Γ cs scrutinee familyType P →
+                         IndexedCaseFormation Σ Γ family Δ cs scrutinee familyType P
+
+| The Σ-indexed formation/typing evidence cannot be replaced by source
+| syntax, nominal name matching, or a three-valued unification guess.

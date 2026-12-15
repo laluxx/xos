@@ -1,0 +1,461 @@
+;;; Liveness.mon --- Virtual-register liveness and interference after φ lowering
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler backward-dataflow liveness interference register-allocation
+
+;;; Commentary:
+
+ SSA destruction changes the meaning of register definitions: a φ output
+ becomes a mutable virtual location written on several incoming edges.
+ SSA's def-use dominator model no longer suffices.  The next compiler stage
+ therefore computes live ranges on the ACTUAL executable CFG, including
+ fresh edge blocks and temporary registers introduced by cyclic copies.
+
+ At every block b, the equations are
+
+       out[b] = ⋃ { in[s] : s ∈ successors(b) }
+        in[b] = use[b] ∪ (out[b] ∖ def[b]).
+
+ The lattice is finite, the transfer is monotone, and the iterative solver
+ is fuel-bounded to make its resource assumptions explicit.  The solver
+ emits a candidate; a separate set of local equations checks the fixed
+ point before its results can be consumed by an allocator.  Interference
+ is computed by walking instructions in reverse, pairing a definition with
+ every value live immediately after it (apart from itself).
+
+ These are virtual register liveness relations.  No instruction width,
+ physical register count, calling convention, spill policy, GC root map,
+ or borrow attribute is silently selected in this module.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.Names
+import Compiler.SSA.Graph
+import Compiler.Lower.IR
+import Compiler.IR.Virtual
+import Compiler.Lower.Verify
+
+module Compiler.Lower.Liveness where
+
+
+;;; I. Local use/def from a single forward walk
+
+
+data UseDef :: Set
+  Locals : List ValueId → List ValueId → UseDef
+
+local-uses : UseDef → List ValueId
+local-uses (Locals uses _) = uses
+
+local-defs : UseDef → List ValueId
+local-defs (Locals _ definitions) = definitions
+
+walk-use-def : UseDef → List VInstruction → UseDef
+walk-use-def facts [] = facts
+walk-use-def (Locals used defined) (instruction ∷ rest) =
+  walk-use-def
+    (Locals
+      (used ∪ (instruction-uses instruction ∖ defined))
+      (insertⁿ (instruction-def instruction) defined)) rest
+
+block-use-def : VBlock → UseDef
+block-use-def (VirtualBlock _ instructions end) =
+  walk-use-def (Locals [] []) instructions
+    | Locals used defined =
+        Locals (used ∪ (terminator-uses end ∖ defined)) defined
+
+
+;;; II. Each block stores its complete local equation
+
+
+data LiveRow :: Set
+  LiveAt : BlockId → List ValueId → List ValueId →
+           List ValueId → List ValueId → LiveRow
+
+live-block : LiveRow → BlockId
+live-block (LiveAt id _ _ _ _) = id
+
+live-use : LiveRow → List ValueId
+live-use (LiveAt _ use _ _ _) = use
+
+live-def : LiveRow → List ValueId
+live-def (LiveAt _ _ def _ _) = def
+
+live-in : LiveRow → List ValueId
+live-in (LiveAt _ _ _ inside _) = inside
+
+live-out : LiveRow → List ValueId
+live-out (LiveAt _ _ _ _ outside) = outside
+
+find-live : BlockId → List LiveRow → Maybe LiveRow
+find-live _ [] = Nothing
+find-live wanted (row ∷ rest) =
+  find-live-result wanted row rest
+    (_≡ᵇ_ (live-block row) wanted)
+
+find-live-result : BlockId → LiveRow → List LiveRow → Bool →
+                   Maybe LiveRow
+find-live-result _ row _ True = Just row
+find-live-result wanted _ rest False = find-live wanted rest
+
+make-live-row : VBlock → LiveRow
+make-live-row block =
+  block-use-def block
+    | Locals uses defs =
+        LiveAt (virtual-name block) uses defs [] []
+
+make-live-rows : List VBlock → List LiveRow
+make-live-rows [] = []
+make-live-rows (block ∷ rest) =
+  make-live-row block ∷ make-live-rows rest
+
+
+;;; III. Backward successor union
+
+data LiveFailure :: Set
+  UnknownLiveSuccessor : BlockId → BlockId → LiveFailure
+  MissingLivenessRow   : BlockId → LiveFailure
+  IncompleteLiveness   : BlockId → LiveFailure
+  DuplicateLivenessRow : BlockId → LiveFailure
+  WrongLivenessInventory : LiveFailure
+  ExhaustedLivenessFuel : LiveFailure
+  UnverifiedInterference : LiveFailure
+
+successor-union : BlockId → List BlockId → List LiveRow →
+                  Either LiveFailure (List ValueId)
+successor-union _ [] _ = Right []
+successor-union from (next ∷ rest) rows =
+  find-live next rows
+    | Nothing = Left (UnknownLiveSuccessor from next)
+    | Just row =
+        successor-union from rest rows
+          | Left err = Left err
+          | Right others = Right (live-in row ∪ others)
+
+calculate-live-row : List LiveRow → VBlock →
+                     Either LiveFailure LiveRow
+calculate-live-row rows block =
+  find-live (virtual-name block) rows
+    | Nothing = Left (MissingLivenessRow (virtual-name block))
+    | Just previous =
+        successor-union (virtual-name block)
+          (canonicalⁿ (virtual-successors (virtual-end block))) rows
+            | Left err = Left err
+            | Right outgoing =
+                Right (LiveAt (virtual-name block)
+                  (live-use previous) (live-def previous)
+                  (live-use previous ∪ (outgoing ∖ live-def previous))
+                  outgoing)
+
+calculate-live-rows : List LiveRow → List VBlock →
+                      Either LiveFailure (List LiveRow)
+calculate-live-rows _ [] = Right []
+calculate-live-rows current (block ∷ rest) =
+  calculate-live-row current block
+    | Left err = Left err
+    | Right head =
+        calculate-live-rows current rest
+          | Left err = Left err
+          | Right tail = Right (head ∷ tail)
+
+
+;;; IV. Structural convergence on all four components
+
+live-row=? : LiveRow → LiveRow → Bool
+live-row=? (LiveAt a ua da ia oa) (LiveAt b ub db ib ob) =
+  _∧_ (_≡ᵇ_ a b)
+    (_∧_ (set=? ua ub)
+      (_∧_ (set=? da db)
+        (_∧_ (set=? ia ib) (set=? oa ob))))
+
+live-rows=? : List LiveRow → List LiveRow → Bool
+live-rows=? [] [] = True
+live-rows=? (head ∷ tail) (other ∷ rest) =
+  _∧_ (live-row=? head other) (live-rows=? tail rest)
+live-rows=? _ _ = False
+
+iterate-liveness : Nat → List VBlock → List LiveRow →
+                   Either LiveFailure (List LiveRow)
+iterate-liveness Z _ _ = Left ExhaustedLivenessFuel
+iterate-liveness (S fuel) blocks current =
+  calculate-live-rows current blocks
+    | Left err = Left err
+    | Right next =
+        live-rows=? current next
+          | True = Right next
+          | False = iterate-liveness fuel blocks next
+
+
+;;; V. Independent validation of a proposed fixed point
+
+| The candidate is checked with *fresh* local facts from the actual graph,
+| rather than trusting the cached use and def fields.  Membership is set
+| equality, not ordering equality, so facts may be represented canonically
+| without relying on the producer's traversal order.
+
+live-row-matches-facts? : List ValueId → List ValueId → List ValueId → LiveRow → Bool
+live-row-matches-facts? uses defs outgoing (LiveAt _ cached-use cached-def cached-in cached-out) =
+    _∧_ (set=? uses cached-use)
+      (_∧_ (set=? defs cached-def)
+        (_∧_ (set=? outgoing cached-out)
+          (set=? (uses ∪ (outgoing ∖ defs)) cached-in)))
+
+check-live-row : List LiveRow → VBlock →
+                 Either LiveFailure ()
+check-live-row rows block =
+  find-live (virtual-name block) rows
+    | Nothing = Left (MissingLivenessRow (virtual-name block))
+    | Just current =
+        block-use-def block
+          | Locals uses defs =
+              successor-union (virtual-name block)
+                (canonicalⁿ (virtual-successors (virtual-end block))) rows
+                  | Left err = Left err
+                  | Right outgoing =
+                      live-row-matches-facts? uses defs outgoing current
+                        | True = Right ()
+                        | False = Left (IncompleteLiveness
+                            (virtual-name block))
+
+check-live-rows : List LiveRow → List VBlock →
+                  Either LiveFailure ()
+check-live-rows _ [] = Right ()
+check-live-rows rows (block ∷ rest) =
+  check-live-row rows block
+    | Left err = Left err
+    | Right _ = check-live-rows rows rest
+
+live-row-names : List LiveRow → List BlockId
+live-row-names [] = []
+live-row-names (row ∷ rest) =
+  live-block row ∷ live-row-names rest
+
+live-row-count : List LiveRow → Nat
+live-row-count [] = Z
+live-row-count (_ ∷ rest) = S (live-row-count rest)
+
+virtual-block-count : List VBlock → Nat
+virtual-block-count [] = Z
+virtual-block-count (_ ∷ rest) = S (virtual-block-count rest)
+
+live-inventory-counts-match? : List LiveRow → List VBlock → Bool
+live-inventory-counts-match? rows blocks =
+  live-count-equal? (live-row-count rows) (virtual-block-count blocks)
+
+live-count-equal? : Nat → Nat → Bool
+live-count-equal? Z Z = True
+live-count-equal? Z (S _) = False
+live-count-equal? (S _) Z = False
+live-count-equal? (S left) (S right) = live-count-equal? left right
+
+live-inventory-valid? : List LiveRow → List VBlock → Bool
+live-inventory-valid? rows blocks =
+  _∧_ (set=? (live-row-names rows) (virtual-block-names blocks))
+    (live-inventory-counts-match? rows blocks)
+
+check-live-inventory : List LiveRow → List VBlock →
+                       Either LiveFailure ()
+check-live-inventory rows blocks =
+  first-repeated (live-row-names rows)
+    | Just duplicate = Left (DuplicateLivenessRow duplicate)
+    | Nothing =
+        live-inventory-valid? rows blocks
+          | True = Right ()
+          | False = Left WrongLivenessInventory
+
+
+data VerifiedLiveness :: Set
+  LivenessReady : VerifiedLowering → List LiveRow → VerifiedLiveness
+
+liveness-rows : VerifiedLiveness → List LiveRow
+liveness-rows (LivenessReady _ rows) = rows
+
+liveness-program : VerifiedLiveness → VerifiedLowering
+liveness-program (LivenessReady program _) = program
+
+check-liveness : VerifiedLowering → List LiveRow →
+                 Either LiveFailure VerifiedLiveness
+check-liveness verified rows =
+  accepted-virtual verified
+    | VirtualCFG _ _ blocks =
+        check-live-inventory rows blocks
+          | Left err = Left err
+          | Right _ =
+              check-live-rows rows blocks
+                | Left err = Left err
+                | Right _ = Right (LivenessReady verified rows)
+
+analyze-liveness : Nat → VerifiedLowering →
+                   Either LiveFailure VerifiedLiveness
+analyze-liveness fuel verified =
+  accepted-virtual verified
+    | VirtualCFG _ _ blocks =
+        iterate-liveness fuel blocks (make-live-rows blocks)
+          | Left err = Left err
+          | Right rows = check-liveness verified rows
+
+
+;;; VI. A deterministic register interference relation
+
+| Interference is an undirected, irreflexive graph.  We normalize each
+| pair to the order (min,max) and canonicalize the list.  A pair says
+| the two virtual values cannot share a physical register at the same
+| time under the present instruction semantics.
+
+data Interference :: Set
+  CannotShare : ValueId → ValueId → Interference
+
+interference-first : Interference → ValueId
+interference-first (CannotShare a _) = a
+
+interference-second : Interference → ValueId
+interference-second (CannotShare _ b) = b
+
+normalized-pair : ValueId → ValueId → Maybe Interference
+normalized-pair x y
+  | _≡ᵇ_ x y -> Nothing
+  | nat-less? x y -> Just (CannotShare x y)
+normalized-pair x y = Just (CannotShare y x)
+
+interference=? : Interference → Interference → Bool
+interference=? (CannotShare a b) (CannotShare c d) =
+  _∧_ (_≡ᵇ_ a c) (_≡ᵇ_ b d)
+
+interference-member? : Interference → List Interference → Bool
+interference-member? _ [] = False
+interference-member? pair (head ∷ rest) =
+  interference=? pair head or interference-member? pair rest
+
+insert-interference : Interference → List Interference →
+                      List Interference
+insert-interference pair edges
+  | interference-member? pair edges -> edges
+insert-interference pair edges = edges ++ [pair]
+
+merge-interference : List Interference → List Interference →
+                     List Interference
+merge-interference [] others = others
+merge-interference (head ∷ tail) others =
+  merge-interference tail (insert-interference head others)
+
+interfere-with-live : ValueId → List ValueId → List Interference →
+                      List Interference
+interfere-with-live _ [] already = already
+interfere-with-live defined (value ∷ rest) already =
+  normalized-pair defined value
+    | Nothing = interfere-with-live defined rest already
+    | Just pair =
+        interfere-with-live defined rest (insert-interference pair already)
+
+
+;;; VII. Reverse instruction scan and precise live-after relation
+
+
+data ReverseWalk :: Set
+  Walked : List ValueId → List Interference → ReverseWalk
+
+reverse-instructions : List VInstruction → List VInstruction
+reverse-instructions instructions = reverse-onto instructions []
+
+reverse-onto : List VInstruction → List VInstruction → List VInstruction
+reverse-onto [] accumulated = accumulated
+reverse-onto (head ∷ rest) accumulated =
+  reverse-onto rest (head ∷ accumulated)
+
+scan-backwards : List ValueId → List Interference →
+                 List VInstruction → ReverseWalk
+scan-backwards live edges [] = Walked live edges
+scan-backwards live edges (VMove destination operand ∷ rest) =
+  interfere-with-live destination live edges
+    | more =
+        scan-backwards
+          (instruction-uses (VMove destination operand) ∪
+            (live ∖ [destination])) more rest
+scan-backwards live edges (VApply destination operator operands ∷ rest) =
+  interfere-with-live destination live edges
+    | more =
+        scan-backwards
+          (instruction-uses (VApply destination operator operands) ∪
+            (live ∖ [destination])) more rest
+
+block-interference : LiveRow → VBlock → ReverseWalk
+block-interference row (VirtualBlock _ code end) =
+  scan-backwards (live-out row ∪ terminator-uses end) []
+    (reverse-instructions code)
+
+
+;;; VIII. Verify reverse walking against the local equations
+
+| The reverse scan at block entry must recover precisely live-in.  This
+| connects the interference extractor with the independently checked
+| liveness analysis, detecting off-by-one errors around terminator uses.
+
+check-reverse-scan : LiveRow → VBlock →
+                     Either LiveFailure (List Interference)
+check-reverse-scan row block =
+  block-interference row block
+    | Walked entry edges =
+        set=? entry (live-in row)
+          | True = Right edges
+          | False = Left UnverifiedInterference
+
+collect-interference : List LiveRow → List VBlock →
+                       Either LiveFailure (List Interference)
+collect-interference _ [] = Right []
+collect-interference rows (block ∷ rest) =
+  find-live (virtual-name block) rows
+    | Nothing = Left (MissingLivenessRow (virtual-name block))
+    | Just row =
+        check-reverse-scan row block
+          | Left err = Left err
+          | Right local =
+              collect-interference rows rest
+                | Left err = Left err
+                | Right others = Right (merge-interference local others)
+
+
+data InterferenceGraph :: Set
+  InterferenceReady : VerifiedLiveness → List Interference →
+                      InterferenceGraph
+
+interfering-registers : InterferenceGraph → List Interference
+interfering-registers (InterferenceReady _ pairs) = pairs
+
+build-interference : VerifiedLiveness →
+                     Either LiveFailure InterferenceGraph
+build-interference verified =
+  liveness-program verified
+    | program =
+        accepted-virtual program
+          | VirtualCFG _ _ blocks =
+              collect-interference (liveness-rows verified) blocks
+                | Left err = Left err
+                | Right pairs = Right (InterferenceReady verified pairs)
+
+
+;;; IX. Complete pipeline to interference, still in Monad source
+
+data AnalysisFailure :: Set
+  CompilationFailure : VirtualCompilationError → AnalysisFailure
+  LivenessFailure    : LiveFailure → AnalysisFailure
+
+compile-and-analyze : Nat → SourceCFG →
+                      Either AnalysisFailure InterferenceGraph
+compile-and-analyze budget raw =
+  compile-to-virtual budget raw
+    | Left err = Left (CompilationFailure err)
+    | Right lowered =
+        analyze-liveness budget lowered
+          | Left err = Left (LivenessFailure err)
+          | Right live =
+              build-interference live
+                | Left err = Left (LivenessFailure err)
+                | Right graph = Right graph

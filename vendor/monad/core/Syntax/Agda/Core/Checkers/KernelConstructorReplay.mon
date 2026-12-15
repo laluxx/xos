@@ -1,0 +1,136 @@
+;;; KernelConstructorReplay.mon --- Independently recover dependent constructor fields
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-telescopes constructors field-replay
+
+;;; Commentary:
+
+ A compiler must not trust serialized field evidence, a source-provided
+ constructor type, or an arity-only check. It must recover the nominal
+ constructor from the kernel's original signature, check all of its fields
+ recursively, and determine the return type by actual dependent substitution.
+
+ The old canonical literal checker accepts only ordinary HasType field
+ proofs. This layer is stronger: a field may contain another constructor
+ of the admitted family, an annotated lambda over that family, or a native
+ dependent case, all witnessed by KernelHasType in the same Γ and K.
+
+       K ; Γ ⊢ x₀ : A₀
+       K ; Γ ⊢ x₁ : A₁[x₀]
+       ...
+       K ; Γ ⊢ xₖ : Aₖ[x₀,...,xₖ₋₁]
+       -----------------------------------------------------------
+       K ; Γ ⊢ c x₀ ... xₖ : D
+
+ Saturation, exact nominal identity and result type are part of the
+ evidence. Partial constructors require a separate function-introduction
+ judgment and cannot be presented as already saturated values.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.CanonicalHeads
+import Syntax.Agda.Core.Checkers.CanonicalValues
+import Syntax.Agda.Core.Rules.KernelNativeLookup
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelConstructorReplay where
+
+
+;;; I. Exact checked constructor values, not free-form source certificates
+
+data NativeConstructorCertificate :: KernelSignature Σ keys → Context n →
+                                     Term n → Term n → Set
+  NativeConstructorCertified :
+    (head : KernelClosedHead kernel) →
+    (args : List (Term n)) →
+    KernelCheckedFields kernel Γ
+      (rename-constructor (empty-renaming n) (head-constructor head))
+      args result →
+    NativeConstructorCertificate kernel Γ
+      (Con (closed-head-id head) args) result
+
+data SomeNativeConstructorCertificate :: KernelSignature Σ keys → Context n → Set
+  NativeConstructorFound : (term result : Term n) →
+    NativeConstructorCertificate kernel Γ term result →
+    SomeNativeConstructorCertificate kernel Γ
+
+native-constructor-proof :
+  NativeConstructorCertificate kernel Γ term A →
+  KernelHasType kernel Γ term A
+native-constructor-proof (NativeConstructorCertified head args fields) =
+  KNativeConstructor head args fields
+
+
+;;; II. Recover proof-indexed native fields from untrusted syntax
+
+data NativeConstructorReplayError :: Set
+  NativeConstructorFuel : NativeConstructorReplayError
+  NativeConstructorRejected : NativeCheckError → NativeConstructorReplayError
+  NativeConstructorNonCanonical : NativeConstructorReplayError
+  NativeConstructorWrongFamily : NativeConstructorReplayError
+  NativeConstructorWrongTerm : NativeConstructorReplayError
+  NativeConstructorWrongType : NativeConstructorReplayError
+
+| Unlike a Boolean 'head is registered' response, this pattern match
+| recovers an actual KNativeConstructor derivation and its indexed fields.
+reconstruct-native-constructor : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (constructor : Nat) → (args : List (Term n)) →
+  Either NativeConstructorReplayError
+    (SomeNativeConstructorCertificate kernel Γ)
+reconstruct-native-constructor Z _ _ _ _ = Left NativeConstructorFuel
+reconstruct-native-constructor (S fuel) kernel Γ constructor args =
+  public-synth-native fuel kernel Γ (Con constructor args)
+    | Left err → Left (NativeConstructorRejected err)
+    | Right (NativeInferred A (KNativeConstructor head fields-args fields)) →
+        Right (NativeConstructorFound (Con constructor args) A
+          (NativeConstructorCertified head fields-args fields))
+    | Right _ → Left NativeConstructorNonCanonical
+
+
+;;; III. Require an independently computed family and return type
+
+data ExactNativeConstructor :: KernelSignature Σ keys → Context n →
+                               Term n → Term n → Set
+  ExactlyThisConstructor :
+    NativeConstructorCertificate kernel Γ term A →
+    ExactNativeConstructor kernel Γ term A
+
+replay-exact-native-constructor : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (family constructor : Nat) → (args : List (Term n)) →
+  (term A : Term n) →
+  Either NativeConstructorReplayError (ExactNativeConstructor kernel Γ term A)
+replay-exact-native-constructor fuel kernel Γ family constructor args term A =
+  reconstruct-native-constructor fuel kernel Γ constructor args
+    | Left err → Left err
+    | Right (NativeConstructorFound computed result certificate) →
+        same-scoped computed term
+          | Nothing → Left NativeConstructorWrongTerm
+          | Just refl →
+              same-scoped result A
+                | Nothing → Left NativeConstructorWrongType
+                | Just refl →
+                    same-scoped result (Global family)
+                      | Nothing → Left NativeConstructorWrongFamily
+                      | Just refl → Right (ExactlyThisConstructor certificate)
+
+
+;;; IV. A proof-carrying bridge to the existing kernel program worklist
+
+native-exact-typing :
+  ExactNativeConstructor kernel Γ term A → KernelHasType kernel Γ term A
+native-exact-typing (ExactlyThisConstructor proof) =
+  native-constructor-proof proof
+
+| The reconstructing checker is the only authority. The source may retain
+| positional diagnostic data, but cannot manufacture this indexed witness.

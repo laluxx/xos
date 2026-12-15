@@ -1,0 +1,142 @@
+;;; Sparse.mon --- Subscriber-driven conditional propagation
+
+:author   Laluxx
+:version  0.23.0
+:keywords compiler SCCP sparse worklist SSA use index
+
+;;; Commentary:
+
+ A block is scheduled when it becomes executable or a local value it
+ reads changes. The subscription includes outgoing arguments: a value
+ feeding a phi is read at its predecessor, not its destination. All
+ reads use a snapshot, including the block's own earlier definitions;
+ local dependencies therefore reschedule the same block when necessary.
+
+ This is a block-granularity sparse solver, not an instruction-granularity
+ LLVM clone. The pending set is duplicate-free, and an inactive block is
+ never scheduled by a value update. Sparse scheduling does not make the
+ current list-backed maps or subscription scans asymptotically linear.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Constant.Domain
+import Compiler.Analysis.Constant.Flow
+
+module Compiler.Analysis.Constant.Sparse where
+
+
+;;; I. Construct the read dependency index from original typed syntax
+
+local-reads : List RuntimeAtom → List ValueId
+local-reads [] = []
+local-reads (LocalAtom name ∷ rest) = insertⁿ name (local-reads rest)
+local-reads (_ ∷ rest) = local-reads rest
+
+
+instruction-reads : List RuntimeInstruction → List ValueId
+instruction-reads [] = []
+instruction-reads (instruction ∷ rest) =
+  local-reads (runtime-instruction-operands instruction) ∪ instruction-reads rest
+
+
+target-reads : RuntimeTarget → List ValueId
+target-reads target = local-reads (runtime-target-arguments target)
+
+
+terminator-reads : RuntimeTerminator → List ValueId
+terminator-reads (HJump target) = target-reads target
+terminator-reads (HBranch test yes no) =
+  local-reads [test] ∪ (target-reads yes ∪ target-reads no)
+terminator-reads (HReturn atom) = local-reads [atom]
+terminator-reads (HTrap _) = []
+
+
+data ReadSubscription :: Set
+  ReadsIn : BlockId → List ValueId → ReadSubscription
+
+
+read-index : List RuntimeBlock → List ReadSubscription
+read-index [] = []
+read-index (HBlock name _ code terminal ∷ rest) =
+  ReadsIn name (instruction-reads code ∪ terminator-reads terminal) ∷ read-index rest
+
+
+intersects? : List ValueId → List ValueId → Bool
+intersects? [] _ = False
+intersects? (name ∷ rest) changed =
+  (_∈?_ name changed) or intersects? rest changed
+
+
+subscribers : List ReadSubscription → List BlockId → List ValueId → List BlockId
+subscribers [] _ _ = []
+subscribers (ReadsIn name reads ∷ rest) active changed =
+  and (_∈?_ name active) (intersects? reads changed)
+    | True = insertⁿ name (subscribers rest active changed)
+    | False = subscribers rest active changed
+
+
+;;; II. Schedule strictly in response to an increase in the product order
+
+schedule-changes : List ReadSubscription → ConstantState → ConstantState →
+                   List BlockId → List BlockId
+schedule-changes index before after pending =
+  pending ∪ ((flow-blocks after ∖ flow-blocks before) ∪
+    subscribers index (flow-blocks after)
+      (changed-facts (flow-facts before) (flow-facts after)))
+
+
+data SparseConstantError :: Set
+  ConstantMissingBlock : BlockId → SparseConstantError
+  ConstantWorkBudget : Nat → SparseConstantError
+  ConstantUnresolved : SparseConstantError
+
+
+data SparseConstantResult :: Set
+  SparseSolved : ConstantState → Nat → SparseConstantResult
+
+
+solved-flow : SparseConstantResult → ConstantState
+solved-flow (SparseSolved state _) = state
+
+
+visited-blocks : SparseConstantResult → Nat
+visited-blocks (SparseSolved _ visits) = visits
+
+
+walk-constant : Nat → List RuntimeBlock → List ReadSubscription →
+                List BlockId → ConstantState → Nat →
+                Either SparseConstantError SparseConstantResult
+walk-constant _ blocks _ [] state visits =
+  flow-resolved? state blocks
+    | True = Right (SparseSolved state visits)
+    | False = Left ConstantUnresolved
+walk-constant Z _ _ (_ ∷ _) _ visits = Left (ConstantWorkBudget visits)
+walk-constant (S fuel) blocks index (name ∷ pending) state visits =
+  find-runtime-block name blocks
+    | Nothing = Left (ConstantMissingBlock name)
+    | Just block =
+        transfer-block blocks state block state
+          | next = walk-constant fuel blocks index
+                     (schedule-changes index state next pending) next (S visits)
+
+
+;;; III. Finite fuel is derived from the domain, not a tuning parameter
+
+| Each strict increase can enqueue at most B blocks. There are at most H
+| strict increases and one initial enqueue. The additional unit permits
+| a final empty-queue observation. Duplicate suppression only improves it.
+solve-constant : RuntimeFunction → Either SparseConstantError SparseConstantResult
+solve-constant source =
+  runtime-blocks source
+    | blocks = walk-constant (S (S (nat-mul (flow-height source) (length blocks))))
+                 blocks (read-index blocks) [runtime-entry source] (initial-flow source) 0

@@ -1,0 +1,258 @@
+;;; Reflection.mon --- Agda-compatible reflected language and elaborator interface
+
+:author   Laluxx
+:version  0.1.0
+:keywords Agda reflection quotation metaprogramming elaboration HIR
+
+;;; Commentary:
+
+ Reflection is an *untrusted syntax description*, not a second proof kernel.
+ Reflected Term values may contain free variables, unsolved metavariables,
+ unsupported nodes or postulates; no Term is automatically a proof.
+
+ The constructors intentionally track the current Agda.Builtin.Reflection
+ family while using Monad's Unicode-first, keyword-free equations. Many
+ constructors are mutually recursive. Names and metavariables are opaque
+ compiler objects; their renderings are not their identity.
+
+ Further reference on trusted core type checking and erased derivations:
+ Bohdan Liesnikov & Jesper Cockx, APLAS 2024,
+ https://jesper.sikanda.be/files/building-a-cbc-type-checker.pdf
+ See Logic.Derivation.CorrectByConstruction and its source contract.
+
+ Elaborator effects belong to abstract TC. Only the compiler may implement
+ TC primitives, mutate the environment or discharge constraints. In
+ particular, quoting is not proof checking and declaring a definition does
+ not grant a theorem certificate.
+
+;;; Code:
+
+import Primitive
+import Builtin.Bool
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Word
+import Builtin.Float
+import Builtin.Char
+import Builtin.String
+import Builtin.List
+import Builtin.Sigma
+import Builtin.Unit
+
+module Builtin.Reflection where
+
+
+;;; I. Stable, opaque compiler identities and mathematical fixity
+
+primitive Name : Set
+primitive Meta : Set
+
+primitive primQNameEquality  : Name → Name → Bool
+primitive primQNameLess      : Name → Name → Bool
+primitive primShowQName      : Name → String
+
+primitive primMetaEquality : Meta → Meta → Bool
+primitive primMetaLess     : Meta → Meta → Bool
+primitive primShowMeta     : Meta → String
+primitive primMetaToNat    : Meta → Nat
+
+
+data Associativity :: Set
+  left-assoc  : Associativity
+  right-assoc : Associativity
+  non-assoc   : Associativity
+
+
+data Precedence :: Set
+  related   : Float → Precedence
+  unrelated : Precedence
+
+
+data Fixity :: Set
+  fixity : Associativity → Precedence → Fixity
+
+primitive primQNameFixity    : Name → Fixity
+primitive primQNameToWord64s : Name → Σ Word64 (λ _ → Word64)
+
+
+;;; II. Argument modalities must survive quotation, HIR, and reconstruction
+
+data Visibility :: Set
+  visible   : Visibility
+  hidden    : Visibility
+  instance′ : Visibility
+
+
+data Relevance :: Set
+  relevant   : Relevance
+  irrelevant : Relevance
+
+
+data Quantity :: Set
+  quantity-0 : Quantity
+  quantity-ω : Quantity
+
+
+data Modality :: Set
+  modality : Relevance → Quantity → Modality
+
+
+data ArgInfo :: Set
+  arg-info : Visibility → Modality → ArgInfo
+
+
+data Arg {ℓ : Level} (A : Set ℓ) :: Set ℓ
+  arg : ArgInfo → A → Arg A
+
+
+data Abs {ℓ : Level} (A : Set ℓ) :: Set ℓ
+  abs : String → A → Abs A
+
+
+;;; III. Incomplete elaboration is observable, never silently solved
+
+data Blocker :: Set
+  blockerAny  : List Blocker → Blocker
+  blockerAll  : List Blocker → Blocker
+  blockerMeta : Meta → Blocker
+
+
+;;; IV. Source literals, including opaque quotation identities
+
+data Literal :: Set
+  nat    : Nat → Literal
+  word64 : Word64 → Literal
+  float  : Float → Literal
+  char   : Char → Literal
+  string : String → Literal
+  name   : Name → Literal
+  meta   : Meta → Literal
+
+
+;;; V. Mutually recursive reflected syntax, using de Bruijn indices
+
+| The Agda spelling Type is a synonym of reflected Term, NOT Set ℓ.
+| Monad names this synonym ReflectedType to avoid universe confusion.
+| Telescope entries are oldest-to-newest, with dependent types scoped
+| by the preceding entries. Clause bodies see the entire telescope.
+
+mutual
+  data Term :: Set
+    var       : Nat → List (Arg Term) → Term
+    con       : Name → List (Arg Term) → Term
+    def       : Name → List (Arg Term) → Term
+    lam       : Visibility → Abs Term → Term
+    pat-lam   : List Clause → List (Arg Term) → Term
+    pi        : Arg Term → Abs Term → Term
+    agda-sort : Sort → Term
+    lit       : Literal → Term
+    meta      : Meta → List (Arg Term) → Term
+    unknown   : Term
+
+  data Sort :: Set
+    set     : Term → Sort
+    lit     : Nat → Sort
+    prop    : Term → Sort
+    propLit : Nat → Sort
+    inf     : Nat → Sort
+    unknown : Sort
+
+  data Pattern :: Set
+    con    : Name → List (Arg Pattern) → Pattern
+    dot    : Term → Pattern
+    var    : Nat → Pattern
+    lit    : Literal → Pattern
+    proj   : Name → Pattern
+    absurd : Nat → Pattern
+
+  data Clause :: Set
+    clause        : Telescope → List (Arg Pattern) → Term → Clause
+    absurd-clause : Telescope → List (Arg Pattern) → Clause
+
+  Telescope : Set
+  Telescope = List (Σ String (λ _ → Arg Term))
+
+ReflectedType = Term
+
+
+;;; VI. Reflected declarations are descriptions, not kernel declarations
+
+data Definition :: Set
+  function    : List Clause → Definition
+  data-type   : Nat → List Name → Definition
+  record-type : Name → List (Arg Name) → Definition
+  data-cons   : Name → Quantity → Definition
+  axiom       : Definition
+  prim-fun    : Definition
+
+
+data ErrorPart :: Set
+  strErr  : String → ErrorPart
+  termErr : Term → ErrorPart
+  pattErr : Pattern → ErrorPart
+  nameErr : Name → ErrorPart
+
+
+;;; VII. Compiler-owned type-checking computation
+
+| TC has NO user-defined constructors, no unsafe run-to-proof operation,
+| and no generic coercion from IO, Bool, syntax, HIR, or external tools.
+| TC effects execute only under the compile-time elaboration engine.
+
+primitive TC : Set ℓ → Set ℓ
+
+primitive returnTC       : {A : Set ℓ} → A → TC A
+primitive bindTC         : {A : Set ℓₐ} {B : Set ℓᵦ} → TC A → (A → TC B) → TC B
+primitive unify          : Term → Term → TC ⊤
+primitive typeError      : List ErrorPart → TC A
+primitive inferType      : Term → TC ReflectedType
+primitive checkType      : Term → ReflectedType → TC Term
+primitive normalise      : Term → TC Term
+primitive reduce         : Term → TC Term
+primitive catchTC        : TC A → TC A → TC A
+primitive quoteTC        : A → TC Term
+primitive unquoteTC      : Term → TC A
+primitive quoteωTC       : {A : Setω} → A → TC Term
+primitive getContext     : TC Telescope
+primitive extendContext  : String → Arg ReflectedType → TC A → TC A
+primitive inContext      : Telescope → TC A → TC A
+primitive freshName      : String → TC Name
+primitive declareDef     : Arg Name → ReflectedType → TC ⊤
+primitive declarePostulate : Arg Name → ReflectedType → TC ⊤
+primitive declareData    : Name → Nat → ReflectedType → TC ⊤
+primitive defineData     : Name → List (Σ Name (λ _ → Σ Quantity (λ _ → ReflectedType))) → TC ⊤
+primitive defineFun      : Name → List Clause → TC ⊤
+primitive getType        : Name → TC ReflectedType
+primitive getDefinition  : Name → TC Definition
+primitive blockTC        : Blocker → TC A
+primitive commitTC       : TC ⊤
+primitive isMacro        : Name → TC Bool
+primitive pragmaForeign  : String → String → TC ⊤
+primitive pragmaCompile  : String → Name → String → TC ⊤
+primitive withNormalisation : Bool → TC A → TC A
+primitive askNormalisation  : TC Bool
+primitive withReconstructed : Bool → TC A → TC A
+primitive askReconstructed  : TC Bool
+primitive withExpandLast    : Bool → TC A → TC A
+primitive askExpandLast     : TC Bool
+primitive withReduceDefs   : Σ Bool (λ _ → List Name) → TC A → TC A
+primitive askReduceDefs    : TC (Σ Bool (λ _ → List Name))
+primitive formatErrorParts : List ErrorPart → TC String
+primitive debugPrint       : String → Nat → List ErrorPart → TC ⊤
+primitive noConstraints    : TC A → TC A
+primitive workOnTypes      : TC A → TC A
+primitive runSpeculative   : TC (Σ A (λ _ → Bool)) → TC A
+primitive getInstances     : Meta → TC (List Term)
+primitive solveInstanceConstraints : TC ⊤
+primitive checkFromStringTC : String → ReflectedType → TC Term
+
+
+;;; VIII. Derived, ordinary total functions (NOT compiler primitives)
+
+blockOnMeta : Meta → TC A
+blockOnMeta m = blockTC (blockerMeta m)
+
+| A successful unquote still requires type checking and subsequent kernel
+| rechecking of the elaborated proof term. Any external IO must remain
+| effectful and untrusted; even declarePostulate cannot silently mint a
+| proof under an axiom-free theorem policy.

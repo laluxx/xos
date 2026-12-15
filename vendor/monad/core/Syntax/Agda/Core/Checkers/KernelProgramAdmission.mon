@@ -1,0 +1,144 @@
+;;; KernelProgramAdmission.mon --- Atomic source-to-kernel program checking
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core mutaform self-host total compiler-admission
+
+;;; Commentary:
+
+ The fundamental compiler transaction is now represented in Monad: a
+ sequence of declarations, an original well-scoped context, and a sequence
+ of requested typing/reduction goals. The ONLY successful publication is
+ a proof package in the final signature, after all earlier steps pass.
+
+ This is a vertical slice over the existing KernelSignature, SCExpr,
+ KernelAdmission and KernelProgramChecking. There is no copy of an AST,
+ typechecker, reduction machine, or constructor registry. Kernel contexts
+ are formed in the admitted signature, so generated family types may be
+ used as local binder types without pretending they are old definitions.
+
+ Errors do not return partially published signatures. The statement of
+ the output is bound to its exact original ordinary-prefix signature.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelProgramGoals
+import Syntax.Agda.Core.Checkers.KernelAdmission
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelProgramChecking
+
+module Syntax.Agda.Core.Checkers.KernelProgramAdmission where
+
+
+;;; I. One source-level request: declarations followed by dependent goals
+
+| KernelRequest and KernelGoal both hold the ORIGINAL core syntax. This
+| wrapper only fixes their atomic ordering; no second term language exists.
+data KernelProgram :: Nat → Set
+  Program : List KernelRequest → List (KernelGoal n) → KernelProgram n
+
+program-declarations : KernelProgram n → List KernelRequest
+program-declarations (Program requests _) = requests
+
+program-goals : KernelProgram n → List (KernelGoal n)
+program-goals (Program _ goals) = goals
+
+
+;;; II. Check context formation in the same newly admitted kernel
+
+data KernelContextError :: Set
+  ContextTypeRejected : Nat → KernelSortError → KernelContextError
+
+| Each binder is checked against its precise preceding context. This
+| recursive check is necessary: an arbitrary Context n is only scoped.
+check-program-context : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  Either KernelContextError (KernelValidContext kernel Γ)
+check-program-context _ _ Empty = Right KernelContextEmpty
+check-program-context fuel kernel (Extend Γ A) =
+  check-program-context fuel kernel Γ
+    | Left err → Left err
+    | Right previous →
+        check-kernel-sort fuel kernel Γ A
+          | Left err → Left (ContextTypeRejected (context-length Γ) err)
+          | Right (SortInKernel ℓ formed) →
+              Right (KernelContextExtend previous formed)
+
+
+;;; III. Intrinsically typed, atomically committed program
+
+| Neither a successful declaration prefix nor a successfully checked
+| leading goal is exposed by the error type or the API. A successful
+| program owns the exact final signature and ALL goal derivations.
+data VerifiedKernelProgram :: Signature k → Context n → Set
+  CommittedProgram :
+    (requests : List KernelRequest) →
+    (goals : List (KernelGoal n)) →
+    (keys : List Nat) →
+    (kernel : KernelSignature Σ keys) →
+    KernelValidContext kernel Γ →
+    CheckedGoalBatch kernel Γ goals →
+    VerifiedKernelProgram Σ Γ
+
+committed-requests : VerifiedKernelProgram Σ Γ → List KernelRequest
+committed-requests (CommittedProgram requests _ _ _ _ _) = requests
+
+committed-goals : VerifiedKernelProgram Σ Γ → List (KernelGoal n)
+committed-goals (CommittedProgram _ goals _ _ _ _) = goals
+
+committed-key-count : VerifiedKernelProgram Σ Γ → Nat
+committed-key-count (CommittedProgram _ _ keys _ _ _) = length keys
+
+committed-goal-count : VerifiedKernelProgram Σ Γ → Nat
+committed-goal-count (CommittedProgram _ _ _ _ _ proofs) =
+  checked-goal-count proofs
+
+
+data KernelProgramError :: Set
+  DeclarationFailed : KernelAdmissionError → KernelProgramError
+  ContextFailed     : KernelContextError → KernelProgramError
+  GoalFailed        : KernelBatchError → KernelProgramError
+
+
+;;; IV. Actual executable Monad pipeline
+
+| This function receives a genuinely proof-carrying ordinary prefix, not
+| a caller's raw signature pretending to have been admitted. Raw input
+| is supported separately by the independent replay entrypoint.
+check-kernel-program : (fuel : Nat) →
+  (checked : CheckedSignature Σ) → (Γ : Context n) →
+  KernelProgram n → Either KernelProgramError (VerifiedKernelProgram Σ Γ)
+check-kernel-program fuel checked Γ (Program requests goals) =
+  admit-kernel-batch fuel (start-kernel checked) requests
+    | Left err → Left (DeclarationFailed err)
+    | Right (Transaction keys kernel) →
+        check-program-context fuel kernel Γ
+          | Left err → Left (ContextFailed err)
+          | Right context →
+              check-kernel-goals fuel kernel Γ goals
+                | Left err → Left (GoalFailed err)
+                | Right proofs →
+                    Right (CommittedProgram requests goals keys kernel
+                      context proofs)
+
+| Compiler-facing observations are intentionally minimal. A numeric report
+| is not a substitute for CommittedProgram's preserved proof objects.
+data KernelProgramReport :: Set
+  ProgramPublished : Nat → Nat → KernelProgramReport
+  ProgramRejected  : KernelProgramError → KernelProgramReport
+
+inspect-program : (fuel : Nat) →
+  (checked : CheckedSignature Σ) → (Γ : Context n) →
+  KernelProgram n → KernelProgramReport
+inspect-program fuel checked Γ program =
+  check-kernel-program fuel checked Γ program
+    | Left err → ProgramRejected err
+    | Right accepted →
+        ProgramPublished (committed-key-count accepted)
+          (committed-goal-count accepted)

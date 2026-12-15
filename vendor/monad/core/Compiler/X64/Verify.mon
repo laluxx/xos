@@ -1,0 +1,711 @@
+;;; Verify.mon --- Independent proof gate for AMD64 instruction selection
+
+:author   Laluxx
+:version  0.3.0
+:keywords compiler codegen independent-verifier machine-refinement sysv
+
+;;; Commentary:
+
+ Allocation and selection are separate trust boundaries.  A caller may
+ present a fabricated selected program, or mutate one instruction after
+ selection, without changing the previously accepted allocated CFG.  This
+ verifier therefore receives both the authenticated allocation and the raw
+ selected proposal.  It checks register binding and frame inventory again,
+ checks all structural block/terminator identities, replays native fragments
+ against independent abstract-machine steps, and compares observable words.
+
+ A normal fragment may consume scratch registers internally; only persistent
+ allocated registers, stack slots and immutable parameter homes are compared
+ at the boundary.  Scratch locations are additionally treated as volatile
+ for the successor instruction and checked by their *uses* inside a fragment.
+ A fragment may not alter the stack pointer or frame pointer.  The exact
+ prologue and return epilogue are checked separately and have explicit stack
+ shape obligations.  No hidden fallthrough, switch erasure or caller-save
+ assumption is permitted.
+
+ This does not certify object-code bytes, relocation fixups, full machine
+ word semantics or GC safety.  It is a mechanically executable checking
+ algorithm over two distinct instruction representations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Data.Nat
+import Compiler.SSA.Graph
+import Compiler.IR.Machine
+import Compiler.Alloc.Verify
+import Compiler.X64.ABI
+import Compiler.X64.ISA
+import Compiler.X64.Select
+import Compiler.X64.Semantics
+
+module Compiler.X64.Verify where
+
+
+;;; I. Explicit, narrow rejection reasons
+
+data NativeError :: Set
+  NativeTargetInvalid : TargetError → NativeError
+  NativeSelectionFailed : SelectionError → NativeError
+  WrongEntryBlock : NativeError
+  WrongParameterInventory : NativeError
+  WrongFrameLayout : NativeError
+  WrongNativeBlockInventory : NativeError
+  WrongNativeBlockOrder : NativeError
+  MissingNativeBlock : BlockId → NativeError
+  WrongFragmentInventory : BlockId → NativeError
+  NativeFragmentFailure : BlockId → Nat → StepError → NativeError
+  NativeObservableDifference : BlockId → Nat → NativeError
+  NativeTerminatorDifference : BlockId → NativeError
+  NativeTerminatorFlags : BlockId → NativeError
+  NativeReturnValueMismatch : BlockId → NativeError
+  NativeReturnFrameMismatch : BlockId → NativeError
+  NativeParameterCaptureFailure : ParamId → NativeError
+  NativePrologueInvalid : NativeError
+  NativeFrameOperationInsideBlock : BlockId → NativeError
+  NativeIllegalOpcode : BlockId → NativeError
+
+
+;;; II. A separate interpreter for *source* allocated machine steps
+
+read-abstract-operand : List RegisterBinding → MachineOperand →
+                        MachineState → Either StepError Meaning
+read-abstract-operand bindings (ReadImmediate constant) _
+  | fits-signed64? constant -> Right (ConstantWord constant)
+read-abstract-operand _ (ReadImmediate constant) _ =
+  Left (IncorrectImmediateWidth constant)
+read-abstract-operand _ (ReadParameter parameter) state =
+  read-word-memory (ParameterWord parameter) state
+read-abstract-operand bindings (ReadPhysical physical) state =
+  resolve-physical physical bindings
+    | Nothing = Left IllegalInstructionForm
+    | Just register = read-gpr register state
+
+read-abstract-operands : List RegisterBinding → List MachineOperand →
+                         MachineState → Either StepError (List Meaning)
+read-abstract-operands _ [] _ = Right []
+read-abstract-operands bindings (head ∷ rest) state =
+  read-abstract-operand bindings head state
+    | Left err = Left err
+    | Right first =
+        read-abstract-operands bindings rest state
+          | Left err = Left err
+          | Right tail = Right (first ∷ tail)
+
+step-abstract : List RegisterBinding → MachineInstruction →
+                MachineState → Either StepError MachineState
+step-abstract bindings (LoadSlot dst slot) state =
+  resolve-physical dst bindings
+    | Nothing = Left IllegalInstructionForm
+    | Just register =
+        read-word-memory (LocalWord slot) state
+          | Left err = Left err
+          | Right value = Right (write-gpr register value state)
+step-abstract bindings (StoreSlot slot physical) state =
+  resolve-physical physical bindings
+    | Nothing = Left IllegalInstructionForm
+    | Just register =
+        read-gpr register state
+          | Left err = Left err
+          | Right value = Right (write-memory (LocalWord slot) value state)
+step-abstract bindings (Transfer dest operand) state =
+  resolve-physical dest bindings
+    | Nothing = Left IllegalInstructionForm
+    | Just register =
+        read-abstract-operand bindings operand state
+          | Left err = Left err
+          | Right value = Right (write-gpr register value state)
+step-abstract bindings (Primitive dest operation operands) state =
+  resolve-physical dest bindings
+    | Nothing = Left IllegalInstructionForm
+    | Just register =
+        read-abstract-operands bindings operands state
+          | Left err = Left err
+          | Right values =
+              Right (write-gpr register (expected-primitive operation values) state)
+
+execute-abstract : List RegisterBinding → List MachineInstruction →
+                   MachineState → Either StepError MachineState
+execute-abstract _ [] state = Right state
+execute-abstract bindings (instruction ∷ rest) state =
+  step-abstract bindings instruction state
+    | Left err = Left err
+    | Right next = execute-abstract bindings rest next
+
+
+;;; III. Observational state equivalence ignores only explicit scratch units
+
+same-physical-in : List RegisterBinding → PhysId →
+                   MachineState → MachineState → Bool
+same-physical-in bindings physical first second =
+  resolve-physical physical bindings
+    | Nothing = False
+    | Just register = same-gpr-state? register first second
+
+same-persistent-registers? : List PhysId → List RegisterBinding →
+                             MachineState → MachineState → Bool
+same-persistent-registers? [] _ _ _ = True
+same-persistent-registers? (physical ∷ rest) bindings first second =
+  (same-physical-in bindings physical first second) and (same-persistent-registers? rest bindings first second)
+
+same-slot-in : SlotId → MachineState → MachineState → Bool
+same-slot-in slot first second =
+  same-memory-state? (LocalWord slot) first second
+
+same-spill-slots? : List SlotId → MachineState → MachineState → Bool
+same-spill-slots? [] _ _ = True
+same-spill-slots? (slot ∷ rest) first second =
+  (same-slot-in slot first second) and (same-spill-slots? rest first second)
+
+same-parameter-homes? : List ParameterHome →
+                        MachineState → MachineState → Bool
+same-parameter-homes? [] _ _ = True
+same-parameter-homes? (ParameterInFrame id _ ∷ rest) first second =
+  (same-memory-state? (ParameterWord id) first second) and (same-parameter-homes? rest first second)
+
+states-refine? : RegisterBank → List RegisterBinding → FramePlan →
+                 MachineState → MachineState → Bool
+states-refine? bank bindings frame expected actual =
+  (same-persistent-registers? (bank-allocatable-ids bank) bindings expected actual) and (states-refine-spill-parameters? frame expected actual)
+
+states-refine-spill-parameters? : FramePlan → MachineState → MachineState → Bool
+states-refine-spill-parameters? frame expected actual =
+  (same-spill-slots? (rangeⁿ (frame-spills frame)) expected actual) and (same-parameter-homes? (frame-parameters frame) expected actual)
+
+
+;;; IV. Prevent stack-pointer or frame-pointer mutation inside basic blocks
+
+is-frame-instruction? : Instruction → Bool
+is-frame-instruction? PushFramePointer = True
+is-frame-instruction? SetFramePointer = True
+is-frame-instruction? (ReserveFrame _) = True
+is-frame-instruction? ReleaseFrame = True
+is-frame-instruction? _ = False
+
+writes-frame-register? : Instruction → Bool
+writes-frame-register? instruction =
+  any-frame-write? (instruction-writes instruction)
+
+any-frame-write? : List GPR → Bool
+any-frame-write? [] = False
+any-frame-write? (register ∷ rest) =
+  is-reserved? register or any-frame-write? rest
+
+| Restrict the native memory namespace, not merely the final symbolic
+| observation.  Writing an extra forged stack slot would otherwise be
+| invisible to a checker that compares only owned slots.
+valid-read-memory? : FramePlan → Memory → Bool
+valid-read-memory? frame (LocalWord slot) = slot < frame-spills frame
+valid-read-memory? frame (ParameterWord parameter) =
+  find-parameter parameter (frame-parameters frame)
+    | Nothing = False
+    | Just _ = True
+valid-read-memory? _ (IncomingArgument _) = False
+
+valid-write-memory? : FramePlan → Memory → Bool
+valid-write-memory? frame (LocalWord slot) = slot < frame-spills frame
+valid-write-memory? _ _ = False
+
+valid-word-source? : FramePlan → WordSource → Bool
+valid-word-source? _ (FromGPR _) = True
+valid-word-source? frame (FromMemory address) =
+  valid-read-memory? frame address
+valid-word-source? _ (FromSigned32 constant) = fits-signed32? constant
+
+instruction-word-source : Instruction → Maybe WordSource
+instruction-word-source (Move64 _ source) = Just source
+instruction-word-source (Add64 _ source) = Just source
+instruction-word-source (Sub64 _ source) = Just source
+instruction-word-source (Multiply64 _ source) = Just source
+instruction-word-source (And64 _ source) = Just source
+instruction-word-source (Or64 _ source) = Just source
+instruction-word-source (Xor64 _ source) = Just source
+instruction-word-source (Compare64 _ source) = Just source
+instruction-word-source _ = Nothing
+
+safe-native-reads? : FramePlan → Instruction → Bool
+safe-native-reads? frame instruction =
+  instruction-word-source instruction
+    | Nothing = True
+    | Just source = valid-word-source? frame source
+
+safe-native-writes? : FramePlan → Instruction → Bool
+safe-native-writes? frame instruction =
+  safe-memory-writes? frame (instruction-memory-writes instruction)
+
+safe-memory-writes? : FramePlan → List Memory → Bool
+safe-memory-writes? _ [] = True
+safe-memory-writes? frame (address ∷ rest) =
+  (valid-write-memory? frame address) and (safe-memory-writes? frame rest)
+
+safe-written-registers? : List RegisterBinding → Instruction → Bool
+safe-written-registers? bindings instruction =
+  writes-bound? (binding-registers bindings) (instruction-writes instruction)
+
+writes-bound? : List GPR → List GPR → Bool
+writes-bound? _ [] = True
+writes-bound? allowed (register ∷ rest) =
+  (register-member? register allowed) and (writes-bound? allowed rest)
+
+safe-body-instruction? : FramePlan → List RegisterBinding → Instruction → Bool
+safe-body-instruction? frame bindings instruction =
+  (not (is-frame-instruction? instruction)) and (safe-body-instruction-after-frame? frame bindings instruction)
+
+safe-body-instruction-after-frame? : FramePlan → List RegisterBinding →
+                                    Instruction → Bool
+safe-body-instruction-after-frame? frame bindings instruction =
+  (not (writes-frame-register? instruction)) and (safe-body-instruction-memory? frame bindings instruction)
+
+safe-body-instruction-memory? : FramePlan → List RegisterBinding →
+                                Instruction → Bool
+safe-body-instruction-memory? frame bindings instruction =
+  (safe-native-reads? frame instruction) and (safe-body-instruction-writes? frame bindings instruction)
+
+safe-body-instruction-writes? : FramePlan → List RegisterBinding →
+                                Instruction → Bool
+safe-body-instruction-writes? frame bindings instruction =
+  (safe-native-writes? frame instruction) and ((safe-written-registers? bindings instruction) and (is-encodable-operation? instruction))
+
+safe-body? : FramePlan → List RegisterBinding → List Instruction → Bool
+safe-body? _ _ [] = True
+safe-body? frame bindings (head ∷ rest) =
+  (safe-body-instruction? frame bindings head) and (safe-body? frame bindings rest)
+
+safe-fragments? : FramePlan → List RegisterBinding →
+                  List (List Instruction) → Bool
+safe-fragments? _ _ [] = True
+safe-fragments? frame bindings (head ∷ rest) =
+  (safe-body? frame bindings head) and (safe-fragments? frame bindings rest)
+
+
+;;; V. Check every execution fragment without sharing a selector algorithm
+
+check-fragment : RegisterBank → List RegisterBinding → FramePlan →
+                 BlockId → Nat → List MachineInstruction →
+                 List Instruction → Either NativeError ()
+check-fragment bank bindings frame block index machine native =
+  check-fragment-machine-result bank bindings frame block index native (initial-body-state bindings frame) (execute-abstract bindings machine (initial-body-state bindings frame))
+
+check-fragment-machine-result : RegisterBank → List RegisterBinding → FramePlan →
+                               BlockId → Nat → List Instruction →
+                               MachineState → Either StepError MachineState →
+                               Either NativeError ()
+check-fragment-machine-result _ _ _ block index _ _ (Left err) =
+  Left (NativeFragmentFailure block index err)
+check-fragment-machine-result bank bindings frame block index native initial (Right expected) =
+  check-fragment-native-result bank bindings frame block index expected (execute-native native initial)
+
+check-fragment-native-result : RegisterBank → List RegisterBinding → FramePlan →
+                              BlockId → Nat → MachineState →
+                              Either StepError MachineState →
+                              Either NativeError ()
+check-fragment-native-result _ _ _ block index _ (Left err) =
+  Left (NativeFragmentFailure block index err)
+check-fragment-native-result bank bindings frame block index expected (Right actual) =
+  (if states-refine? bank bindings frame expected actual
+   then Right ()
+   else Left (NativeObservableDifference block index))
+
+check-fragments : RegisterBank → List RegisterBinding → FramePlan →
+                  BlockId → Nat → List (List MachineInstruction) →
+                  List (List Instruction) → Either NativeError ()
+check-fragments _ _ _ _ _ [] [] = Right ()
+check-fragments bank bindings frame block index (machine ∷ more) (native ∷ rest) =
+  check-fragment bank bindings frame block index machine native
+    | Left err = Left err
+    | Right _ = check-fragments bank bindings frame block (S index) more rest
+check-fragments _ _ _ block _ _ _ = Left (WrongFragmentInventory block)
+
+
+;;; VI. The terminal observation is checked after preparation
+
+machine-operand-observation : List RegisterBinding → MachineOperand →
+                              Either StepError Meaning
+machine-operand-observation bindings operand =
+  read-abstract-operand bindings operand
+    (initial-body-state bindings (NativeFrame 0 [] 0))
+
+read-terminal-source : List RegisterBinding → MachineOperand →
+                       MachineState → Either StepError Meaning
+read-terminal-source = read-abstract-operand
+
+check-native-term : List RegisterBinding → FramePlan →
+                    BlockId → MachineTerminator → Terminal →
+                    MachineState → MachineState → Either NativeError ()
+check-native-term _ _ block (MachineJump expected) (JumpBlock actual) _ _ =
+  (if (nat-equal? expected actual)
+   then Right ()
+   else Left (NativeTerminatorDifference block))
+check-native-term bindings _ block (MachineBranch operand yes no)
+                  (BranchNonzero a b) expectedState native =
+  (if ((nat-equal? yes a) and (nat-equal? no b))
+   then (check-branch-source-result block
+          (read-terminal-source bindings operand expectedState)
+          (state-flags native))
+   else Left (NativeTerminatorDifference block))
+check-native-term bindings frame block (MachineReturn operand) ReturnWord expectedState native =
+  (check-return-source-result block
+    (read-terminal-source bindings operand expectedState)
+    (read-gpr RAX native))
+check-native-term _ _ block (MachineTrap reason) (RaiseTrap same) _ _ =
+  (if (nat-equal? reason same)
+   then Right ()
+   else Left (NativeTerminatorDifference block))
+check-native-term _ _ block _ _ _ _ = Left (NativeTerminatorDifference block)
+
+check-branch-source-result : BlockId → Either StepError Meaning →
+                             SymbolicFlags → Either NativeError ()
+check-branch-source-result block (Left _) _ =
+  Left (NativeTerminatorFlags block)
+check-branch-source-result block (Right expected) (TestedWord actual) =
+  (if meaning=? expected actual
+   then Right ()
+   else Left (NativeTerminatorFlags block))
+check-branch-source-result block (Right _) _ =
+  Left (NativeTerminatorFlags block)
+
+check-return-source-result : BlockId → Either StepError Meaning →
+                             Either StepError Meaning → Either NativeError ()
+check-return-source-result block (Left _) _ =
+  Left (NativeReturnValueMismatch block)
+check-return-source-result block (Right _) (Left _) =
+  Left (NativeReturnValueMismatch block)
+check-return-source-result block (Right expected) (Right actual) =
+  (if meaning=? expected actual
+   then Right ()
+   else Left (NativeReturnValueMismatch block))
+
+| Here the machine's own preparation must be replayed first.  The selected
+| terminal body may change scratch registers, but never persistent homes.
+| SysV returns in RAX.  The final MOV to RAX is permitted to replace a live
+| allocator home only on the terminal return edge, never in the body.
+same-physical-except-return? : List PhysId → List RegisterBinding →
+                               MachineState → MachineState → Bool
+same-physical-except-return? [] _ _ _ = True
+same-physical-except-return? (physical ∷ rest) bindings first second =
+  resolve-physical physical bindings
+    | Nothing = False
+    | Just register =
+        ((register=? register RAX) or (same-gpr-state? register first second)) and (same-physical-except-return? rest bindings first second)
+
+return-states-refine? : RegisterBank → List RegisterBinding → FramePlan →
+                        MachineState → MachineState → Bool
+return-states-refine? bank bindings frame expected actual =
+  (same-physical-except-return? (bank-allocatable-ids bank) bindings expected actual) and (return-states-refine-memory? frame expected actual)
+
+return-states-refine-memory? : FramePlan → MachineState → MachineState → Bool
+return-states-refine-memory? frame expected actual =
+  (same-spill-slots? (rangeⁿ (frame-spills frame)) expected actual) and (same-parameter-homes? (frame-parameters frame) expected actual)
+
+preparation-states-refine? : RegisterBank → List RegisterBinding → FramePlan →
+                             MachineTerminator → MachineState → MachineState → Bool
+preparation-states-refine? bank bindings frame (MachineReturn _) expected actual =
+  return-states-refine? bank bindings frame expected actual
+preparation-states-refine? bank bindings frame _ expected actual =
+  states-refine? bank bindings frame expected actual
+
+check-preparation : RegisterBank → List RegisterBinding → FramePlan →
+                    BlockId → List MachineInstruction → MachineTerminator →
+                    List Instruction → Terminal → Either NativeError ()
+check-preparation bank bindings frame block machine term native end =
+  initial-body-state bindings frame
+    | initial =
+        execute-abstract bindings machine initial
+          | Left err = Left (NativeFragmentFailure block 0 err)
+          | Right expected =
+              execute-native native initial
+                | Left err = Left (NativeFragmentFailure block 0 err)
+                | Right actual
+                  | not (preparation-states-refine? bank bindings frame term expected actual) ->
+                      Left (NativeObservableDifference block 0)
+                  | otherwise -> check-native-term bindings frame block term end expected actual
+
+
+;;; VII. Prologue replay: incoming arguments must become immutable homes
+
+seed-parameter-incoming : Nat → List ParamId → MachineState → MachineState
+seed-parameter-incoming _ [] state = state
+seed-parameter-incoming index (parameter ∷ rest) state =
+  incoming-at index
+    | IncomingRegister register ->
+        seed-parameter-incoming (S index) rest
+          (write-gpr register (IncomingParameter parameter) state)
+    | IncomingStack offset ->
+        seed-parameter-incoming (S index) rest
+          (write-memory (IncomingArgument offset)
+            (IncomingParameter parameter) state)
+
+seed-unused-parameters : List ParameterHome → List (Memory, Meaning)
+seed-unused-parameters [] = []
+seed-unused-parameters (ParameterInFrame parameter _ ∷ rest) =
+  (ParameterWord parameter , UninitializedParameter parameter) ∷ (seed-unused-parameters rest)
+
+initial-prologue-state : List RegisterBinding → FramePlan →
+                         List ParamId → MachineState
+initial-prologue-state bindings frame params =
+  seed-parameter-incoming Z params
+    (NativeState
+      (seed-architectural bindings all-architectural-registers)
+      (seed-local-slots (rangeⁿ (frame-spills frame)) ++
+       seed-unused-parameters (frame-parameters frame))
+      FlagsUnavailable)
+
+all-parameters-captured? : List ParamId → MachineState → Bool
+all-parameters-captured? [] _ = True
+all-parameters-captured? (parameter ∷ rest) state =
+  read-word-memory (ParameterWord parameter) state
+    | Left _ = False
+    | Right actual =
+        (meaning=? (IncomingParameter parameter) actual) and (all-parameters-captured? rest state)
+
+canonical-prologue-shape? : FramePlan → List Instruction → Bool
+canonical-prologue-shape? frame
+  (PushFramePointer ∷ SetFramePointer ∷ ReserveFrame bytes ∷ rest) =
+    (nat-equal? bytes (frame-bytes frame)) and (no-frame-operations? rest)
+canonical-prologue-shape? _ _ = False
+
+no-frame-operations? : List Instruction → Bool
+no-frame-operations? [] = True
+no-frame-operations? (head ∷ rest) =
+  (not (is-frame-instruction? head)) and (no-frame-operations? rest)
+
+| Independent ABI construction: unlike the selector this verifier produces
+| the canonical capture sequence directly from SysV argument positions.
+| A malicious proposal cannot insert extra loads, stores or register writes.
+reference-capture : GPR → Nat → ParamId → List Instruction
+reference-capture scratch position parameter =
+  reference-capture-at scratch parameter (incoming-at position)
+
+reference-capture-at : GPR → ParamId → Incoming → List Instruction
+reference-capture-at _ parameter (IncomingRegister register) =
+  [Move64ToMemory (ParameterWord parameter) register]
+reference-capture-at scratch parameter (IncomingStack offset) =
+  [ Move64 scratch (FromMemory (IncomingArgument offset))
+  , Move64ToMemory (ParameterWord parameter) scratch ]
+
+reference-captures : GPR → Nat → List ParamId → List Instruction
+reference-captures _ _ [] = []
+reference-captures scratch position (parameter ∷ rest) =
+  reference-capture scratch position parameter ++
+    reference-captures scratch (S position) rest
+
+reference-prologue : RegisterBank → List RegisterBinding →
+                     FramePlan → List ParamId → Either NativeError (List Instruction)
+reference-prologue bank bindings frame params =
+  reference-prologue-from-scratch bindings frame params
+    (bank-scratch-ids bank)
+
+reference-prologue-from-scratch : List RegisterBinding → FramePlan →
+                                 List ParamId → List PhysId →
+                                 Either NativeError (List Instruction)
+reference-prologue-from-scratch _ _ _ [] = Left NativePrologueInvalid
+reference-prologue-from-scratch bindings frame params (physical ∷ _) =
+  reference-prologue-resolved bindings frame params
+    (resolve-physical physical bindings)
+
+reference-prologue-resolved : List RegisterBinding → FramePlan →
+                              List ParamId → Maybe GPR →
+                              Either NativeError (List Instruction)
+reference-prologue-resolved _ _ _ Nothing = Left NativePrologueInvalid
+reference-prologue-resolved _ frame params (Just scratch) =
+  Right ([PushFramePointer , SetFramePointer ,
+          ReserveFrame (frame-bytes frame)] ++
+         reference-captures scratch Z params)
+
+verify-prologue : RegisterBank → List RegisterBinding → FramePlan →
+                  List ParamId → List Instruction → Either NativeError ()
+verify-prologue bank bindings frame params code =
+  reference-prologue bank bindings frame params
+    | Left err = Left err
+    | Right expected
+      | not (instructions=? code expected) -> Left NativePrologueInvalid
+      | not (canonical-prologue-shape? frame code) -> Left NativePrologueInvalid
+      | otherwise ->
+          execute-native code (initial-prologue-state bindings frame params)
+            | Left _ = Left NativePrologueInvalid
+            | Right after
+              | all-parameters-captured? params after -> Right ()
+              | otherwise -> Left NativePrologueInvalid
+
+
+;;; VIII. Exit shape and exact block correspondence
+
+remove-final-release : List Instruction → Maybe (List Instruction)
+remove-final-release [] = Nothing
+remove-final-release (ReleaseFrame ∷ []) = Just []
+remove-final-release (head ∷ rest) =
+  remove-final-release rest
+    | Nothing = Nothing
+    | Just before = Just (head ∷ before)
+
+| The return is permitted to write the ABI result register RAX even when
+| that register does not occur in the allocation bank.
+return-instructions-safe? : FramePlan → List RegisterBinding →
+                            List Instruction → Bool
+return-instructions-safe? frame bindings instructions =
+  return-instructions-safe-loop? frame (RAX ∷ binding-registers bindings) instructions
+
+return-instructions-safe-loop? : FramePlan → List GPR →
+                                 List Instruction → Bool
+return-instructions-safe-loop? _ _ [] = True
+return-instructions-safe-loop? frame allowed (instruction ∷ rest) =
+  (return-instruction-safe? frame allowed instruction) and
+  (return-instructions-safe-loop? frame allowed rest)
+
+return-instruction-safe? : FramePlan → List GPR → Instruction → Bool
+return-instruction-safe? frame allowed instruction =
+  (not (is-frame-instruction? instruction)) and
+  (return-instruction-not-frame-write? frame allowed instruction)
+
+return-instruction-not-frame-write? : FramePlan → List GPR → Instruction → Bool
+return-instruction-not-frame-write? frame allowed instruction =
+  (not (writes-frame-register? instruction)) and
+  (return-instruction-native-access-safe? frame allowed instruction)
+
+return-instruction-native-access-safe? : FramePlan → List GPR →
+                                         Instruction → Bool
+return-instruction-native-access-safe? frame allowed instruction =
+  (safe-native-reads? frame instruction) and (return-instruction-write-safe? frame allowed instruction)
+
+return-instruction-write-safe? : FramePlan → List GPR → Instruction → Bool
+return-instruction-write-safe? frame allowed instruction =
+  (safe-native-writes? frame instruction) and ((writes-bound? allowed (instruction-writes instruction)) and (is-encodable-operation? instruction))
+
+exit-shape? : FramePlan → List RegisterBinding → MachineTerminator →
+              List Instruction → Bool
+exit-shape? frame bindings (MachineReturn _) instructions =
+  remove-final-release instructions
+    | Nothing = False
+    | Just body = return-instructions-safe? frame bindings body
+exit-shape? frame bindings _ instructions = safe-body? frame bindings instructions
+
+check-native-block : RegisterBank → List RegisterBinding → FramePlan →
+                     MachineBlock → NativeBlock → Either NativeError ()
+check-native-block bank bindings frame
+  (AllocatedBlock id fragments prep end)
+  (NativeBasicBlock name nativeFragments nativePrep terminal) =
+  (check-native-block-order bank bindings frame id name fragments prep end nativeFragments nativePrep terminal)
+
+check-native-block-order : RegisterBank → List RegisterBinding → FramePlan →
+                           BlockId → BlockId →
+                           List (List MachineInstruction) → List Instruction →
+                           MachineTerminator → List (List Instruction) →
+                           List Instruction → Terminal →
+                           Either NativeError ()
+check-native-block-order bank bindings frame id name fragments prep end
+                          nativeFragments nativePrep terminal =
+  (if (nat-equal? id name)
+   then (check-native-block-fragments bank bindings frame id fragments prep end nativeFragments nativePrep terminal)
+   else Left WrongNativeBlockOrder)
+
+check-native-block-fragments : RegisterBank → List RegisterBinding → FramePlan →
+                               BlockId → List (List MachineInstruction) →
+                               List Instruction → MachineTerminator →
+                               List (List Instruction) → List Instruction →
+                               Terminal → Either NativeError ()
+check-native-block-fragments bank bindings frame id fragments prep end
+                             nativeFragments nativePrep terminal =
+  (if safe-fragments? frame bindings nativeFragments
+   then (check-native-block-exit bank bindings frame id fragments prep end nativeFragments nativePrep terminal)
+   else Left (NativeFrameOperationInsideBlock id))
+
+check-native-block-exit : RegisterBank → List RegisterBinding → FramePlan →
+                          BlockId → List (List MachineInstruction) →
+                          List Instruction → MachineTerminator →
+                          List (List Instruction) → List Instruction →
+                          Terminal → Either NativeError ()
+check-native-block-exit bank bindings frame id fragments prep end
+                         nativeFragments nativePrep terminal =
+  (if exit-shape? frame bindings end nativePrep
+   then (check-native-block-fragment-result bank bindings frame id prep end nativePrep terminal (check-fragments bank bindings frame id Z fragments nativeFragments))
+   else Left (NativeReturnFrameMismatch id))
+
+check-native-block-fragment-result : RegisterBank → List RegisterBinding →
+                                     FramePlan → BlockId → List Instruction →
+                                     MachineTerminator → List Instruction →
+                                     Terminal → Either NativeError () →
+                                     Either NativeError ()
+check-native-block-fragment-result _ _ _ _ _ _ _ _ (Left err) = Left err
+check-native-block-fragment-result bank bindings frame id prep end nativePrep
+                                    terminal (Right _) =
+  check-preparation bank bindings frame id prep end nativePrep terminal
+
+check-native-blocks : RegisterBank → List RegisterBinding → FramePlan →
+                      List MachineBlock → List NativeBlock → Either NativeError ()
+check-native-blocks _ _ _ [] [] = Right ()
+check-native-blocks bank bindings frame (machine ∷ ms) (native ∷ ns) =
+  check-native-block bank bindings frame machine native
+    | Left err = Left err
+    | Right _ = check-native-blocks bank bindings frame ms ns
+check-native-blocks _ _ _ _ _ = Left WrongNativeBlockInventory
+
+
+;;; IX. A sealed result, created only by the independent gate
+
+data VerifiedNative :: Set
+  NativeAccepted : VerifiedMachine → List RegisterBinding →
+                   NativeProgram → VerifiedNative
+
+accepted-native : VerifiedNative → NativeProgram
+accepted-native (NativeAccepted _ _ native) = native
+
+accepted-native-compiler : VerifiedNative → VerifiedMachine
+accepted-native-compiler (NativeAccepted machine _ _) = machine
+
+verify-native : VerifiedMachine → List RegisterBinding → NativeProgram →
+                Either NativeError VerifiedNative
+verify-native original bindings proposed =
+  accepted-machine original
+    | AllocatedCFG entry params spills blocks =
+        validate-bindings (accepted-bank original) bindings
+          | Left err = Left (NativeTargetInvalid err)
+          | Right checked =
+              plan-frame spills params
+                | Left err = Left (NativeTargetInvalid err)
+                | Right expectedFrame
+                  | not (nat-equal? (native-entry proposed) entry) -> Left WrongEntryBlock
+                  | not (set=? (native-parameters proposed) params and
+                           nat-equal? (length (native-parameters proposed)) (length params)) ->
+                      Left WrongParameterInventory
+                  | not (valid-frame? spills params (native-frame proposed)) ->
+                      Left WrongFrameLayout
+                  | not (set=? (machine-names blocks)
+                                 (native-block-names (native-blocks proposed))) ->
+                      Left WrongNativeBlockInventory
+                  | otherwise ->
+                      verify-prologue (accepted-bank original) checked expectedFrame params
+                        (native-prologue proposed)
+                        | Left err = Left err
+                        | Right _ =
+                            check-native-blocks (accepted-bank original)
+                              checked expectedFrame blocks (native-blocks proposed)
+                              | Left err = Left err
+                              | Right _ =
+                                  Right (NativeAccepted original checked proposed)
+
+
+;;; X. Complete native compiler entry point
+
+data NativeCompilationFailure :: Set
+  NativeAllocationFailed : AllocatedCompilationFailure → NativeCompilationFailure
+  NativeSelectionRejected : SelectionError → NativeCompilationFailure
+  NativeVerificationRejected : NativeError → NativeCompilationFailure
+
+compile-to-native : Nat → RegisterBank → List RegisterBinding → SourceCFG →
+                    Either NativeCompilationFailure VerifiedNative
+compile-to-native budget bank bindings source =
+  compile-to-machine budget bank source
+    | Left err = Left (NativeAllocationFailed err)
+    | Right accepted =
+        propose-native accepted bindings
+          | Left err = Left (NativeSelectionRejected err)
+          | Right candidate =
+              verify-native accepted bindings candidate
+                | Left err = Left (NativeVerificationRejected err)
+                | Right native = Right native

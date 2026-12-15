@@ -1,0 +1,452 @@
+;;; ProgramPoint.mon --- Exact instruction-boundary liveness from verified flow
+
+:author   Laluxx
+:version  0.8.0
+:keywords compiler live-interval effects calls pointwise SSA
+
+;;; Commentary:
+
+ Block-level In/Out is insufficient for register allocation, GC maps, or
+ caller-save analysis.  We need the precise values immediately before and
+ after each instruction, taking its definition into account.  This module
+ owns that computation ONCE, for all instruction languages whose read/write
+ sets can be projected into the canonical natural-identifier domain.
+
+ A BlockProgram associates an independently supplied list of Step facts with
+ a named FlowNode and an explicit terminal read-set.  The verifier derives
+ the block's upward-exposed Use and Def from lexical order, and refuses the
+ trace if those facts disagree with the already-verified CFG node.
+
+ At a block boundary, out[b] includes successor-edge phi uses.  Terminal
+ uses are read at the end of the block, before control is transferred.
+ Starting there, the reverse equation is
+
+               Before(i) = Read(i) ∪ (After(i) ∖ Write(i)).
+
+ Phi outputs are declared in entry-defs and conceptually written upon entry.
+ They are NOT represented as a sequence of Step assignments: φ inputs must
+ come from the owning incoming edges in the canonical FlowGraph.
+
+ The same relation works for instructions that define multiple registers,
+ or read and write the same location.  The result's site identities contain
+ both nominal block id and zero-based lexical ordinal.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Bool
+import Data.Maybe
+import Data.Either
+import Compiler.Support.NatSet
+import Compiler.Analysis.Dataflow.Graph
+import Compiler.Analysis.Dataflow.Backward
+import Compiler.Analysis.Dataflow.Certificate
+
+module Compiler.Analysis.Dataflow.ProgramPoint where
+
+
+;;; I. Instruction summaries owned by the actual phase adapter
+
+data StepFact :: Set
+  Step : List Nat → List Nat → StepFact
+
+make-step-fact : List Nat → List Nat → StepFact
+make-step-fact reads writes = Step reads writes
+
+data BlockProgram :: Set
+  ProgramSteps : Nat → List Nat → List StepFact → List Nat → BlockProgram
+
+data PointLiveness :: Set
+  PointAt : Nat → Nat → List Nat → List Nat → PointLiveness
+
+data BlockPoints :: Set
+  PointsFor : Nat → List Nat → List PointLiveness →
+              List Nat → BlockPoints
+
+step-reads : StepFact → List Nat
+step-reads (Step reads _) = reads
+
+step-writes : StepFact → List Nat
+step-writes (Step _ writes) = writes
+
+program-name : BlockProgram → Nat
+program-name (ProgramSteps name _ _ _) = name
+
+program-entry-defs : BlockProgram → List Nat
+program-entry-defs (ProgramSteps _ defs _ _) = defs
+
+program-instructions : BlockProgram → List StepFact
+program-instructions (ProgramSteps _ _ steps _) = steps
+
+program-terminal-reads : BlockProgram → List Nat
+program-terminal-reads (ProgramSteps _ _ _ uses) = uses
+
+point-name : PointLiveness → Nat
+point-name (PointAt name _ _ _) = name
+
+point-index : PointLiveness → Nat
+point-index (PointAt _ ordinal _ _) = ordinal
+
+point-before : PointLiveness → List Nat
+point-before (PointAt _ _ before _) = before
+
+point-after : PointLiveness → List Nat
+point-after (PointAt _ _ _ after) = after
+
+block-point-name : BlockPoints → Nat
+block-point-name (PointsFor name _ _ _) = name
+
+block-point-entry : BlockPoints → List Nat
+block-point-entry (PointsFor _ before _ _) = before
+
+block-point-sequence : BlockPoints → List PointLiveness
+block-point-sequence (PointsFor _ _ points _) = points
+
+block-point-exit : BlockPoints → List Nat
+block-point-exit (PointsFor _ _ _ exit) = exit
+
+
+;;; II. Re-derive local facts in lexical order
+
+data StepAccum :: Set
+  Accum : List Nat → List Nat → StepAccum
+
+accum-uses : StepAccum → List Nat
+accum-uses (Accum uses _) = uses
+
+accum-defs : StepAccum → List Nat
+accum-defs (Accum _ defs) = defs
+
+accumulate-step : StepAccum → StepFact → StepAccum
+accumulate-step (Accum uses defs) (Step reads writes) =
+  Accum (uses ∪ (reads ∖ defs)) (defs ∪ writes)
+
+accumulate-steps : StepAccum → List StepFact → StepAccum
+accumulate-steps facts [] = facts
+accumulate-steps facts (step ∷ rest) =
+  accumulate-steps (accumulate-step facts step) rest
+
+program-local-facts : BlockProgram → StepAccum
+program-local-facts (ProgramSteps _ initial steps terminal) =
+  accumulate-steps (Accum [] initial) steps
+    | Accum uses defs = Accum (uses ∪ (terminal ∖ defs)) defs
+
+program-exposed-uses : BlockProgram → List Nat
+program-exposed-uses program =
+  accum-uses (program-local-facts program)
+
+program-all-defs : BlockProgram → List Nat
+program-all-defs program =
+  accum-defs (program-local-facts program)
+
+
+;;; III. Total point scans, from verified block out to entry
+
+transfer-step : StepFact → List Nat → List Nat
+transfer-step (Step reads writes) later =
+  reads ∪ (later ∖ writes)
+
+transfer-step-list : List StepFact → List Nat → List Nat
+transfer-step-list [] later = later
+transfer-step-list (head ∷ rest) later =
+  transfer-step head (transfer-step-list rest later)
+
+trace-steps : Nat → Nat → List StepFact → List Nat →
+              List PointLiveness
+trace-steps _ _ [] _ = []
+trace-steps name index (head ∷ rest) afterBlock =
+  transfer-step-list rest afterBlock
+    | after =
+        [PointAt name index (transfer-step head after) after
+        | trace-steps name (S index) rest afterBlock]
+
+trace-before : List StepFact → List Nat → List Nat
+trace-before steps afterBlock = transfer-step-list steps afterBlock
+
+trace-unchecked : BlockProgram → List Nat → BlockPoints
+trace-unchecked (ProgramSteps name phis steps terminal) out =
+  out ∪ terminal
+    | afterCode =
+        trace-before steps afterCode
+          | entryAfterPhi =
+              PointsFor name (entryAfterPhi ∖ phis)
+                (trace-steps name 0 steps afterCode) out
+
+
+;;; IV. Independent per-point consistency checks
+
+data PointFailure :: Set
+  UnknownPointBlock : Nat → PointFailure
+  PointUsesMismatch : Nat → PointFailure
+  PointDefsMismatch : Nat → PointFailure
+  PointEntryMismatch : Nat → PointFailure
+  PointExitMismatch : Nat → PointFailure
+  PointIndexMismatch : Nat → Nat → PointFailure
+  PointBeforeMismatch : Nat → Nat → PointFailure
+  PointAfterMismatch : Nat → Nat → PointFailure
+  DuplicatePointProgram : Nat → PointFailure
+  WrongPointPrograms : PointFailure
+  UncertifiedPointInput : PointFailure
+
+check-program-facts : FlowNode → BlockProgram → Either PointFailure ()
+check-program-facts node program =
+  (set=? (node-uses node) (program-exposed-uses program))
+    | False = Left (PointUsesMismatch (program-name program))
+    | True =
+        (set=? (node-defs node) (program-all-defs program))
+          | False = Left (PointDefsMismatch (program-name program))
+          | True = Right ()
+
+check-point : Nat → StepFact → PointLiveness → Either PointFailure ()
+check-point index step (PointAt name ordinal before after) =
+  check-point-index-result name index step before after
+    (_≡ᵇ_ index ordinal)
+check-point _ _ _ = Right ()
+
+check-point-index-result : Nat → Nat → StepFact → List Nat → List Nat →
+                           Bool → Either PointFailure ()
+check-point-index-result name index _ _ _ False =
+  Left (PointIndexMismatch name index)
+check-point-index-result name index step before after True =
+  check-point-transfer-result name index
+    (set=? before (transfer-step step after))
+
+check-point-transfer-result : Nat → Nat → Bool → Either PointFailure ()
+check-point-transfer-result _ _ True = Right ()
+check-point-transfer-result name index False =
+  Left (PointBeforeMismatch name index)
+
+check-point-sequence : Nat → List StepFact → List PointLiveness →
+                       Either PointFailure ()
+check-point-sequence _ [] [] = Right ()
+check-point-sequence index [step|rest] [fact|later] =
+  check-point index step fact
+    | Left err = Left err
+    | Right _ = check-point-sequence (S index) rest later
+check-point-sequence index _ _ = Left (PointIndexMismatch 0 index)
+
+check-point-continuity : List PointLiveness → List Nat → Bool
+check-point-continuity [] _ = True
+check-point-continuity [fact] last =
+  (set=? (point-after fact) last)
+check-point-continuity [first, second|rest] last =
+  (and? (set=? (point-after first) (point-before second))
+        (check-point-continuity [second|rest] last))
+
+check-point-continuity-result-after : Nat → List StepFact →
+                                     List PointLiveness → Bool →
+                                     Either PointFailure ()
+check-point-continuity-result-after _ steps points True =
+  check-point-sequence 0 steps points
+check-point-continuity-result-after name steps _ False =
+  Left (PointAfterMismatch name (length steps))
+
+check-point-continuity-result : Nat → List StepFact → List Nat → List Nat → List PointLiveness → Either PointFailure ()
+check-point-continuity-result name steps terminal outgoing points =
+  (check-point-continuity-result-after name steps points
+    (check-point-continuity points (outgoing ++ terminal)))
+
+check-point-boundary-entry-result : (name : Nat) → (incoming : List Nat) → (outgoing : List Nat) → (steps : List StepFact) → (terminal : List Nat) → (before : List Nat) → (points : List PointLiveness) → (matches : Bool) → Either PointFailure ()
+check-point-boundary-entry-result name _ outgoing steps terminal _ points True =
+  (check-point-continuity-result name steps terminal outgoing points)
+check-point-boundary-entry-result name _ _ _ _ _ _ False =
+  Left (PointEntryMismatch name)
+
+check-point-boundary-entry : (name : Nat) → (incoming : List Nat) → (outgoing : List Nat) → (steps : List StepFact) → (terminal : List Nat) → (before : List Nat) → (points : List PointLiveness) → Either PointFailure ()
+check-point-boundary-entry name incoming outgoing steps terminal before points =
+  (check-point-boundary-entry-result name incoming outgoing steps terminal
+    before points (set=? before incoming))
+
+check-point-boundary-exit-result : (name : Nat) → (incoming : List Nat) → (outgoing : List Nat) → (steps : List StepFact) → (terminal : List Nat) → (before : List Nat) → (points : List PointLiveness) → (matches : Bool) → Either PointFailure ()
+check-point-boundary-exit-result name incoming outgoing steps terminal before points True =
+  (check-point-boundary-entry name incoming outgoing steps terminal before
+    points)
+check-point-boundary-exit-result name _ _ _ _ _ _ False =
+  Left (PointExitMismatch name)
+
+check-point-boundary-exit : (name : Nat) → (incoming : List Nat) → (outgoing : List Nat) → (steps : List StepFact) → (terminal : List Nat) → (before : List Nat) → (points : List PointLiveness) → (exit : List Nat) → Either PointFailure ()
+check-point-boundary-exit name incoming outgoing steps terminal before points exit =
+  (check-point-boundary-exit-result name incoming outgoing steps terminal
+    before points (set=? exit outgoing))
+
+check-point-boundary-block-result : (name : Nat) → (incoming : List Nat) → (outgoing : List Nat) → (steps : List StepFact) → (terminal : List Nat) → (before : List Nat) → (points : List PointLiveness) → (exit : List Nat) → (is-known-block : Bool) → Either PointFailure ()
+check-point-boundary-block-result name incoming outgoing steps terminal before points exit True =
+  (check-point-boundary-exit name incoming outgoing steps terminal
+    before points exit)
+check-point-boundary-block-result name _ _ _ _ _ _ _ False =
+  Left (UnknownPointBlock name)
+
+check-point-boundaries :
+  (program : BlockProgram) →
+  (incoming : List Nat) →
+  (outgoing : List Nat) →
+  (points : BlockPoints) →
+  Either PointFailure ()
+check-point-boundaries program incoming outgoing points =
+  (check-point-boundary-block-result (program-name program) incoming outgoing
+    (program-instructions program) (program-terminal-reads program)
+    (block-point-entry points) (block-point-sequence points)
+    (block-point-exit points)
+    (_≡ᵇ_ (block-point-name points) (program-name program)))
+
+
+;;; V. Certified block traces are relative to an accepted CFG
+
+data VerifiedBlockPoints :: Set
+  BlockTraceChecked : VerifiedFlow → BlockProgram →
+                      BlockPoints → VerifiedBlockPoints
+
+accepted-block-points : VerifiedBlockPoints → BlockPoints
+accepted-block-points (BlockTraceChecked _ _ points) = points
+
+accepted-point-program : VerifiedBlockPoints → BlockProgram
+accepted-point-program (BlockTraceChecked _ program _) = program
+
+check-block-points : VerifiedFlow → BlockProgram → BlockPoints →
+                     Either PointFailure VerifiedBlockPoints
+check-block-points certified program candidate =
+  check-block-points-in-graph
+    (accepted-flow-graph (verified-flow-graph certified))
+    certified program candidate
+
+check-block-points-in-graph : FlowGraph → VerifiedFlow → BlockProgram →
+                              BlockPoints →
+                              Either PointFailure VerifiedBlockPoints
+check-block-points-in-graph graph certified program candidate =
+  check-block-node-result certified program candidate
+    (find-flow-node (program-name program) (graph-nodes graph))
+
+check-block-node-result : VerifiedFlow → BlockProgram → BlockPoints →
+                          Maybe FlowNode →
+                          Either PointFailure VerifiedBlockPoints
+check-block-node-result _ program _ Nothing =
+  Left (UnknownPointBlock (program-name program))
+check-block-node-result certified program candidate (Just node) =
+  check-block-facts-result certified program candidate
+    (check-program-facts node program)
+
+check-block-facts-result : VerifiedFlow → BlockProgram → BlockPoints →
+                           Either PointFailure () →
+                           Either PointFailure VerifiedBlockPoints
+check-block-facts-result _ _ _ (Left err) = Left err
+check-block-facts-result certified program candidate (Right _) =
+  check-block-row-result certified program candidate
+    (find-flow-row (program-name program) (verified-flow-rows certified))
+
+check-block-row-result : VerifiedFlow → BlockProgram → BlockPoints →
+                         Maybe FlowRow →
+                         Either PointFailure VerifiedBlockPoints
+check-block-row-result _ program _ Nothing =
+  Left (UnknownPointBlock (program-name program))
+check-block-row-result certified program candidate (Just live) =
+  check-block-boundary-result certified program candidate
+    (check-point-boundaries program (row-in live) (row-out live) candidate)
+
+check-block-boundary-result : VerifiedFlow → BlockProgram → BlockPoints →
+                              Either PointFailure () →
+                              Either PointFailure VerifiedBlockPoints
+check-block-boundary-result _ _ _ (Left err) = Left err
+check-block-boundary-result certified program candidate (Right _) =
+  Right (BlockTraceChecked certified program candidate)
+
+analyze-block-points : VerifiedFlow → BlockProgram →
+                       Either PointFailure VerifiedBlockPoints
+analyze-block-points certified program =
+  find-flow-row (program-name program) (verified-flow-rows certified)
+    | Nothing = Left (UnknownPointBlock (program-name program))
+    | Just live =
+        check-block-points certified program
+          (trace-unchecked program (row-out live))
+
+
+;;; VI. Whole-program point inventories
+
+point-program-names : List BlockProgram → List Nat
+point-program-names [] = []
+point-program-names (head ∷ rest) =
+  [program-name head|point-program-names rest]
+
+check-program-inventory : VerifiedFlow → List BlockProgram →
+                          Either PointFailure ()
+check-program-inventory certified programs =
+  first-repeated (point-program-names programs)
+    | Just repeat = Left (DuplicatePointProgram repeat)
+    | Nothing =
+        (set=? (point-program-names programs)
+               (flow-node-names (graph-nodes
+                 (accepted-flow-graph (verified-flow-graph certified)))))
+          | True = Right ()
+          | False = Left WrongPointPrograms
+
+point-all-blocks : VerifiedFlow → List BlockProgram →
+                   Either PointFailure (List VerifiedBlockPoints)
+point-all-blocks _ [] = Right []
+point-all-blocks certified (program ∷ rest) =
+  analyze-block-points certified program
+    | Left err = Left err
+    | Right head =
+        point-all-blocks certified rest
+          | Left err = Left err
+          | Right tail = Right [head|tail]
+
+data VerifiedPointProgram :: Set
+  PointProgramChecked : VerifiedFlow → List VerifiedBlockPoints →
+                        VerifiedPointProgram
+
+analyze-program-points : VerifiedFlow → List BlockProgram →
+                         Either PointFailure VerifiedPointProgram
+analyze-program-points certified programs =
+  check-program-inventory certified programs
+    | Left err = Left err
+    | Right _ =
+        point-all-blocks certified programs
+          | Left err = Left err
+          | Right points = Right (PointProgramChecked certified points)
+
+
+;;; VII. Safe point lookup by nominal block and lexical instruction number
+
+find-block-points : Nat → List VerifiedBlockPoints →
+                    Maybe VerifiedBlockPoints
+find-block-points _ [] = Nothing
+find-block-points name [head|rest] =
+  (if (_≡ᵇ_ (program-name (accepted-point-program head)) name)
+      (Just head)
+      (find-block-points name rest))
+
+find-point : Nat → List PointLiveness → Maybe PointLiveness
+find-point _ [] = Nothing
+find-point index [head|rest] =
+  (if (_≡ᵇ_ (point-index head) index)
+      (Just head)
+      (find-point index rest))
+
+verified-point : Nat → Nat → VerifiedPointProgram → Maybe PointLiveness
+verified-point name index (PointProgramChecked _ blocks) =
+  find-block-points name blocks
+    | Nothing = Nothing
+    | Just block = find-point index
+        (block-point-sequence (accepted-block-points block))
+
+point-live-across : PointLiveness → List Nat
+point-live-across live = point-before live ∩ point-after live
+
+point-is-dead-after? : Nat → PointLiveness → Bool
+point-is-dead-after? name live = not (_∈?_ name (point-after live))
+
+point-is-born-here? : Nat → PointLiveness → Bool
+point-is-born-here? name live =
+  (and? (not (_∈?_ name (point-before live)))
+        (_∈?_ name (point-after live)))
+
+point-survives? : Nat → PointLiveness → Bool
+point-survives? name live =
+  (and? (_∈?_ name (point-before live))
+        (_∈?_ name (point-after live)))
+
+| At a call, the result is not considered live before its definition.
+| A future colored allocator may consume point-live-across and synthesize
+| only the necessary caller-save moves; that is not authorized merely by
+| producing liveness facts, since calls also have ABI constraints.

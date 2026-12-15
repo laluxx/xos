@@ -1,0 +1,378 @@
+;;; Color.mon --- Deterministic interference coloring with explicit spilling
+
+:author   Laluxx
+:version  0.2.0
+:keywords compiler greedy-coloring coalescing register-pressure spill-priority
+
+;;; Commentary:
+
+ A register-allocation plan is a finite assignment, not a renaming pass.
+ The interference graph is obtained from the EXECUTABLE post-φ control
+ flow, including critical-edge copies and the scratch virtuals introduced
+ when parallel assignment contains a cycle.
+
+ We order vertices by decreasing interference degree, then by the number of
+ uses, then by nominal identifier.  This is a deterministic, reproducible
+ heuristic rather than an assertion of optimal graph coloring.  Every
+ assigned physical register is checked against the complete units of all
+ already colored interfering neighbours.  A missing available color gives
+ the value a fresh dedicated stack slot; it never overwrites an occupied
+ register or pretends that a spill is an immediate value.
+
+ Copies create *preferences*, not equality constraints.  When a source or
+ destination has already received a physical register, its color is tried
+ first if doing so is legal.  Copy coalescing therefore cannot invalidate an
+ interference edge.  The verifier later checks the mapping independently;
+ provenance from this greedy algorithm is never sufficient on its own.
+
+ This module intentionally stops before assigning any instruction to a
+ physical opcode.  It is a pure graph-coloring and frame-ownership stage.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.CFG
+import Compiler.IR.Virtual
+import Compiler.Pass.SSA.VerifyDestruction
+import Compiler.Analysis.Liveness.Virtual
+import Compiler.IR.Machine
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Pass.Allocate.Color where
+
+
+;;; I. All virtual identities, including dead definitions
+
+allocation-values : InterferenceGraph → List ValueId
+allocation-values graph =
+  liveness-program (graph-liveness graph)
+    | accepted =
+        accepted-virtual accepted
+          | VirtualCFG _ _ blocks = canonicalⁿ (all-virtual-values blocks)
+
+graph-liveness : InterferenceGraph → VerifiedLiveness
+graph-liveness (InterferenceReady evidence _) = evidence
+
+graph-pairs : InterferenceGraph → List Interference
+graph-pairs (InterferenceReady _ pairs) = pairs
+
+interference-has? : ValueId → ValueId → List Interference → Bool
+interference-has? a b graph =
+  normalized-pair a b
+    | Nothing = False
+    | Just pair = interference-member? pair graph
+
+neighbour-in? : ValueId → Interference → Bool
+neighbour-in? wanted (CannotShare a b) =
+  (same-id? wanted a) or (same-id? wanted b)
+
+neighbour-count : ValueId → List Interference → Nat
+neighbour-count _ [] = Z
+neighbour-count wanted (head ∷ rest) =
+  if (neighbour-in? wanted head)
+    (S (neighbour-count wanted rest))
+    (neighbour-count wanted rest)
+
+
+;;; II. Count weighted local occurrences without assuming SSA single-def
+
+operand-occurrences : ValueId → VOperand → Nat
+operand-occurrences wanted (VRegister id) =
+  (if (same-id? wanted id) 1 Z)
+operand-occurrences _ _ = Z
+
+operands-occurrences : ValueId → List VOperand → Nat
+operands-occurrences _ [] = Z
+operands-occurrences wanted (head ∷ rest) =
+  nat-add (operand-occurrences wanted head)
+    (operands-occurrences wanted rest)
+
+matches-value : ValueId → ValueId → Nat
+matches-value wanted actual =
+  (if (same-id? wanted actual) 1 Z)
+
+instruction-occurrences : ValueId → VInstruction → Nat
+instruction-occurrences wanted (VMove dest operand) =
+  nat-add (operand-occurrences wanted operand) (matches-value wanted dest)
+instruction-occurrences wanted (VApply dest _ operands) =
+  nat-add (operands-occurrences wanted operands) (matches-value wanted dest)
+
+instructions-occurrences : ValueId → List VInstruction → Nat
+instructions-occurrences _ [] = Z
+instructions-occurrences wanted (head ∷ rest) =
+  nat-add (instruction-occurrences wanted head)
+    (instructions-occurrences wanted rest)
+
+terminator-occurrences : ValueId → VTerminator → Nat
+terminator-occurrences wanted (VBranch value _ _) =
+  operand-occurrences wanted value
+terminator-occurrences wanted (VSwitch value _ _) =
+  operand-occurrences wanted value
+terminator-occurrences wanted (VReturn value) =
+  operand-occurrences wanted value
+terminator-occurrences _ _ = Z
+
+block-occurrences : ValueId → VBlock → Nat
+block-occurrences wanted (VirtualBlock _ code end) =
+  nat-add (instructions-occurrences wanted code)
+    (terminator-occurrences wanted end)
+
+program-occurrences : ValueId → List VBlock → Nat
+program-occurrences _ [] = Z
+program-occurrences wanted (head ∷ rest) =
+  nat-add (block-occurrences wanted head) (program-occurrences wanted rest)
+
+allocation-blocks : InterferenceGraph → List VBlock
+allocation-blocks graph =
+  liveness-program (graph-liveness graph)
+    | evidence =
+        accepted-virtual evidence
+          | VirtualCFG _ _ blocks = blocks
+
+vertex-degree : ValueId → InterferenceGraph → Nat
+vertex-degree wanted graph = neighbour-count wanted (graph-pairs graph)
+
+vertex-weight : ValueId → InterferenceGraph → Nat
+vertex-weight wanted graph =
+  program-occurrences wanted (allocation-blocks graph)
+
+| The comparator returns True only for a STRICTLY better priority.
+| Equal score and weight prefer a smaller nominal ID, independent of the
+| order in which blocks were discovered.
+
+more-urgent-by-priority : ValueId → ValueId → Nat → Nat → Nat → Nat → Bool
+more-urgent-by-priority candidate incumbent degreeA degreeB weightA weightB =
+  if (degreeA > degreeB) True
+    (if (degreeA < degreeB) False
+      (if (weightA > weightB) True
+        (if (weightA < weightB) False (candidate < incumbent))))
+
+more-urgent? : InterferenceGraph → ValueId → ValueId → Bool
+more-urgent? graph candidate incumbent =
+  more-urgent-by-priority candidate incumbent
+    (vertex-degree candidate graph)
+    (vertex-degree incumbent graph)
+    (vertex-weight candidate graph)
+    (vertex-weight incumbent graph)
+
+select-urgent : InterferenceGraph → ValueId → List ValueId → ValueId
+select-urgent _ champion [] = champion
+select-urgent graph champion (head ∷ rest)
+  | more-urgent? graph head champion =
+      select-urgent graph head rest
+select-urgent graph champion (_ ∷ rest) =
+  select-urgent graph champion rest
+
+choose-urgent : InterferenceGraph → List ValueId → Maybe ValueId
+choose-urgent _ [] = Nothing
+choose-urgent graph (head ∷ rest) =
+  Just (select-urgent graph head rest)
+
+remove-value : ValueId → List ValueId → List ValueId
+remove-value _ [] = []
+remove-value wanted (head ∷ rest)
+  | same-id? wanted head -> rest
+remove-value wanted (head ∷ rest) = head ∷ remove-value wanted rest
+
+
+;;; III. Move affinities without forced coalescing
+
+move-neighbours : ValueId → VInstruction → List ValueId
+move-neighbours wanted (VMove dest (VRegister source))
+  | same-id? dest wanted -> [source]
+  | same-id? source wanted -> [dest]
+move-neighbours _ _ = []
+
+instruction-affinities : ValueId → List VInstruction → List ValueId
+instruction-affinities _ [] = []
+instruction-affinities wanted (head ∷ rest) =
+  move-neighbours wanted head ∪ instruction-affinities wanted rest
+
+block-affinity : ValueId → VBlock → List ValueId
+block-affinity wanted (VirtualBlock _ code _) =
+  instruction-affinities wanted code
+
+block-affinities : ValueId → List VBlock → List ValueId
+block-affinities _ [] = []
+block-affinities wanted (block ∷ rest) =
+  block-affinity wanted block ∪ block-affinities wanted rest
+
+copy-affinities : ValueId → InterferenceGraph → List ValueId
+copy-affinities wanted graph =
+  canonicalⁿ (block-affinities wanted (allocation-blocks graph))
+
+preferred-registers : ValueId → InterferenceGraph → List Home → List PhysId
+preferred-registers wanted graph homes =
+  preferred-from-values (copy-affinities wanted graph) homes
+
+preferred-from-values : List ValueId → List Home → List PhysId
+preferred-from-values [] _ = []
+preferred-from-values (value ∷ rest) homes =
+  find-home value homes
+    | Just (RegisterHome _ physical) =
+        insertⁿ physical (preferred-from-values rest homes)
+    | _ = preferred-from-values rest homes
+
+
+;;; IV. Color compatibility is physical-unit compatibility
+
+color-conflicts-with : InterferenceGraph → RegisterBank → ValueId → PhysId → Home → Bool
+color-conflicts-with graph bank wanted target-register (RegisterHome other used) = (interference-has? wanted other (graph-pairs graph)) and (physical-alias? bank target-register used)
+color-conflicts-with _ _ _ _ _ = False
+
+color-conflict-step : InterferenceGraph → RegisterBank → ValueId → PhysId → Home → Bool → Bool
+color-conflict-step graph bank wanted target-register home found =
+  if (color-conflicts-with graph bank wanted target-register home)
+    True
+    found
+
+color-conflicts : InterferenceGraph → RegisterBank → ValueId → PhysId → List Home → Bool
+color-conflicts graph bank wanted target-register homes =
+  foldr (color-conflict-step graph bank wanted target-register) False homes
+
+allocatable-id? : RegisterBank → PhysId → Bool
+allocatable-id? bank target-register =
+  allocatable-id-member? target-register (bank-allocatable-ids bank)
+
+allocatable-id-member? : PhysId → List PhysId → Bool
+allocatable-id-member? _ [] = False
+allocatable-id-member? wanted (head ∷ rest) =
+  (if (same-id? wanted head) True (allocatable-id-member? wanted rest))
+
+color-admissible? : InterferenceGraph → RegisterBank → ValueId → PhysId → List Home → Bool
+color-admissible? graph bank virtual target-register assigned = if (allocatable-id? bank target-register) (not (color-conflicts graph bank virtual target-register assigned)) False
+
+find-good-color : InterferenceGraph → RegisterBank → ValueId →
+                  List Home → List PhysId → Maybe PhysId
+find-good-color _ _ _ _ [] = Nothing
+find-good-color graph bank virtual assigned (candidate ∷ rest)
+  | color-admissible? graph bank virtual candidate assigned =
+      Just candidate
+find-good-color graph bank virtual assigned (_ ∷ rest) =
+  find-good-color graph bank virtual assigned rest
+
+choose-color : InterferenceGraph → RegisterBank → ValueId →
+               List Home → Maybe PhysId
+choose-color graph bank virtual assigned =
+  find-good-color graph bank virtual assigned
+    (preferred-registers virtual graph assigned)
+      | Just preferred = Just preferred
+      | Nothing =
+          find-good-color graph bank virtual assigned
+            (bank-allocatable-ids bank)
+
+
+;;; V. Deterministic coloring and a dense spill frame
+
+data ColoringState :: Set
+  Coloring : List Home → SlotId → ColoringState
+
+state-homes : ColoringState → List Home
+state-homes (Coloring homes _) = homes
+
+state-next-slot : ColoringState → SlotId
+state-next-slot (Coloring _ next) = next
+
+color-one : InterferenceGraph → RegisterBank → ValueId →
+            ColoringState → ColoringState
+color-one graph bank virtual (Coloring assigned next) =
+  choose-color graph bank virtual assigned
+    | Just physical =
+        Coloring (RegisterHome virtual physical ∷ assigned) next
+    | Nothing =
+        Coloring (StackHome virtual next ∷ assigned) (S next)
+
+color-many : InterferenceGraph → RegisterBank → List ValueId →
+             ColoringState → ColoringState
+color-many _ _ [] accumulated = accumulated
+color-many graph bank remaining accumulated =
+  choose-urgent graph remaining
+    | Nothing = accumulated
+    | Just next =
+        color-many graph bank (remove-value next remaining)
+          (color-one graph bank next accumulated)
+
+| Presentation order is nominal rather than coloring order.  The latter
+| is an implementation detail that must never leak into stable frame maps.
+
+ordered-homes : List ValueId → List Home → List Home
+ordered-homes [] _ = []
+ordered-homes (value ∷ rest) assigned =
+  find-home value assigned
+    | Nothing = ordered-homes rest assigned
+    | Just home = home ∷ ordered-homes rest assigned
+
+
+data AllocationProposal :: Set
+  ProposedAllocation : InterferenceGraph → RegisterBank →
+                       List Home → Nat → AllocationProposal
+
+allocation-graph : AllocationProposal → InterferenceGraph
+allocation-graph (ProposedAllocation graph _ _ _) = graph
+
+allocation-bank : AllocationProposal → RegisterBank
+allocation-bank (ProposedAllocation _ bank _ _) = bank
+
+allocation-homes : AllocationProposal → List Home
+allocation-homes (ProposedAllocation _ _ homes _) = homes
+
+allocation-frame : AllocationProposal → Nat
+allocation-frame (ProposedAllocation _ _ _ slots) = slots
+
+
+data ColoringError :: Set
+  InvalidColorBank : BankError → ColoringError
+
+propose-allocation : RegisterBank → InterferenceGraph →
+                     Either ColoringError AllocationProposal
+propose-allocation bank graph =
+  check-bank bank
+    | Left error = Left (InvalidColorBank error)
+    | Right _ =
+        allocation-values graph
+          | values =
+              color-many graph bank values (Coloring [] Z)
+                | Coloring selected slots =
+                    Right (ProposedAllocation graph bank
+                      (ordered-homes values selected) slots)
+
+
+;;; VI. Transparency: spill cost, choice explanation and allocation pressure
+
+data PlacementSummary :: Set
+  Summary : Nat → Nat → Nat → Nat → PlacementSummary
+
+count-registers : List Home → Nat
+count-registers [] = Z
+count-registers (RegisterHome _ _ ∷ rest) = S (count-registers rest)
+count-registers (_ ∷ rest) = count-registers rest
+
+count-spills : List Home → Nat
+count-spills [] = Z
+count-spills (StackHome _ _ ∷ rest) = S (count-spills rest)
+count-spills (_ ∷ rest) = count-spills rest
+
+max-degree : InterferenceGraph → List ValueId → Nat
+max-degree _ [] = Z
+max-degree graph (value ∷ rest) =
+  maxⁿ (vertex-degree value graph) (max-degree graph rest)
+
+summarize-allocation : AllocationProposal → PlacementSummary
+summarize-allocation (ProposedAllocation graph _ homes slots) =
+  Summary (length homes) (count-registers homes) slots
+    (max-degree graph (allocation-values graph))
+
+| The maximum degree measures pressure only approximately.  It must not
+| be mistaken for a chromatic number; the allocator's result does not
+| assert global optimality or absence of better live-range splitting.

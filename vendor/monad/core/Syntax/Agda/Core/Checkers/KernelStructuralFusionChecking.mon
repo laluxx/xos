@@ -1,0 +1,272 @@
+;;; KernelStructuralFusionChecking.mon --- Proof-producing structural induction
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core substitution-fusion dependent-J telescope mathematical-induction
+
+;;; Commentary:
+
+ Abstract. Derive an indexed FusionDerivation by descending through the
+ original SCExpr syntax and retaining EVERY inductive hypothesis. Binder
+ cases additionally obtain the finite map-level composition square from
+ KernelFusionMapsChecking. Under J we use the two-binder square and never
+ substitute a proof variable at the type of its endpoint.
+
+ Each success contains a propositional identity checked by the existing
+ structural equality decision procedure. It is not an appeal to definitional
+ conversion of unchecked terms, and there is no fallback case for new
+ grammar constructors. The derivation is a constructive finite proof object
+ for the particular σ,τ,t; no universal theorem is installed as an axiom.
+
+  The traversal is structurally bounded by the input syntax and the finite
+  fuel. Recomputing substituted endpoints at every node can cause
+  superlinear work; a production compiler should memoize map squares and
+  normalize shared substitution environments. This implementation prefers
+  an explicit, audit-friendly proof boundary over premature optimization.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Rules.KernelStructuralFusion
+import Syntax.Agda.Core.Checkers.KernelFusionMapsChecking
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelStructuralFusionChecking where
+
+
+;;; I. Structural failure is not a conversion proof
+
+data StructuralFusionError :: Set
+  FusionExhausted      : StructuralFusionError
+  FusionEndpointsDiffer : StructuralFusionError
+  FusionBinderSquare   : FusionMapError → StructuralFusionError
+  FusionLeftChild      : StructuralFusionError → StructuralFusionError
+  FusionRightChild     : StructuralFusionError → StructuralFusionError
+  FusionUnderBinder    : StructuralFusionError → StructuralFusionError
+  FusionUnderJ         : StructuralFusionError → StructuralFusionError
+  FusionArgument       : Nat → StructuralFusionError
+  FusionNamedField     : Nat → StructuralFusionError
+  FusionCaseBranch     : Nat → StructuralFusionError
+
+
+;;; II. A few typed elimination helpers preserve recursive premises
+
+| Dependent arities prevent accidentally applying a branch-level proof
+| in a Γ,x scope to a constructor argument in Γ.
+data FusedTwo :: Sub n m → Sub m k → Term n → Term n → Set
+  TwoFused : FusionDerivation σ τ a → FusionDerivation σ τ b →
+    FusedTwo σ τ a b
+
+data FusedThree :: Sub n m → Sub m k → Term n → Term n → Term n → Set
+  ThreeFused : FusionDerivation σ τ a → FusionDerivation σ τ b →
+    FusionDerivation σ τ c → FusedThree σ τ a b c
+
+data FusedBinder :: Sub n m → Sub m k → Term n → Term (S n) → Set
+  BinderFused : FusionDerivation σ τ A → OneBinderSquare σ τ →
+    FusionDerivation (lift σ) (lift τ) body →
+    FusedBinder σ τ A body
+
+
+;;; III. Main recursion: exact equality plus all structural premises
+
+mutual
+  derive-fusion : (fuel : Nat) → (σ : Sub n m) → (τ : Sub m k) →
+    (t : Term n) → Either StructuralFusionError (FusionDerivation σ τ t)
+  derive-fusion Z _ _ _ = Left FusionExhausted
+  derive-fusion (S fuel) σ τ t =
+    derive-premises fuel σ τ t
+      | Left err → Left err
+      | Right premises →
+          same-scoped (reindex τ (reindex σ t))
+            (reindex (compose σ τ) t)
+            | Nothing → Left FusionEndpointsDiffer
+            | Just refl → Right (FusionDerived premises refl)
+
+  derive-premises : (fuel : Nat) → (σ : Sub n m) → (τ : Sub m k) →
+    (t : Term n) → Either StructuralFusionError (FusionPremises σ τ t)
+  derive-premises fuel σ τ (V _) = Right FusionVariable
+  derive-premises fuel σ τ (Global _) = Right FusionGlobal
+  derive-premises fuel σ τ (U _) = Right FusionUniverse
+  derive-premises fuel σ τ Unit = Right FusionUnit
+  derive-premises fuel σ τ Trivial = Right FusionStar
+
+  derive-premises fuel σ τ (Pi A B) =
+    derive-binder fuel σ τ A B
+      | Left err → Left err
+      | Right (BinderFused a square b) → Right (FusionPi a square b)
+  derive-premises fuel σ τ (Sigma A B) =
+    derive-binder fuel σ τ A B
+      | Left err → Left err
+      | Right (BinderFused a square b) → Right (FusionSigma a square b)
+  derive-premises fuel σ τ (Lam A body) =
+    derive-binder fuel σ τ A body
+      | Left err → Left err
+      | Right (BinderFused a square b) → Right (FusionLambda a square b)
+
+  derive-premises fuel σ τ (App f x) =
+    derive-two fuel σ τ f x
+      | Left err → Left err
+      | Right (TwoFused pf px) → Right (FusionApplication pf px)
+  derive-premises fuel σ τ (Pair a b T) =
+    derive-three fuel σ τ a b T
+      | Left err → Left err
+      | Right (ThreeFused pa pb pT) → Right (FusionPair pa pb pT)
+  derive-premises fuel σ τ (First p) =
+    derive-fusion fuel σ τ p
+      | Left err → Left (FusionLeftChild err)
+      | Right proof → Right (FusionFirst proof)
+  derive-premises fuel σ τ (Second p) =
+    derive-fusion fuel σ τ p
+      | Left err → Left (FusionLeftChild err)
+      | Right proof → Right (FusionSecond proof)
+  derive-premises fuel σ τ (Equal A x y) =
+    derive-three fuel σ τ A x y
+      | Left err → Left err
+      | Right (ThreeFused pA px py) → Right (FusionIdentity pA px py)
+  derive-premises fuel σ τ (Refl A x) =
+    derive-two fuel σ τ A x
+      | Left err → Left err
+      | Right (TwoFused pA px) → Right (FusionReflexivity pA px)
+
+  derive-premises fuel σ τ (ElimJ A anchor motive base target path) =
+    derive-two fuel σ τ A anchor
+      | Left err → Left err
+      | Right (TwoFused pA pa) →
+          check-two-binder-square σ τ
+            | Left err → Left (FusionBinderSquare err)
+            | Right square →
+                derive-fusion fuel (lift² σ) (lift² τ) motive
+                  | Left err → Left (FusionUnderJ err)
+                  | Right pmotive →
+                      derive-three fuel σ τ base target path
+                        | Left err → Left err
+                        | Right (ThreeFused pb pt pp) →
+                            Right (FusionJ pA pa square pmotive pb pt pp)
+
+  derive-premises fuel σ τ (Let A value body) =
+    derive-fusion fuel σ τ A
+      | Left err → Left (FusionLeftChild err)
+      | Right pA →
+          derive-fusion fuel σ τ value
+            | Left err → Left (FusionRightChild err)
+            | Right pv →
+                check-one-binder-square σ τ
+                  | Left err → Left (FusionBinderSquare err)
+                  | Right square →
+                      derive-fusion fuel (lift σ) (lift τ) body
+                        | Left err → Left (FusionUnderBinder err)
+                        | Right pb → Right (FusionLet pA pv square pb)
+
+  derive-premises fuel σ τ (Ascribe term A) =
+    derive-two fuel σ τ term A
+      | Left err → Left err
+      | Right (TwoFused pt pA) → Right (FusionAscription pt pA)
+  derive-premises fuel σ τ (Con id args) =
+    derive-term-list fuel Z σ τ args
+      | Left err → Left err
+      | Right proofs → Right (FusionConstructor proofs)
+  derive-premises fuel σ τ (Record id fields) =
+    derive-named-list fuel σ τ fields
+      | Left err → Left err
+      | Right proofs → Right (FusionRecord proofs)
+  derive-premises fuel σ τ (Proj id record) =
+    derive-fusion fuel σ τ record
+      | Left err → Left (FusionLeftChild err)
+      | Right proof → Right (FusionProjection proof)
+  derive-premises fuel σ τ (Case s P branches) =
+    derive-fusion fuel σ τ s
+      | Left err → Left (FusionLeftChild err)
+      | Right ps →
+          check-one-binder-square σ τ
+            | Left err → Left (FusionBinderSquare err)
+            | Right square →
+                derive-fusion fuel (lift σ) (lift τ) P
+                  | Left err → Left (FusionUnderBinder err)
+                  | Right pP →
+                      derive-named-list fuel σ τ branches
+                        | Left err → Left err
+                        | Right arms → Right (FusionCase ps square pP arms)
+
+  derive-two : Nat → (σ : Sub n m) → (τ : Sub m k) →
+    (a b : Term n) → Either StructuralFusionError (FusedTwo σ τ a b)
+  derive-two fuel σ τ a b =
+    derive-fusion fuel σ τ a
+      | Left err → Left (FusionLeftChild err)
+      | Right pa →
+          derive-fusion fuel σ τ b
+            | Left err → Left (FusionRightChild err)
+            | Right pb → Right (TwoFused pa pb)
+
+  derive-three : Nat → (σ : Sub n m) → (τ : Sub m k) →
+    (a b c : Term n) → Either StructuralFusionError (FusedThree σ τ a b c)
+  derive-three fuel σ τ a b c =
+    derive-two fuel σ τ a b
+      | Left err → Left err
+      | Right (TwoFused pa pb) →
+          derive-fusion fuel σ τ c
+            | Left err → Left (FusionRightChild err)
+            | Right pc → Right (ThreeFused pa pb pc)
+
+  derive-binder : Nat → (σ : Sub n m) → (τ : Sub m k) →
+    (A : Term n) → (body : Term (S n)) →
+    Either StructuralFusionError (FusedBinder σ τ A body)
+  derive-binder fuel σ τ A body =
+    derive-fusion fuel σ τ A
+      | Left err → Left (FusionLeftChild err)
+      | Right domain →
+          check-one-binder-square σ τ
+            | Left err → Left (FusionBinderSquare err)
+            | Right square →
+                derive-fusion fuel (lift σ) (lift τ) body
+                  | Left err → Left (FusionUnderBinder err)
+                  | Right codomain → Right (BinderFused domain square codomain)
+
+  derive-term-list : Nat → Nat → (σ : Sub n m) → (τ : Sub m k) →
+    (terms : List (Term n)) →
+    Either StructuralFusionError (FusionTerms σ τ terms)
+  derive-term-list _ _ _ _ [] = Right FusionTermsNil
+  derive-term-list fuel i σ τ (x ∷ xs) =
+    derive-fusion fuel σ τ x
+      | Left err → Left (FusionArgument i)
+      | Right head →
+          derive-term-list fuel (S i) σ τ xs
+            | Left err → Left err
+            | Right tail → Right (FusionTermsCons head tail)
+
+  derive-named-list : Nat → (σ : Sub n m) → (τ : Sub m k) →
+    (terms : List (Nat, Term n)) →
+    Either StructuralFusionError (FusionNamedTerms σ τ terms)
+  derive-named-list _ _ _ [] = Right FusionNamesNil
+  derive-named-list fuel σ τ ((name, x) ∷ xs) =
+    derive-fusion fuel σ τ x
+      | Left err → Left (FusionNamedField name)
+      | Right head →
+          derive-named-list fuel σ τ xs
+            | Left err → Left err
+            | Right tail → Right (FusionNamesCons head tail)
+
+
+;;; IV. Compiler-facing exact endpoint checks
+
+| Unlike a guessed resulting HIR type, the client can only request an
+| endpoint which is propositionally identical to the composed action.
+data ExactStructuralFusion :: Sub n m → Sub m k →
+  Term n → Term k → Set
+  ExactFusion : FusionDerivation σ τ t →
+    reindex (compose σ τ) t ≡ claimed →
+    ExactStructuralFusion σ τ t claimed
+
+check-exact-structural-fusion : Nat → (σ : Sub n m) → (τ : Sub m k) →
+  (term : Term n) → (claimed : Term k) →
+  Either StructuralFusionError (ExactStructuralFusion σ τ term claimed)
+check-exact-structural-fusion fuel σ τ term claimed =
+  derive-fusion fuel σ τ term
+    | Left err → Left err
+    | Right proof →
+        same-scoped (reindex (compose σ τ) term) claimed
+          | Nothing → Left FusionEndpointsDiffer
+          | Just refl → Right (ExactFusion proof refl)

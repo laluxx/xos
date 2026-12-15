@@ -1,0 +1,183 @@
+;;; FactorAudit.mon --- Independent simulation relation for a silent edge adapter
+
+:author   Laluxx
+:version  0.28.0
+:keywords compiler translation validation typed edge factoring divergence
+
+;;; Commentary:
+
+ For a selected edge p -> t(v), let sigma be the valuation at p. The
+ original transition establishes rho(x_i) = eval(sigma, v_i). In the
+ candidate, the first transition establishes tau(y_i) = eval(sigma,v_i).
+ The second transition establishes rho'(x_i) = tau(y_i). Hence rho = rho'
+ pointwise on the destination telescope. Function parameters are unchanged.
+ The adapter is empty and its only outgoing edge is the original target.
+
+ A source step matches either one or two candidate transfers. Conversely,
+ the candidate's new adapter transition is silent and cannot occur twice
+ consecutively: its destination is an original block. A finite original
+ execution therefore cannot become infinite merely through the adapter,
+ and infinite execution cannot be collapsed to a finite trace. This
+ simulation sketch preserves return, trap and call observations, assuming
+ the admitted word semantics. It is not a discharged kernel theorem.
+
+ The relation checks the actual candidate rather than regenerating it.
+ In particular, the candidate may choose any fresh identifiers, not only
+ the producer's deterministic allocation. Source and target both cross
+ the existing independent erasure admission boundary.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Driver.RuntimeHIR
+import Compiler.Pass.Optimize.Audit
+import Compiler.Pass.Optimize.ControlAudit
+import Compiler.Pass.Loop.Contract
+
+module Compiler.Pass.Loop.FactorAudit where
+
+
+;;; I. A selector denotes actual incoming predecessors, not an arbitrary set
+
+
+points-to? : BlockId → RuntimeTarget → Bool
+points-to? destination target = nat-equal? destination (runtime-target-name target)
+
+
+has-factor-edge? : BlockId → RuntimeTerminator → Bool
+has-factor-edge? destination (HJump target) = points-to? destination target
+has-factor-edge? destination (HBranch _ yes no) =
+  points-to? destination yes or points-to? destination no
+has-factor-edge? _ _ = False
+
+
+factor-predecessors : BlockId → List RuntimeBlock → List BlockId
+factor-predecessors _ [] = []
+factor-predecessors destination (block ∷ rest) =
+  has-factor-edge? destination (runtime-block-terminator block)
+    | True = insertⁿ (runtime-block-name block) (factor-predecessors destination rest)
+    | False = factor-predecessors destination rest
+
+
+selector-agrees? : BlockId → List BlockId → List RuntimeBlock → Bool
+selector-agrees? _ [] _ = False
+selector-agrees? destination owners blocks =
+  sorted? owners and _⊆?_ owners (factor-predecessors destination blocks)
+
+
+;;; II. Compare original terminal occurrences, preserving evaluation order
+
+
+factor-target-agrees? : Bool → BlockId → BlockId → RuntimeTarget → RuntimeTarget → Bool
+factor-target-agrees? selected destination adapter (HTarget target args) (HTarget actual values) =
+  same-runtime-atoms? args values and
+  factor-label-agrees? (selected and nat-equal? destination target) target adapter actual
+
+
+factor-label-agrees? : Bool → BlockId → BlockId → BlockId → Bool
+factor-label-agrees? True _ adapter actual = nat-equal? adapter actual
+factor-label-agrees? False original _ actual = nat-equal? original actual
+
+
+factor-term-agrees? : Bool → BlockId → BlockId → RuntimeTerminator → RuntimeTerminator → Bool
+factor-term-agrees? selected destination adapter (HJump target) (HJump actual) =
+  factor-target-agrees? selected destination adapter target actual
+factor-term-agrees? selected destination adapter (HBranch test yes no) (HBranch other a b) =
+  same-runtime-atom? test other and
+  factor-target-agrees? selected destination adapter yes a and
+  factor-target-agrees? selected destination adapter no b
+factor-term-agrees? _ _ _ (HReturn atom) (HReturn actual) = same-runtime-atom? atom actual
+factor-term-agrees? _ _ _ (HTrap reason) (HTrap actual) = nat-equal? reason actual
+factor-term-agrees? _ _ _ _ _ = False
+
+
+factor-prefix-agrees? : BlockId → List BlockId → BlockId → RuntimeBlock → RuntimeBlock → Bool
+factor-prefix-agrees? destination owners adapter original candidate =
+  same-block-prefix? original candidate and
+  factor-term-agrees? (_∈?_ (runtime-block-name original) owners) destination adapter
+    (runtime-block-terminator original) (runtime-block-terminator candidate)
+
+
+;;; III. Check the adapter telescope by its actual slots, not a generated vector
+
+
+fresh-factor-binders? : List RuntimeBinder → List RuntimeBinder → Bool
+fresh-factor-binders? _ [] = True
+fresh-factor-binders? used (binder ∷ rest) =
+  find-runtime-binder (binder-identity binder) used
+    | Just _ = False
+    | Nothing = fresh-factor-binders? (binder ∷ used) rest
+
+
+adapter-slots-agree? : List RuntimeBinder → List RuntimeBinder → List RuntimeAtom → Bool
+adapter-slots-agree? [] [] [] = True
+adapter-slots-agree? (old ∷ olds) (new ∷ news) (LocalAtom actual ∷ rest) =
+  runtime-type=? (binder-representation old) (binder-representation new) and
+  nat-equal? (binder-identity new) actual and
+  adapter-slots-agree? olds news rest
+adapter-slots-agree? _ _ _ = False
+
+
+adapter-agrees? : BlockId → BlockId → List RuntimeBinder → List RuntimeBinder →
+                  RuntimeBlock → Bool
+adapter-agrees? destination adapter used formals
+  (HBlock name binders [] (HJump (HTarget target actuals))) =
+    nat-equal? adapter name and nat-equal? destination target and
+    fresh-factor-binders? used binders and adapter-slots-agree? formals binders actuals
+adapter-agrees? _ _ _ _ _ = False
+
+
+;;; IV. Exact inventory: original blocks in order, followed by one adapter
+
+
+factor-inventory-agrees? : BlockId → List BlockId → BlockId → List RuntimeBinder →
+                          List RuntimeBinder → List RuntimeBlock → List RuntimeBlock → Bool
+factor-inventory-agrees? destination _ adapter used formals [] [last] =
+  adapter-agrees? destination adapter used formals last
+factor-inventory-agrees? destination owners adapter used formals (old ∷ olds) (new ∷ news) =
+  factor-prefix-agrees? destination owners adapter old new and
+  factor-inventory-agrees? destination owners adapter used formals olds news
+factor-inventory-agrees? _ _ _ _ _ _ _ = False
+
+
+factor-relation? : RuntimeFunction → BoundaryEdit → RuntimeFunction → Bool
+factor-relation? original (FactorEdges destination owners adapter) candidate =
+  find-runtime-block adapter (runtime-blocks original)
+    | Just _ = False
+    | Nothing =
+        find-runtime-block destination (runtime-blocks original)
+          | Nothing = False
+          | Just target =
+              same-signature? original candidate and
+              selector-agrees? destination owners (runtime-blocks original) and
+              factor-inventory-agrees? destination owners adapter
+                (runtime-all-binders (runtime-blocks original))
+                (runtime-block-parameters target) (runtime-blocks original)
+                (runtime-blocks candidate)
+
+
+data FactorError :: Set
+  FactorSourceRejected : ControlAuditError → FactorError
+  FactorRelationRejected : FactorError
+  FactorTargetRejected : ControlAuditError → FactorError
+
+
+verify-factor : Nat → RuntimeFunction → BoundaryEdit → RuntimeFunction → Either FactorError ()
+verify-factor fuel original edit candidate =
+  admit-control fuel original
+    | Left failure = Left (FactorSourceRejected failure)
+    | Right _ =
+        factor-relation? original edit candidate
+          | False = Left FactorRelationRejected
+          | True =
+              admit-control fuel candidate
+                | Left failure = Left (FactorTargetRejected failure)
+                | Right _ = Right ()

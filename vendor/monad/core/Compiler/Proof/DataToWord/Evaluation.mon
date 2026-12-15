@@ -1,0 +1,404 @@
+;;; Evaluation.mon --- Independent WordLang machine with precise call saves
+
+:author Laluxx
+:version 0.9.0
+:keywords CakeML wordSem small-step call-stack cutset semantic preservation
+
+;;; Commentary:
+
+| This interpreter consumes only WordRecursive syntax. It never imports
+| the lowering producer or DataLang interpreter. A call pushes a pruned
+| caller frame containing precisely its declared live cutset; it does NOT
+| snapshot all caller variables. A return rebinds the result in that frame.
+| Thus a wrong cutset can change the observable result rather than being
+| masked by a semantic model that preserves the entire original caller.
+|
+| This is a symbolic word machine. Values retain uninterpreted primitive
+| operations and precise foreign-call events. Allocation, finite memory,
+| pointer tagging and physical stack-frame layout are future obligations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.WordRecursive
+import Compiler.Proof.FirstOrder.Symbolic
+
+module Compiler.Proof.DataToWord.Evaluation where
+
+
+;;; I. Word frames, captured environments and return continuations
+
+data WSnapshot :: Set
+  WCaptured : ClosureId → Nat → List SymbolicWord → WSnapshot
+
+
+data WActivation :: Set
+  WActive : (result : RuntimeType) → Nat → SymbolicMachine →
+            List WordStep → WordExit result → WActivation
+
+
+data WContinuation :: Set
+  WResume : WordBinder → WActivation → List WordSlot → WContinuation
+
+
+data WMachine :: Set
+  WRunning : WActivation → List WContinuation → List WSnapshot →
+             Nat → WMachine
+  WFinished : SymbolicObservation → Nat → WMachine
+
+
+word-snapshot-owner : WSnapshot → ClosureId
+word-snapshot-owner (WCaptured owner _ _) = owner
+
+
+word-snapshot-label : WSnapshot → Nat
+word-snapshot-label (WCaptured _ label _) = label
+
+
+word-snapshot-values : WSnapshot → List SymbolicWord
+word-snapshot-values (WCaptured _ _ values) = values
+
+
+word-lookup-snapshot : ClosureId → List WSnapshot → Maybe WSnapshot
+word-lookup-snapshot _ [] = Nothing
+word-lookup-snapshot owner (saved ∷ rest)
+  | nat-equal? owner (word-snapshot-owner saved) = Just saved
+  | otherwise = word-lookup-snapshot owner rest
+
+
+word-frames-depth : List WContinuation → Nat
+word-frames-depth [] = 0
+word-frames-depth (_ ∷ rest) = S (word-frames-depth rest)
+
+
+word-max-depth : Nat → Nat → Nat
+word-max-depth Z right = right
+word-max-depth left Z = left
+word-max-depth (S left) (S right) = S (word-max-depth left right)
+
+
+;;; II. A real cutset restoration discards dead caller variables
+
+word-slot-member : WordSlot → List WordSlot → Bool
+word-slot-member _ [] = False
+word-slot-member slot (first ∷ rest) =
+  nat-equal? slot first or word-slot-member slot rest
+
+
+word-keep-formals : List WordSlot → List SymbolicFormal →
+                    List SymbolicFormal
+word-keep-formals _ [] = []
+word-keep-formals live (formal ∷ rest) =
+  if word-slot-member (formal-name formal) live
+  then formal ∷ word-keep-formals live rest
+  else word-keep-formals live rest
+
+
+word-keep-locals : List WordSlot → List SymbolicLocal →
+                   List SymbolicLocal
+word-keep-locals _ [] = []
+word-keep-locals live (binding ∷ rest) =
+  if word-slot-member (local-name binding) live
+  then binding ∷ word-keep-locals live rest
+  else word-keep-locals live rest
+
+
+word-save-live : List WordSlot → SymbolicMachine → SymbolicMachine
+word-save-live cutset (SymbolicAt formals locals effects next) =
+  SymbolicAt (word-keep-formals cutset formals)
+    (word-keep-locals cutset locals) effects next
+
+
+word-input-formals : List WordFormal → List SymbolicFormal
+word-input-formals [] = []
+word-input-formals (WordFormalAt source slot _ ∷ rest) =
+  SymbolicParam slot (SymbolicInput source) ∷ word-input-formals rest
+
+
+word-initial-machine : WordProgram → WMachine
+word-initial-machine (WProgram _ params _ result _ main exit) =
+  WRunning (WActive result 0
+    (SymbolicAt (word-input-formals params) [] [] 0)
+    main exit) [] [] 0
+
+
+;;; III. Name-decoded executable instructions and zero-test branches
+
+word-as-runtime-instruction : WordInstruction → RuntimeInstruction
+word-as-runtime-instruction (WPrimitive binder op operands) =
+  HPrimitive (word-binder-to-runtime binder) op
+    (word-atoms-to-runtime operands)
+word-as-runtime-instruction (WForeign binder symbol operands) =
+  HCall (word-binder-to-runtime binder) symbol
+    (word-atoms-to-runtime operands)
+
+
+data WordEvalFailure :: Set
+  WordBadAtom : SymbolicError → WordEvalFailure
+  WordMissingCode : Nat → WordEvalFailure
+  WordMissingEnvironment : ClosureId → WordEvalFailure
+  WordDuplicateEnvironment : ClosureId → WordEvalFailure
+  WordWrongEnvironmentCode : Nat → WordEvalFailure
+  WordArityMismatch : Nat → WordEvalFailure
+  WordResultMismatch : Nat → WordEvalFailure
+  WordUndecidableGuard : WordEvalFailure
+  WordOutOfFuel : WordEvalFailure
+
+
+word-test-zero : SymbolicMachine → WordAtom → a → a →
+                 Either WordEvalFailure a
+word-test-zero machine atom yes no =
+  (machine-atom machine (word-atom-to-runtime atom))
+    | Left failure = Left (WordBadAtom failure)
+    | Right (SymbolicLiteral (pos Z)) = Right yes
+    | Right (SymbolicLiteral (pos (S _))) = Right no
+    | Right (SymbolicLiteral (negsuc _)) = Right no
+    | Right _ = Left WordUndecidableGuard
+
+
+word-normalize-exit : SymbolicMachine → WordExit result →
+                      Either WordEvalFailure (WordExit result)
+word-normalize-exit machine (WExitIfZero test yes no) =
+  word-test-zero machine test yes no
+    | Left failure = Left failure
+    | Right exit = word-normalize-exit machine exit
+word-normalize-exit _ exit = Right exit
+
+
+;;; IV. Calls enter separately stored function bodies
+
+word-enter-code : WordProgram → Nat → ClosureId → List WordAtom →
+                  SymbolicMachine → List WSnapshot →
+                  Either WordEvalFailure WActivation
+word-enter-code program label owner operands caller heap =
+  word-lookup-snapshot owner heap
+    | Nothing = Left (WordMissingEnvironment owner)
+    | Just saved =
+        word-enter-saved-code program label operands caller saved
+
+word-enter-saved-code : WordProgram → Nat → List WordAtom →
+                        SymbolicMachine → WSnapshot →
+                        Either WordEvalFailure WActivation
+word-enter-saved-code program label operands caller saved =
+  word-enter-saved-code-matched
+    (nat-equal? label (word-snapshot-label saved))
+    program label operands caller saved
+
+word-enter-saved-code-matched : Bool → WordProgram → Nat → List WordAtom →
+                                SymbolicMachine → WSnapshot →
+                                Either WordEvalFailure WActivation
+word-enter-saved-code-matched False _ label _ _ _ =
+  Left (WordWrongEnvironmentCode label)
+word-enter-saved-code-matched True program label operands caller saved =
+  word-enter-found-code program label operands caller saved
+    (find-word-code label (word-program-codes program))
+
+word-enter-found-code : WordProgram → Nat → List WordAtom → SymbolicMachine →
+                        WSnapshot → Maybe WordCode →
+                        Either WordEvalFailure WActivation
+word-enter-found-code _ label _ _ _ Nothing = Left (WordMissingCode label)
+word-enter-found-code _ label operands caller saved
+  (Just (WCode _ _ captures args result steps exit)) =
+    word-enter-checked-arity label operands caller saved captures args result steps exit
+
+word-enter-checked-arity : Nat → List WordAtom → SymbolicMachine → WSnapshot →
+                           List WordFormal → List WordFormal → RuntimeType →
+                           List WordStep → WordExit result →
+                           Either WordEvalFailure WActivation
+word-enter-checked-arity label operands caller saved captures args result
+                         steps exit =
+  word-enter-arity-result
+    (word-enter-arity-valid args operands captures saved)
+    label operands caller saved captures args result steps exit
+
+word-enter-arity-valid : List WordFormal → List WordAtom →
+                          List WordFormal → WSnapshot → Bool
+word-enter-arity-valid args operands captures saved =
+  (if (nat-equal? (length args) (length operands))
+      (nat-equal? (length captures) (length (word-snapshot-values saved)))
+      False)
+
+word-enter-arity-result : Bool → Nat → List WordAtom → SymbolicMachine →
+                          WSnapshot → List WordFormal → List WordFormal →
+                          RuntimeType → List WordStep → WordExit result →
+                          Either WordEvalFailure WActivation
+word-enter-arity-result False label _ _ _ _ _ _ _ _ =
+  Left (WordArityMismatch label)
+word-enter-arity-result True label operands caller saved captures args result
+                        steps exit =
+  word-enter-atoms-result label caller saved captures args result steps exit (machine-atoms caller (word-atoms-to-runtime operands))
+
+word-enter-atoms-result : Nat → SymbolicMachine → WSnapshot →
+                          List WordFormal → List WordFormal → RuntimeType →
+                          List WordStep → WordExit result →
+                          Either SymbolicError (List SymbolicWord) →
+                          Either WordEvalFailure WActivation
+word-enter-atoms-result label caller saved captures args result steps exit
+                        (Left failure) =
+  Left (WordBadAtom failure)
+word-enter-atoms-result label caller saved captures args result steps exit
+                        (Right actual) =
+  word-enter-callee-result label result steps exit
+    (enter-symbolic-callee
+      (word-formals-to-runtime (_++_ captures args))
+      (_++_ (word-snapshot-values saved) actual) caller)
+
+word-enter-callee-result : Nat → RuntimeType → List WordStep →
+                           WordExit result →
+                           Either SymbolicError SymbolicMachine →
+                           Either WordEvalFailure WActivation
+word-enter-callee-result label result steps exit (Left failure) =
+  Left (WordBadAtom failure)
+word-enter-callee-result label result steps exit (Right callee) =
+  Right (WActive result label callee steps exit)
+
+
+word-enter-checked-code : Nat → RuntimeType → WordProgram → ClosureId →
+                          List WordAtom → SymbolicMachine → List WSnapshot →
+                          Either WordEvalFailure WActivation
+word-enter-checked-code label expected program owner operands caller heap =
+  word-enter-checked-code-result label expected program owner operands caller
+    heap (find-word-code label (word-program-codes program))
+
+word-enter-checked-code-result : Nat → RuntimeType → WordProgram →
+                                ClosureId → List WordAtom → SymbolicMachine →
+                                List WSnapshot → Maybe WordCode →
+                                Either WordEvalFailure WActivation
+word-enter-checked-code-result label _ _ _ _ _ _ Nothing =
+  Left (WordMissingCode label)
+word-enter-checked-code-result label expected program owner operands caller
+                               heap (Just target) =
+  word-enter-checked-code-type-result
+    (runtime-type=? expected (word-code-result target))
+    label program owner operands caller heap
+
+word-enter-checked-code-type-result : Bool → Nat → WordProgram → ClosureId →
+                                     List WordAtom → SymbolicMachine →
+                                     List WSnapshot →
+                                     Either WordEvalFailure WActivation
+word-enter-checked-code-type-result False label _ _ _ _ _ =
+  Left (WordResultMismatch label)
+word-enter-checked-code-type-result True label program owner operands caller
+                                    heap =
+  word-enter-code program label owner operands caller heap
+
+
+word-next-call-result : RuntimeType → Nat → SymbolicMachine → List WordStep →
+                        WordExit result → List WContinuation →
+                        List WSnapshot → Nat → WordBinder → List WordSlot →
+                        Either WordEvalFailure WActivation →
+                        Either WordEvalFailure WMachine
+word-next-call-result _ _ _ _ _ _ _ _ _ _ (Left failure) = Left failure
+word-next-call-result result label words rest exit stack heap peak binder
+                      cutset (Right callee) =
+  Right (WRunning callee
+    (WResume binder
+      (WActive result label (word-save-live cutset words) rest exit)
+      cutset ∷ stack)
+    heap (word-max-depth peak (S (word-frames-depth stack))))
+
+word-next-tail-result : List WContinuation → List WSnapshot → Nat →
+                        Either WordEvalFailure WActivation →
+                        Either WordEvalFailure WMachine
+word-next-tail-result _ _ _ (Left failure) = Left failure
+word-next-tail-result stack heap peak (Right activated) =
+  Right (WRunning activated stack heap peak)
+
+
+;;; V. The return machine restores only words retained by the cutset
+
+word-finish-frame : SymbolicMachine → WordAtom →
+                    List WContinuation → List WSnapshot → Nat →
+                    Either WordEvalFailure WMachine
+word-finish-frame words atom [] _ peak =
+  (observe-machine (word-atom-to-runtime atom) words)
+    | Left failure = Left (WordBadAtom failure)
+    | Right observation = Right (WFinished observation peak)
+word-finish-frame words atom
+  (WResume binder (WActive result label caller steps exit) _ ∷ rest)
+  heap peak =
+  (machine-atom words (word-atom-to-runtime atom))
+    | Left failure = Left (WordBadAtom failure)
+    | Right value =
+        Right (WRunning (WActive result label
+          (return-symbolic-callee (word-binder-to-runtime binder)
+            value caller words) steps exit) rest heap peak)
+
+
+word-next : WordProgram → WMachine → Either WordEvalFailure WMachine
+word-next _ (WFinished observation peak) =
+  Right (WFinished observation peak)
+word-next program (WRunning
+  (WActive result label words (step ∷ rest) exit) stack heap peak) =
+  step
+    | WExecute instruction =
+        (execute-symbolic-instruction
+          (word-as-runtime-instruction instruction) words)
+          | Left failure = Left (WordBadAtom failure)
+          | Right updated = Right (WRunning
+              (WActive result label updated rest exit) stack heap peak)
+    | WSave owner code atoms =
+        word-lookup-snapshot owner heap
+          | Just _ = Left (WordDuplicateEnvironment owner)
+          | Nothing =
+              (machine-atoms words (word-atoms-to-runtime atoms))
+                | Left failure = Left (WordBadAtom failure)
+                | Right values = Right (WRunning
+                    (WActive result label words rest exit) stack
+                    (WCaptured owner code values ∷ heap) peak)
+    | WIfZero test yes no =
+        (word-test-zero words test yes no)
+          | Left failure = Left failure
+          | Right selected = Right (WRunning
+              (WActive result label words (_++_ selected rest) exit)
+              stack heap peak)
+    | WCall binder code owner operands cutset =
+        (word-next-call-result result label words rest exit stack heap peak
+          binder cutset
+          (word-enter-checked-code code (word-binder-type binder) program
+            owner operands words heap))
+word-next program (WRunning
+  (WActive result _ words [] exit) stack heap peak) =
+  (word-normalize-exit words exit)
+    | Left failure = Left failure
+    | Right (WReturn atom) =
+        word-finish-frame words atom stack heap peak
+    | Right (WTail code owner atoms) =
+        word-next-tail-result stack heap peak
+          (word-enter-checked-code code result program owner atoms words heap)
+    | Right (WExitIfZero _ _ _) = Left WordUndecidableGuard
+
+
+;;; VI. Bounded execution never equates divergence with successful return
+
+word-evaluate-state : Nat → WordProgram → WMachine →
+                      Either WordEvalFailure WMachine
+word-evaluate-state _ _ (WFinished result peak) =
+  Right (WFinished result peak)
+word-evaluate-state Z _ (WRunning _ _ _ _) = Left WordOutOfFuel
+word-evaluate-state (S fuel) program machine =
+  (word-next program machine)
+    | Left failure = Left failure
+    | Right following = word-evaluate-state fuel program following
+
+
+word-evaluate : Nat → WordProgram → Either WordEvalFailure WMachine
+word-evaluate fuel program =
+  word-evaluate-state fuel program (word-initial-machine program)
+
+
+word-machine-peak : WMachine → Nat
+word-machine-peak (WFinished _ peak) = peak
+word-machine-peak (WRunning _ _ _ peak) = peak
+
+
+word-machine-observation : WMachine → Maybe SymbolicObservation
+word-machine-observation (WFinished value _) = Just value
+word-machine-observation (WRunning _ _ _ _) = Nothing

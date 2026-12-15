@@ -1,0 +1,414 @@
+;;; StructuralEquality.mon --- Constructive equality of scoped core terms
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core propositional-equality scoped syntax proof-irrelevance
+
+;;; Commentary:
+
+ This is NOT a convertibility test. Each successful pattern match produces
+ propositional identity (refl) by structural recursion on the single canonical
+ Term n. Unlike same-term : Term n → Term n → Bool, this result CAN be used
+ to construct a ConvRefl derivation: the indices have become definitionally
+ equal inside the Just refl branch. No reflection from a Bool or unchecked
+ semantic quote is used.
+
+ Universe metas and free parameters are deliberately not accepted by the
+ closed, predicative kernel equality procedure, even when spelt alike.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Data.Maybe
+import Data.Fin
+import Logic.Derivation.DependentCore
+import Builtin.Equality
+(import Logic.Derivation.ScopedKernel hiding [refl])
+import Syntax.Agda.Core.Syntax.Term
+
+module Syntax.Agda.Core.Checkers.StructuralEquality where
+
+
+;;; I. Equality decisions for scope indices and nominal names
+
+same-index : (i : Fin n) → (j : Fin n) → Maybe (i ≡ j)
+same-index FZ FZ = Just Builtin.Equality.refl
+same-index (FS i) (FS j) =
+  same-index i j
+    | Just proof → Just (cong FS proof)
+    | Nothing   → Nothing
+same-index _ _ = Nothing
+
+same-identifier : (a : Nat) → (b : Nat) → Maybe (a ≡ b)
+same-identifier Z Z = Just Builtin.Equality.refl
+same-identifier (S a) (S b) =
+  same-identifier a b
+    | Just proof → Just (cong S proof)
+    | Nothing   → Nothing
+same-identifier _ _ = Nothing
+
+;;; II. Closed universe levels
+
+same-level-proof : (a : Level) → (b : Level) → Maybe (a ≡ b)
+same-level-proof DCZero DCZero = Just Builtin.Equality.refl
+same-level-proof (DCSuccessor a) (DCSuccessor b) =
+  same-level-proof a b
+    | Just proof → Just (cong DCSuccessor proof)
+    | Nothing   → Nothing
+same-level-proof (DCMaximum a b) (DCMaximum c d) =
+  same-level-proof a c
+    | Just first-proof →
+        same-level-proof b d
+          | Just second-proof →
+              Just
+                (trans
+                  (cong (lambda (x) (DCMaximum x b)) first-proof)
+                  (cong (lambda (y) (DCMaximum c y)) second-proof))
+          | Nothing   → Nothing
+    | Nothing   → Nothing
+same-level-proof _ _ = Nothing
+
+;;; III. Single-source grammar: exact identity respects every binder
+
+same-terms : ((a : Term n) → (b : Term n) → Maybe (a ≡ b)) →
+             (xs : List (Term n)) → (ys : List (Term n)) →
+             Maybe (xs ≡ ys)
+same-terms _ [] [] = Just Builtin.Equality.refl
+same-terms compare (x ∷ xs) (y ∷ ys) =
+  compare x y
+    | Just head-proof →
+        same-terms compare xs ys
+          | Just tail-proof →
+              Just
+                (trans
+                  (cong (lambda (head) (head ∷ xs)) head-proof)
+                  (cong (lambda (tail) (y ∷ tail)) tail-proof))
+          | Nothing → Nothing
+    | Nothing → Nothing
+same-terms _ _ _ = Nothing
+
+same-fields : ((a : Term n) → (b : Term n) → Maybe (a ≡ b)) →
+              (xs : List (Nat, Term n)) →
+              (ys : List (Nat, Term n)) → Maybe (xs ≡ ys)
+same-fields _ [] [] = Just Builtin.Equality.refl
+same-fields compare ((f, x) ∷ xs) ((g, y) ∷ ys) =
+  same-identifier f g
+    | Just identifier-proof →
+        compare x y
+          | Just value-proof →
+              same-fields compare xs ys
+                | Just fields-proof →
+                    Just
+                      (trans
+                        (cong
+                          (lambda (head) (head ∷ xs))
+                          (trans
+                            (cong (lambda (field) (field, x))
+                              identifier-proof)
+                            (cong (lambda (value) (g, value))
+                              value-proof)))
+                        (cong (lambda (tail) ((g, y) ∷ tail))
+                          fields-proof))
+                | Nothing → Nothing
+          | Nothing → Nothing
+    | Nothing → Nothing
+same-fields _ _ _ = Nothing
+
+same-scoped-at : {n : Nat} → (a : Term n) → (b : Term n) →
+                 Maybe (a ≡ b)
+same-scoped-at (V i) (V j) =
+  same-index i j
+    | Just proof → Just (cong V proof)
+    | Nothing → Nothing
+same-scoped-at (Global i) (Global j) =
+  same-identifier i j
+    | Just proof → Just (cong Global proof)
+    | Nothing → Nothing
+same-scoped-at (U left-level) (U right-level) =
+  same-level-proof left-level right-level
+    | Just proof → Just (cong U proof)
+    | Nothing → Nothing
+same-scoped-at (Pi domain-left codomain-left) (Pi domain-right codomain-right) =
+  same-scoped-at domain-left domain-right
+    | Just domain-proof →
+        same-scoped-at codomain-left codomain-right
+          | Just codomain-proof →
+              Just
+                (trans
+                  (cong (lambda (domain) (SCProduct domain codomain-left))
+                    domain-proof)
+                  (cong (lambda (codomain) (SCProduct domain-right codomain))
+                    codomain-proof))
+          | Nothing → Nothing
+    | Nothing → Nothing
+same-scoped-at (Sigma domain-left codomain-left) (Sigma domain-right codomain-right) =
+  same-scoped-at domain-left domain-right
+    | Just domain-proof →
+        same-scoped-at codomain-left codomain-right
+          | Just codomain-proof →
+              Just
+                (trans
+                  (cong (lambda (domain) (SCSum domain codomain-left))
+                    domain-proof)
+                  (cong (lambda (codomain) (SCSum domain-right codomain))
+                    codomain-proof))
+          | Nothing → Nothing
+    | Nothing → Nothing
+same-scoped-at (Lam annotation-left body-left) (Lam annotation-right body-right) =
+  same-scoped-at annotation-left annotation-right
+    | Just annotation-proof →
+        same-scoped-at body-left body-right
+          | Just body-proof →
+              Just
+                (trans
+                  (cong (lambda (annotation) (SCLambda annotation body-left))
+                    annotation-proof)
+                  (cong (lambda (body) (SCLambda annotation-right body))
+                    body-proof))
+          | Nothing → Nothing
+    | Nothing → Nothing
+same-scoped-at (App f x) (App g y) =
+  same-scoped-at f g
+    | Just function-proof →
+        same-scoped-at x y
+          | Just argument-proof →
+              Just
+                (trans
+                  (cong (lambda (function) (SCApplication function x)) function-proof)
+                  (cong (lambda (argument) (SCApplication g argument))
+                    argument-proof))
+          | Nothing → Nothing
+    | Nothing → Nothing
+same-scoped-at (Pair first-left second-left type-left) (Pair first-right second-right type-right) =
+  same-scoped-at first-left first-right
+    | Just first-proof →
+        same-scoped-at second-left second-right
+          | Just second-proof →
+              same-scoped-at type-left type-right
+                | Just type-proof →
+                    Just
+                      (trans
+                        (cong
+                          (lambda (first) (SCPair first second-left type-left))
+                          first-proof)
+                        (trans
+                          (cong
+                            (lambda (second)
+                              (SCPair first-right second type-left))
+                            second-proof)
+                          (cong
+                            (lambda (pair-type)
+                              (SCPair first-right second-right pair-type))
+                            type-proof)))
+                | Nothing → Nothing
+          | Nothing → Nothing
+    | Nothing → Nothing
+same-scoped-at (First p) (First q) =
+  same-scoped-at p q
+    | Just proof → Just (cong First proof)
+    | Nothing → Nothing
+same-scoped-at (Second p) (Second q) =
+  same-scoped-at p q
+    | Just proof → Just (cong Second proof)
+    | Nothing → Nothing
+same-scoped-at SCUnit SCUnit = Just Builtin.Equality.refl
+same-scoped-at SCStar SCStar = Just Builtin.Equality.refl
+same-scoped-at (Equal type-left left-left right-left) (Equal type-right left-right right-right) =
+  same-scoped-at type-left type-right
+    | Just type-proof →
+        same-scoped-at left-left left-right
+          | Just left-proof →
+              same-scoped-at right-left right-right
+                | Just right-proof →
+                        Just
+                          (trans
+                            (cong
+                              (lambda (type)
+                                (SCIdentity type left-left right-left))
+                              type-proof)
+                            (trans
+                              (cong
+                                (lambda (left)
+                                  (SCIdentity type-right left right-left))
+                                left-proof)
+                              (cong
+                                (lambda (right)
+                                  (SCIdentity type-right left-right right))
+                                right-proof)))
+                | Nothing → Nothing
+          | Nothing → Nothing
+    | Nothing → Nothing
+same-scoped-at (Refl type-left value-left) (Refl type-right value-right) =
+  same-scoped-at type-left type-right
+    | Just type-proof →
+        same-scoped-at value-left value-right
+          | Just value-proof →
+              Just
+                (trans
+                  (cong (lambda (type) (SCReflexivity type value-left)) type-proof)
+                  (cong (lambda (value) (SCReflexivity type-right value))
+                    value-proof))
+          | Nothing → Nothing
+    | Nothing → Nothing
+same-scoped-at (ElimJ annotation-left anchor-left motive-left base-left endpoint-left proof-left) (ElimJ annotation-right anchor-right motive-right base-right endpoint-right proof-right) =
+  (match (same-scoped-at annotation-left annotation-right) with
+    | (Just annotation-proof) ->
+        (match (same-scoped-at anchor-left anchor-right) with
+          | (Just anchor-proof) ->
+              (match (same-scoped-at motive-left motive-right) with
+                | (Just motive-proof) ->
+                    (match (same-scoped-at base-left base-right) with
+                      | (Just base-proof) ->
+                          (match (same-scoped-at endpoint-left endpoint-right) with
+                            | (Just endpoint-proof) ->
+                                (match (same-scoped-at proof-left proof-right) with
+                                  | (Just proof-proof) ->
+                                      Just
+                                        (trans
+                                          (cong
+                                            (lambda (annotation)
+                                              (SCJ annotation anchor-left
+                                                motive-left base-left
+                                                endpoint-left proof-left))
+                                            annotation-proof)
+                                          (trans
+                                            (cong
+                                              (lambda (anchor)
+                                                (SCJ annotation-right anchor
+                                                  motive-left base-left
+                                                  endpoint-left proof-left))
+                                              anchor-proof)
+                                            (trans
+                                              (cong
+                                                (lambda (motive)
+                                                  (SCJ annotation-right
+                                                    anchor-right motive
+                                                    base-left endpoint-left
+                                                    proof-left))
+                                                motive-proof)
+                                              (trans
+                                                (cong
+                                                  (lambda (base)
+                                                    (SCJ annotation-right
+                                                      anchor-right motive-right
+                                                      base endpoint-left
+                                                      proof-left))
+                                                  base-proof)
+                                                (trans
+                                                  (cong
+                                                    (lambda (endpoint)
+                                                      (SCJ annotation-right
+                                                        anchor-right motive-right
+                                                        base-right endpoint
+                                                        proof-left))
+                                                    endpoint-proof)
+                                                  (cong
+                                                    (lambda (proof)
+                                                      (SCJ annotation-right
+                                                        anchor-right motive-right
+                                                        base-right endpoint-right
+                                                        proof))
+                                                    proof-proof))))))
+                                  | Nothing -> Nothing)
+                            | Nothing -> Nothing)
+                      | Nothing -> Nothing)
+                | Nothing -> Nothing)
+          | Nothing -> Nothing)
+    | Nothing -> Nothing)
+same-scoped-at (Let annotation-left value-left body-left) (Let annotation-right value-right body-right) =
+  (match (same-scoped-at annotation-left annotation-right) with
+    | (Just annotation-proof) ->
+        (match (same-scoped-at value-left value-right) with
+          | (Just value-proof) ->
+              (match (same-scoped-at body-left body-right) with
+                | (Just body-proof) ->
+                    Just
+                      (trans
+                        (cong
+                          (lambda (annotation)
+                            (SCLet annotation value-left body-left))
+                          annotation-proof)
+                        (trans
+                          (cong
+                            (lambda (value) (SCLet annotation-right value body-left))
+                            value-proof)
+                          (cong
+                            (lambda (body) (SCLet annotation-right value-right body))
+                            body-proof)))
+                | Nothing -> Nothing)
+          | Nothing -> Nothing)
+    | Nothing -> Nothing)
+same-scoped-at (Ascribe term-left type-left) (Ascribe term-right type-right) =
+  (match (same-scoped-at term-left term-right) with
+    | (Just term-proof) ->
+        (match (same-scoped-at type-left type-right) with
+          | (Just type-proof) ->
+              Just
+                (trans
+                  (cong (lambda (term) (SCAnnotation term type-left))
+                    term-proof)
+                  (cong (lambda (typ) (SCAnnotation term-right typ))
+                    type-proof))
+          | Nothing -> Nothing)
+    | Nothing -> Nothing)
+same-scoped-at (SCConstructor c xs) (SCConstructor .c ys) =
+  (match (same-terms same-scoped-at xs ys) with
+    | (Just arguments-proof) ->
+        Just
+          (cong (lambda (arguments) (SCConstructor c arguments))
+            arguments-proof)
+    | Nothing -> Nothing)
+same-scoped-at (SCRecordValue r xs) (SCRecordValue .r ys) =
+  (match (same-fields same-scoped-at xs ys) with
+    | (Just fields-proof) ->
+        Just (cong (lambda (fields) (SCRecordValue r fields)) fields-proof)
+    | Nothing -> Nothing)
+same-scoped-at (Proj f a) (Proj g b) =
+  (match (same-identifier f g) with
+    | (Just field-proof) ->
+        (match (same-scoped-at a b) with
+          | (Just term-proof) ->
+              Just
+                (trans
+                  (cong (lambda (field) (SCProjection field a))
+                    field-proof)
+                  (cong (lambda (term) (SCProjection g term))
+                    term-proof))
+          | Nothing -> Nothing)
+    | Nothing -> Nothing)
+same-scoped-at (SCCase scrutinee-left motive-left arms-left) (SCCase scrutinee-right motive-right arms-right) =
+  (match (same-scoped-at scrutinee-left scrutinee-right) with
+    | (Just scrutinee-proof) ->
+        (match (same-scoped-at motive-left motive-right) with
+          | (Just motive-proof) ->
+              (match (same-fields same-scoped-at arms-left arms-right) with
+                | (Just arms-proof) ->
+                    Just
+                      (trans
+                        (cong
+                          (lambda (scrutinee)
+                            (SCCase scrutinee motive-left arms-left))
+                          scrutinee-proof)
+                        (trans
+                          (cong
+                            (lambda (motive)
+                              (SCCase scrutinee-right motive arms-left))
+                            motive-proof)
+                          (cong
+                            (lambda (arms)
+                              (SCCase scrutinee-right motive-right arms))
+                            arms-proof)))
+                | Nothing -> Nothing)
+          | Nothing -> Nothing)
+    | Nothing -> Nothing)
+same-scoped-at _ _ = Nothing
+
+same-scoped : (a : Term n) → (b : Term n) → Maybe (a ≡ b)
+same-scoped a b = same-scoped-at a b
+| With the indexed identity in hand, reflexivity is genuine proof evidence.
+| Without Just refl there is no constructor here that fabricates equality.
+identical : (t : Term n) → Maybe (t ≡ t)
+identical t = same-scoped t t
+
+

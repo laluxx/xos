@@ -1,0 +1,190 @@
+;;; InductiveAdmission.mon --- Total certified-family and world admission
+
+:author Laluxx
+:version 0.2.0
+:keywords agda-core self-host typed-inductive-signature atomic-transaction
+
+;;; Commentary:
+
+ This module consumes the actual proof-carrying ordinary signature, the
+ existing Stage proof, and constructor-formation rules. It supports the
+ closed, unindexed strictly-positive fragment, including functional recursive
+ fields with family-free domains. Every actual field sort must be bounded by
+ the declared closed family universe. Parameterized, mutually recursive and
+ higher-order indexed declarations remain outside this admission path.
+
+ Publication is pure and atomic. Every error returns NO successor world.
+ Source-level name resolution, constructor spellings, and serialization are
+ intentionally incapable of fabricating a CertifiedInductive value.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.InductiveSignature
+import Syntax.Agda.Core.Rules.InductiveFormation
+import Syntax.Agda.Core.Rules.InductiveUniverseBounds
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Checkers.FamilyAdmission
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Syntax.IndexedFamilies
+import Syntax.Agda.Core.Checkers.IndexedAdmission
+
+module Syntax.Agda.Core.Checkers.InductiveAdmission where
+
+
+;;; I. Explicit, provenance-preserving errors
+
+data InductiveError :: Set
+  OpenOrUnsolvedUniverse : Nat → InductiveError
+  InductiveUniverseRejected : Nat → InductiveBoundError → InductiveError
+  UnsupportedParameterizedFamily : Nat → InductiveError
+  NotStrictlyPositive            : Nat → InductiveError
+  UncheckedConstructor           : Nat → FormationError → InductiveError
+  DuplicateFamilyKey             : Nat → InductiveError
+  CollidesWithGlobal             : Nat → InductiveError
+  CollidesWithInductive          : Nat → InductiveError
+  InvalidWorldPrefix             : InductiveError → InductiveError
+
+| A diagnostic is never a proof. Successful certification returns the
+| constructor-indexed object itself, not an untrusted registry token.
+certify-closed : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                 (family : DataFamily 0) →
+                 Either InductiveError (CertifiedInductive Σ family)
+certify-closed fuel checked (DataBind parameter rest) =
+  Left (UnsupportedParameterizedFamily (family-id rest))
+certify-closed fuel checked (DataBody id mid name level constructors) =
+  stage-family (DataBody id mid name level constructors)
+    | Nothing → Left (NotStrictlyPositive id)
+    | Just safe →
+        closed-evidence level
+          | Nothing → Left (OpenOrUnsolvedUniverse id)
+          | Just universe →
+              check-constructor-formations fuel checked id Empty constructors
+                | Left err → Left (UncheckedConstructor id err)
+                | Right forms →
+                    bound-constructor-formations level forms
+                      | Left err → Left (InductiveUniverseRejected id err)
+                      | Right bounds →
+                          unique-keys
+                            (family-keys
+                              (DataBody id mid name level constructors))
+                            | Nothing → Left (DuplicateFamilyKey id)
+                            | Just unique →
+                                fresh-ordinary checked
+                                  (family-keys
+                                    (DataBody id mid name level constructors))
+                                  | Nothing → Left (CollidesWithGlobal id)
+                                  | Just fresh →
+                                      Right (CertifiedClosed checked universe
+                                        safe forms bounds unique fresh)
+
+
+;;; II. Existential result preserves exact occupied-identifier index
+
+data SomeInductiveWorld :: Signature k → Set
+  CompleteWorld : (keys : List Nat) → InductiveWorld Σ keys →
+                  SomeInductiveWorld Σ
+
+initial-inductives : CheckedSignature Σ → SomeInductiveWorld Σ
+initial-inductives checked = CompleteWorld [] (WorldEmpty checked)
+
+| A successful transition constructs one new immutable signature spine.
+| Disjointness is indexed by the actual keys and preceding world, so
+| rebinding an ID under an alias cannot bypass collision detection.
+admit-family : (fuel : Nat) → (world : InductiveWorld Σ occupied) →
+               (family : DataFamily 0) →
+               Either InductiveError (SomeInductiveWorld Σ)
+admit-family fuel world family =
+  certify-closed fuel (world-signature world) family
+    | Left err → Left err
+    | Right certificate →
+        disjoint-keys (family-keys family) (world-occupied world)
+          | Nothing → Left (CollidesWithInductive (family-id family))
+          | Just independent →
+              Right (CompleteWorld
+                (family-keys family ++ world-occupied world)
+                (WorldAdd world family certificate independent))
+
+| The wrapper ensures that the next batch step always consumes the FULL
+| checked world, not the old prefix or a parser-supplied replacement.
+admit-into : (fuel : Nat) → SomeInductiveWorld Σ → DataFamily 0 →
+             Either InductiveError (SomeInductiveWorld Σ)
+admit-into fuel (CompleteWorld used world) family =
+  admit-family fuel world family
+
+admit-batch : (fuel : Nat) → SomeInductiveWorld Σ → List (DataFamily 0) →
+              Either InductiveError (SomeInductiveWorld Σ)
+admit-batch _ world [] = Right world
+admit-batch fuel world (family ∷ rest) =
+  admit-into fuel world family
+    | Left err → Left err
+    | Right next → admit-batch fuel next rest
+
+
+;;; III. Authoritative membership follows the certified spine
+
+| This is the only supported route from a nominal family identifier to
+| a first-class certificate. Names, paths and source spellings cannot
+| substitute for checked world membership.
+data SomeLocatedFamily :: Signature k → Set
+  FoundInWorld : (keys : List Nat) → (world : InductiveWorld Σ keys) →
+                 LocatedFamily world → SomeLocatedFamily Σ
+
+find-admitted : SomeInductiveWorld Σ → Nat →
+                Maybe (SomeLocatedFamily Σ)
+
+find-admitted (CompleteWorld keys world) id =
+  lookup-family world id
+    | Nothing → Nothing
+    | Just located → Just (FoundInWorld keys world located)
+
+
+;;; IV. Declarative monotonicity and the publication boundary
+
+| A checked extension cannot remove or reinterpret an earlier member.
+| The constructor carries an actual proof of membership at the old prefix.
+retain-member : InductiveMember world family →
+                InductiveMember (WorldAdd world other certificate distinct) family
+retain-member = There
+
+| The compiler may eventually make these world constructors private and
+| expose a single kernel-owned session. Before that, they are mathematical
+| evidence in Monad, not a production-authenticated signature handle.
+
+
+;;; V. Indexed extension uses the SAME certified inductive prefix
+
+| The existing InductiveWorld remains the unique source of previously
+| admitted families. An indexed extension is anchored to that world,
+| rather than creating a new mutable registry or pretending that a raw
+| datatype declaration belongs to the checked signature.
+start-indexed : (world : InductiveWorld Σ old) → SomeIndexedExtension world
+start-indexed world = empty-indexed-extension world
+
+apply-indexed-request : (fuel : Nat) →
+                        (world : InductiveWorld Σ old) →
+                        SomeIndexedExtension world →
+                        (family : IndexedFamily 0) →
+                        Either IndexedAdmissionError (SomeIndexedExtension world)
+apply-indexed-request fuel world state family =
+  applied-indexed family
+    | Nothing → Left IndexedStillParameterized
+    | Just body → admit-indexed fuel world state body
+
+apply-indexed-batch : (fuel : Nat) →
+                      (world : InductiveWorld Σ old) →
+                      SomeIndexedExtension world →
+                      List (IndexedFamily 0) →
+                      Either IndexedAdmissionError (SomeIndexedExtension world)
+apply-indexed-batch fuel world state [] = Right state
+apply-indexed-batch fuel world state (family ∷ rest) =
+  apply-indexed-request fuel world state family
+    | Left err → Left err
+    | Right next → apply-indexed-batch fuel world next rest

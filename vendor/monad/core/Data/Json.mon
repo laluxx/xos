@@ -1,0 +1,1077 @@
+;;; Json.mon --- Strict JSON values and decoding
+
+:author   Laluxx
+:version  0.7.0
+:keywords json rfc8259 parser serialization data interchange
+
+:reference-rfc8259             www.rfc-editor.org/rfc/rfc8259.html
+:reference-ijson               https://www.rfc-editor.org/rfc/rfc7493.html
+:reference-jcs                 https://www.rfc-editor.org/rfc/rfc8785.html
+:reference-simdjson            https://arxiv.org/abs/1902.08318
+:reference-utf8                https://www.rfc-editor.org/rfc/rfc3629.html
+:reference-unicode-well-formed https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-3/
+
+:parser-architecture "Text.Parser consumption algebra with a future incremental continuation boundary"
+
+;;; Commentary:
+
+ Data.Json is the standards-facing client of Text.Parser. The initial active
+ grammar owns strict RFC 8259 literals, exact numbers, strings, arrays, and objects,
+ including whole-document consumption, leading-zero rejection, whitespace,
+ comma discipline, nesting, Unicode escapes, canonical UTF-8, and furthest
+ offsets. UTF-16 surrogate code units are accepted only as a well-formed pair
+ inside =\u= escapes and are immediately converted to a Unicode scalar value.
+
+ The semantic API and scanning backend are separate by design. A declarative
+ grammar remains the reference implementation and diagnostic oracle. A future
+ simdjson-style stage 1 may validate UTF-8 and index structural characters in
+ parallel blocks; stage 2 must construct exactly the same Json values and
+ diagnostics. Backend choice must never change duplicate-key, numeric, depth,
+ allocation, or Unicode policy.
+
+ =RFC 8259= is the default language contract. =RFC 7493 I-JSON= constraints are a
+ named validation profile, not accidental decoder strictness. =RFC 8785 JSON=
+ Canonicalization Scheme rules belong to an encoder profile: deterministic
+ property ordering, Unicode preservation, and ECMAScript-compatible number
+ serialization must not leak into ordinary decoding.
+
+ Fractional and exponent-bearing numbers retain their exact source lexeme, so
+ syntax accepts values outside machine Float range without rounding them.
+ Plain integers fitting signed 64-bit Int retain the compatible JsonInteger
+ representation. Larger integer lexemes are returned as JsonNumber without
+ conversion, preserving their exact decimal spelling. In particular,
+ -9223372036854775808 is constructed without first evaluating its positive
+ magnitude (which is unrepresentable in Int). The JSON grammar remains
+ independent of this representation choice.
+
+ =decode-json-with-budget= enforces all six immutable ParserBudget limits
+ before entering the allocating recursive grammar. A bounded lexical scan
+ walks each source byte once and checks: input length, maximum collection
+ nesting, lexical token count, UTF-8 source bytes inside each JSON string,
+ digits in each numeric lexeme, and members/elements per collection. The
+ scan tracks quoted strings and escapes so delimiters inside strings have no
+ structural effect. It does not replace RFC 8259 grammatical validation.
+
+ A lexical token is a value introducer (opening bracket/brace, string quote,
+ number, or true/false/null). Object keys are strings and count as tokens.
+ A collection item is a direct child of an array or a key/value member of
+ an object; nested collections have independent item counts. String budgets
+ measure raw bytes between the quotes, including backslash escape syntax.
+ Number budgets count ASCII digits in the entire lexeme (coefficient and
+ exponent), excluding punctuation and signs. The existing grammar additionally
+ has its own independent 1024 coefficient / 64 exponent digit ceilings.
+
+ Budget failures have stable codes 60..66 and point to the first prohibited
+ unit in input, except invalid budget policies (66, offset zero). A malformed
+ document can trip a budget during the lexical scan before its syntax error is
+ diagnosed; for documents within budget, the existing parser remains the
+ authority on correctness and furthest syntax error positions.
+
+ Object members are now finalized in encounter order: both arrays and objects
+ accumulate by prepend and reverse just once at their closing delimiter. Duplicate
+ keys remain separate members, preserving their original occurrence order. This is
+ an intentional representation change for consumers inspecting JsonObject lists.
+
+ Array values are accumulated in reverse order using constant-time prepend
+ and reversed once at the close bracket. String decoding accumulates immutable
+ fragments in reverse input order, then joins adjacent fragments in balanced
+ rounds. Unlike repeated prefix append, no character is recopied for every
+ subsequent character: with a copying String concat, assembly is O(B log K)
+ for B decoded bytes and K fragments, rather than O(B*K). This is not a strict
+ O(B) packed-string builder; one needs a safe bulk String-from-bytes primitive
+ or a proven compiler-level builder fusion path to eliminate the final log.
+
+ The budget scanner also records the current nesting depth in its top stack
+ frame, avoiding repeated traversal of all open frames at every new opener.
+
+;;; Code:
+
+import Text.Parser
+import Data.Bool
+import Data.Char
+import Text.Format
+import Text.Unicode
+
+module Data.Json where
+
+  :types
+    Json JsonNull JsonBool JsonInteger JsonNumber JsonString JsonArray JsonObject JsonMember
+    JsonDecode JsonDecodeFailed JsonDecoded
+
+  :decoding
+    decode-json decode-json-with-budget json-default-budget
+    json-decode-ok? json-value-or
+    json-error-offset json-error-code render-json-error
+
+  :observation
+    json-null? json-bool-or? json-integer-or json-number-lexeme-or
+    json-string-or json-array-count-or json-first-array-count-or json-object-count-or
+    json-first-object-key-or
+
+
+define json-format-version :: Int 1
+
+
+data Json
+  = JsonNull
+  | JsonBool    Bool
+  | JsonInteger Int
+  | JsonNumber  String
+  | JsonString  String
+  | JsonArray   [Json]
+  | JsonObject  [JsonMember]
+
+
+data JsonMember
+  = Member String Json
+
+
+data JsonMemberBuffer
+  = JsonMembers [JsonMember]
+
+
+;; Store decoded String fragments in reverse encounter order.
+;; A balanced final reduction avoids repeated full-prefix copying.
+data JsonStringBuffer
+  = JsonStringFragments [String]
+
+
+data JsonDecode
+  = JsonDecodeFailed Int Int
+  | JsonDecoded Json
+
+
+data JsonKeyDecode
+  = JsonKeyFailed ParserFailure
+  | JsonKeyParsed String Int
+
+
+;; Budget scan is non-allocating with respect to decoded JSON values.
+;; Its frame stack is bounded by ParserBudget.nesting.
+;; Stack-spine matches and JsonBudgetFrame constructor matches are separate
+;; so compiler destructuring never projects fields from a Coll itself.
+
+data JsonBudgetFrame
+  = JsonBudgetArray Int Bool Int
+  | JsonBudgetObject Int Bool Int
+
+
+data JsonBudgetMode
+  = JsonBudgetOutside
+  | JsonBudgetQuoted Int Bool
+  | JsonBudgetNumeric Int
+
+
+data JsonBudgetToken
+  = JsonBudgetStringToken
+  | JsonBudgetArrayToken
+  | JsonBudgetObjectToken
+  | JsonBudgetNumberToken Int
+  | JsonBudgetLiteralToken
+
+
+data JsonBudgetAdmission
+  = JsonBudgetAdmitted [JsonBudgetFrame]
+  | JsonBudgetAdmissionFailed Int Int
+
+
+data JsonBudgetScan
+  = JsonBudgetAccepted
+  | JsonBudgetRejected Int Int
+
+
+;;; Observation
+
+define json-decode-ok? :: JsonDecode -> Bool
+  [JsonDecoded _]       -> True
+  [JsonDecodeFailed _ _] -> False
+
+
+define json-value-or :: Json -> JsonDecode -> Json
+  fallback [JsonDecoded value]       -> value
+  fallback [JsonDecodeFailed _ _]    -> fallback
+
+
+define json-error-offset :: JsonDecode -> Int
+  [JsonDecodeFailed offset code] -> offset
+  [JsonDecoded _]                -> 0
+
+
+define json-error-code :: JsonDecode -> Int
+  [JsonDecodeFailed offset code] -> code
+  [JsonDecoded _]                -> 0
+
+
+define json-error-label :: Int -> String
+  code
+    | = 1       -> "JSON value"
+    | = 2       -> "end of input"
+    | = 10      -> "null"
+    | = 11      -> "true"
+    | = 12      -> "false"
+    | = 20      -> "delimiter after zero"
+    | = 21      -> "JSON number"
+    | = 30      -> "comma or end of array"
+    | = 31      -> "end of array"
+    | = 40      -> "closing quote"
+    | = 41      -> "escaped string character"
+    | = 42      -> "valid JSON escape"
+    | = 43      -> "four hexadecimal digits"
+    | = 44      -> "paired UTF-16 surrogate"
+    | = 45      -> "valid UTF-8 sequence"
+    | = 50      -> "object key or end of object"
+    | = 51      -> "colon after object key"
+    | = 52      -> "comma or end of object"
+    | = 60      -> "input within parser byte budget"
+    | = 61      -> "JSON nesting within parser budget"
+    | = 62      -> "JSON tokens within parser budget"
+    | = 63      -> "JSON string within byte budget"
+    | = 64      -> "JSON number within digit budget"
+    | = 65      -> "JSON collection within item budget"
+    | = 66      -> "valid nonnegative JSON parser budget"
+    | otherwise -> "valid JSON token"
+
+
+define json-diagnostic-reply :: JsonDecode -> ParseReply Json
+  [JsonDecoded value] -> Parsed value 0 False
+  [JsonDecodeFailed offset code] ->
+    Rejected (ParserFailure offset code (expectation-named code (json-error-label code))) False
+
+
+define render-json-error :: String -> [Int] -> String
+  source-name bytes -> render-parser-error source-name bytes (json-diagnostic-reply (decode-json bytes))
+
+
+define json-null? :: Json -> Bool
+  [JsonNull] -> True
+  value      -> False
+
+
+define json-bool-or? :: Bool -> Json -> Bool
+  fallback [JsonBool value] -> value
+  fallback value            -> fallback
+
+
+define json-integer-or :: Int -> Json -> Int
+  fallback [JsonInteger value] -> value
+  fallback value               -> fallback
+
+
+define json-number-lexeme-or :: String -> Json -> String
+  fallback [JsonNumber lexeme] -> lexeme
+  fallback value               -> fallback
+
+
+define json-string-or :: String -> Json -> String
+  fallback [JsonString value] -> value
+  fallback value              -> fallback
+
+
+define json-array-count-or :: Int -> Json -> Int
+  fallback [JsonArray values] -> count values
+  fallback value              -> fallback
+
+
+define json-first-array-count-or :: Int -> Json -> Int
+  fallback [JsonArray values] -> json-first-array-member-count-or fallback values
+  fallback value -> fallback
+
+
+define json-first-array-member-count-or :: Int -> [Json] -> Int
+  fallback [] -> fallback
+  fallback [first|rest] -> json-array-count-or fallback first
+
+
+define json-object-count-or :: Int -> Json -> Int
+  fallback [JsonObject members] -> count members
+  fallback value                -> fallback
+
+
+;; Observe the first member without exposing empty-list head operations.
+define json-first-object-key-or :: String -> Json -> String
+  fallback [JsonObject members] -> json-first-member-key-or fallback members
+  fallback value -> fallback
+
+
+define json-first-member-key-or :: String -> [JsonMember] -> String
+  fallback [] -> fallback
+  fallback [member|rest] -> json-member-key member
+
+
+define json-member-key :: JsonMember -> String
+  [Member key value] -> key
+
+
+;; Private deterministic observation used to verify *every* object member,
+;; not merely the first key. Negative/out-of-range indexes use fallback.
+define json-object-member-key-at-or :: Int -> String -> Json -> String
+  index fallback [JsonObject members] -> json-member-key-at-or index fallback members
+  index fallback value -> fallback
+
+
+define json-member-key-at-or :: Int -> String -> [JsonMember] -> String
+  index fallback [] -> fallback
+  index fallback [member|rest]
+    | index < 0 -> fallback
+    | index = 0 -> json-member-key member
+    | otherwise -> json-member-key-at-or (index - 1) fallback rest
+
+
+;;; Document boundary
+
+define json-default-budget :: ParserBudget
+  ParserBudget 16777216 256 1048576 1048576 1024 1048576
+
+
+define decode-json :: [Int] -> JsonDecode
+  bytes -> decode-json-with-budget json-default-budget bytes
+
+
+;; Keep ParserBudget field projection separate from budget-frame pattern
+;; matching. This avoids a compiler field-resolution ambiguity observed in
+;; a prior checkout ('Coll :: JsonBudgetFrame' on a generated binder).
+;; No budget policy or error-code semantics change here.
+define json-budget-input-bytes :: ParserBudget -> Int
+  budget -> budget.input-bytes
+
+
+define json-budget-nesting-limit :: ParserBudget -> Int
+  budget -> budget.nesting
+
+
+define json-budget-token-limit :: ParserBudget -> Int
+  budget -> budget.tokens
+
+
+define json-budget-string-limit :: ParserBudget -> Int
+  budget -> budget.string-bytes
+
+
+define json-budget-digit-limit :: ParserBudget -> Int
+  budget -> budget.number-digits
+
+
+define json-budget-items-limit :: ParserBudget -> Int
+  budget -> budget.collection-items
+
+
+define decode-json-with-budget :: ParserBudget -> [Int] -> JsonDecode
+  budget bytes
+    | not (parser-budget-valid? budget) -> JsonDecodeFailed 0 66
+    | not (parser-budget-allows? (json-budget-input-bytes budget) (count bytes)) ->
+        JsonDecodeFailed (parser-budget-first-prohibited (json-budget-input-bytes budget)) 60
+    | otherwise -> decode-json-budget-result bytes (json-budget-scan budget bytes)
+
+
+define decode-json-budget-result :: [Int] -> JsonBudgetScan -> JsonDecode
+  bytes [JsonBudgetAccepted] -> decode-json-unchecked bytes
+  bytes [JsonBudgetRejected offset code] -> JsonDecodeFailed offset code
+
+
+;; The budget scanner is lexical, not a second JSON grammar. The grammar
+;; continues to decide whether the input is valid JSON. Checking budgets
+;; before constructing values also protects deeply nested invalid documents.
+
+define json-budget-scan :: ParserBudget -> [Int] -> JsonBudgetScan
+  budget bytes -> json-budget-walk budget 0 0 (list) JsonBudgetOutside bytes
+
+
+define json-budget-admit :: ParserBudget -> Int -> Int -> Bool -> [JsonBudgetFrame] -> JsonBudgetAdmission
+  budget offset tokens key? frames
+    | tokens >= (json-budget-token-limit budget) -> JsonBudgetAdmissionFailed offset 62
+    | otherwise -> json-budget-admit-collection budget offset key? frames
+
+
+;; Keep the collection (Coll :: JsonBudgetFrame) match separate from
+;; JsonBudgetFrame constructor matches. Monad's current compiler can
+;; otherwise project variant fields from the *collection* parameter.
+define json-budget-admit-collection :: ParserBudget -> Int -> Bool -> [JsonBudgetFrame] -> JsonBudgetAdmission
+  budget offset key? [] -> JsonBudgetAdmitted (list)
+  budget offset key? [frame|rest] -> json-budget-admit-frame budget offset key? frame rest
+
+
+define json-budget-admit-frame :: ParserBudget -> Int -> Bool -> JsonBudgetFrame -> [JsonBudgetFrame] -> JsonBudgetAdmission
+  budget offset key? [JsonBudgetArray items pending depth] rest
+    | pending and (items >= (json-budget-items-limit budget)) -> JsonBudgetAdmissionFailed offset 65
+    | pending -> JsonBudgetAdmitted (prepend (JsonBudgetArray (items + 1) False depth) rest)
+    | otherwise -> JsonBudgetAdmitted (prepend (JsonBudgetArray items pending depth) rest)
+  budget offset key? [JsonBudgetObject items pending depth] rest
+    | pending and key? and (items >= (json-budget-items-limit budget)) -> JsonBudgetAdmissionFailed offset 65
+    | pending and key? -> JsonBudgetAdmitted (prepend (JsonBudgetObject (items + 1) False depth) rest)
+    | otherwise -> JsonBudgetAdmitted (prepend (JsonBudgetObject items pending depth) rest)
+
+
+define json-budget-depth :: [JsonBudgetFrame] -> Int
+  [] -> 0
+  [frame|rest] -> json-budget-frame-depth frame
+
+
+define json-budget-frame-depth :: JsonBudgetFrame -> Int
+  [JsonBudgetArray _ _ depth] -> depth
+  [JsonBudgetObject _ _ depth] -> depth
+
+
+define json-budget-start :: ParserBudget -> Int -> Int -> [JsonBudgetFrame] -> JsonBudgetToken -> [Int] -> JsonBudgetScan
+  budget offset tokens frames token rest ->
+    json-budget-start-admitted budget offset tokens token rest
+      (json-budget-admit budget offset tokens (json-budget-key-token? token) frames)
+
+
+define json-budget-key-token? :: JsonBudgetToken -> Bool
+  [JsonBudgetStringToken] -> True
+  token -> False
+
+
+define json-budget-start-admitted :: ParserBudget -> Int -> Int -> JsonBudgetToken -> [Int] -> JsonBudgetAdmission -> JsonBudgetScan
+  budget offset tokens token rest [JsonBudgetAdmissionFailed at code] -> JsonBudgetRejected at code
+  budget offset tokens token rest [JsonBudgetAdmitted frames] ->
+    json-budget-start-checked budget offset (tokens + 1) frames token rest
+
+
+define json-budget-start-checked :: ParserBudget -> Int -> Int -> [JsonBudgetFrame] -> JsonBudgetToken -> [Int] -> JsonBudgetScan
+  budget offset tokens frames [JsonBudgetArrayToken] rest
+    | (json-budget-depth frames) >= (json-budget-nesting-limit budget) -> JsonBudgetRejected offset 61
+    | otherwise -> json-budget-walk budget (offset + 1) tokens (prepend (JsonBudgetArray 0 True ((json-budget-depth frames) + 1)) frames) JsonBudgetOutside rest
+  budget offset tokens frames [JsonBudgetObjectToken] rest
+    | (json-budget-depth frames) >= (json-budget-nesting-limit budget) -> JsonBudgetRejected offset 61
+    | otherwise -> json-budget-walk budget (offset + 1) tokens (prepend (JsonBudgetObject 0 True ((json-budget-depth frames) + 1)) frames) JsonBudgetOutside rest
+  budget offset tokens frames [JsonBudgetStringToken] rest ->
+    json-budget-walk budget (offset + 1) tokens frames (JsonBudgetQuoted 0 False) rest
+  budget offset tokens frames [JsonBudgetNumberToken digits] rest
+    | digits > (json-budget-digit-limit budget) -> JsonBudgetRejected offset 64
+    | otherwise -> json-budget-walk budget (offset + 1) tokens frames (JsonBudgetNumeric digits) rest
+  budget offset tokens frames [JsonBudgetLiteralToken] rest ->
+    json-budget-walk budget (offset + 1) tokens frames JsonBudgetOutside rest
+
+
+;; Match the spine before inspecting or updating the frame variant.
+;; Only the frame's own constructor is destructured by its helper.
+define json-budget-after-comma :: [JsonBudgetFrame] -> [JsonBudgetFrame]
+  [] -> list
+  [frame|rest] -> prepend (json-budget-frame-after-comma frame) rest
+
+
+define json-budget-frame-after-comma :: JsonBudgetFrame -> JsonBudgetFrame
+  [JsonBudgetArray items pending depth] -> JsonBudgetArray items True depth
+  [JsonBudgetObject items pending depth] -> JsonBudgetObject items True depth
+
+
+define json-budget-after-array-close :: [JsonBudgetFrame] -> [JsonBudgetFrame]
+  [] -> list
+  [frame|rest] -> json-budget-pop-array-if-matched frame rest
+
+
+define json-budget-pop-array-if-matched :: JsonBudgetFrame -> [JsonBudgetFrame] -> [JsonBudgetFrame]
+  [JsonBudgetArray items pending depth] rest -> rest
+  frame rest -> prepend frame rest
+
+
+define json-budget-after-object-close :: [JsonBudgetFrame] -> [JsonBudgetFrame]
+  [] -> list
+  [frame|rest] -> json-budget-pop-object-if-matched frame rest
+
+
+define json-budget-pop-object-if-matched :: JsonBudgetFrame -> [JsonBudgetFrame] -> [JsonBudgetFrame]
+  [JsonBudgetObject items pending depth] rest -> rest
+  frame rest -> prepend frame rest
+
+
+define json-budget-number-part? :: Int -> Bool
+  byte
+    | byte-digit? byte -> True
+    | byte = 0x2e -> True
+    | byte = 0x65 -> True
+    | byte = 0x45 -> True
+    | byte = 0x2b -> True
+    | byte = 0x2d -> True
+    | otherwise -> False
+
+
+define json-budget-walk :: ParserBudget -> Int -> Int -> [JsonBudgetFrame] -> JsonBudgetMode -> [Int] -> JsonBudgetScan
+  budget offset tokens frames mode [] -> JsonBudgetAccepted
+  budget offset tokens frames [JsonBudgetQuoted size escaped] [byte|rest]
+    | (not escaped) and (= byte 0x22) -> json-budget-walk budget (offset + 1) tokens frames JsonBudgetOutside rest
+    | size >= (json-budget-string-limit budget) -> JsonBudgetRejected offset 63
+    | escaped -> json-budget-walk budget (offset + 1) tokens frames (JsonBudgetQuoted (size + 1) False) rest
+    | byte = 0x5c -> json-budget-walk budget (offset + 1) tokens frames (JsonBudgetQuoted (size + 1) True) rest
+    | otherwise -> json-budget-walk budget (offset + 1) tokens frames (JsonBudgetQuoted (size + 1) False) rest
+  budget offset tokens frames [JsonBudgetNumeric digits] [byte|rest]
+    | (byte-digit? byte) and (digits >= (json-budget-digit-limit budget)) -> JsonBudgetRejected offset 64
+    | byte-digit? byte -> json-budget-walk budget (offset + 1) tokens frames (JsonBudgetNumeric (digits + 1)) rest
+    | json-budget-number-part? byte -> json-budget-walk budget (offset + 1) tokens frames (JsonBudgetNumeric digits) rest
+    | otherwise -> json-budget-walk budget offset tokens frames JsonBudgetOutside (prepend byte rest)
+  budget offset tokens frames [JsonBudgetOutside] [byte|rest]
+    | byte = 0x22 -> json-budget-start budget offset tokens frames JsonBudgetStringToken rest
+    | byte = 0x5b -> json-budget-start budget offset tokens frames JsonBudgetArrayToken rest
+    | byte = 0x7b -> json-budget-start budget offset tokens frames JsonBudgetObjectToken rest
+    | byte = 0x5d -> json-budget-walk budget (offset + 1) tokens (json-budget-after-array-close frames) JsonBudgetOutside rest
+    | byte = 0x7d -> json-budget-walk budget (offset + 1) tokens (json-budget-after-object-close frames) JsonBudgetOutside rest
+    | byte = 0x2c -> json-budget-walk budget (offset + 1) tokens (json-budget-after-comma frames) JsonBudgetOutside rest
+    | byte = 0x2d -> json-budget-start budget offset tokens frames (JsonBudgetNumberToken 0) rest
+    | byte-digit? byte -> json-budget-start budget offset tokens frames (JsonBudgetNumberToken 1) rest
+    | byte = 0x6e -> json-budget-start budget offset tokens frames JsonBudgetLiteralToken rest
+    | byte = 0x74 -> json-budget-start budget offset tokens frames JsonBudgetLiteralToken rest
+    | byte = 0x66 -> json-budget-start budget offset tokens frames JsonBudgetLiteralToken rest
+    | otherwise -> json-budget-walk budget (offset + 1) tokens frames JsonBudgetOutside rest
+
+
+define decode-json-unchecked :: [Int] -> JsonDecode
+  bytes ->
+    def offset (skip-space-offset 0 bytes)
+    def rest (skip-space-xs bytes)
+    decode-json-document offset rest (decode-json-value offset rest)
+
+
+define decode-json-document :: Int -> [Int] -> ParseReply Json -> JsonDecode
+  start bytes [Rejected failure consumed] -> JsonDecodeFailed failure.offset failure.code
+  start bytes [Parsed value offset consumed] ->
+    finish-json value offset (parser-drop (offset - start) bytes)
+
+
+define finish-json :: Json -> Int -> [Int] -> JsonDecode
+  value offset rest ->
+    def final-offset (skip-space-offset offset rest)
+    def final-rest (skip-space-xs rest)
+    finish-json-rest value final-offset final-rest
+
+
+define finish-json-rest :: Json -> Int -> [Int] -> JsonDecode
+  value offset []   -> JsonDecoded value
+  value offset rest -> JsonDecodeFailed offset 2
+
+
+;;; Scalar grammar
+
+define json-digit-head? :: [Int] -> Bool
+  bytes | parser-empty? bytes -> False
+        | otherwise           -> byte-digit? bytes[0]
+
+
+define json-negative-leading-zero? :: [Int] -> Bool
+  bytes | parser-empty? bytes -> False
+        | bytes[0] = 0x30     -> json-digit-head? (parser-drop 1 bytes)
+        | otherwise           -> False
+
+
+define json-leading-zero? :: [Int] -> Bool
+  bytes | parser-empty? bytes -> False
+        | bytes[0] = 0x30     -> json-digit-head? (parser-drop 1 bytes)
+        | bytes[0] = 0x2d     -> json-negative-leading-zero? (parser-drop 1 bytes)
+        | otherwise           -> False
+
+
+define decode-json-value :: Int -> [Int] -> ParseReply Json
+  offset bytes
+    | parser-empty? bytes      -> parser-fail-named 1 "JSON value" offset bytes
+    | bytes[0] = 0x6e          -> decode-json-literal JsonNull         ⌜0x6e 0x75 0x6c 0x6c⌝      10 offset bytes
+    | bytes[0] = 0x74          -> decode-json-literal (JsonBool True)  ⌜0x74 0x72 0x75 0x65⌝      11 offset bytes
+    | bytes[0] = 0x66          -> decode-json-literal (JsonBool False) ⌜0x66 0x61 0x6c 0x73 0x65⌝ 12 offset bytes
+    | bytes[0] = 0x22          -> decode-json-string offset bytes
+    | bytes[0] = 0x5b          -> decode-json-array offset bytes
+    | bytes[0] = 0x7b          -> decode-json-object offset bytes
+    | otherwise -> decode-json-number offset bytes (parser-decimal-lexeme-up-to 1024 64 21 offset bytes)
+
+
+define decode-json-literal :: Json -> [Int] -> Int -> Int -> [Int] -> ParseReply Json
+  json expected code start bytes -> decode-json-literal-reply json code start bytes (parser-literal expected code start bytes)
+
+
+define decode-json-literal-reply :: Json -> Int -> Int -> [Int] -> ParseReply Int -> ParseReply Json
+  json code start bytes reply
+    | reply-ok? reply -> Parsed json (reply-offset reply) (reply-consumed? reply)
+    | otherwise       -> Rejected (ParserFailure (reply-error-offset reply) code (expectation-named code (json-error-label code))) (reply-consumed? reply)
+
+
+define decode-json-integer :: Int -> [Int] -> ParseResult -> ParseReply Json
+  start bytes result
+    | result.ok -> Parsed (JsonInteger result.value) result.offset (json-offset-advanced? start result.offset)
+    | otherwise -> parser-fail-named 21 "JSON number" result.offset bytes
+
+
+define json-decimal-lexeme? :: String -> Bool
+  [] -> False
+  [c|rest]
+    | c = 0x2e -> True
+    | c = 0x65 -> True
+    | c = 0x45 -> True
+    | otherwise -> json-decimal-lexeme? rest
+
+
+;; Compare ASCII decimal digits without converting them into Int.
+;; The grammar already rejects leading zeros and non-decimal digits.
+;; Equal-length comparison uses ASCII byte order and cannot overflow.
+define json-decimal-at-most? :: String -> String -> Bool
+  [] [] -> True
+  [left|left-rest] [right|right-rest]
+    | left < right -> True
+    | left > right -> False
+    | otherwise -> json-decimal-at-most? left-rest right-rest
+  digits limit -> False
+
+
+;; Keep native Int parsing away from out-of-range magnitudes. These are
+;; signed-64 bounds, matching Core's Int ABI on its current x86-64 target.
+define json-integer-fits-int? :: String -> Bool
+  [0x2d|digits]
+    | (< (length digits) 19) -> True
+    | (> (length digits) 19) -> False
+    | otherwise -> json-decimal-at-most? digits "9223372036854775808"
+  digits
+    | (< (length digits) 19) -> True
+    | (> (length digits) 19) -> False
+    | otherwise -> json-decimal-at-most? digits "9223372036854775807"
+
+
+define json-minimum-int-lexeme? :: String -> Bool
+  lexeme -> lexeme = "-9223372036854775808"
+
+
+define decode-json-number-value :: Int -> [Int] -> String -> Int -> Bool -> ParseReply Json
+  start bytes lexeme offset consumed
+    | json-decimal-lexeme? lexeme -> Parsed (JsonNumber lexeme) offset consumed
+    | not (json-integer-fits-int? lexeme) -> Parsed (JsonNumber lexeme) offset consumed
+    | json-minimum-int-lexeme? lexeme -> Parsed (JsonInteger ((0 - 9223372036854775807) - 1)) offset consumed
+    | otherwise -> decode-json-integer start bytes (signed-int start bytes)
+
+
+define decode-json-number :: Int -> [Int] -> ParseReply String -> ParseReply Json
+  start bytes [Rejected failure consumed] -> Rejected failure consumed
+  start bytes [Parsed lexeme offset consumed] ->
+    decode-json-number-value start bytes lexeme offset consumed
+
+
+define json-offset-advanced? :: Int -> Int -> Bool
+  start offset | offset > start -> True
+               | otherwise      -> False
+
+
+;; Strings and Unicode escapes
+
+define json-rejected :: ParserFailure -> Bool -> ParseReply Json
+  failure consumed -> Rejected failure consumed
+
+
+define json-string-rejected :: Int -> Int -> ParseReply Json
+  code offset -> json-rejected (ParserFailure offset code (expectation-named code (json-error-label code))) True
+
+
+define json-string-add :: JsonStringBuffer -> String -> JsonStringBuffer
+  [JsonStringFragments reversed] fragment -> JsonStringFragments (prepend fragment reversed)
+
+
+;; Pairwise merge keeps total copied bytes to logarithmically many passes.
+;; Avoid the old per-character `prefix ++ next` quadratic construction.
+define json-string-merge-pairs :: [String] -> [String]
+  [] -> []
+  [one] -> list one
+  [left right|rest] -> prepend (left ++ right) (json-string-merge-pairs rest)
+
+
+define json-string-merge-rounds :: [String] -> String
+  [] -> ""
+  [one] -> one
+  fragments -> json-string-merge-rounds (json-string-merge-pairs fragments)
+
+
+define json-string-finish :: JsonStringBuffer -> String
+  [JsonStringFragments reversed] -> json-string-merge-rounds (reverse reversed)
+
+
+define decode-json-string :: Int -> [Int] -> ParseReply Json
+  offset bytes -> decode-json-string-loop (JsonStringFragments (list)) (offset + 1) (parser-drop 1 bytes)
+
+
+define decode-json-string-loop :: JsonStringBuffer -> Int -> [Int] -> ParseReply Json
+  chunks offset [] -> json-string-rejected 40 offset
+  chunks offset [byte|rest]
+    | byte =  0x22 -> Parsed (JsonString (json-string-finish chunks)) (offset + 1) True
+    | byte <  0x20 -> json-string-rejected 41 offset
+    | byte =  0x5c -> decode-json-string-escape chunks (offset + 1) rest
+    | byte <= 0x7f -> decode-json-string-loop (json-string-add chunks (char->text (chr byte))) (offset + 1) rest
+    | otherwise -> decode-json-string-utf8 chunks offset (prepend byte rest) (utf8-prefix-width (prepend byte rest))
+
+
+define decode-json-string-utf8 :: JsonStringBuffer -> Int -> [Int] -> Int -> ParseReply Json
+  chunks offset bytes width
+    | width = 0 -> json-string-rejected 45 offset
+    | otherwise ->
+        decode-json-string-loop
+          (json-string-add chunks (bytes-prefix-to-text width bytes))
+          (offset + width)
+          (parser-drop width bytes)
+
+
+define decode-json-string-escape :: JsonStringBuffer -> Int -> [Int] -> ParseReply Json
+  chunks offset [] -> json-string-rejected 42 offset
+  chunks offset [escape|rest]
+    | = escape 0x22 -> decode-json-string-loop (json-string-add chunks "\"") (offset + 1) rest
+    | = escape 0x5c -> decode-json-string-loop (json-string-add chunks "\\") (offset + 1) rest
+    | = escape 0x2f -> decode-json-string-loop (json-string-add chunks "/")  (offset + 1) rest
+    | = escape 0x62 -> decode-json-string-loop (json-string-add chunks "\b") (offset + 1) rest
+    | = escape 0x66 -> decode-json-string-loop (json-string-add chunks "\f") (offset + 1) rest
+    | = escape 0x6e -> decode-json-string-loop (json-string-add chunks "\n") (offset + 1) rest
+    | = escape 0x72 -> decode-json-string-loop (json-string-add chunks "\r") (offset + 1) rest
+    | = escape 0x74 -> decode-json-string-loop (json-string-add chunks "\t") (offset + 1) rest
+    | = escape 0x75 -> decode-json-unicode-escape chunks (offset + 1) rest
+    | otherwise     -> json-string-rejected 42 offset
+
+
+define json-hex-quad? :: Int -> Int -> Int -> Int -> Bool
+  a b c d -> ((hex? a) and (hex? b) and (hex? c) and (hex? d))
+
+
+define json-hex-digit-int :: Int -> Int
+  value ->
+    (if (and? (>= value 0x30) (<= value 0x39))
+        (value - 0x30)
+        (if (and? (>= value 0x61) (<= value 0x66))
+            (10 + (value - 0x61))
+            (if (and? (>= value 0x41) (<= value 0x46))
+                (10 + (value - 0x41))
+                (error "JSON hexadecimal digit is invalid"))))
+
+
+define json-hex-quad-value :: Int -> Int -> Int -> Int -> Int
+  a b c d -> ((json-hex-digit-int a) * 0x1000 + (json-hex-digit-int b) * 0x100 + (json-hex-digit-int c) * 0x10 + (json-hex-digit-int d))
+
+
+define json-high-surrogate? :: Int -> Bool
+  value | >= 0xd800 and <= 0xdbff -> True
+        | otherwise               -> False
+
+
+define json-low-surrogate? :: Int -> Bool
+  value | >= 0xdc00 and <= 0xdfff -> True
+        | otherwise               -> False
+
+
+define json-hex-prefix? :: [Int] -> Bool
+  [a b c d|rest] -> json-hex-quad? a b c d
+  bytes          -> False
+
+
+define json-hex-prefix-value :: [Int] -> Int
+  [a b c d|rest] -> json-hex-quad-value a b c d
+  bytes          -> 0
+
+
+define decode-json-surrogate-codepoint :: Int -> Int -> Int -> ParseResult
+  offset high low
+    | json-low-surrogate? low -> parse-ok (0x10000 + (high - 0xd800) * 0x400 + low - 0xdc00) (offset + 6)
+    | otherwise               -> parse-error 44 (offset + 2)
+
+
+define decode-json-surrogate-code :: Int -> Int -> [Int] -> ParseResult
+  offset high bytes
+    | (count bytes) < 6                            -> parse-error 44 offset
+    | (nth bytes 0) != 0x5c                        -> parse-error 44 offset
+    | (nth bytes 1) != 0x75                        -> parse-error 44 (offset + 1)
+    | not (json-hex-prefix? (parser-drop 2 bytes)) -> parse-error 43 (offset + 2)
+    | otherwise ->
+        decode-json-surrogate-codepoint offset high (json-hex-prefix-value (parser-drop 2 bytes))
+
+
+define decode-json-surrogate-result :: JsonStringBuffer -> Int -> [Int] -> ParseResult -> ParseReply Json
+  chunks offset bytes result
+    | result.ok -> decode-json-string-loop (json-string-add chunks (encode-scalar result.value)) result.offset (parser-drop (result.offset - offset) bytes)
+    | otherwise -> json-string-rejected result.error result.offset
+
+
+define decode-json-high-surrogate :: JsonStringBuffer -> Int -> [Int] -> Int -> ParseReply Json
+  chunks offset rest scalar ->
+    decode-json-surrogate-result chunks (offset + 4) rest (decode-json-surrogate-code (offset + 4) scalar rest)
+
+
+define decode-json-unicode-scalar :: JsonStringBuffer -> Int -> [Int] -> Int -> ParseReply Json
+  chunks offset rest scalar
+    | json-high-surrogate? scalar -> decode-json-high-surrogate chunks offset rest scalar
+    | json-low-surrogate? scalar  -> json-string-rejected 44 offset
+    | otherwise                   -> decode-json-string-loop (json-string-add chunks (encode-scalar scalar)) (offset + 4) rest
+
+
+define decode-json-unicode-escape :: JsonStringBuffer -> Int -> [Int] -> ParseReply Json
+  chunks offset bytes
+    | json-hex-prefix? bytes -> decode-json-unicode-scalar chunks offset (parser-drop 4 bytes) (json-hex-prefix-value bytes)
+    | otherwise              -> json-string-rejected 43 offset
+
+
+;;; Recursive arrays
+
+define decode-json-array :: Int -> [Int] -> ParseReply Json
+  offset bytes -> decode-json-array-body (offset + 1) (parser-drop 1 bytes)
+
+
+define json-array-reply :: [Json] -> Int -> ParseReply Json
+  reversed offset -> Parsed (JsonArray (reverse reversed)) offset True
+
+
+define json-empty-array-reply :: Int -> ParseReply Json
+  offset -> Parsed (JsonArray (list)) offset True
+
+
+define json-singleton :: Json -> [Json]
+  value -> list value
+
+
+define decode-json-array-body :: Int -> [Int] -> ParseReply Json
+  offset bytes ->
+    def value-offset (skip-space-offset offset bytes)
+    def value-bytes (skip-space-xs bytes)
+    decode-json-array-start value-offset value-bytes
+
+
+define decode-json-array-start :: Int -> [Int] -> ParseReply Json
+  offset [] -> json-rejected (ParserFailure offset 31 (expectation-named 31 "end of array")) True
+  offset [0x5d|rest] -> json-empty-array-reply (offset + 1)
+  offset bytes       -> decode-json-array-first offset bytes (decode-json-value offset bytes)
+
+
+define decode-json-array-first :: Int -> [Int] -> ParseReply Json -> ParseReply Json
+  start bytes [Rejected failure consumed] -> json-rejected failure True
+  start bytes [Parsed value offset consumed] ->
+    decode-json-array-after-value (json-singleton value) start bytes offset
+
+
+define decode-json-array-after :: [Json] -> Int -> [Int] -> ParseReply Json -> ParseReply Json
+  reversed start bytes [Rejected failure consumed] -> json-rejected failure True
+  reversed start bytes [Parsed value offset consumed] ->
+    decode-json-array-after-value (prepend value reversed) start bytes offset
+
+
+define decode-json-array-after-value :: [Json] -> Int -> [Int] -> Int -> ParseReply Json
+  values start bytes offset ->
+    def rest (parser-drop (offset - start) bytes)
+    def delimiter-offset (skip-space-offset offset rest)
+    def delimiter-bytes (skip-space-xs rest)
+    decode-json-array-delimiter values delimiter-offset delimiter-bytes
+
+
+define decode-json-array-delimiter :: [Json] -> Int -> [Int] -> ParseReply Json
+  values offset [] -> json-rejected (ParserFailure offset 31 (expectation-named 31 "end of array")) True
+  values offset [0x5d|rest] -> json-array-reply values (offset + 1)
+  values offset [0x2c|rest] -> decode-json-array-next values (offset + 1) rest
+  values offset bytes       -> json-rejected (ParserFailure offset 30 (expectation-named 30 "comma or end of array")) True
+
+
+define decode-json-array-next :: [Json] -> Int -> [Int] -> ParseReply Json
+  values offset bytes ->
+    def value-offset (skip-space-offset offset bytes)
+    def value-bytes (skip-space-xs bytes)
+    decode-json-array-after values value-offset value-bytes (decode-json-value value-offset value-bytes)
+
+
+;; Recursive objects
+
+define json-member-singleton :: String -> Json -> [JsonMember]
+  key value -> list (Member key value)
+
+
+define json-prepend-member :: String -> Json -> [JsonMember] -> [JsonMember]
+  key value members -> __rt_prepend (Member key value) members
+
+
+;; Object members accumulate newest-first; reverse once at the end.
+define json-object-reply :: [JsonMember] -> Int -> ParseReply Json
+  reversed offset -> Parsed (JsonObject (reverse reversed)) offset True
+
+
+define decode-json-object :: Int -> [Int] -> ParseReply Json
+  offset bytes -> decode-json-object-body (offset + 1) (parser-drop 1 bytes)
+
+
+define decode-json-object-body :: Int -> [Int] -> ParseReply Json
+  offset bytes ->
+    def key-offset (skip-space-offset offset bytes)
+    def key-bytes (skip-space-xs bytes)
+    decode-json-object-start key-offset key-bytes
+
+
+define decode-json-object-start :: Int -> [Int] -> ParseReply Json
+  offset []          -> json-string-rejected 50 offset
+  offset [0x7d|rest] -> Parsed (JsonObject (list)) (offset + 1) True
+  offset bytes
+    | bytes[0] = 0x22 -> decode-json-object-key (list) offset bytes (decode-json-key-result (decode-json-string offset bytes))
+    | otherwise       -> json-string-rejected 50 offset
+
+
+define decode-json-key-result :: ParseReply Json -> JsonKeyDecode
+  [Rejected failure consumed]   -> JsonKeyFailed failure
+  [Parsed value offset consumed] -> decode-json-key-value value offset
+
+
+define decode-json-key-value :: Json -> Int -> JsonKeyDecode
+  [JsonString key] offset -> JsonKeyParsed key offset
+  value offset            -> JsonKeyFailed (ParserFailure offset 50 (expectation-named 50 "object key"))
+
+
+define decode-json-object-key :: [JsonMember] -> Int -> [Int] -> JsonKeyDecode -> ParseReply Json
+  members start bytes [JsonKeyFailed failure] -> json-rejected failure True
+  members start bytes [JsonKeyParsed key offset] ->
+    decode-json-object-colon members key offset (parser-drop (offset - start) bytes)
+
+
+define decode-json-object-colon :: [JsonMember] -> String -> Int -> [Int] -> ParseReply Json
+  members key offset bytes ->
+    def colon-offset (skip-space-offset offset bytes)
+    def colon-bytes (skip-space-xs bytes)
+    decode-json-object-colon-token members key colon-offset colon-bytes
+
+
+define decode-json-object-colon-token :: [JsonMember] -> String -> Int -> [Int] -> ParseReply Json
+  members key offset [0x3a|rest] -> decode-json-object-value members key (offset + 1) rest
+  members key offset bytes       -> json-string-rejected 51 offset
+
+
+define decode-json-object-value :: [JsonMember] -> String -> Int -> [Int] -> ParseReply Json
+  members key offset bytes ->
+    def value-offset (skip-space-offset offset bytes)
+    def value-bytes (skip-space-xs bytes)
+    decode-json-object-value-reply members key value-offset value-bytes (decode-json-value value-offset value-bytes)
+
+
+define decode-json-object-value-reply :: [JsonMember] -> String -> Int -> [Int] -> ParseReply Json -> ParseReply Json
+  members key start bytes [Rejected failure consumed] -> json-rejected failure True
+  members key start bytes [Parsed value offset consumed] ->
+    decode-json-object-after (json-prepend-member key value members) offset (parser-drop (offset - start) bytes)
+
+
+define decode-json-object-after :: [JsonMember] -> Int -> [Int] -> ParseReply Json
+  members offset bytes ->
+    def delimiter-offset (skip-space-offset offset bytes)
+    def delimiter-bytes (skip-space-xs bytes)
+    decode-json-object-delimiter members delimiter-offset delimiter-bytes
+
+
+define decode-json-object-delimiter :: [JsonMember] -> Int -> [Int] -> ParseReply Json
+  members offset [0x7d|rest] -> json-object-reply members (offset + 1)
+  members offset [0x2c|rest] -> decode-json-object-next (JsonMembers members) (offset + 1) rest
+  members offset bytes       -> json-string-rejected 52 offset
+
+
+define decode-json-object-next :: JsonMemberBuffer -> Int -> [Int] -> ParseReply Json
+  buffer offset bytes ->
+    def key-offset (skip-space-offset offset bytes)
+    def key-bytes (skip-space-xs bytes)
+    decode-json-object-next-key buffer key-offset key-bytes
+
+
+define json-buffer-members :: JsonMemberBuffer -> [JsonMember]
+  [JsonMembers members] -> members
+
+
+define decode-json-object-next-key :: JsonMemberBuffer -> Int -> [Int] -> ParseReply Json
+  buffer offset bytes
+    | parser-empty? bytes       -> json-string-rejected 50 offset
+    | bytes[0] = 0x22 ->
+        decode-json-object-key (json-buffer-members buffer) offset bytes (decode-json-key-result (decode-json-string offset bytes))
+    | otherwise                 -> json-string-rejected 50 offset
+
+
+tests
+  :literals:
+  assert-eq (json-null? (json-value-or JsonNull (decode-json (list 0x6e 0x75 0x6c 0x6c)))) True "JSON null literal"
+  assert-eq (json-bool-or? False (json-value-or JsonNull (decode-json (list 0x74 0x72 0x75 0x65)))) True "JSON true literal"
+  assert-eq (json-bool-or? True (json-value-or JsonNull (decode-json (list 0x66 0x61 0x6c 0x73 0x65)))) False "JSON false literal"
+  :literals:
+
+  :numbers:
+  assert-eq (json-integer-or 0 (json-value-or JsonNull (decode-json (list 0x34 0x32)))) 42 "JSON positive integer"
+  assert-eq (json-integer-or 0 (json-value-or JsonNull (decode-json (list 0x2d 0x34 0x32)))) (0 - 42) "JSON negative integer"
+  assert-eq (json-decode-ok? (decode-json (list 0x30 0x31))) False "JSON leading zero rejected"
+  :numbers:
+
+  :integer-boundaries:
+  ;; x86-64 signed Int bounds: unrepresentable integer syntax remains exact.
+  assert-eq (json-integer-or 0 (json-value-or JsonNull (decode-json (list 0x39 0x32 0x32 0x33 0x33 0x37 0x32 0x30 0x33 0x36 0x38 0x35 0x34 0x37 0x37 0x35 0x38 0x30 0x37)))) 9223372036854775807 "JSON Int64 maximum decoded exactly"
+  assert-eq (json-integer-or 0 (json-value-or JsonNull (decode-json (list 0x2d 0x39 0x32 0x32 0x33 0x33 0x37 0x32 0x30 0x33 0x36 0x38 0x35 0x34 0x37 0x37 0x35 0x38 0x30 0x38)))) ((0 - 9223372036854775807) - 1) "JSON Int64 minimum without positive overflow"
+  assert-eq (json-number-lexeme-or "bad" (json-value-or JsonNull (decode-json (list 0x39 0x32 0x32 0x33 0x33 0x37 0x32 0x30 0x33 0x36 0x38 0x35 0x34 0x37 0x37 0x35 0x38 0x30 0x38)))) "9223372036854775808" "JSON positive integer overflow preserved as lexeme"
+  assert-eq (json-number-lexeme-or "bad" (json-value-or JsonNull (decode-json (list 0x2d 0x39 0x32 0x32 0x33 0x33 0x37 0x32 0x30 0x33 0x36 0x38 0x35 0x34 0x37 0x37 0x35 0x38 0x30 0x39)))) "-9223372036854775809" "JSON negative integer overflow preserved as lexeme"
+  assert-eq (json-integer-or (0 - 1) (json-value-or JsonNull (decode-json (list 0x2d 0x30)))) 0 "JSON negative zero remains native zero"
+  :integer-boundaries:
+
+  :hostile-json:
+  assert-eq (json-first-array-count-or 99 (json-value-or JsonNull (decode-json (list 0x5b 0x5d)))) 99 "JSON empty array first-element observation is safe"
+  assert-eq (json-first-array-count-or 99 (json-value-or JsonNull (decode-json (list 0x5b 0x31 0x5d)))) 99 "JSON scalar first element selects fallback"
+  assert-eq (json-decode-ok? (decode-json (list 0x31 0x65))) False "JSON exponent requires digits"
+  assert-eq (json-decode-ok? (decode-json (list 0x31 0x2e))) False "JSON fraction requires digits"
+  assert-eq (json-decode-ok? (decode-json (list 0x2d))) False "JSON bare minus rejected"
+  assert-eq (json-decode-ok? (decode-json (list 0x2b 0x31))) False "JSON positive sign rejected"
+  assert-eq (json-decode-ok? (decode-json (list 0x5b 0x31 0x2c 0x5d))) False "JSON trailing array comma rejected"
+  assert-eq (json-decode-ok? (decode-json (list 0x7b 0x22 0x61 0x22 0x3a 0x31 0x2c 0x7d))) False "JSON trailing object comma rejected"
+  assert-eq (json-decode-ok? (decode-json (list 0x22 0xc0 0x80 0x22))) False "JSON overlong UTF-8 rejected"
+  assert-eq (json-decode-ok? (decode-json (list 0x22 0xed 0xa0 0x80 0x22))) False "JSON direct surrogate UTF-8 rejected"
+  assert-eq (json-decode-ok? (decode-json (list 0x22 0x5c 0x75 0x64 0x38 0x30 0x30 0x22))) False "JSON unmatched high surrogate rejected"
+  assert-eq (json-decode-ok? (decode-json (list 0x22 0x5c 0x75 0x64 0x63 0x30 0x30 0x22))) False "JSON unpaired low surrogate rejected"
+  assert-eq (json-decode-ok? (decode-json (list 0x22 0x00 0x22))) False "JSON unescaped control byte rejected"
+  assert-eq (json-object-count-or (0 - 1) (json-value-or JsonNull (decode-json (list 0x7b 0x22 0x61 0x22 0x3a 0x31 0x2c 0x22 0x61 0x22 0x3a 0x32 0x7d)))) 2 "JSON duplicate keys currently retained"
+  :hostile-json:
+
+  :object-order:
+  ;; The object list is source-ordered, including repeated keys.
+  assert-eq (json-first-object-key-or "fallback" (json-value-or JsonNull (decode-json (list 0x7b 0x7d)))) "fallback" "JSON empty object first key is safe"
+  assert-eq (json-first-object-key-or "fallback" (json-value-or JsonNull (decode-json (list 0x7b 0x22 0x61 0x22 0x3a 0x31 0x2c 0x22 0x62 0x22 0x3a 0x32 0x7d)))) "a" "JSON object members preserve encounter order"
+  assert-eq (json-first-object-key-or "fallback" (json-value-or JsonNull (decode-json (list 0x7b 0x22 0x7a 0x22 0x3a 0x31 0x2c 0x22 0x61 0x22 0x3a 0x32 0x7d)))) "z" "JSON object members are not alphabetically sorted"
+  assert-eq (json-object-count-or (0 - 1) (json-value-or JsonNull (decode-json (list 0x7b 0x22 0x61 0x22 0x3a 0x31 0x2c 0x22 0x61 0x22 0x3a 0x32 0x7d)))) 2 "JSON duplicate members remain separate"
+  assert-eq (json-first-object-key-or "fallback" (json-value-or JsonNull (decode-json (list 0x6e 0x75 0x6c 0x6c)))) "fallback" "JSON nonobject first-key fallback"
+  assert-eq (json-object-member-key-at-or 0 "missing" (json-value-or JsonNull (decode-json (list 0x7b 0x22 0x7a 0x22 0x3a 0x31 0x2c 0x22 0x61 0x22 0x3a 0x32 0x2c 0x22 0x7a 0x22 0x3a 0x33 0x7d)))) "z" "JSON full-order: first key"
+  assert-eq (json-object-member-key-at-or 1 "missing" (json-value-or JsonNull (decode-json (list 0x7b 0x22 0x7a 0x22 0x3a 0x31 0x2c 0x22 0x61 0x22 0x3a 0x32 0x2c 0x22 0x7a 0x22 0x3a 0x33 0x7d)))) "a" "JSON full-order: second key"
+  assert-eq (json-object-member-key-at-or 2 "missing" (json-value-or JsonNull (decode-json (list 0x7b 0x22 0x7a 0x22 0x3a 0x31 0x2c 0x22 0x61 0x22 0x3a 0x32 0x2c 0x22 0x7a 0x22 0x3a 0x33 0x7d)))) "z" "JSON full-order: duplicate key retained at last index"
+  assert-eq (json-object-member-key-at-or 3 "missing" (json-value-or JsonNull (decode-json (list 0x7b 0x22 0x7a 0x22 0x3a 0x31 0x2c 0x22 0x61 0x22 0x3a 0x32 0x2c 0x22 0x7a 0x22 0x3a 0x33 0x7d)))) "missing" "JSON full-order: out-of-range fallback"
+  assert-eq (json-object-member-key-at-or (0 - 1) "missing" (json-value-or JsonNull (decode-json (list 0x7b 0x22 0x7a 0x22 0x3a 0x31 0x7d)))) "missing" "JSON full-order: negative index fallback"
+  :object-order:
+
+  :strict-json:
+  ;; RFC 8259 permits exactly SP, HT, LF and CR outside JSON strings.
+  assert-eq (json-decode-ok? (decode-json (list 0x20 0x09 0x0a 0x0d 0x6e 0x75 0x6c 0x6c 0x20))) True "JSON permits the four RFC whitespace bytes"
+  assert-eq (json-decode-ok? (decode-json (list 0x0b 0x6e 0x75 0x6c 0x6c))) False "JSON forbids vertical tab outside strings"
+  assert-eq (json-decode-ok? (decode-json (list 0x6e 0x75 0x6c 0x6c 0x0c))) False "JSON forbids form feed outside strings"
+  assert-eq (json-error-code (decode-json-with-budget (ParserBudget 16 2 0 8 8 8) (list 0x6e 0x75 0x6c 0x6c))) 62 "JSON zero-token policy rejects a literal"
+  assert-eq (json-error-code (decode-json-with-budget (ParserBudget 16 2 4 1 8 8) (list 0x22 0xc3 0xa9 0x22))) 63 "JSON string budget measures UTF-8 bytes, not codepoints"
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 16 2 4 2 8 8) (list 0x22 0xc3 0xa9 0x22))) True "JSON string byte budget permits exact UTF-8 length"
+  :strict-json:
+
+  :document:
+  assert-eq (json-decode-ok? (decode-json (list 0x20 0x74 0x72 0x75 0x65 0x0a))) True "JSON surrounding whitespace"
+  assert-eq (json-decode-ok? (decode-json (list 0x74 0x72 0x75 0x65 0x78))) False "JSON trailing data rejected"
+  assert-eq (json-error-offset (decode-json (list 0x6e 0x75 0x78 0x6c))) 2 "JSON furthest literal offset"
+  :document:
+
+  :construction:
+  ;; Reversal occurs only once after the array closes, preserving source order.
+  assert-eq (json-first-array-count-or (0 - 1) (json-value-or JsonNull (decode-json (list 0x5b 0x5b 0x31 0x2c 0x32 0x5d 0x2c 0x5b 0x5d 0x5d)))) 2 "JSON array reverse-accumulator preserves input order"
+  assert-eq (json-array-count-or (0 - 1) (json-value-or JsonNull (decode-json (list 0x5b 0x31 0x2c 0x32 0x2c 0x33 0x5d)))) 3 "JSON array accumulation retains all values"
+  assert-eq (json-string-or "bad" (json-value-or JsonNull (decode-json (list 0x22 0x61 0x62 0x63 0x22)))) "abc" "JSON string balanced builder preserves ASCII"
+  assert-eq (json-string-or "bad" (json-value-or JsonNull (decode-json (list 0x22 0x61 0x5c 0x6e 0x62 0x22)))) "a\nb" "JSON string balanced builder preserves escapes"
+  assert-eq (json-string-or "bad" (json-value-or JsonNull (decode-json (list 0x22 0x5c 0x75 0x30 0x33 0x62 0x62 0x22)))) "λ" "JSON Unicode scalar escape preserved"
+  assert-eq (json-string-or "bad" (json-value-or JsonNull (decode-json (list 0x22 0x5c 0x75 0x64 0x38 0x33 0x64 0x5c 0x75 0x64 0x65 0x34 0x32 0x22)))) "🙂" "JSON supplementary surrogate pair preserved"
+  assert-eq (json-string-or "bad" (json-value-or JsonNull (decode-json (list 0x22 0xCE 0xBB 0x22)))) "λ" "JSON direct UTF-8 unchanged"
+  :construction:
+
+  :budgets:
+  ;; All six ParserBudget fields are live. A budget of N accepts exactly N.
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 4 4 4 4 4 4) (list 0x6e 0x75 0x6c 0x6c))) True "JSON byte budget exact boundary"
+  assert-eq (json-error-code (decode-json-with-budget (ParserBudget 3 4 4 4 4 4) (list 0x6e 0x75 0x6c 0x6c))) 60 "JSON byte budget rejected"
+  assert-eq (json-error-offset (decode-json-with-budget (ParserBudget 3 4 4 4 4 4) (list 0x6e 0x75 0x6c 0x6c))) 3 "JSON byte budget first prohibited offset"
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 16 2 8 8 8 8) (list 0x5b 0x5b 0x5d 0x5d))) True "JSON depth exact boundary"
+  assert-eq (json-error-code (decode-json-with-budget (ParserBudget 16 1 8 8 8 8) (list 0x5b 0x5b 0x5d 0x5d))) 61 "JSON nesting rejected"
+  assert-eq (json-error-offset (decode-json-with-budget (ParserBudget 16 1 8 8 8 8) (list 0x5b 0x5b 0x5d 0x5d))) 1 "JSON nesting first prohibited opener"
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 16 2 3 8 8 8) (list 0x5b 0x6e 0x75 0x6c 0x6c 0x2c 0x74 0x72 0x75 0x65 0x5d))) True "JSON token exact boundary"
+  assert-eq (json-error-code (decode-json-with-budget (ParserBudget 16 2 2 8 8 8) (list 0x5b 0x6e 0x75 0x6c 0x6c 0x2c 0x74 0x72 0x75 0x65 0x5d))) 62 "JSON tokens rejected"
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 16 2 8 3 8 8) (list 0x22 0x61 0x62 0x63 0x22))) True "JSON string bytes exact boundary"
+  assert-eq (json-error-code (decode-json-with-budget (ParserBudget 16 2 8 2 8 8) (list 0x22 0x61 0x62 0x63 0x22))) 63 "JSON oversized string rejected"
+  assert-eq (json-error-offset (decode-json-with-budget (ParserBudget 16 2 8 2 8 8) (list 0x22 0x61 0x62 0x63 0x22))) 3 "JSON oversized string first prohibited byte"
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 16 2 8 8 3 8) (list 0x31 0x2e 0x32 0x65 0x33))) True "JSON number digits include exponent"
+  assert-eq (json-error-code (decode-json-with-budget (ParserBudget 16 2 8 8 2 8) (list 0x31 0x2e 0x32 0x65 0x33))) 64 "JSON number digits rejected"
+  assert-eq (json-error-offset (decode-json-with-budget (ParserBudget 16 2 8 8 2 8) (list 0x31 0x2e 0x32 0x65 0x33))) 4 "JSON number first prohibited digit"
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 16 2 8 8 8 2) (list 0x5b 0x31 0x2c 0x32 0x5d))) True "JSON collection items exact boundary"
+  assert-eq (json-error-code (decode-json-with-budget (ParserBudget 16 2 8 8 8 1) (list 0x5b 0x31 0x2c 0x32 0x5d))) 65 "JSON array item overflow rejected"
+  assert-eq (json-error-offset (decode-json-with-budget (ParserBudget 16 2 8 8 8 1) (list 0x5b 0x31 0x2c 0x32 0x5d))) 3 "JSON array first prohibited item"
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 16 2 8 8 8 1) (list 0x7b 0x22 0x61 0x22 0x3a 0x31 0x7d))) True "JSON object one member within limit"
+  assert-eq (json-error-code (decode-json-with-budget (ParserBudget 16 2 8 8 8 1) (list 0x7b 0x22 0x61 0x22 0x3a 0x31 0x2c 0x22 0x62 0x22 0x3a 0x32 0x7d))) 65 "JSON object member overflow rejected"
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 16 0 1 0 4 0) (list 0x6e 0x75 0x6c 0x6c))) True "JSON scalar respects zero nesting and collection ceilings"
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 16 1 1 0 4 0) (list 0x5b 0x5d))) True "JSON empty array allowed with zero elements"
+  assert-eq (json-error-code (decode-json-with-budget (ParserBudget 16 (0 - 1) 8 8 8 8) (list 0x6e 0x75 0x6c 0x6c))) 66 "JSON invalid budget rejected"
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 16 2 4 4 4 4) (list 0x22 0x5b 0x7b 0x5d 0x22))) True "JSON delimiters inside strings do not count as nesting"
+  assert-eq (json-decode-ok? (decode-json-with-budget (ParserBudget 16 2 4 2 4 4) (list 0x22 0x5c 0x22 0x22))) True "JSON escaped quote counts two source bytes"
+  assert-eq (json-error-code (decode-json-with-budget (ParserBudget 16 2 4 1 4 4) (list 0x22 0x5c 0x22 0x22))) 63 "JSON escaped quote obeys source-byte budget"
+  :budgets:

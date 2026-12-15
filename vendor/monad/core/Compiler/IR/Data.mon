@@ -1,0 +1,304 @@
+;;; Data.mon --- CakeML-inspired local-state and continuation IR
+
+:author Laluxx
+:version 0.7.0
+:keywords CakeML BVI DataLang interprocedural calls continuations self-hosting
+
+;;; Commentary:
+
+| Data is the first explicit activation-record representation in Monad's
+| staged functional compiler. BVI code entries are immutable declarations;
+| Data code is a separate language with ordered instructions and formal
+| return continuations. A code label is NOT an x86-64 machine address.
+|
+| The operational state has distinct namespaces for code, environments,
+| formals, locals, and continuations. A call saves its caller frame, runs
+| the callee with fresh locals, then returns the result to one typed binder.
+| Foreign events and their ordinal positions survive every call/return.
+|
+| Unlike CakeML's full DataLang, this first slice contains no heap refs,
+| exceptions, installation oracle, allocator, GC cut sets, or stack liveness.
+| These are future simulation obligations, not silent implicit assumptions.
+| The BVI producer currently emits only word instructions inside functions;
+| Data's general call form is retained to support nested calls later.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Nat
+import Builtin.String
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.BVI
+
+module Compiler.IR.Data where
+
+
+;;; I. Explicit call and environment instructions
+
+| All call targets are first-order, statically installed labels. Callee
+| arguments are evaluated in the caller before the frame is replaced.
+data DataInstruction :: Set
+  DSave : ClosureId → Nat → List RuntimeAtom → DataInstruction
+  DWord : RuntimeInstruction → DataInstruction
+  DInvoke : RuntimeBinder → Nat → ClosureId →
+            List RuntimeAtom → DataInstruction
+
+
+data-binder : DataInstruction → Maybe RuntimeBinder
+data-binder (DSave _ _ _) = Nothing
+data-binder (DWord instruction) =
+  Just (runtime-instruction-binder instruction)
+data-binder (DInvoke binder _ _ _) = Just binder
+
+
+data-operands : DataInstruction → List RuntimeAtom
+data-operands (DSave _ _ values) = values
+data-operands (DWord instruction) = runtime-instruction-operands instruction
+data-operands (DInvoke _ _ _ values) = values
+
+
+data-instruction-count : List DataInstruction → Nat
+data-instruction-count [] = 0
+data-instruction-count (_ ∷ rest) = S (data-instruction-count rest)
+
+
+data-direct-call-count : List DataInstruction → Nat
+data-direct-call-count [] = 0
+data-direct-call-count (DInvoke _ _ _ _ ∷ rest) =
+  S (data-direct-call-count rest)
+data-direct-call-count (_ ∷ rest) = data-direct-call-count rest
+
+
+data-save-count : List DataInstruction → Nat
+data-save-count [] = 0
+data-save-count (DSave _ _ _ ∷ rest) = S (data-save-count rest)
+data-save-count (_ ∷ rest) = data-save-count rest
+
+
+data-word-count : List DataInstruction → Nat
+data-word-count [] = 0
+data-word-count (DWord _ ∷ rest) = S (data-word-count rest)
+data-word-count (_ ∷ rest) = data-word-count rest
+
+
+;;; II. Code is stored once and preserves its full source-level signature
+
+data DataCode :: Set
+  DCode : CodeId → Nat → List RuntimeParameter →
+          List RuntimeParameter → RuntimeType →
+          List DataInstruction → RuntimeAtom → DataCode
+
+
+data-code-source : DataCode → CodeId
+data-code-source (DCode source _ _ _ _ _ _) = source
+
+
+data-code-label : DataCode → Nat
+data-code-label (DCode _ label _ _ _ _ _) = label
+
+
+data-code-captures : DataCode → List RuntimeParameter
+data-code-captures (DCode _ _ captures _ _ _ _) = captures
+
+
+data-code-arguments : DataCode → List RuntimeParameter
+data-code-arguments (DCode _ _ _ arguments _ _ _) = arguments
+
+
+data-code-result : DataCode → RuntimeType
+data-code-result (DCode _ _ _ _ result _ _) = result
+
+
+data-code-body : DataCode → List DataInstruction
+data-code-body (DCode _ _ _ _ _ body _) = body
+
+
+data-code-return : DataCode → RuntimeAtom
+data-code-return (DCode _ _ _ _ _ _ returned) = returned
+
+
+data-code-formals : DataCode → List RuntimeParameter
+data-code-formals code =
+  _++_ (data-code-captures code) (data-code-arguments code)
+
+
+data-code-arity : DataCode → Nat
+data-code-arity code = length (data-code-arguments code)
+
+
+data-code-environment-size : DataCode → Nat
+data-code-environment-size code = 8 * length (data-code-captures code)
+
+
+;;; III. The separately callable code table is an explicit program member
+
+data DataProgram :: Set
+  DProgram : String → List RuntimeParameter →
+             List RuntimeForeign → RuntimeType →
+             List DataCode → List DataInstruction →
+             RuntimeAtom → DataProgram
+
+
+data-owner : DataProgram → String
+data-owner (DProgram owner _ _ _ _ _ _) = owner
+
+
+data-parameters : DataProgram → List RuntimeParameter
+data-parameters (DProgram _ parameters _ _ _ _ _) = parameters
+
+
+data-foreigns : DataProgram → List RuntimeForeign
+data-foreigns (DProgram _ _ foreigns _ _ _ _) = foreigns
+
+
+data-result-type : DataProgram → RuntimeType
+data-result-type (DProgram _ _ _ result _ _ _) = result
+
+
+data-code-table : DataProgram → List DataCode
+data-code-table (DProgram _ _ _ _ codes _ _) = codes
+
+
+data-main : DataProgram → List DataInstruction
+data-main (DProgram _ _ _ _ _ main _) = main
+
+
+data-return : DataProgram → RuntimeAtom
+data-return (DProgram _ _ _ _ _ _ returned) = returned
+
+
+data-code-count : DataProgram → Nat
+data-code-count program = length (data-code-table program)
+
+
+data-main-call-count : DataProgram → Nat
+data-main-call-count program = data-direct-call-count (data-main program)
+
+
+data-main-save-count : DataProgram → Nat
+data-main-save-count program = data-save-count (data-main program)
+
+
+data-code-body-count : List DataCode → Nat
+data-code-body-count [] = 0
+data-code-body-count (code ∷ rest) =
+  data-instruction-count (data-code-body code) + data-code-body-count rest
+
+
+data-program-body-count : DataProgram → Nat
+data-program-body-count program = data-code-body-count (data-code-table program)
+
+
+data-code-labels : List DataCode → List Nat
+data-code-labels [] = []
+data-code-labels (code ∷ rest) =
+  data-code-label code ∷ data-code-labels rest
+
+
+data-code-sources : List DataCode → List CodeId
+data-code-sources [] = []
+data-code-sources (code ∷ rest) =
+  data-code-source code ∷ data-code-sources rest
+
+
+;;; IV. Source-agnostic lookups for the interpreter and auditor
+
+find-data-code : Nat → List DataCode → Maybe DataCode
+find-data-code label codes = find-data-code-from label codes
+
+find-data-code-from : Nat → List DataCode → Maybe DataCode
+find-data-code-from _ [] = Nothing
+find-data-code-from label (code ∷ rest) =
+  (if (nat-equal? label (data-code-label code))
+      (Just code)
+      (find-data-code-from label rest))
+
+
+find-data-source : CodeId → List DataCode → Maybe DataCode
+find-data-source _ [] = Nothing
+find-data-source source (code ∷ rest) =
+  (if (nat-equal? source (data-code-source code))
+      (Just code)
+      (find-data-source source rest))
+
+
+data-label-present? : Nat → List DataCode → Bool
+data-label-present? label codes =
+  find-data-code label codes
+    | Nothing = False
+    | Just _ = True
+
+
+data-contains-call? : List DataInstruction → Bool
+data-contains-call? [] = False
+data-contains-call? (DInvoke _ _ _ _ ∷ _) = True
+data-contains-call? (_ ∷ rest) = data-contains-call? rest
+
+
+data-codes-contain-calls? : List DataCode → Bool
+data-codes-contain-calls? [] = False
+data-codes-contain-calls? (code ∷ rest) =
+  data-contains-call? (data-code-body code) or
+  data-codes-contain-calls? rest
+
+
+;;; V. Separate semantic frames; no pointer layout is asserted
+
+| The return binder and saved continuation belong to the caller, not the
+| callee. Data's execution proof must show that only the return binding
+| and the shared observable FFI state change across a completed call.
+data ContinuationShape :: Set
+  ReturnInto : RuntimeBinder → Nat → ContinuationShape
+
+
+continuation-binder : ContinuationShape → RuntimeBinder
+continuation-binder (ReturnInto binder _) = binder
+
+
+continuation-label : ContinuationShape → Nat
+continuation-label (ReturnInto _ code) = code
+
+
+| Logical frame records refer to a code identity and a return position.
+| Their storage is deliberately NOT a physical word-stack allocation.
+data FrameSignature :: Set
+  FrameSignatureAt : Nat → List RuntimeParameter →
+                     RuntimeType → FrameSignature
+
+
+frame-code-label : FrameSignature → Nat
+frame-code-label (FrameSignatureAt label _ _) = label
+
+
+frame-formals : FrameSignature → List RuntimeParameter
+frame-formals (FrameSignatureAt _ formals _) = formals
+
+
+frame-result : FrameSignature → RuntimeType
+frame-result (FrameSignatureAt _ _ result) = result
+
+
+data-code-signature : DataCode → FrameSignature
+data-code-signature code =
+  FrameSignatureAt (data-code-label code)
+    (data-code-formals code) (data-code-result code)
+
+
+| Executing the same code twice is legal, provided each call receives
+| a fresh activation. It does not imply a duplicated installed body.
+data-code-reused? : Nat → List DataInstruction → Bool
+data-code-reused? label steps =
+  1 < data-code-call-sites label steps
+
+
+data-code-call-sites : Nat → List DataInstruction → Nat
+data-code-call-sites _ [] = 0
+data-code-call-sites label (DInvoke _ target _ _ ∷ rest)
+  | nat-equal? label target = S (data-code-call-sites label rest)
+  | otherwise = data-code-call-sites label rest
+data-code-call-sites label (_ ∷ rest) =
+  data-code-call-sites label rest

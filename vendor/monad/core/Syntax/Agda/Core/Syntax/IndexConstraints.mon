@@ -1,0 +1,275 @@
+;;; IndexConstraints.mon --- Scoped indexed patterns and rigid constructor clashes
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-patterns indexed-GADTs disjointness total-unification
+
+;;; Commentary:
+
+ Indexed pattern coverage is NOT equality of printed constructor names.
+ The positive information from unification is generally a substitution and
+ equality constraints; the negative information needed to OMIT a clause is
+ a contradiction witnessed by a known distinct constructor of the SAME
+ checked datatype. Stuck conversion is never an impossible pattern.
+
+ We separate the executable conservative classifier from the stronger proof
+ of constructor disjointness. Only an inductive signature admitted by the
+ kernel can supply the latter. Comparing two arbitrary SCConstructor nodes
+ in an untrusted AST is not a theorem about definitional equality.
+
+ The index grammar is the canonical Term n. An application spine, projection
+ or variable that is not manifestly discriminated is conservatively blocked.
+ This supports parameterized families without pretending that their source
+ indices have all been solved.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Builtin.Unit
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Signature
+import Logic.Derivation.ScopedKernel
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Rules.SignatureMembership
+
+module Syntax.Agda.Core.Syntax.IndexConstraints where
+
+
+;;; I. Intrinsic membership in the constructor inventory
+
+| The identity is determined by the constructor itself, not a name string.
+data MemberConstructor :: List (Constructor n) → Nat → Set
+  FirstMember : MemberConstructor (c ∷ cs) (constructor-id c)
+  LaterMember : MemberConstructor cs id → MemberConstructor (c ∷ cs) id
+
+find-constructor-member-result : (c : Constructor n) →
+                                (cs : List (Constructor n)) →
+                                (id : Nat) →
+                                Maybe (id ≡ constructor-id c) →
+                                Maybe (MemberConstructor cs id) →
+                                Maybe (MemberConstructor (c ∷ cs) id)
+find-constructor-member-result c cs id (Just refl) rest = Just FirstMember
+find-constructor-member-result c cs id Nothing rest =
+  find-constructor-member-tail c cs id rest
+
+find-constructor-member-tail : (c : Constructor n) →
+                               (cs : List (Constructor n)) →
+                               (id : Nat) →
+                               Maybe (MemberConstructor cs id) →
+                               Maybe (MemberConstructor (c ∷ cs) id)
+find-constructor-member-tail c cs id Nothing = Nothing
+find-constructor-member-tail c cs id (Just witness) =
+  Just (LaterMember witness)
+
+find-constructor-member : (cs : List (Constructor n)) → (id : Nat) →
+                          Maybe (MemberConstructor cs id)
+find-constructor-member [] _ = Nothing
+find-constructor-member (c ∷ cs) id =
+  find-constructor-member-result c cs id
+    (equal-nat id (constructor-id c))
+    (find-constructor-member cs id)
+
+| A family with an uninstantiated parameter telescope is not a complete
+| constructor inventory for a particular application.
+data FamilyInventory :: Nat → Set
+  Inventory : (family : Nat) → List (Constructor n) → FamilyInventory n
+
+resolved-inventory : DataFamily n → Maybe (FamilyInventory n)
+resolved-inventory (DataBind _ _) = Nothing
+resolved-inventory (DataBody id moduleId name level constructors) =
+  Just (Inventory id constructors)
+
+inventory-family : FamilyInventory n → Nat
+inventory-family (Inventory id _) = id
+
+inventory-constructors : FamilyInventory n → List (Constructor n)
+inventory-constructors (Inventory _ cs) = cs
+
+
+;;; II. Positive *evidence* for distinct constructor heads
+
+| This relation requires two actual members of one inventory and a proof
+| of inequality. It says only that the names are structurally distinct.
+| In particular it cannot be used as a conversion contradiction without
+| the separate CheckedDisjointness premise from the family certificate.
+data DistinctHeads :: (cs : List (Constructor n)) → Nat → Nat → Set
+  Distinct : MemberConstructor cs left → MemberConstructor cs right →
+             Apart left right → DistinctHeads cs left right
+
+compare-heads-results : (cs : List (Constructor n)) →
+                        (left : Nat) → (right : Nat) →
+                        Maybe (MemberConstructor cs left) →
+                        Maybe (MemberConstructor cs right) →
+                        Maybe (Apart left right) →
+                        Maybe (DistinctHeads cs left right)
+compare-heads-results cs left right
+  (Just first) (Just second) (Just different) =
+  Just (Distinct first second different)
+compare-heads-results cs left right first second different = Nothing
+
+compare-heads : (cs : List (Constructor n)) →
+                (left : Nat) → (right : Nat) →
+                Maybe (DistinctHeads cs left right)
+compare-heads cs left right =
+  compare-heads-results cs left right
+    (find-constructor-member cs left)
+    (find-constructor-member cs right)
+    (apart-nat left right)
+
+| This additional proof belongs to the inductive admission theory. In
+| particular, the source parser cannot construct it from equal-looking
+| data declarations or a Boolean positivity result.
+data CheckedDisjointness :: FamilyInventory n → Set
+
+| No constructor is deliberately exposed here. A later kernel-owned family
+| admission theorem must provide one, indexed by the exact inventory. Until
+| then comparison cannot claim that nominally different raw constructors
+| are definitionally disjoint. The index solver remains total and conservative.
+
+| Explicitly separate two reasons why a pattern cannot be eliminated:
+| collision proved from checked constructors, or unresolved conversion.
+data IndexClash :: (inventory : FamilyInventory n) → Term m → Term m → Set
+  Clash : CheckedDisjointness inventory →
+          DistinctHeads (inventory-constructors inventory) left right →
+          IndexClash inventory (SCConstructor left xs)
+                                 (SCConstructor right ys)
+
+
+;;; III. Three-valued index comparison
+
+| MayUnify is not a success proof and definitely not equality evidence.
+| It means a branch must be kept unless actual unification supplies a
+| more precise term substitution. Unknown means the same for coverage.
+data IndexComparison :: (inventory : FamilyInventory n) → Term m → Term m → Set
+  SameIndex     : (t : Term m) → IndexComparison inventory t t
+  RigidConflict : IndexClash inventory a b → IndexComparison inventory a b
+  Undetermined  : IndexComparison inventory a b
+
+| A decision can only return RigidConflict with checked disjointness.
+| Otherwise, even two distinct nominal constructors remain Undetermined.
+classify-index : (inventory : FamilyInventory n) →
+                 (authority : Maybe (CheckedDisjointness inventory)) →
+                 (a : Term m) → (b : Term m) →
+                 IndexComparison inventory a b
+classify-index inventory authority a b =
+  classify-index-result inventory authority a b (same-scoped a b)
+
+classify-index-result : (inventory : FamilyInventory n) →
+                        (authority : Maybe (CheckedDisjointness inventory)) →
+                        (a : Term m) → (b : Term m) → Maybe (a ≡ b) →
+                        IndexComparison inventory a b
+classify-index-result inventory authority a b (Just refl) = SameIndex a
+classify-index-result inventory authority a b Nothing =
+  classify-distinct-index inventory authority a b
+
+classify-distinct-index : (inventory : FamilyInventory n) →
+                          Maybe (CheckedDisjointness inventory) →
+                          (a : Term m) → (b : Term m) →
+                          IndexComparison inventory a b
+classify-distinct-index inventory authority
+  (SCConstructor a xs) (SCConstructor b ys) =
+  classify-distinct-result inventory a b authority
+    (compare-heads (inventory-constructors inventory) a b)
+classify-distinct-index inventory authority a b = Undetermined
+
+classify-distinct-result : (inventory : FamilyInventory n) →
+                           (left : Nat) → (right : Nat) →
+                           Maybe (CheckedDisjointness inventory) →
+                           Maybe (DistinctHeads
+                             (inventory-constructors inventory) left right) →
+                           IndexComparison inventory
+                             (SCConstructor left xs)
+                             (SCConstructor right ys)
+classify-distinct-result inventory left right Nothing heads = Undetermined
+classify-distinct-result inventory left right (Just trusted) Nothing =
+  Undetermined
+classify-distinct-result inventory left right (Just trusted)
+  (Just different) = RigidConflict (Clash trusted different)
+
+| The Boolean observation is intentionally one-way: it never creates
+| an IndexClash and cannot discharge a missing-branch obligation.
+may-unify : IndexComparison inventory a b → Bool
+may-unify (RigidConflict _) = False
+may-unify _ = True
+
+
+;;; IV. Structural collection of indices from GADT return types
+
+| A family return must literally be a spine headed by the correct nominal
+| global. The checker independently establishes its type and arguments.
+data FamilyApplication :: Nat → Set
+  AppliedFamily : (id : Nat) → List (Term n) → FamilyApplication n
+
+family-application : (family : Nat) → Term n → Maybe (FamilyApplication n)
+family-application family result =
+  family-application-spine family (application-spine result)
+
+family-application-spine : (family : Nat) → ApplicationSpine n →
+                           Maybe (FamilyApplication n)
+family-application-spine family (Spine (Global id) arguments) =
+  family-application-id family id arguments (equal-nat family id)
+family-application-spine family spine = Nothing
+
+family-application-id : (family : Nat) → (id : Nat) →
+                        (arguments : List (Term n)) →
+                        Maybe (family ≡ id) →
+                        Maybe (FamilyApplication n)
+family-application-id family id arguments (Just refl) =
+  Just (AppliedFamily id arguments)
+family-application-id family id arguments Nothing = Nothing
+
+| This projects a type's index spine without erasing terms, scope, or
+| constructor-field binders. If those fields remain variables, comparison
+| will be blocked; it will NOT manufacture an absurd pattern.
+| The total, failure-reporting API is the one used for admission.
+data ReturnError :: Set
+  NotAFamilyApplication : Nat → ReturnError
+  WrongReturnHead       : Nat → ReturnError
+
+checked-constructor-return : (family : Nat) → Constructor n →
+                             Either ReturnError (FamilyApplication n)
+checked-constructor-return family (Returns id name target) =
+  checked-constructor-return-result id (family-application family target)
+checked-constructor-return family (Takes _ rest) =
+  checked-constructor-return family rest
+
+checked-constructor-return-result : (id : Nat) →
+                                    Maybe (FamilyApplication n) →
+                                    Either ReturnError (FamilyApplication n)
+checked-constructor-return-result id Nothing = Left (WrongReturnHead id)
+checked-constructor-return-result _ (Just application) = Right application
+
+
+;;; V. Finite disjointness search over an index spine
+
+| Every constructor clash is looked up through the same trusted inventory.
+| Different arities and nonconstructor heads are not silently contradictions:
+| such constraints are ill-typed or blocked until kernel checking proves it.
+data IndexSpineStatus :: Set
+  OpenSpine          : IndexSpineStatus
+  ContradictorySpine : IndexSpineStatus
+
+scan-index-pairs : (inventory : FamilyInventory n) →
+                   Maybe (CheckedDisjointness inventory) →
+                   List (Term m) → List (Term m) → IndexSpineStatus
+scan-index-pairs inventory authority [] [] = OpenSpine
+scan-index-pairs inventory authority (x ∷ xs) (y ∷ ys) =
+  if rigid-conflict? (classify-index inventory authority x y)
+    then ContradictorySpine
+    else scan-index-pairs inventory authority xs ys
+scan-index-pairs _ _ _ _ = OpenSpine
+
+rigid-conflict? : IndexComparison inventory a b → Bool
+rigid-conflict? (RigidConflict _) = True
+rigid-conflict? _ = False
+
+| This observation may guide diagnostic coverage, but a certified case
+| must retain each individual IndexClash witness rather than this status.

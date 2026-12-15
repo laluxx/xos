@@ -1,0 +1,434 @@
+;;; Layout.mon --- Two-pass, fallthrough-free x86-64 CFG layout
+
+:author   Laluxx
+:version  0.4.0
+:keywords compiler block-labels branch-fixups rel32 two-pass checked-layout
+
+;;; Commentary:
+
+ x86 relative branches encode PC-relative displacements from the byte
+ *after* the displacement. The assembler is no longer available to repair
+ a compiler's mistakes: E9 has a 4-byte displacement at opcode+1, 0F 85
+ has its displacement at opcode+2. Both are signed little-endian disp32.
+
+ This module reserves all branch holes in pass one, records actual byte
+ locations of nominal blocks, then resolves every hole against the
+ completed label table in pass two. The function prelude also contains a
+ mandatory entry jump: native block order is not entry order. No branch
+ relaxation is permitted, so offsets do not change after resolution.
+
+ The result retains the original labels, branch sites and block intervals.
+ A separate verifier reconstructs the intended control-flow edges from
+ these facts, checks displacement arithmetic, and detects forged labels,
+ overlapping writes, absent destinations and skipped nominal entry blocks.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.X64.ABI
+import Compiler.X64.ISA
+import Compiler.X64.Select
+import Compiler.X64.Verify
+import Compiler.X64.Object.Bytes
+import Compiler.X64.Object.Encoding
+
+module Compiler.X64.Object.Layout where
+
+
+layout-natural-add : Nat → Nat → Nat
+layout-natural-add Z right = right
+layout-natural-add (S left) right = S (layout-natural-add left right)
+
+layout-natural-subtract : Nat → Nat → Nat
+layout-natural-subtract left Z = left
+layout-natural-subtract Z (S _) = Z
+layout-natural-subtract (S left) (S right) =
+  layout-natural-subtract left right
+
+layout-natural-less? : Nat → Nat → Bool
+layout-natural-less? Z Z = False
+layout-natural-less? Z (S _) = True
+layout-natural-less? (S _) Z = False
+layout-natural-less? (S left) (S right) =
+  layout-natural-less? left right
+
+layout-natural-less-or-equal? : Nat → Nat → Bool
+layout-natural-less-or-equal? Z _ = True
+layout-natural-less-or-equal? (S _) Z = False
+layout-natural-less-or-equal? (S left) (S right) =
+  layout-natural-less-or-equal? left right
+
+
+;;; I. Labels, patch sites and exact code extents
+
+data LabelAddress :: Set
+  LabelAt : BlockId → Nat → LabelAddress
+
+data BranchPatch :: Set
+  PatchPC32 : Nat → BlockId → BranchPatch
+
+data BlockExtent :: Set
+  ExtentOf : BlockId → Nat → Nat → BlockExtent
+
+data EncodedTerminal :: Set
+  TerminalBytes : ByteVector → List BranchPatch → EncodedTerminal
+
+data BlockEmission :: Set
+  EmittedBlock : ByteVector → List BranchPatch → BlockEmission
+
+data PassOne :: Set
+  UnresolvedCode : ByteVector → List LabelAddress →
+                   List BranchPatch → List BlockExtent → PassOne
+
+data LaidOutText :: Set
+  TextOf : ByteVector → List LabelAddress →
+           List BranchPatch → List BlockExtent → Nat → LaidOutText
+
+text-bytes : LaidOutText → ByteVector
+text-bytes (TextOf bytes _ _ _ _) = bytes
+
+text-labels : LaidOutText → List LabelAddress
+text-labels (TextOf _ labels _ _ _) = labels
+
+text-patches : LaidOutText → List BranchPatch
+text-patches (TextOf _ _ patches _ _) = patches
+
+text-extents : LaidOutText → List BlockExtent
+text-extents (TextOf _ _ _ extents _) = extents
+
+text-entry-address : LaidOutText → Nat
+text-entry-address (TextOf _ _ _ _ entry) = entry
+
+label-name : LabelAddress → BlockId
+label-name (LabelAt name _) = name
+
+label-offset : LabelAddress → Nat
+label-offset (LabelAt _ offset) = offset
+
+patch-location : BranchPatch → Nat
+patch-location (PatchPC32 offset _) = offset
+
+patch-destination : BranchPatch → BlockId
+patch-destination (PatchPC32 _ name) = name
+
+extent-name : BlockExtent → BlockId
+extent-name (ExtentOf name _ _) = name
+
+extent-start : BlockExtent → Nat
+extent-start (ExtentOf _ start _) = start
+
+extent-end : BlockExtent → Nat
+extent-end (ExtentOf _ _ end) = end
+
+label-names : List LabelAddress → List BlockId
+label-names [] = []
+label-names (LabelAt name _ ∷ rest) = name ∷ label-names rest
+
+layout-block-id-member? : BlockId → List BlockId → Bool
+layout-block-id-member? _ [] = False
+layout-block-id-member? wanted (head ∷ rest) =
+  (if (_≡ᵇ_ wanted head)
+      True
+      (layout-block-id-member? wanted rest))
+
+find-label : BlockId → List LabelAddress → Maybe Nat
+find-label _ [] = Nothing
+find-label wanted (LabelAt name offset ∷ rest) =
+  (if (_≡ᵇ_ wanted name)
+      (Just offset)
+      (find-label wanted rest))
+find-label wanted (_ ∷ rest) = find-label wanted rest
+
+
+;;; II. Errors preserve the failing address or nominal target
+
+data LayoutError :: Set
+  InstructionEncodingRejected : EncodingError → LayoutError
+  DuplicateBlockLabel : BlockId → LayoutError
+  MissingBlockLabel : BlockId → LayoutError
+  PatchBeyondCode : Nat → LayoutError
+  PatchOverlap : Nat → LayoutError
+  BranchOutOfRange : Nat → BlockId → LayoutError
+  EntryOutsideBody : BlockId → LayoutError
+  BrokenBlockInterval : BlockId → LayoutError
+  BytePatchRejected : ByteError → LayoutError
+  CorruptedBranchHole : Nat → LayoutError
+
+
+;;; III. Every terminal has a fixed size and explicit successors
+
+encode-terminal : Terminal → EncodedTerminal
+encode-terminal (JumpBlock target) =
+  TerminalBytes [233 , 0 , 0 , 0 , 0] [PatchPC32 1 target]
+encode-terminal (BranchNonzero yes no) =
+  TerminalBytes [15 , 133 , 0 , 0 , 0 , 0 , 233 , 0 , 0 , 0 , 0]
+    [PatchPC32 2 yes , PatchPC32 7 no]
+encode-terminal ReturnWord = TerminalBytes [195] []
+encode-terminal (RaiseTrap _) = TerminalBytes [15 , 11] []
+
+encoded-terminal-width : EncodedTerminal → Nat
+encoded-terminal-width (TerminalBytes bytes _) = length bytes
+
+terminal-width : Terminal → Nat
+terminal-width terminal =
+  encoded-terminal-width (encode-terminal terminal)
+
+encoded-terminal-hole-count : EncodedTerminal → Nat
+encoded-terminal-hole-count (TerminalBytes _ holes) = length holes
+
+terminal-hole-count : Terminal → Nat
+terminal-hole-count terminal =
+  encoded-terminal-hole-count (encode-terminal terminal)
+
+shift-patch : Nat → BranchPatch → BranchPatch
+shift-patch displacement (PatchPC32 at target) =
+  PatchPC32 (layout-natural-add displacement at) target
+
+shift-patches : Nat → List BranchPatch → List BranchPatch
+shift-patches _ [] = []
+shift-patches offset (head ∷ rest) =
+  shift-patch offset head ∷ shift-patches offset rest
+
+emit-block : FramePlan → NativeBlock → Either LayoutError BlockEmission
+emit-block frame (NativeBasicBlock _ fragments preparation terminal) =
+  encode-fragments frame fragments
+    | Left err = Left (InstructionEncodingRejected err)
+    | Right fragmentsBytes =
+        encode-instructions frame preparation
+          | Left err = Left (InstructionEncodingRejected err)
+          | Right preparationBytes =
+              encode-terminal terminal
+                | TerminalBytes terminalBytes holes =
+                    Right (EmittedBlock
+                      (fragmentsBytes ++ preparationBytes ++ terminalBytes)
+                      (shift-patches
+                        (layout-natural-add (length fragmentsBytes)
+                          (length preparationBytes))
+                        holes))
+
+
+;;; IV. Pass one: stable positions, unpatched branch holes
+
+| Extents include terminal instructions. All blocks are laid out once;
+| the entry block does not have to be the first listed block.
+layout-blocks : FramePlan → Nat → List NativeBlock →
+                Either LayoutError PassOne
+layout-blocks _ _ [] = Right (UnresolvedCode [] [] [] [])
+layout-blocks frame origin (block ∷ rest) =
+  emit-block frame block
+    | Left err = Left err
+    | Right (EmittedBlock bytes holes) =
+        layout-blocks frame (layout-natural-add origin (length bytes)) rest
+          | Left err = Left err
+          | Right (UnresolvedCode tail labels patches extents) =
+              Right (UnresolvedCode
+                (bytes ++ tail)
+                (LabelAt (native-block-id block) origin ∷ labels)
+                (shift-patches origin holes ++ patches)
+                (ExtentOf (native-block-id block) origin
+                          (layout-natural-add origin (length bytes)) ∷ extents))
+
+| Prepend a 5-byte jump to the nominal entry, even if its block appears
+| first. This guarantees that code layout cannot redirect entry silently.
+layout-unresolved : NativeProgram → Either LayoutError PassOne
+layout-unresolved (NativeCFG entry _ frame prologue blocks) =
+  encode-instructions frame prologue
+    | Left err = Left (InstructionEncodingRejected err)
+    | Right startBytes =
+        layout-natural-add (length startBytes) 5
+          | origin =
+              layout-blocks frame origin blocks
+                | Left err = Left err
+                | Right (UnresolvedCode body labels holes extents) =
+                    Right (UnresolvedCode
+                      (startBytes ++ [233 , 0 , 0 , 0 , 0] ++ body)
+                      labels
+                      (PatchPC32 (layout-natural-add (length startBytes) 1)
+                        entry ∷ holes)
+                      extents)
+
+
+;;; V. No duplicate nominal block identities are admissible
+
+find-duplicate-label : List LabelAddress → Maybe BlockId
+find-duplicate-label [] = Nothing
+find-duplicate-label (LabelAt name _ ∷ rest) =
+  (if (layout-block-id-member? name (label-names rest))
+      (Just name)
+      (find-duplicate-label rest))
+find-duplicate-label (_ ∷ rest) = find-duplicate-label rest
+
+patch-overlaps? : Nat → Nat → Bool
+patch-overlaps? first second =
+  layout-natural-less? first (layout-natural-add second 4) and
+  layout-natural-less? second (layout-natural-add first 4)
+
+first-overlap : BranchPatch → List BranchPatch → Maybe Nat
+first-overlap _ [] = Nothing
+first-overlap (PatchPC32 at target) (PatchPC32 next _ ∷ rest) =
+  (if (patch-overlaps? at next)
+      (Just at)
+      (first-overlap (PatchPC32 at target) rest))
+first-overlap head (_ ∷ rest) = first-overlap head rest
+
+find-overlapping-patch : List BranchPatch → Maybe Nat
+find-overlapping-patch [] = Nothing
+find-overlapping-patch (head ∷ rest) =
+  first-overlap head rest
+    | Just at = Just at
+    | Nothing = find-overlapping-patch rest
+
+
+;;; VI. Pass two: signed PC-relative displacements
+
+| P = location of displacement field (not the branch opcode).
+| CPU target = P + 4 + disp32, hence disp32 = target - (P+4).
+resolve-patch : List LabelAddress → BranchPatch → ByteVector →
+                Either LayoutError ByteVector
+resolve-patch labels (PatchPC32 offset target) bytes =
+  resolve-patch-bounds labels offset target bytes
+    (layout-natural-less-or-equal?
+      (layout-natural-add offset 4) (length bytes))
+
+resolve-patch-bounds : List LabelAddress → Nat → BlockId → ByteVector →
+                       Bool → Either LayoutError ByteVector
+resolve-patch-bounds _ offset _ _ False =
+  Left (PatchBeyondCode offset)
+resolve-patch-bounds labels offset target bytes True =
+  resolve-patch-hole labels offset target bytes
+    (slice-zero? offset 4 bytes)
+
+resolve-patch-hole : List LabelAddress → Nat → BlockId → ByteVector → Bool →
+                     Either LayoutError ByteVector
+resolve-patch-hole _ offset _ _ False =
+  Left (CorruptedBranchHole offset)
+resolve-patch-hole labels offset target bytes True =
+  find-label target labels
+    | Nothing = Left (MissingBlockLabel target)
+    | Just position =
+        signed-difference position (layout-natural-add offset 4)
+          | displacement =
+              resolve-patch-width offset target displacement bytes
+
+resolve-patch-width : Nat → BlockId → Int → ByteVector →
+                      Either LayoutError ByteVector
+resolve-patch-width offset target displacement bytes =
+  resolve-patch-width-check offset target displacement bytes
+    (fits-signed-width? 4 displacement)
+
+resolve-patch-width-check : Nat → BlockId → Int → ByteVector → Bool →
+                            Either LayoutError ByteVector
+resolve-patch-width-check offset target _ _ False =
+  Left (BranchOutOfRange offset target)
+resolve-patch-width-check offset target displacement bytes True =
+  patch-signed32 offset displacement bytes
+    | Left err = Left (BytePatchRejected err)
+    | Right patched = Right patched
+
+| Each patch is distinct; previously patched holes need not be zero.
+resolve-patches : List LabelAddress → List BranchPatch → ByteVector →
+                  Either LayoutError ByteVector
+resolve-patches _ [] bytes = Right bytes
+resolve-patches labels (patch ∷ rest) bytes =
+  resolve-patch labels patch bytes
+    | Left err = Left err
+    | Right newBytes = resolve-patches labels rest newBytes
+
+
+;;; VII. Compiler admission through the verified native boundary
+
+layout-native : NativeProgram → Either LayoutError LaidOutText
+layout-native native =
+  layout-unresolved native
+    | Left err = Left err
+    | Right (UnresolvedCode bytes labels patches extents) =
+        find-duplicate-label labels
+          | Just name = Left (DuplicateBlockLabel name)
+          | Nothing =
+              find-label (native-entry native) labels
+                | Nothing = Left (EntryOutsideBody (native-entry native))
+                | Just entryAddress =
+                    find-overlapping-patch patches
+                      | Just at = Left (PatchOverlap at)
+                      | Nothing =
+                          resolve-patches labels patches bytes
+                            | Left err = Left err
+                            | Right resolved =
+                                Right (TextOf resolved labels patches
+                                              extents entryAddress)
+
+layout-verified-native : VerifiedNative → Either LayoutError LaidOutText
+layout-verified-native verified = layout-native (accepted-native verified)
+
+
+;;; VIII. Explicit edge and interval observations
+
+find-extent : BlockId → List BlockExtent → Maybe BlockExtent
+find-extent _ [] = Nothing
+find-extent wanted (head ∷ rest) =
+  (if (_≡ᵇ_ (extent-name head) wanted)
+      (Just head)
+      (find-extent wanted rest))
+find-extent wanted (_ ∷ rest) = find-extent wanted rest
+
+block-size : BlockExtent → Nat
+block-size (ExtentOf _ begin end) = layout-natural-subtract end begin
+
+valid-extent? : Nat → BlockExtent → Bool
+valid-extent? codeSize (ExtentOf _ begin end) =
+  layout-natural-less? begin end and
+  layout-natural-less-or-equal? end codeSize
+
+all-extents-valid? : Nat → List BlockExtent → Bool
+all-extents-valid? _ [] = True
+all-extents-valid? codeSize (head ∷ rest) =
+  valid-extent? codeSize head and all-extents-valid? codeSize rest
+
+terminal-site : BlockExtent → Terminal → Nat
+terminal-site block terminal =
+  layout-natural-subtract (extent-end block) (terminal-width terminal)
+
+branch-sites-of : List BranchPatch → List Nat
+branch-sites-of [] = []
+branch-sites-of (head ∷ rest) = patch-location head ∷ branch-sites-of rest
+
+all-patch-destinations-valid? : List LabelAddress → List BranchPatch → Bool
+all-patch-destinations-valid? _ [] = True
+all-patch-destinations-valid? labels (PatchPC32 _ target ∷ rest) =
+  layout-block-id-member? target (label-names labels) and
+  all-patch-destinations-valid? labels rest
+
+
+;;; IX. Executable laws, including backward branches
+
+branch-relative-law : Nat → Nat → Bool
+branch-relative-law sourceField target =
+  signed-difference target (layout-natural-add sourceField 4)
+    | delta = branch-relative-width-law delta
+
+branch-relative-width-law : Int → Bool
+branch-relative-width-law delta =
+  branch-relative-width-check delta (fits-signed-width? 4 delta)
+
+branch-relative-width-check : Int → Bool → Bool
+branch-relative-width-check _ False = True
+branch-relative-width-check delta True =
+  i32 delta
+    | Left _ = False
+    | Right displacement = _≡ᵇ_ (length displacement) 4
+
+stable-layout-size? : NativeProgram → Bool
+stable-layout-size? native =
+  layout-native native
+    | Left _ = False
+    | Right laid =
+        layout-unresolved native
+          | Left _ = False
+          | Right (UnresolvedCode original _ _ _) =
+              _≡ᵇ_ (length original) (length (text-bytes laid))

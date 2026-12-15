@@ -1,0 +1,323 @@
+;;; ValueAudit.mon --- Independent induction and scoped replacement validation
+
+:author   Laluxx
+:version  0.24.0
+:keywords compiler translation validation inductive invariant word congruence
+
+;;; Commentary:
+
+ The forward solver is untrusted. We check its proposed invariant by pulling
+ each destination equation back through *every* original incoming edge.
+ After simultaneous argument substitution the equation must already hold at
+ the predecessor exit: either it is an assumed entry equation, or it names
+ an actual primitive definition in that predecessor. The initial entry table
+ is empty. This is an inductive certificate, not a fixed-point identity test.
+
+ For the rewriting phase the checker walks original and candidate code in
+ lockstep. Calls and traps are preserved, binder identity is fixed, and a
+ replacement must have an earlier available equation in the current scope.
+ Only already justified copies extend the alias environment. The checker
+ imports neither the forward transport nor the numbering implementation.
+
+ Shared assumptions: primitive totality, word congruence, the explicitly
+ listed commutative laws, immutable SSA values and typed erasure admission.
+ These obligations are stated here; they are not yet kernel-checked proofs.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.EffectSSA
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Analysis.Value.Domain
+import Compiler.Driver.RuntimeHIR
+import Compiler.Pass.Erasure.Construct
+import Compiler.Pass.Erasure.Verify
+import Compiler.Pass.Optimize.Audit
+
+module Compiler.Pass.Optimize.ValueAudit where
+
+
+;;; I. Pull equations through an edge by reading its actual argument slots
+
+pull-local : LocalId → List RuntimeBinder → List RuntimeAtom → Maybe RuntimeAtom
+pull-local name (binder ∷ binders) (arg ∷ args) =
+  nat-equal? name (binder-identity binder)
+    | True = Just arg
+    | False = pull-local name binders args
+pull-local _ _ _ = Nothing
+
+
+pull-atom : List RuntimeBinder → List RuntimeAtom → RuntimeAtom → Maybe RuntimeAtom
+pull-atom binders args (LocalAtom name) = pull-local name binders args
+pull-atom _ _ atom = Just atom
+
+
+pull-atoms : List RuntimeBinder → List RuntimeAtom → List RuntimeAtom →
+             Maybe (List RuntimeAtom)
+pull-atoms _ _ [] = Just []
+pull-atoms binders args (atom ∷ rest) =
+  pull-atom binders args atom
+    | Nothing = Nothing
+    | Just value =
+        pull-atoms binders args rest
+          | Nothing = Nothing
+          | Just values = Just (value ∷ values)
+
+
+original-definition-agrees? : ValueEquation → RuntimeInstruction → Bool
+original-definition-agrees? equation (HPrimitive binder operation args) =
+  numberable? operation and equation-equal? equation
+    (Denotes (binder-identity binder) (WordKey (binder-representation binder) operation args))
+original-definition-agrees? _ _ = False
+
+
+original-exit-defines? : ValueEquation → List RuntimeInstruction → Bool
+original-exit-defines? _ [] = False
+original-exit-defines? equation (instruction ∷ rest) =
+  original-definition-agrees? equation instruction or original-exit-defines? equation rest
+
+
+exit-entails? : List EntryEquations → RuntimeBlock → ValueEquation → Bool
+exit-entails? state predecessor equation =
+  has-equation? equation (entry-equations (runtime-block-name predecessor) state) or
+  original-exit-defines? equation (runtime-block-instructions predecessor)
+
+
+pulled-equation-valid? : List EntryEquations → RuntimeBlock → List RuntimeBinder →
+                         List RuntimeAtom → ValueEquation → Bool
+pulled-equation-valid? state predecessor binders args
+                       (Denotes name (WordKey kind operation operands)) =
+  pull-local name binders args
+    | Just (LocalAtom carrier) =
+        pull-atoms binders args operands
+          | Just values = exit-entails? state predecessor (Denotes carrier (WordKey kind operation values))
+          | Nothing = False
+    | _ = False
+
+
+;;; II. Verify the entry invariant against original control flow
+
+edge-entails? : List EntryEquations → RuntimeBlock → RuntimeBlock →
+                ValueEquation → RuntimeTarget → Bool
+edge-entails? state predecessor destination equation (HTarget target args) =
+  nat-equal? target (runtime-block-name destination)
+    | False = True
+    | True = pulled-equation-valid? state predecessor
+        (runtime-block-parameters destination) args equation
+
+
+terminal-entails? : List EntryEquations → RuntimeBlock → RuntimeBlock →
+                    ValueEquation → RuntimeTerminator → Bool
+terminal-entails? state predecessor destination equation (HJump target) =
+  edge-entails? state predecessor destination equation target
+terminal-entails? state predecessor destination equation (HBranch _ yes no) =
+  edge-entails? state predecessor destination equation yes and
+  edge-entails? state predecessor destination equation no
+terminal-entails? _ _ _ _ _ = True
+
+
+predecessors-entail? : List EntryEquations → RuntimeBlock → ValueEquation →
+                       List RuntimeBlock → Bool
+predecessors-entail? _ _ _ [] = True
+predecessors-entail? state destination equation (predecessor ∷ rest) =
+  terminal-entails? state predecessor destination equation
+    (runtime-block-terminator predecessor) and
+  predecessors-entail? state destination equation rest
+
+
+entry-equation-typed? : RuntimeFunction → RuntimeBlock → ValueEquation → Bool
+entry-equation-typed? source block (Denotes name (WordKey kind operation args)) =
+  numberable? operation and
+  runtime-local-has-type? name kind (runtime-block-parameters block) and
+  runtime-primitive-operands-valid? kind operation args
+    (RuntimeScope (runtime-parameters source) (runtime-block-parameters block)
+      (runtime-foreigns source))
+
+
+entry-table-valid? : RuntimeFunction → List EntryEquations → RuntimeBlock →
+                     List ValueEquation → Bool
+entry-table-valid? _ _ _ [] = True
+entry-table-valid? source state block (equation ∷ rest) =
+  not (nat-equal? (runtime-entry source) (runtime-block-name block)) and
+  entry-equation-typed? source block equation and
+  predecessors-entail? state block equation (runtime-blocks source) and
+  entry-table-valid? source state block rest
+
+
+| Row inventory is exact, preventing duplicate, shadowed or unknown rows.
+| Original admission supplies reachability of non-entry blocks.
+entry-rows-valid? : RuntimeFunction → List EntryEquations → List RuntimeBlock →
+                    List EntryEquations → Bool
+entry-rows-valid? _ _ [] [] = True
+entry-rows-valid? source state (block ∷ blocks) (AtEntry name equations ∷ rows) =
+  nat-equal? name (runtime-block-name block) and
+  entry-table-valid? source state block equations and
+  entry-rows-valid? source state blocks rows
+entry-rows-valid? _ _ _ _ = False
+
+
+entry-invariant-valid? : RuntimeFunction → List EntryEquations → Bool
+entry-invariant-valid? source state = entry-rows-valid? source state (runtime-blocks source) state
+
+
+;;; III. A local proof context is extended only by justified instructions
+
+atom-substitution-valid? : List ValueAlias → RuntimeAtom → RuntimeAtom → Bool
+atom-substitution-valid? aliases source candidate =
+  same-runtime-atom? (representative aliases source) candidate
+
+
+operand-substitution-valid? : List ValueAlias → List RuntimeAtom → List RuntimeAtom → Bool
+operand-substitution-valid? _ [] [] = True
+operand-substitution-valid? aliases (atom ∷ rest) (candidate ∷ remaining) =
+  atom-substitution-valid? aliases atom candidate and
+  operand-substitution-valid? aliases rest remaining
+operand-substitution-valid? _ _ _ = False
+
+
+leader-justified? : List ValueAlias → RuntimeAtom → ValueKey → List ValueEquation → Bool
+leader-justified? _ _ _ [] = False
+leader-justified? aliases leader key (Denotes name other ∷ rest) =
+  (atom-substitution-valid? aliases (LocalAtom name) leader and
+   key-equal? (representative-key aliases key) (representative-key aliases other)) or
+  leader-justified? aliases leader key rest
+
+
+primitive-replacement-valid? : List ValueEquation → List ValueAlias → RuntimeBinder →
+                               Operation → List RuntimeAtom → Operation → List RuntimeAtom → Bool
+primitive-replacement-valid? equations aliases binder operation args Copy [leader] =
+  (operation-equal operation Copy and operand-substitution-valid? aliases args [leader]) or
+  (numberable? operation and leader-justified? aliases leader
+    (WordKey (binder-representation binder) operation args) equations)
+primitive-replacement-valid? _ aliases _ operation args other operands =
+  operation-equal operation other and operand-substitution-valid? aliases args operands
+
+
+instruction-replacement-valid? : List ValueEquation → List ValueAlias →
+                                 RuntimeInstruction → RuntimeInstruction → Bool
+instruction-replacement-valid? _ aliases (HCall binder symbol args) (HCall other name operands) =
+  same-runtime-binder? binder other and primStringEquality symbol name and
+  operand-substitution-valid? aliases args operands
+instruction-replacement-valid? equations aliases (HPrimitive binder operation args)
+                               (HPrimitive other op operands) =
+  same-runtime-binder? binder other and
+  primitive-replacement-valid? equations aliases binder operation args op operands
+instruction-replacement-valid? _ _ _ _ = False
+
+
+| Keep the ORIGINAL equation. A candidate cannot manufacture new facts.
+learn-original : List ValueEquation → RuntimeInstruction → List ValueEquation
+learn-original equations (HPrimitive binder operation args) =
+  numberable? operation
+    | True = Denotes (binder-identity binder) (WordKey (binder-representation binder) operation args) ∷ equations
+    | False = equations
+learn-original equations _ = equations
+
+
+learn-copy : List ValueAlias → RuntimeInstruction → List ValueAlias
+learn-copy aliases (HPrimitive binder Copy [atom]) = remember-alias aliases binder atom
+learn-copy aliases _ = aliases
+
+
+;;; IV. Verify all uses and the complete control skeleton
+
+target-substitution-valid? : List ValueAlias → RuntimeTarget → RuntimeTarget → Bool
+target-substitution-valid? aliases (HTarget name args) (HTarget other operands) =
+  nat-equal? name other and operand-substitution-valid? aliases args operands
+
+
+terminal-substitution-valid? : List ValueAlias → RuntimeTerminator → RuntimeTerminator → Bool
+terminal-substitution-valid? aliases (HJump target) (HJump other) =
+  target-substitution-valid? aliases target other
+terminal-substitution-valid? aliases (HBranch test yes no) (HBranch other left right) =
+  atom-substitution-valid? aliases test other and
+  target-substitution-valid? aliases yes left and target-substitution-valid? aliases no right
+terminal-substitution-valid? aliases (HReturn atom) (HReturn other) =
+  atom-substitution-valid? aliases atom other
+terminal-substitution-valid? _ (HTrap reason) (HTrap other) = nat-equal? reason other
+terminal-substitution-valid? _ _ _ = False
+
+
+code-replacement-valid? : List ValueEquation → List ValueAlias → List RuntimeInstruction →
+                          List RuntimeInstruction → RuntimeTerminator → RuntimeTerminator → Bool
+code-replacement-valid? _ aliases [] [] terminal other =
+  terminal-substitution-valid? aliases terminal other
+code-replacement-valid? equations aliases (instruction ∷ rest) (candidate ∷ remaining) terminal other =
+  instruction-replacement-valid? equations aliases instruction candidate and
+  code-replacement-valid? (learn-original equations instruction) (learn-copy aliases candidate)
+    rest remaining terminal other
+code-replacement-valid? _ _ _ _ _ _ = False
+
+
+block-replacement-valid? : List EntryEquations → RuntimeBlock → RuntimeBlock → Bool
+block-replacement-valid? state (HBlock name binders body terminal) (HBlock other params code end) =
+  nat-equal? name other and same-runtime-binders? binders params and
+  code-replacement-valid? (entry-equations name state) [] body code terminal end
+
+
+blocks-replacement-valid? : List EntryEquations → List RuntimeBlock → List RuntimeBlock → Bool
+blocks-replacement-valid? _ [] [] = True
+blocks-replacement-valid? state (block ∷ rest) (candidate ∷ remaining) =
+  block-replacement-valid? state block candidate and blocks-replacement-valid? state rest remaining
+blocks-replacement-valid? _ _ _ = False
+
+
+;;; V. Fresh admission is required on both sides of the relation
+
+data ValueAuditError :: Set
+  ValueOriginalRejected : RuntimeAuditError → ValueAuditError
+  ValueInvalidInvariant : ValueAuditError
+  ValueChangedSignature : ValueAuditError
+  ValueInvalidReplacement : ValueAuditError
+  ValueCandidateConstruction : ConstructError → ValueAuditError
+  ValueCandidateRejected : RuntimeAuditError → ValueAuditError
+
+
+data CheckedValueNumber :: Set
+  ValueNumberAccepted : RuntimeFunction → RuntimeFunction → List EntryEquations → CheckedValueNumber
+
+
+value-original : CheckedValueNumber → RuntimeFunction
+value-original (ValueNumberAccepted source _ _) = source
+
+
+value-function : CheckedValueNumber → RuntimeFunction
+value-function (ValueNumberAccepted _ candidate _) = candidate
+
+
+value-invariant : CheckedValueNumber → List EntryEquations
+value-invariant (ValueNumberAccepted _ _ state) = state
+
+
+admit-value-candidate : Nat → RuntimeFunction → List EntryEquations → RuntimeFunction →
+                        Either ValueAuditError CheckedValueNumber
+admit-value-candidate fuel source state candidate =
+  propose-runtime-lowering candidate
+    | Left failure = Left (ValueCandidateConstruction failure)
+    | Right erased =
+        verify-runtime-lowering fuel candidate erased
+          | Left failure = Left (ValueCandidateRejected failure)
+          | Right _ = Right (ValueNumberAccepted source candidate state)
+
+
+verify-value-number : Nat → RuntimeFunction → EffectCFG → List EntryEquations → RuntimeFunction →
+                      Either ValueAuditError CheckedValueNumber
+verify-value-number fuel source erased state candidate =
+  verify-runtime-lowering fuel source erased
+    | Left failure = Left (ValueOriginalRejected failure)
+    | Right _
+      | not (entry-invariant-valid? source state) = Left ValueInvalidInvariant
+      | not (same-signature? source candidate) = Left ValueChangedSignature
+      | not (blocks-replacement-valid? state (runtime-blocks source) (runtime-blocks candidate)) =
+          Left ValueInvalidReplacement
+      | otherwise = admit-value-candidate fuel source state candidate

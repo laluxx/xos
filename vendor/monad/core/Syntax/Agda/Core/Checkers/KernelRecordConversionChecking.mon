@@ -1,0 +1,176 @@
+;;; KernelRecordConversionChecking.mon --- Original telescope record replay
+
+:author Laluxx
+:version 0.1.0
+:keywords nominal-projection dependent-fibres canonical-eta exact-replay
+
+;;; Commentary:
+
+  Upstream inferProj obtains the original record telescope and substitutes
+  projections of the receiver for all predecessor fields. The native checker
+  now does the same using RecordProjectionType. Here we additionally compare
+  result fibres before reclassifying a changed receiver's projection.
+  https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/TypeCheck.agda#L114-L131
+
+  Eta expands only an admitted nonempty record and independently checks the
+  complete expansion. Beta accepts only when the selected value rechecks at
+  the projection's precise type. Unsupported dependent beta conversions fail
+  with a typed error; raw reduction is never substituted for that obligation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.RecordFormation
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelRecordConversion
+import Syntax.Agda.Core.Rules.KernelDefinitionalEquality
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelRecordConversionChecking where
+
+
+;;; I. A rejected premise never returns a partial accepted record
+
+data RecordConversionError :: Set
+  RecordConversionFuel : RecordConversionError
+  RecordConversionSource : NativeCheckError → RecordConversionError
+  RecordConversionTarget : NativeCheckError → RecordConversionError
+  RecordConversionFibre : DefinitionError → RecordConversionError
+  RecordConversionReceiver : DefinitionError → RecordConversionError
+  RecordConversionNotRecord : RecordConversionError
+  RecordConversionMissingFamily : Nat → RecordConversionError
+  RecordConversionMissingField : Nat → RecordConversionError
+  RecordConversionParameterized : RecordConversionError
+  RecordConversionEmptyEta : RecordConversionError
+  RecordConversionExpansion : RecordConversionError
+  RecordConversionWrongTerm : RecordConversionError
+  RecordConversionWrongType : RecordConversionError
+
+
+;;; II. Reclassify the target projection only after comparing both fibres
+
+check-record-projection-conversion : (fuel budget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (field : Nat) → (receiver target expectedType : Term n) →
+  Either RecordConversionError
+    (CheckedRecordConversion kernel Γ (Proj field receiver) (Proj field target) expectedType)
+check-record-projection-conversion Z _ _ _ _ _ _ _ _ = Left RecordConversionFuel
+check-record-projection-conversion (S fuel) budget checkFuel kernel Γ field receiver target expectedType =
+  public-synth-native checkFuel kernel Γ receiver
+    | Left err → Left (RecordConversionSource err)
+    | Right (NativeInferred (Global id) _) →
+        public-synth-native checkFuel kernel Γ (Proj field receiver)
+          | Left err → Left (RecordConversionSource err)
+          | Right (NativeInferred A left) →
+              public-synth-native checkFuel kernel Γ (Proj field target)
+                | Left err → Left (RecordConversionTarget err)
+                | Right (NativeInferred B right) →
+                    same-scoped A expectedType
+                      | Nothing → Left RecordConversionWrongType
+                      | Just refl →
+                          check-native-context checkFuel kernel Γ
+                            | Left err → Left (RecordConversionSource err)
+                            | Right valid →
+                                native-sort checkFuel kernel Γ valid A
+                                  | Left err → Left (RecordConversionSource err)
+                                  | Right (SortInKernel k _) →
+                                      check-kernel-definitional fuel budget checkFuel kernel Γ A B (U k)
+                                        | Left err → Left (RecordConversionFibre err)
+                                        | Right fibres →
+                                            check-kernel-definitional fuel budget checkFuel kernel Γ
+                                              receiver target (Global id)
+                                              | Left err → Left (RecordConversionReceiver err)
+                                              | Right receivers →
+                                                  let returned = KKernelConversion right
+                                                        (checked-definition-source fibres)
+                                                        (KCSymmetric (checked-definition-conversion fibres))
+                                                  in Right (RecordConversionChecked left returned
+                                                    (KCRecordProjectionCongruence field
+                                                      (checked-definition-conversion receivers) left returned))
+    | Right _ → Left RecordConversionNotRecord
+
+
+;;; III. Nonempty canonical eta uses the complete admitted telescope
+
+check-record-eta : (fuel checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) → (receiver : Term n) →
+  Either RecordConversionError (SomeRecordEtaConversion kernel Γ receiver)
+check-record-eta Z _ _ _ _ = Left RecordConversionFuel
+check-record-eta (S fuel) checkFuel kernel Γ receiver =
+  public-synth-native checkFuel kernel Γ receiver
+    | Left err → Left (RecordConversionSource err)
+    | Right (NativeInferred (Global id) original) →
+        lookup-kernel-record kernel id
+          | Nothing → Left (RecordConversionMissingFamily id)
+          | Just (FoundRecord (RecordBind _ _) _ _) → Left RecordConversionParameterized
+          | Just (FoundRecord (RecordBody id mid name ctor level FieldEnd) _ _) →
+              Left RecordConversionEmptyEta
+          | Just (FoundRecord (RecordBody id mid name ctor level (FieldBind first p rest)) formed member) →
+              expand-record-eta fuel (open-record-fields n (FieldBind first p rest)) receiver
+                | Nothing → Left RecordConversionExpansion
+                | Just (RecordEtaFound values expansion) →
+                    check-native-term checkFuel kernel Γ (Record id values) (Global id)
+                      | Left err → Left (RecordConversionTarget err)
+                      | Right (NativeDone expanded) →
+                          Right (RecordEtaConverted id values
+                            (RecordConversionChecked original expanded
+                              (KCRecordEta member RecordFieldsNonEmpty expansion original expanded)))
+    | Right _ → Left RecordConversionNotRecord
+
+
+replay-exact-record-eta : (fuel checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (receiver expected expectedType : Term n) → Either RecordConversionError
+    (CheckedRecordConversion kernel Γ receiver expected expectedType)
+replay-exact-record-eta fuel checkFuel kernel Γ receiver expected expectedType =
+  check-record-eta fuel checkFuel kernel Γ receiver
+    | Left err → Left err
+    | Right (RecordEtaConverted id values proof) →
+        same-scoped (Record id values) expected
+          | Nothing → Left RecordConversionWrongTerm
+          | Just refl →
+              same-scoped (Global id) expectedType
+                | Nothing → Left RecordConversionWrongType
+                | Just refl → Right proof
+
+
+;;; IV. Beta selects the nominal field, then rechecks its dependent type
+
+replay-exact-record-beta : (checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (id field : Nat) → (values : List (Nat, Term n)) →
+  (expected expectedType : Term n) → Either RecordConversionError
+    (CheckedRecordConversion kernel Γ (Proj field (Record id values)) expected expectedType)
+replay-exact-record-beta Z _ _ _ _ _ _ _ = Left RecordConversionFuel
+replay-exact-record-beta checkFuel kernel Γ id field values expected expectedType =
+  check-native-term checkFuel kernel Γ (Record id values) (Global id)
+    | Left err → Left (RecordConversionSource err)
+    | Right (NativeDone recordTyped) →
+        public-synth-native checkFuel kernel Γ (Proj field (Record id values))
+          | Left err → Left (RecordConversionSource err)
+          | Right (NativeInferred A projected) →
+              find-record-value field values
+                | Nothing → Left (RecordConversionMissingField field)
+                | Just (RecordValueFound value lookup) →
+                    check-native-term checkFuel kernel Γ value A
+                      | Left err → Left (RecordConversionTarget err)
+                      | Right (NativeDone selected) →
+                          same-scoped value expected
+                            | Nothing → Left RecordConversionWrongTerm
+                            | Just refl →
+                                same-scoped A expectedType
+                                  | Nothing → Left RecordConversionWrongType
+                                  | Just refl →
+                                      Right (RecordConversionChecked projected selected
+                                        (KCRecordProjectionBeta recordTyped lookup projected selected))
+
+;;; KernelRecordConversionChecking.mon ends here

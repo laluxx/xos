@@ -1,0 +1,99 @@
+;;; Recursive.mon --- Direct WordLang-to-StackLang frame lowering
+
+:author Laluxx
+:version 0.10.0
+:keywords CakeML WordLang StackLang call preservation
+
+;;; Commentary:
+
+| The producer changes only the call-frame representation. Code labels,
+| environment identity, operand order, word operations, branches, return
+| values, tail calls, FFI declarations and result types are preserved.
+| Each ordinary call acquires a concrete layout for its live cutset.
+| Tail calls have no frame to allocate and remain terminal exits.
+| This transformation does not require register allocation to define a
+| logical stack, but a subsequent native lowering must discharge its
+| architecture-specific calling-convention and spill obligations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.List
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.WordRecursive
+import Compiler.IR.StackRecursive
+import Compiler.Pass.WordToStack.Layout
+
+module Compiler.Pass.WordToStack.Recursive where
+
+
+;;; I. Preserve instruction effects and source binder identity
+
+stack-translate-instruction : WordInstruction → StackInstruction
+stack-translate-instruction (WPrimitive binder op operands) =
+  SPrimitive binder op operands
+stack-translate-instruction (WForeign binder symbol operands) =
+  SForeign binder symbol operands
+
+
+stack-translate-step : WordStep → StackStep
+stack-translate-step (WSave owner label captures) =
+  SSave owner label captures
+stack-translate-step (WExecute instruction) =
+  SExecute (stack-translate-instruction instruction)
+stack-translate-step (WCall binder label owner operands cutset) =
+  SCall binder label owner operands (layout-from-cutset cutset)
+stack-translate-step (WIfZero test yes no) =
+  SIfZero test (stack-translate-steps yes) (stack-translate-steps no)
+
+
+stack-translate-steps : List WordStep → List StackStep
+stack-translate-steps [] = []
+stack-translate-steps (step ∷ rest) =
+  stack-translate-step step ∷ stack-translate-steps rest
+
+
+;;; II. Terminal exits remain separate from resumable instructions
+
+stack-translate-exit : WordExit result → StackExit result
+stack-translate-exit (WReturn atom) = SReturn atom
+stack-translate-exit (WTail label owner args) = STail label owner args
+stack-translate-exit (WExitIfZero test yes no) =
+  SExitIfZero test (stack-translate-exit yes) (stack-translate-exit no)
+
+
+stack-translate-code : WordCode → StackCode
+stack-translate-code (WCode source label captures args result body exit) =
+  SCode source label captures args result
+    (stack-translate-steps body) (stack-translate-exit exit)
+
+
+stack-translate-codes : List WordCode → List StackCode
+stack-translate-codes [] = []
+stack-translate-codes (code ∷ rest) =
+  stack-translate-code code ∷ stack-translate-codes rest
+
+
+stack-translate-program : WordProgram → StackProgram
+stack-translate-program (WProgram name params foreigns result codes main exit) =
+  SProgram name params foreigns result (stack-translate-codes codes)
+    (stack-translate-steps main) (stack-translate-exit exit)
+
+
+;;; III. Bounded structural observables before semantic certification
+
+stack-translate-code-count : WordProgram → Nat
+stack-translate-code-count source =
+  length (stack-translate-codes (word-program-codes source))
+
+
+stack-translate-storage : WordProgram → Nat
+stack-translate-storage source =
+  stack-program-size (stack-translate-program source)
+
+
+stack-translate-retains-code-count? : WordProgram → Bool
+stack-translate-retains-code-count? source =
+  nat-equal? (word-code-count source)
+    (stack-translate-code-count source)

@@ -1,0 +1,349 @@
+;;; Convert.mon --- Untrusted direct-call closure specialization to RuntimeHIR
+
+:author Laluxx
+:version 0.3.0
+:keywords CakeML ClosLang BVL closure conversion ANF typed inlining
+
+;;; Commentary:
+
+| The producer eliminates NON-ESCAPING closure allocations, rewriting a
+| statically resolved call to a fresh block of immutable RuntimeHIR binds.
+| It is a local closure-specialisation pass, not a general heap-closure
+| representation. No closure pointer or indirect jump is fabricated.
+|
+| For every call, capture formals and argument formals are simultaneously
+| substituted into a copied code body. Local code binders are alpha-renamed
+| to fresh function-global LocalIds. Calls are not hoisted or reordered.
+| In particular, a foreign call inside a closure body is emitted at the
+| precise invocation point and for each invocation independently.
+|
+| Fresh IDs begin above all caller word binders and increase monotonically.
+| A captured immutable source atom denotes the same value at construction
+| and later invocation, since valid input forbids rebinding of LocalIds.
+|
+| The independent Audit module is the authority for acceptance. No
+| consumer may accept this producer's output without invoking the auditor.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Compiler.IR.Closure
+import Compiler.Analysis.Closure.Scope
+import Compiler.Analysis.Validate.RuntimeHIR
+
+module Compiler.Pass.Closure.Convert where
+
+
+;;; I. Explicit substitutions avoid textual capture and name clashes
+
+data FormalActual :: Set
+  SubstituteFormal : ParamId → RuntimeAtom → FormalActual
+
+data RenamedLocal :: Set
+  RenameLocal : LocalId → LocalId → RenamedLocal
+
+formal-identity : FormalActual → ParamId
+formal-identity (SubstituteFormal name _) = name
+
+formal-value : FormalActual → RuntimeAtom
+formal-value (SubstituteFormal _ value) = value
+
+rename-before : RenamedLocal → LocalId
+rename-before (RenameLocal before _) = before
+
+rename-after : RenamedLocal → LocalId
+rename-after (RenameLocal _ after) = after
+
+find-actual : ParamId → List FormalActual → Maybe RuntimeAtom
+find-actual _ [] = Nothing
+find-actual wanted (actual ∷ remaining) =
+  (if (nat-equal? wanted (formal-identity actual))
+      (Just (formal-value actual))
+      (find-actual wanted remaining))
+
+find-renamed : LocalId → List RenamedLocal → Maybe LocalId
+find-renamed _ [] = Nothing
+find-renamed wanted (rename ∷ remaining) =
+  (if (nat-equal? wanted (rename-before rename))
+      (Just (rename-after rename))
+      (find-renamed wanted remaining))
+
+| Bind a complete telescope simultaneously. In particular, a mismatch
+| at the last slot must not return a seemingly valid prefix substitution.
+bind-code-parameters : List RuntimeParameter → List RuntimeAtom →
+                       Maybe (List FormalActual)
+bind-code-parameters [] [] = Just []
+bind-code-parameters (parameter ∷ parameters) (actual ∷ values) =
+  bind-code-parameters parameters values
+    | Nothing = Nothing
+    | Just rest = Just (SubstituteFormal (parameter-identity parameter) actual ∷ rest)
+bind-code-parameters _ _ = Nothing
+
+
+;;; II. Capture-avoiding atom rewriting
+
+data ClosureConversionError :: Set
+  InvalidClosureInput : ClosureConversionError
+  UnboundCodeReference : ClosureConversionError
+  UnboundClosureReference : ClosureConversionError
+  UnboundFormalReference : ClosureConversionError
+  UnboundLocalReference : ClosureConversionError
+  ClosureArityMismatch : ClosureConversionError
+  RejectedClosureRuntime : ClosureConversionError
+
+rename-atom : List FormalActual → List RenamedLocal →
+              RuntimeAtom → Either ClosureConversionError RuntimeAtom
+rename-atom formals locals (ParamAtom identity) =
+  find-actual identity formals
+    | Nothing = Left UnboundFormalReference
+    | Just replacement = Right replacement
+rename-atom _ locals (LocalAtom identity) =
+  find-renamed identity locals
+    | Nothing = Left UnboundLocalReference
+    | Just replacement = Right (LocalAtom replacement)
+rename-atom _ _ (LiteralAtom value) = Right (LiteralAtom value)
+
+rename-atoms : List FormalActual → List RenamedLocal →
+               List RuntimeAtom →
+               Either ClosureConversionError (List RuntimeAtom)
+rename-atoms _ _ [] = Right []
+rename-atoms formals locals (atom ∷ remaining) =
+  rename-atom formals locals atom
+    | Left failure = Left failure
+    | Right rewritten =
+        rename-atoms formals locals remaining
+          | Left failure = Left failure
+          | Right rest = Right (rewritten ∷ rest)
+
+
+;;; III. Fresh identifiers and a typed emitted body
+
+data ConvertedBody :: Set
+  ConvertedCode : List RuntimeInstruction → List RenamedLocal →
+                  Nat → ConvertedBody
+
+body-emitted : ConvertedBody → List RuntimeInstruction
+body-emitted (ConvertedCode emitted _ _) = emitted
+
+body-renamings : ConvertedBody → List RenamedLocal
+body-renamings (ConvertedCode _ renamings _) = renamings
+
+body-next-fresh : ConvertedBody → Nat
+body-next-fresh (ConvertedCode _ _ next) = next
+
+rename-instruction : List FormalActual → List RenamedLocal →
+                     Nat → RuntimeInstruction →
+                     Either ClosureConversionError RuntimeInstruction
+rename-instruction formals locals next (HPrimitive binder operation operands) =
+  rename-atoms formals locals operands
+    | Left failure = Left failure
+    | Right rewritten =
+        Right (HPrimitive (RuntimeBind next (binder-representation binder))
+                 operation rewritten)
+rename-instruction formals locals next (HCall binder symbol operands) =
+  rename-atoms formals locals operands
+    | Left failure = Left failure
+    | Right rewritten =
+        Right (HCall (RuntimeBind next (binder-representation binder))
+                symbol rewritten)
+
+| The body is read left-to-right. Only already translated source locals
+| enter the environment used for the next instruction.
+convert-body : List FormalActual → List RenamedLocal → Nat →
+               List RuntimeInstruction →
+               Either ClosureConversionError ConvertedBody
+convert-body _ locals next [] = Right (ConvertedCode [] locals next)
+convert-body formals locals next (instruction ∷ remaining) =
+  rename-instruction formals locals next instruction
+    | Left failure = Left failure
+    | Right output =
+        runtime-instruction-binder instruction
+          | sourceBinder =
+              RenameLocal (binder-identity sourceBinder) next ∷ locals
+                | extended =
+                    convert-body formals extended (S next) remaining
+                      | Left failure = Left failure
+                      | Right suffix =
+                          Right (ConvertedCode
+                            (output ∷ body-emitted suffix)
+                            (body-renamings suffix)
+                            (body-next-fresh suffix))
+
+
+;;; IV. A call has one call-by-value expansion, not an FFI proxy
+
+data ExpandedCall :: Set
+  Expanded : List RuntimeInstruction → Nat → ExpandedCall
+
+expanded-instructions : ExpandedCall → List RuntimeInstruction
+expanded-instructions (Expanded instructions _) = instructions
+
+expanded-next-fresh : ExpandedCall → Nat
+expanded-next-fresh (Expanded _ next) = next
+
+expand-known-call : ClosureCode → List RuntimeAtom → List RuntimeAtom →
+                    RuntimeBinder → Nat →
+                    Either ClosureConversionError ExpandedCall
+expand-known-call definition captured arguments binder next =
+  bind-code-parameters (code-captures definition) captured
+    | Nothing = Left ClosureArityMismatch
+    | Just captures =
+        bind-code-parameters (code-arguments definition) arguments
+          | Nothing = Left ClosureArityMismatch
+          | Just actuals = expand-bound-call definition (_++_ captures actuals) binder next
+
+
+| A substitution is applied once, not recursively: a caller ParamAtom
+| with the same numerical name as a code formal remains a caller atom.
+expand-bound-call : ClosureCode → List FormalActual → RuntimeBinder → Nat →
+                    Either ClosureConversionError ExpandedCall
+expand-bound-call definition formals binder next =
+  convert-body formals [] next (code-instructions definition)
+    | Left failure = Left failure
+    | Right body =
+        rename-atom formals (body-renamings body) (code-return definition)
+          | Left failure = Left failure
+          | Right value = Right (Expanded
+              (_++_ (body-emitted body) [HPrimitive binder Copy [value]])
+              (body-next-fresh body))
+
+
+;;; V. Deterministic fresh seed excludes EVERY caller binder
+
+maximum-of : Nat → Nat → Nat
+maximum-of a b = if a < b then b else a
+
+maximum-binders : Nat → List RuntimeBinder → Nat
+maximum-binders largest [] = largest
+maximum-binders largest (binder ∷ remaining) =
+  maximum-binders (maximum-of largest (binder-identity binder)) remaining
+
+initial-fresh : ClosureProgram → Nat
+initial-fresh program =
+  S (maximum-binders 0 (step-local-binders (closure-steps program)))
+
+
+;;; VI. Sequential lowering maintains closure and effect order
+
+| Store emitted code backwards. Each emitted instruction is consed exactly
+| once, avoiding quadratic prefix appends for large self-hosted functions.
+| At the end of lowering, reverse the accumulator in linear time.
+reverse-code-onto : List RuntimeInstruction → List RuntimeInstruction →
+                    List RuntimeInstruction
+reverse-code-onto [] suffix = suffix
+reverse-code-onto (instruction ∷ remaining) suffix =
+  reverse-code-onto remaining (instruction ∷ suffix)
+
+
+data ConversionState :: Set
+  ConversionStateAt : List RuntimeInstruction →
+                      List BoundClosure → Nat → ConversionState
+
+conversion-emitted : ConversionState → List RuntimeInstruction
+conversion-emitted (ConversionStateAt reversed _ _) =
+  reverse-code-onto reversed []
+
+conversion-closures : ConversionState → List BoundClosure
+conversion-closures (ConversionStateAt _ closures _) = closures
+
+conversion-next : ConversionState → Nat
+conversion-next (ConversionStateAt _ _ next) = next
+
+convert-step : ClosureProgram → ConversionState → ClosureStep →
+               Either ClosureConversionError ConversionState
+convert-step program (ConversionStateAt emitted closures next) (SClosure identity code captured) =
+  Right (ConversionStateAt emitted
+    (CapturedClosure identity code captured ∷ closures) next)
+convert-step program (ConversionStateAt emitted closures next) (SPrimitive binder operation arguments) =
+  Right (ConversionStateAt
+    (HPrimitive binder operation arguments ∷ emitted) closures next)
+convert-step program (ConversionStateAt emitted closures next) (SForeign binder symbol arguments) =
+  Right (ConversionStateAt
+    (HCall binder symbol arguments ∷ emitted) closures next)
+convert-step program (ConversionStateAt emitted closures next) (SInvoke binder identity arguments) =
+  find-bound identity closures
+    | Nothing = Left UnboundClosureReference
+    | Just captured =
+        find-code (bound-code captured) (closure-definitions program)
+          | Nothing = Left UnboundCodeReference
+          | Just definition =
+              expand-known-call definition (bound-environment captured)
+                arguments binder next
+                | Left failure = Left failure
+                | Right expanded =
+                    Right (ConversionStateAt
+                      (reverse-code-onto (expanded-instructions expanded) emitted)
+                      closures (expanded-next-fresh expanded))
+
+convert-steps : ClosureProgram → ConversionState → List ClosureStep →
+                Either ClosureConversionError ConversionState
+convert-steps _ state [] = Right state
+convert-steps program state (step ∷ remaining) =
+  convert-step program state step
+    | Left failure = Left failure
+    | Right next = convert-steps program next remaining
+
+
+;;; VII. Construct one typed, one-block RuntimeHIR function
+
+converted-block : ClosureProgram → ConversionState → RuntimeBlock
+converted-block source state =
+  HBlock Z [] (conversion-emitted state)
+    (HReturn (closure-return source))
+
+data ProposedClosureConversion :: Set
+  ClosureConversionProposal : ClosureProgram → RuntimeFunction →
+                              ProposedClosureConversion
+
+conversion-original : ProposedClosureConversion → ClosureProgram
+conversion-original (ClosureConversionProposal source _) = source
+
+conversion-candidate : ProposedClosureConversion → RuntimeFunction
+conversion-candidate (ClosureConversionProposal _ result) = result
+
+lower-closure-program : ClosureProgram →
+                        Either ClosureConversionError RuntimeFunction
+lower-closure-program source =
+  convert-steps source (ConversionStateAt [] [] (initial-fresh source))
+    (closure-steps source)
+    | Left failure = Left failure
+    | Right state =
+        Right (HFunction (closure-owner source) Z
+          (closure-parameters source) (closure-foreigns source)
+          (closure-result source)
+          [converted-block source state])
+
+propose-closure-conversion : ClosureProgram →
+  Either ClosureConversionError ProposedClosureConversion
+propose-closure-conversion source =
+  check-closure-program source
+    | Left _ = Left InvalidClosureInput
+    | Right _ =
+        lower-closure-program source
+          | Left failure = Left failure
+          | Right candidate =
+              check-runtime-hir candidate
+                | Left _ = Left RejectedClosureRuntime
+                | Right _ =
+                    Right (ClosureConversionProposal source candidate)
+
+
+;;; VIII. Local diagnostic queries, not validation authority
+
+conversion-output-size : ProposedClosureConversion → Nat
+conversion-output-size proposal =
+  runtime-program-instruction-count
+    (runtime-blocks (conversion-candidate proposal))
+
+conversion-eliminates-closure-values? : ProposedClosureConversion → Bool
+conversion-eliminates-closure-values? proposal =
+  runtime-hir-valid? (conversion-candidate proposal)

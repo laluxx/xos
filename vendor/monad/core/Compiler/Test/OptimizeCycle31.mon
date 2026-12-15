@@ -1,0 +1,207 @@
+;;; OptimizeCycle31.mon --- Exit arithmetic, progress and publication laws
+
+:author   Laluxx
+:version  0.31.0
+:keywords trip count modular equations progress regression
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Compiler.Semantics.Word.Canonical
+import Compiler.Analysis.Loop.Scalar.Congruence
+import Compiler.Analysis.Loop.Scalar.CongruenceAudit
+import Compiler.Analysis.Loop.Scalar.Exit
+import Compiler.Analysis.Loop.Scalar.TripCount
+import Compiler.Analysis.Loop.Scalar.TripAudit
+import Compiler.Analysis.Loop.Scalar.Progress
+import Compiler.Analysis.Loop.Scalar.Snapshot
+import Compiler.Analysis.Loop.Scalar.TripSnapshot
+
+module Compiler.Test.OptimizeCycle31 where
+
+
+;;; Exact modular first occurrence
+
+| 6*n=10 mod 16 has solutions 7 and 15, not merely one root.
+period-law : Bool
+period-law =
+  solve-congruence 4 6 10
+    | Just (ResidueClass 7 8) = True
+    | _ = False
+
+
+| A satisfying but nonminimal root must be rejected.
+nonminimal-root-law : Bool
+nonminimal-root-law =
+  congruence-agrees? 4 6 10 (ResidueClass 7 8) and
+  not (congruence-agrees? 4 6 10 (ResidueClass 15 16)) and
+  not (congruence-agrees? 4 6 10 (ResidueClass 15 8))
+
+
+obstruction-law : Bool
+obstruction-law =
+  solve-congruence 4 6 5
+    | Just witness = congruence-agrees? 4 6 5 witness and
+        not (congruence-agrees? 4 6 10 witness)
+    | Nothing = False
+
+
+zero-ring-law : Bool
+zero-ring-law =
+  congruence-agrees? 0 0 0 (ResidueClass 0 1) and
+  not (congruence-agrees? 4 0 0 (ResidueClass 0 2)) and
+  congruence-agrees? 4 0 1 (Obstruction 16)
+
+
+| A complete word period is 2^64, not zero. The last root may be
+| 2^64-1, and its header-visit count does not fit in Word64.
+full-period-law : Bool
+full-period-law =
+  congruence-agrees? 64 1 word-max (ResidueClass word-max word-modulus) and
+  visit-count-agrees? (header-visits (ExitAt word-max))
+
+
+visit-count-agrees? : Maybe Nat → Bool
+visit-count-agrees? (Just n) = nat-equal? n word-modulus
+visit-count-agrees? Nothing  = False
+
+
+;;; Ordered exits and false-arm polarity
+
+| Continue while x<10, starting at 1 with stride 4. The third
+| backedge reaches 13, where the false arm exits.
+ordered-exit-law : Bool
+ordered-exit-law =
+  solve-exit (SignedLessExit False (Concrete (Word 1) (Word 4)) (Word 10))
+    | Just (OrderedAt 3) = True
+    | _ = False
+
+
+| 2^63-1 + 1 wraps to MIN_INT; a later satisfying signed comparison
+| is not certified by a monotone interval across that boundary.
+wrapped-range-law : Bool
+wrapped-range-law =
+  not (exit-witness-agrees?
+    (SignedLessExit True (Concrete (word-of-int 9223372036854775807) word-one) word-zero)
+    (OrderedAt 1))
+
+
+false-equality-law : Bool
+false-equality-law =
+  exit-witness-agrees? (EqualityExit False (Concrete word-zero word-one)) (DifferentAt 1) and
+  not (exit-witness-agrees? (EqualityExit False (Concrete word-zero word-one)) (DifferentAt 0))
+
+
+;;; Actual RuntimeHIR, not just arithmetic predicates
+
+| The continuing path has a single increment and no other effects.
+| The exit visit is 5 for the sequence 0,2,4,6,8,10.
+trip-fixture : Int → Int → RuntimeFunction
+trip-fixture initial stride = HFunction "trip_fixture" 0 [] [] Signed64
+  [ HBlock 0 [] [] (HJump (HTarget 10 [LiteralAtom initial]))
+  , HBlock 10 [RuntimeBind 100 Signed64]
+      [HPrimitive (RuntimeBind 101 Boolean64) Equal [LocalAtom 100, LiteralAtom 10]]
+      (HBranch (LocalAtom 101) (HTarget 90 [LocalAtom 100]) (HTarget 20 [LocalAtom 100]))
+  , HBlock 20 [RuntimeBind 110 Signed64]
+      [HPrimitive (RuntimeBind 111 Signed64) Add [LocalAtom 110, LiteralAtom stride]]
+      (HJump (HTarget 10 [LocalAtom 111]))
+  , HBlock 90 [RuntimeBind 120 Signed64] [] (HReturn (LocalAtom 120)) ]
+
+
+inspect-trip : RuntimeFunction → Either TripAnalysisError TripSnapshot
+inspect-trip source =
+  capture-scalars 512 source
+    | Left failure = Left (TripScalarFailed failure)
+    | Right scalar = capture-trips 512 source scalar
+
+
+exact-activation-law : Bool
+exact-activation-law =
+  inspect-trip (trip-fixture 0 2)
+    | Left _ = False
+    | Right snapshot =
+        query-trip snapshot 10 100
+          | Just (ExactActivation (ExitAt 5)) = True
+          | _ = False
+
+
+zero-backedge-law : Bool
+zero-backedge-law =
+  inspect-trip (trip-fixture 10 2)
+    | Left _ = False
+    | Right snapshot =
+        query-trip snapshot 10 100
+          | Just (ExactActivation (ExitAt 0)) = True
+          | _ = False
+
+
+| Odd initial residue and even stride can never hit the even target.
+| With the progress witness this is a nonterminating activation.
+unreachable-residue-law : Bool
+unreachable-residue-law =
+  inspect-trip (trip-fixture 1 2)
+    | Left _ = False
+    | Right snapshot =
+        query-trip snapshot 10 100
+          | Just (ExactActivation ExitNever) = True
+          | _ = False
+
+
+| A call inside the continuing path invalidates the unconditional
+| progress claim, even though its result does not change the counter.
+call-fixture : RuntimeFunction
+call-fixture = HFunction "trip_call" 0 [] [ForeignWord "observe" [Signed64] Signed64] Signed64
+  [ HBlock 0 [] [] (HJump (HTarget 10 [LiteralAtom 0]))
+  , HBlock 10 [RuntimeBind 100 Signed64]
+      [HPrimitive (RuntimeBind 101 Boolean64) Equal [LocalAtom 100, LiteralAtom 10]]
+      (HBranch (LocalAtom 101) (HTarget 90 [LocalAtom 100]) (HTarget 20 [LocalAtom 100]))
+  , HBlock 20 [RuntimeBind 110 Signed64]
+      [ HCall (RuntimeBind 112 Signed64) "observe" [LocalAtom 110]
+      , HPrimitive (RuntimeBind 111 Signed64) Add [LocalAtom 110, LiteralAtom 2] ]
+      (HJump (HTarget 10 [LocalAtom 111]))
+  , HBlock 90 [RuntimeBind 120 Signed64] [] (HReturn (LocalAtom 120)) ]
+
+
+conditional-call-law : Bool
+conditional-call-law =
+  inspect-trip call-fixture
+    | Left _ = False
+    | Right snapshot =
+        query-trip snapshot 10 100
+          | Just (ConditionalVisits (ExitAt 5)) = True
+          | _ = False
+
+
+forged-progress-law : Bool
+forged-progress-law =
+  inspect-trip call-fixture
+    | Left _ = False
+    | Right (SnapshotTrips scalar (TripWitness h s exit _ ∷ _)) =
+        not (trip-claim-agrees? scalar (TripWitness h s exit (Just (ReturnsInOrder [20]))))
+    | _ = False
+
+
+stale-trip-law : Bool
+stale-trip-law =
+  inspect-trip (trip-fixture 0 2)
+    | Left _ = False
+    | Right snapshot =
+        readback-trips 512 (trip-fixture 0 3) snapshot
+          | Left _  = True
+          | Right _ = False
+
+
+trip-cycle31-laws : List Bool
+trip-cycle31-laws =
+  [ period-law, nonminimal-root-law, obstruction-law, zero-ring-law, full-period-law
+  , ordered-exit-law, wrapped-range-law, false-equality-law, exact-activation-law
+  , zero-backedge-law, unreachable-residue-law, conditional-call-law
+  , forged-progress-law, stale-trip-law ]

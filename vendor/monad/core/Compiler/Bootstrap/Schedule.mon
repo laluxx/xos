@@ -1,0 +1,200 @@
+;;; Schedule.mon --- Fuel-bounded dependency scheduling for bootstrap modules
+
+:author Laluxx
+:version 0.14.0
+:keywords compiler bootstrap topological schedule stable dependency graph
+
+;;; Commentary:
+
+| A compiler cannot bootstrap a module before the compiler pieces that it
+| imports have become available. This scheduler consumes the exact imports
+| independently resolved against source signatures. It does not infer a
+| dependency merely from a matching string in the original source text.
+|
+| Stable ready selection is deterministic: among currently schedulable
+| units, the first in the submitted source order is selected. This makes
+| module ordering reproducible even when unrelated modules commute.
+| A source archive can contain a cycle; a fuel bound of |V| + 1 gives
+| explicit failure instead of pretending recursive calls are supported.
+| Unlike Agda's general mutual blocks, the current RuntimeHIR object path
+| emits one unit per ELF object and lacks an SCC admission rule.
+|
+| This is a topological scheduler, NOT a correctness theorem for all the
+| compilation phases. A separate, source-directed auditor follows.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.Bootstrap.Interface
+import Compiler.Bootstrap.Resolve
+
+module Compiler.Bootstrap.Schedule where
+
+
+;;; I. Deterministic worklist candidate
+
+data ScheduledChoice :: Set
+  ReadyChoice : BootstrapUnit → List BootstrapUnit → ScheduledChoice
+
+
+choice-unit : ScheduledChoice → BootstrapUnit
+choice-unit (ReadyChoice unit _) = unit
+
+
+choice-remaining : ScheduledChoice → List BootstrapUnit
+choice-remaining (ReadyChoice _ remaining) = remaining
+
+
+;;; II. A predecessor is ready only if all its internal links are installed
+
+all-names-installed? : List String → List String → Bool
+all-names-installed? [] _ = True
+all-names-installed? (name ∷ rest) installed =
+  name-member? name installed and all-names-installed? rest installed
+
+
+unit-schedulable? : ResolvedBootstrap → BootstrapUnit →
+                    List String → Bool
+unit-schedulable? resolved unit installed =
+  all-names-installed? (dependencies-of resolved unit) installed
+
+
+choose-ready : ResolvedBootstrap → List BootstrapUnit → List String →
+               Maybe ScheduledChoice
+choose-ready _ [] _ = Nothing
+choose-ready resolved (unit ∷ rest) installed =
+  (if (unit-schedulable? resolved unit installed)
+      (Just (ReadyChoice unit rest))
+      (choose-ready-tail resolved unit rest installed))
+
+choose-ready-tail : ResolvedBootstrap → BootstrapUnit →
+                    List BootstrapUnit → List String →
+                    Maybe ScheduledChoice
+choose-ready-tail resolved unit rest installed =
+  choose-ready resolved rest installed
+    | Nothing = Nothing
+    | Just (ReadyChoice selected remaining) =
+        Just (ReadyChoice selected (unit ∷ remaining))
+
+
+;;; III. Ordered schedule is a real permutation, not a sorted list of names
+
+schedule-loop : Nat → ResolvedBootstrap → List BootstrapUnit →
+                List BootstrapUnit → List String →
+                Either BootstrapResolutionError (List BootstrapUnit)
+schedule-loop _ _ [] chosen _ = Right chosen
+schedule-loop Z _ remaining _ _ =
+  Left (UnresolvedImportCycle (unit-names remaining))
+schedule-loop (S fuel) resolved remaining chosen installed =
+  choose-ready resolved remaining installed
+    | Nothing = Left (UnresolvedImportCycle (unit-names remaining))
+    | Just (ReadyChoice next pending) =
+        schedule-loop fuel resolved pending
+          (_++_ chosen [next]) (unit-name next ∷ installed)
+
+
+schedule-resolved : ResolvedBootstrap →
+                    Either BootstrapResolutionError (List BootstrapUnit)
+schedule-resolved resolved =
+  schedule-loop (S (length (manifest-units (resolved-original resolved))))
+    resolved (manifest-units (resolved-original resolved)) [] []
+
+
+schedule-manifest : BootstrapManifest →
+                    Either BootstrapResolutionError (List BootstrapUnit)
+schedule-manifest manifest =
+  resolve-bootstrap manifest
+    | Left err = Left err
+    | Right resolved = schedule-resolved resolved
+
+
+;;; IV. A structured step trace records pre/post-schedule ownership
+
+data ScheduleStep :: Set
+  ChosenAfter : String → List String → List String → ScheduleStep
+
+
+data ScheduleTrace :: Set
+  ScheduleWitness : ResolvedBootstrap → List BootstrapUnit →
+                    List ScheduleStep → ScheduleTrace
+
+
+trace-source : ScheduleTrace → ResolvedBootstrap
+trace-source (ScheduleWitness source _ _) = source
+
+
+trace-order : ScheduleTrace → List BootstrapUnit
+trace-order (ScheduleWitness _ order _) = order
+
+
+trace-steps : ScheduleTrace → List ScheduleStep
+trace-steps (ScheduleWitness _ _ steps) = steps
+
+
+step-unit : ScheduleStep → String
+step-unit (ChosenAfter unit _ _) = unit
+
+
+step-required : ScheduleStep → List String
+step-required (ChosenAfter _ needs _) = needs
+
+
+step-installed-before : ScheduleStep → List String
+step-installed-before (ChosenAfter _ _ earlier) = earlier
+
+
+make-schedule-steps : ResolvedBootstrap → List BootstrapUnit →
+                      List String → List ScheduleStep
+make-schedule-steps _ [] _ = []
+make-schedule-steps resolved (unit ∷ rest) done =
+  (∷
+    (ChosenAfter (unit-name unit) (dependencies-of resolved unit) done)
+    (make-schedule-steps resolved rest (unit-name unit ∷ done)))
+
+
+schedule-with-trace : BootstrapManifest →
+                      Either BootstrapResolutionError ScheduleTrace
+schedule-with-trace manifest =
+  resolve-bootstrap manifest
+    | Left err = Left err
+    | Right resolved =
+        schedule-resolved resolved
+          | Left err = Left err
+          | Right order =
+              Right (ScheduleWitness resolved order
+                (make-schedule-steps resolved order []))
+
+
+;;; V. Source-directed graph invariants for prospective proofs
+
+| Every internal edge (caller -> callee) must target an earlier unit.
+| The relevant abstract graph theorem is:
+|
+|   resolve(M) = Right G ∧ schedule(G) = Right π
+|   ⟹ permutation(π, nodes(G))
+|       ∧ ∀ (u -> v) ∈ E(G), indexπ(v) < indexπ(u).
+|
+| The scheduler algorithm is executable. This theorem has not been proved
+| by the Monad kernel; Audit rechecks the property on concrete programs.
+
+data ScheduleObligation :: Set
+  ExportPermutation : ScheduleObligation
+  EveryDependencyPrecedesItsUser : ScheduleObligation
+  ReadyChoiceIsStable : ScheduleObligation
+  CyclicGraphRejected : ScheduleObligation
+  HostEdgesDoNotMasqueradeAsInternal : ScheduleObligation
+
+
+schedule-obligations : List ScheduleObligation
+schedule-obligations =
+  [ ExportPermutation
+  , EveryDependencyPrecedesItsUser
+  , ReadyChoiceIsStable
+  , CyclicGraphRejected
+  , HostEdgesDoNotMasqueradeAsInternal
+  ]

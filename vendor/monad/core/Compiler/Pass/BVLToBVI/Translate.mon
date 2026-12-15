@@ -1,0 +1,152 @@
+;;; Translate.mon --- CakeML-style installation of independently callable code
+
+:author Laluxx
+:version 0.6.0
+:keywords BVL BVI pass translation code tables call labels compiler
+
+;;; Commentary:
+
+| This module is a proposal generator, not a trusted correctness proof.
+| Its input is an admitted FirstOrderProgram; its output contains the body
+| of each lifted function exactly ONCE and leaves calls as explicit BDirect
+| operations. It never expands a call into the caller's instruction stream.
+|
+| Code labels reserve one namespace for user functions and another for
+| future call wrappers, as in CakeML's named-code transformations. The
+| independent checker in Compiler.Proof.BVLToBVI.Translation checks the
+| complete mapping against its original FirstOrderProgram, not against a
+| pass-produced certificate.
+|
+| Once the backend supports internal function calls, it may consume a
+| checked BVIProgram. For now compilation to ELF uses the separately
+| audited RuntimeHIR fallback, and the BVI program is an extra phase gate.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.IR.BVI
+import Compiler.Analysis.FirstOrder.Scope
+import Compiler.Proof.FirstOrder.Call
+
+module Compiler.Pass.BVLToBVI.Translate where
+
+
+;;; I. All separately callable definitions are installed up front
+
+install-first-code : FirstOrderCode → BVICode
+install-first-code (LiftedCode owner captures arguments result body returned) =
+  BCode owner (bvi-user-label owner) captures arguments result body returned
+
+
+install-first-codes : List FirstOrderCode → List BVICode
+install-first-codes [] = []
+install-first-codes (code ∷ rest) =
+  install-first-code code ∷ install-first-codes rest
+
+
+installed-function-labels : List FirstOrderCode → List Nat
+installed-function-labels [] = []
+installed-function-labels (code ∷ rest) =
+  bvi-user-label (first-code-id code) ∷ installed-function-labels rest
+
+
+installed-function-count : List FirstOrderCode → Nat
+installed-function-count [] = 0
+installed-function-count (_ ∷ rest) = S (installed-function-count rest)
+
+
+;;; II. Direct calls retain the environment's identity separately
+
+install-first-step : FirstOrderStep → BVIInstruction
+install-first-step (DeclareEnvironment (MakeEnvironment identity code atoms)) =
+  BStore identity (bvi-user-label code) atoms
+install-first-step (ExecuteWord instruction) = BWord instruction
+install-first-step (InvokeFirstOrder binder code identity arguments) =
+  BDirect binder (bvi-user-label code) identity arguments
+
+
+install-first-steps : List FirstOrderStep → List BVIInstruction
+install-first-steps [] = []
+install-first-steps (step ∷ rest) =
+  install-first-step step ∷ install-first-steps rest
+
+
+;;; III. The producer never synthesizes new foreign calls
+
+install-first-order : FirstOrderProgram → BVIProgram
+install-first-order program =
+  BProgram (first-owner program)
+    (first-parameters program)
+    (first-foreigns program)
+    (first-result program)
+    (install-first-codes (first-codes program))
+    (install-first-steps (first-steps program))
+    (first-return program)
+
+
+;;; IV. Explicit proposal errors retain the original witness
+
+data BVITranslationError :: Set
+  SourceNotFirstOrder : BVITranslationError
+  InvalidFirstOrderCallFrame : BVITranslationError
+
+
+data BVIProposal :: Set
+  ProposedBVI : FirstOrderProgram → BVIProgram → BVIProposal
+
+
+bvi-proposal-source : BVIProposal → FirstOrderProgram
+bvi-proposal-source (ProposedBVI original _) = original
+
+
+bvi-proposal-target : BVIProposal → BVIProgram
+bvi-proposal-target (ProposedBVI _ target) = target
+
+
+propose-bvi : FirstOrderProgram → Either BVITranslationError BVIProposal
+propose-bvi original
+  | not (first-program-valid? original) = Left SourceNotFirstOrder
+  | otherwise =
+      verify-first-order-calls original
+        | Left _ = Left InvalidFirstOrderCallFrame
+        | Right _ = Right (ProposedBVI original (install-first-order original))
+
+
+;;; V. Diagnostic invariants; never used as proof authority
+
+bvi-producer-preserves-functions? : FirstOrderProgram → Bool
+bvi-producer-preserves-functions? source =
+  length (first-codes source) ==
+  bvi-code-count (install-first-order source)
+
+
+bvi-producer-preserves-calls? : FirstOrderProgram → Bool
+bvi-producer-preserves-calls? source =
+  first-program-call-count source ==
+  bvi-program-call-count (install-first-order source)
+
+
+bvi-producer-preserves-environments? : FirstOrderProgram → Bool
+bvi-producer-preserves-environments? source =
+  first-environment-count source ==
+  bvi-program-environment-count (install-first-order source)
+
+
+bvi-producer-reduces-duplication? : FirstOrderProgram → Bool
+bvi-producer-reduces-duplication? source =
+  bvi-code-table-instructions
+    (bvi-codes (install-first-order source)) ==
+  first-code-body-total (first-codes source)
+
+
+first-code-body-total : List FirstOrderCode → Nat
+first-code-body-total [] = 0
+first-code-body-total (code ∷ rest) =
+  length (first-code-body code) + first-code-body-total rest

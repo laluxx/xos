@@ -1,0 +1,367 @@
+;;; Machine.mon --- A nominal, word-register abstract machine after SSA destruction
+
+:author   Laluxx
+:version  0.2.0
+:keywords compiler allocation physical-registers register-units stack-frame machine-ir
+
+;;; Commentary:
+
+ A virtual register denotes a logical value.  A physical register denotes
+ storage, and two differently named registers may alias the same physical
+ unit.  A stack slot is yet another storage class; its identity is NOT a
+ virtual-register identity.  Conflating these three namespaces makes spill
+ lowering unsound even when the source SSA was perfectly verified.
+
+ This is an abstract *word* machine, not an x86 encoder.  Each register view
+ has the semantics of an entire abstract word.  Register units are only
+ conservative clobber sets.  Any overlap is treated as interference.  The
+ target profile deliberately provides both allocatable registers and
+ reserved scratch registers; the allocator cannot place persistent values
+ in scratch storage.  A later instruction selector may refine a word
+ operation into target-specific instructions, but must prove its own stage.
+
+ A machine block retains the exact instruction-fragment boundaries of the
+ source VBlock.  They are certificates for independent local replay.  The
+ executable instruction stream is the concatenation of the fragments plus
+ terminator preparation, with no hidden administrative code.
+
+ A register/stack home is total only after verification.  Producers may
+ propose malformed homes; consumers must never infer a default register.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.IR.CFG
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.IR.Machine where
+
+
+;;; I. Nominal storage classes and register-unit ownership
+
+| Storage identities belong to Compiler.IR.Names; storage *views* live here.
+
+same-id? : Nat → Nat → Bool
+same-id? Z Z = True
+same-id? (S left) (S right) = same-id? left right
+same-id? _ _ = False
+
+data WordRegister :: Set
+  RegisterView : PhysId → List UnitId → WordRegister
+
+word-register-id : WordRegister → PhysId
+word-register-id (RegisterView name _) = name
+
+word-register-units : WordRegister → List UnitId
+word-register-units (RegisterView _ units) = units
+
+
+data RegisterBank :: Set
+  WordBank : List WordRegister → List WordRegister → RegisterBank
+
+bank-allocatable : RegisterBank → List WordRegister
+bank-allocatable (WordBank available _) = available
+
+bank-scratch : RegisterBank → List WordRegister
+bank-scratch (WordBank _ scratch) = scratch
+
+bank-all : RegisterBank → List WordRegister
+bank-all (WordBank available scratch) = available ++ scratch
+
+bank-allocatable-ids : RegisterBank → List PhysId
+bank-allocatable-ids bank = word-register-ids (bank-allocatable bank)
+
+bank-scratch-ids : RegisterBank → List PhysId
+bank-scratch-ids bank = word-register-ids (bank-scratch bank)
+
+word-register-ids : List WordRegister → List PhysId
+word-register-ids [] = []
+word-register-ids (view ∷ rest) =
+  (word-register-id view) ∷ (word-register-ids rest)
+
+word-register-units-nonempty? : WordRegister → Bool
+word-register-units-nonempty? (RegisterView _ []) = False
+word-register-units-nonempty? _ = True
+
+word-registers-well-formed? : List WordRegister → Bool
+word-registers-well-formed? [] = True
+word-registers-well-formed? (view ∷ rest) =
+  _∧_ (word-register-units-nonempty? view)
+    (_∧_ (not (has-repeat? (word-register-units view)))
+      (word-registers-well-formed? rest))
+
+| Equality of Maybe identifiers is tested by inspection, not an assumed
+| polymorphic Eq instance.  Multiple paths that lead to a bad register unit
+| must produce the same deterministic diagnostic.
+
+has-repeat? : List Nat → Bool
+has-repeat? values = has-repeat-result (first-repeated values)
+
+has-repeat-result : Maybe Nat → Bool
+has-repeat-result Nothing = False
+has-repeat-result (Just _) = True
+
+valid-unit-inventories? : List WordRegister → Bool
+valid-unit-inventories? [] = True
+valid-unit-inventories? (view ∷ rest) =
+  _∧_ (word-register-units-nonempty? view)
+    (_∧_ (not (has-repeat? (word-register-units view)))
+      (valid-unit-inventories? rest))
+
+units-overlap? : List UnitId → List UnitId → Bool
+units-overlap? [] _ = False
+units-overlap? (unit ∷ rest) other =
+  _∨_ (_∈?_ unit other) (units-overlap? rest other)
+
+views-alias? : WordRegister → WordRegister → Bool
+views-alias? a b =
+  units-overlap? (word-register-units a) (word-register-units b)
+
+find-register : PhysId → List WordRegister → Maybe WordRegister
+find-register _ [] = Nothing
+find-register wanted (view ∷ rest) =
+  if (same-id? wanted (word-register-id view))
+    (Just view)
+    (find-register wanted rest)
+
+physical-alias? : RegisterBank → PhysId → PhysId → Bool
+physical-alias? bank a b =
+  find-register a (bank-all bank)
+    | Nothing = False
+    | Just left =
+        find-register b (bank-all bank)
+          | Nothing = False
+          | Just right = views-alias? left right
+
+any-alias-with? : WordRegister → List WordRegister → Bool
+any-alias-with? _ [] = False
+any-alias-with? view (head ∷ rest) =
+  _∨_ (views-alias? view head) (any-alias-with? view rest)
+
+pairwise-disjoint? : List WordRegister → Bool
+pairwise-disjoint? [] = True
+pairwise-disjoint? (view ∷ rest) =
+  _∧_ (not (any-alias-with? view rest)) (pairwise-disjoint? rest)
+
+cross-disjoint? : List WordRegister → List WordRegister → Bool
+cross-disjoint? [] _ = True
+cross-disjoint? (view ∷ rest) other =
+  _∧_ (not (any-alias-with? view other))
+    (cross-disjoint? rest other)
+
+
+data BankError :: Set
+  RepeatedPhysicalName : PhysId → BankError
+  EmptyRegisterUnits  : PhysId → BankError
+  RepeatedRegisterUnit : PhysId → UnitId → BankError
+  AliasedScratchViews : BankError
+  ScratchOverlapsAllocatable : BankError
+
+check-register-units : List WordRegister → Either BankError ()
+check-register-units [] = Right ()
+check-register-units (view ∷ rest) =
+  check-register-unit view rest
+
+check-register-unit : WordRegister → List WordRegister →
+                      Either BankError ()
+check-register-unit (RegisterView id []) _ =
+  Left (EmptyRegisterUnits id)
+check-register-unit (RegisterView id units) rest =
+  first-repeated units
+    | Just unit = Left (RepeatedRegisterUnit id unit)
+    | Nothing = check-register-units rest
+
+check-bank : RegisterBank → Either BankError RegisterBank
+check-bank bank =
+  first-repeated (word-register-ids (bank-all bank))
+    | Just id = Left (RepeatedPhysicalName id)
+    | Nothing =
+        check-register-units (bank-all bank)
+          | Left err = Left err
+          | Right _ =
+              pairwise-disjoint? (bank-scratch bank)
+                | False = Left AliasedScratchViews
+                | True =
+                    cross-disjoint? (bank-allocatable bank)
+                                      (bank-scratch bank)
+                      | False = Left ScratchOverlapsAllocatable
+                      | True = Right bank
+
+
+;;; II. A placement is *not* an instruction
+
+
+data Home :: Set
+  RegisterHome : ValueId → PhysId → Home
+  StackHome    : ValueId → SlotId → Home
+
+home-virtual : Home → ValueId
+home-virtual (RegisterHome virtual _) = virtual
+home-virtual (StackHome virtual _) = virtual
+
+home-register : Home → Maybe PhysId
+home-register (RegisterHome _ id) = Just id
+home-register _ = Nothing
+
+home-slot : Home → Maybe SlotId
+home-slot (StackHome _ slot) = Just slot
+home-slot _ = Nothing
+
+home-virtuals : List Home → List ValueId
+home-virtuals [] = []
+home-virtuals (head ∷ rest) =
+  (home-virtual head) ∷ (home-virtuals rest)
+
+home-slots : List Home → List SlotId
+home-slots [] = []
+home-slots (home ∷ rest) = home-slots-entry home rest
+
+home-slots-entry : Home → List Home → List SlotId
+home-slots-entry (StackHome _ slot) rest = slot ∷ (home-slots rest)
+home-slots-entry _ rest = home-slots rest
+
+find-home : ValueId → List Home → Maybe Home
+find-home _ [] = Nothing
+find-home wanted (head ∷ rest) =
+  find-home-result wanted head rest
+    (same-id? wanted (home-virtual head))
+
+find-home-result : ValueId → Home → List Home → Bool → Maybe Home
+find-home-result _ head _ True = Just head
+find-home-result wanted _ rest False = find-home wanted rest
+
+home-phys : Home → Maybe PhysId
+home-phys (RegisterHome _ id) = Just id
+home-phys _ = Nothing
+
+;;; III. The target-independent instruction language
+
+data MachineOperand :: Set
+  ReadPhysical : PhysId → MachineOperand
+  ReadParameter : ParamId → MachineOperand
+  ReadImmediate : Int → MachineOperand
+
+
+data MachineInstruction :: Set
+  LoadSlot  : PhysId → SlotId → MachineInstruction
+  StoreSlot : SlotId → PhysId → MachineInstruction
+  Transfer  : PhysId → MachineOperand → MachineInstruction
+  Primitive : PhysId → Operation → List MachineOperand → MachineInstruction
+
+
+data MachineTerminator :: Set
+  MachineJump   : BlockId → MachineTerminator
+  MachineBranch : MachineOperand → BlockId → BlockId → MachineTerminator
+  MachineSwitch : MachineOperand → List (ConId, BlockId) → BlockId → MachineTerminator
+  MachineReturn : MachineOperand → MachineTerminator
+  MachineTrap   : Nat → MachineTerminator
+
+
+data MachineBlock :: Set
+  AllocatedBlock : BlockId → List (List MachineInstruction) →
+                   List MachineInstruction → MachineTerminator → MachineBlock
+
+
+data MachineCFG :: Set
+  AllocatedCFG : BlockId → List ParamId → Nat → List MachineBlock → MachineCFG
+
+machine-block-id : MachineBlock → BlockId
+machine-block-id (AllocatedBlock id _ _ _) = id
+
+machine-fragments : MachineBlock → List (List MachineInstruction)
+machine-fragments (AllocatedBlock _ code _ _) = code
+
+machine-preparation : MachineBlock → List MachineInstruction
+machine-preparation (AllocatedBlock _ _ prep _) = prep
+
+machine-end : MachineBlock → MachineTerminator
+machine-end (AllocatedBlock _ _ _ end) = end
+
+machine-entry : MachineCFG → BlockId
+machine-entry (AllocatedCFG entry _ _ _) = entry
+
+machine-parameters : MachineCFG → List ParamId
+machine-parameters (AllocatedCFG _ params _ _) = params
+
+machine-frame-slots : MachineCFG → Nat
+machine-frame-slots (AllocatedCFG _ _ slots _) = slots
+
+machine-blocks : MachineCFG → List MachineBlock
+machine-blocks (AllocatedCFG _ _ _ blocks) = blocks
+
+machine-names : List MachineBlock → List BlockId
+machine-names [] = []
+machine-names (block ∷ rest) =
+  (machine-block-id block) ∷ (machine-names rest)
+
+find-machine-block : BlockId → List MachineBlock → Maybe MachineBlock
+find-machine-block _ [] = Nothing
+find-machine-block wanted (block ∷ rest) =
+  find-machine-block-result wanted block rest
+    (same-id? wanted (machine-block-id block))
+
+find-machine-block-result : BlockId → MachineBlock → List MachineBlock →
+                            Bool → Maybe MachineBlock
+find-machine-block-result _ block _ True = Just block
+find-machine-block-result wanted _ rest False =
+  find-machine-block wanted rest
+
+flatten-fragments : List (List MachineInstruction) → List MachineInstruction
+flatten-fragments [] = []
+flatten-fragments (fragment ∷ rest) =
+  fragment ++ flatten-fragments rest
+
+machine-instructions : MachineBlock → List MachineInstruction
+machine-instructions (AllocatedBlock _ chunks preparation _) =
+  flatten-fragments chunks ++ preparation
+
+machine-successors : MachineTerminator → List BlockId
+machine-successors (MachineJump dest) = [dest]
+machine-successors (MachineBranch _ a b) = [a , b]
+machine-successors (MachineSwitch _ cases fallback) =
+  switch-destinations cases ++ [fallback]
+machine-successors (MachineReturn _) = []
+machine-successors (MachineTrap _) = []
+
+
+;;; IV. Explicit observable reads, writes, and abstract clobbers
+
+machine-read-registers : MachineOperand → List PhysId
+machine-read-registers (ReadPhysical id) = [id]
+machine-read-registers _ = []
+
+machine-reads : List MachineOperand → List PhysId
+machine-reads [] = []
+machine-reads (head ∷ rest) =
+  _∪_ (machine-read-registers head) (machine-reads rest)
+
+machine-instruction-reads : MachineInstruction → List PhysId
+machine-instruction-reads (LoadSlot _ _) = []
+machine-instruction-reads (StoreSlot _ src) = [src]
+machine-instruction-reads (Transfer _ src) = machine-read-registers src
+machine-instruction-reads (Primitive _ _ inputs) = machine-reads inputs
+
+machine-instruction-writes : MachineInstruction → List PhysId
+machine-instruction-writes (LoadSlot dst _) = [dst]
+machine-instruction-writes (StoreSlot _ _) = []
+machine-instruction-writes (Transfer dst _) = [dst]
+machine-instruction-writes (Primitive dst _ _) = [dst]
+
+machine-terminator-reads : MachineTerminator → List PhysId
+machine-terminator-reads (MachineBranch operand _ _) =
+  machine-read-registers operand
+machine-terminator-reads (MachineSwitch operand _ _) =
+  machine-read-registers operand
+machine-terminator-reads (MachineReturn operand) =
+  machine-read-registers operand
+machine-terminator-reads _ = []

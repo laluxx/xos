@@ -1,0 +1,489 @@
+;;; Bytes.mon --- Bounded octets and total little-endian serialization
+
+:author   Laluxx
+:version  0.4.0
+:keywords x86-64 elf binary bytes little-endian finite-divisions patch
+
+;;; Commentary:
+
+ A binary writer is not a String renderer. Byte vectors below contain Nat
+ values, whose construction is checked at an explicit boundary. Integer
+ serialization never truncates an invalid value. Two's complement is
+ computed from the canonical `pos`/`negsuc` representation: the latter is
+ -(n+1), so a width-w negative word is the bitwise complement of the
+ width-w encoding of n. This avoids machine signed overflow and a bogus
+ dependence on host integer widths.
+
+ Computing quotient and remainder by 256 uses a doubling divide rather
+ than Peano repeated subtraction. The number of recursive subtraction
+ calls is at most the number of nonzero quotient bits. The same algorithm
+ works for words at the signed-64 endpoints without iterating 2^63 times.
+
+ Patches are bounds checked and immutable; no encoder may silently extend
+ a buffer by writing outside its declared byte range. The verifier can
+ inspect the entire construction as ordinary Monad data.
+
+;;; Code:
+
+import Builtin.Int
+import Data.Nat
+import Builtin.Nat
+import Data.Bool
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Builtin.Char
+import Builtin.String
+import Data.Either
+
+module Compiler.X64.Object.Bytes where
+
+
+;;; I. Byte domains and structural evidence
+
+type ByteVector = (List Nat)
+
+data ByteError :: Set
+  InvalidOctet : Nat → ByteError
+  UnsignedOverflow : Nat → Nat → ByteError
+  SignedOverflow : Nat → AgdaInt → ByteError
+  DivideByZero : ByteError
+  InvalidSlice : Nat → Nat → ByteError
+  InvalidPatch : Nat → Nat → ByteError
+  InvalidAlignment : Nat → ByteError
+  NonAsciiName : Nat → ByteError
+  EmbeddedZeroName : ByteError
+  InvalidByteStream : ByteError
+  EmptyName : ByteError
+
+bounded-byte? : Nat → Bool
+bounded-byte? n = nat-less? n 256
+
+valid-octets? : List Nat → Bool
+valid-octets? [] = True
+valid-octets? (b ∷ bs) = and? (bounded-byte? b) (valid-octets? bs)
+
+first-invalid-octet : List Nat → Maybe Nat
+first-invalid-octet [] = Nothing
+first-invalid-octet (b ∷ bs) =
+  first-invalid-octet-after b bs (bounded-byte? b)
+
+first-invalid-octet-after : Nat → ByteVector → Bool → Maybe Nat
+first-invalid-octet-after b _ False = Just b
+first-invalid-octet-after _ bs True = first-invalid-octet bs
+
+check-octets : ByteVector → Either ByteError ByteVector
+check-octets bytes =
+  first-invalid-octet bytes
+    | Nothing = Right bytes
+    | Just bad = Left (InvalidOctet bad)
+
+zero-bytes : Nat → ByteVector
+zero-bytes Z = []
+zero-bytes (S n) = 0 ∷ zero-bytes n
+
+repeat-octet : Nat → Nat → ByteVector
+repeat-octet Z _ = []
+repeat-octet (S n) b = b ∷ repeat-octet n b
+
+byte-vector=? : List Nat → List Nat → Bool
+byte-vector=? [] [] = True
+byte-vector=? (a ∷ as) (b ∷ bs) =
+  and? (_≡ᵇ_ a b) (byte-vector=? as bs)
+byte-vector=? _ _ = False
+
+
+;;; II. Logarithmic long division using a maximal doubled multiple
+
+data Division :: Set
+  Divided : Nat → Nat → Division
+
+quotient-of : Division → Nat
+quotient-of (Divided q _) = q
+
+remainder-of : Division → Nat
+remainder-of (Divided _ r) = r
+
+data Multiple :: Set
+  Times : Nat → Nat → Multiple
+
+multiple-value : Multiple → Nat
+multiple-value (Times value _) = value
+
+multiple-factor : Multiple → Nat
+multiple-factor (Times _ factor) = factor
+
+largest-doubled-multiple : Nat → Nat → Nat → Multiple
+largest-doubled-multiple limit candidate factor =
+  largest-doubled-multiple-result limit candidate factor
+    (nat-less? limit (nat-add candidate candidate))
+
+largest-doubled-multiple-result : Nat → Nat → Nat → Bool → Multiple
+largest-doubled-multiple-result limit candidate factor True =
+  Times candidate factor
+largest-doubled-multiple-result limit candidate factor False =
+  largest-doubled-multiple limit (nat-add candidate candidate)
+                                (nat-add factor factor)
+
+| d > 0 is the recursive invariant; all callers provide a positive divisor.
+divide-positive : Nat → Nat → Division
+divide-positive n d = divide-positive-check n d (nat-less? n d)
+
+divide-positive-check : Nat → Nat → Bool → Division
+divide-positive-check n d True = Divided Z n
+divide-positive-check n d False =
+  divide-positive-from-chunk n d (largest-doubled-multiple n d (S Z))
+
+divide-positive-from-chunk : Nat → Nat → Multiple → Division
+divide-positive-from-chunk n d (Times chunk factor) =
+  divide-positive-after-chunk factor (divide-positive (nat-sub n chunk) d)
+
+divide-positive-after-chunk : Nat → Division → Division
+divide-positive-after-chunk factor (Divided q r) =
+  Divided (nat-add factor q) r
+
+divide-natural : Nat → Nat → Either ByteError Division
+divide-natural _ Z = Left DivideByZero
+divide-natural n d = Right (divide-positive n d)
+
+quotient-256 : Nat → Nat
+quotient-256 n = quotient-of (divide-positive n 256)
+
+remainder-256 : Nat → Nat
+remainder-256 n = remainder-of (divide-positive n 256)
+
+quotient-2 : Nat → Nat
+quotient-2 n = quotient-of (divide-positive n 2)
+
+remainder-2 : Nat → Nat
+remainder-2 n = remainder-of (divide-positive n 2)
+
+low-three-bits : Nat → Nat
+low-three-bits n = remainder-of (divide-positive n 8)
+
+upper-register-bit : Nat → Nat
+upper-register-bit n =
+  upper-register-bit-result (_<ᵇ_ n 8)
+
+upper-register-bit-result : Bool → Nat
+upper-register-bit-result True = 0
+upper-register-bit-result False = 1
+
+
+;;; III. Checked unsigned words, with no narrowing
+
+power-256 : Nat → Nat
+power-256 Z = 1
+power-256 (S n) = nat-mul 256 (power-256 n)
+
+fits-unsigned? : Nat → Nat → Bool
+fits-unsigned? width value = fits-unsigned-after width value
+
+fits-unsigned-after : Nat → Nat → Bool
+fits-unsigned-after Z Z = True
+fits-unsigned-after Z (S _) = False
+fits-unsigned-after (S width) value =
+  divide-positive value 256
+    | Divided quotient _ = fits-unsigned-after width quotient
+
+encode-unsigned-within : Nat → Nat → Maybe ByteVector
+encode-unsigned-within Z Z = Just []
+encode-unsigned-within Z (S _) = Nothing
+encode-unsigned-within (S width) value =
+  divide-positive value 256
+    | Divided quotient remainder =
+        encode-unsigned-within width quotient
+          | Nothing = Nothing
+          | Just bytes = Just (remainder ∷ bytes)
+
+unsigned-octets-unchecked : Nat → Nat → ByteVector
+unsigned-octets-unchecked Z _ = []
+unsigned-octets-unchecked (S width) value =
+  (remainder-256 value) ∷
+    (unsigned-octets-unchecked width (quotient-256 value))
+
+write-unsigned : Nat → Nat → Either ByteError ByteVector
+write-unsigned width value =
+  write-unsigned-result width value
+    (encode-unsigned-within width value)
+
+write-unsigned-result : Nat → Nat → Maybe ByteVector →
+                        Either ByteError ByteVector
+write-unsigned-result width value Nothing = Left (UnsignedOverflow width value)
+write-unsigned-result _ _ (Just bytes) = Right bytes
+
+u16 : Nat → Either ByteError ByteVector
+u16 value = write-unsigned 2 value
+
+u32 : Nat → Either ByteError ByteVector
+u32 value = write-unsigned 4 value
+
+u64 : Nat → Either ByteError ByteVector
+u64 value = write-unsigned 8 value
+
+| A helper for internally bounded constants; public data enters via
+| write-unsigned, so this helper cannot turn an unchecked input into proof.
+constant-u16 : Nat → ByteVector
+constant-u16 n = unsigned-octets-unchecked 2 n
+
+constant-u32 : Nat → ByteVector
+constant-u32 n = unsigned-octets-unchecked 4 n
+
+constant-u64 : Nat → ByteVector
+constant-u64 n = unsigned-octets-unchecked 8 n
+
+
+;;; IV. Two's complement without overflowing the host Int
+
+power-2 : Nat → Nat
+power-2 Z = 1
+power-2 (S n) = nat-mul 2 (power-2 n)
+
+signed-upper : Nat → Nat
+signed-upper width = quotient-2 (power-256 width)
+
+fits-signed-width? : Nat → AgdaInt → Bool
+fits-signed-width? width (pos n) = fits-signed-magnitude? width n
+fits-signed-width? width (negsuc n) = fits-signed-magnitude? width n
+
+fits-signed-magnitude? : Nat → Nat → Bool
+fits-signed-magnitude? Z _ = False
+fits-signed-magnitude? (S width) magnitude =
+  fits-signed-magnitude-after width magnitude
+
+fits-signed-magnitude-after : Nat → Nat → Bool
+fits-signed-magnitude-after Z value = nat-less? value 128
+fits-signed-magnitude-after (S width) value =
+  fits-signed-magnitude-after width (quotient-256 value)
+
+complement-octets : List Nat → ByteVector
+complement-octets [] = []
+complement-octets (head ∷ rest) =
+  nat-sub 255 head ∷ complement-octets rest
+
+signed-octets-unchecked : Nat → AgdaInt → ByteVector
+signed-octets-unchecked width (pos n) = unsigned-octets-unchecked width n
+signed-octets-unchecked width (negsuc n) =
+  complement-octets (unsigned-octets-unchecked width n)
+
+write-signed : Nat → AgdaInt → Either ByteError ByteVector
+write-signed width value =
+  write-signed-result width value (fits-signed-width? width value)
+
+write-signed-result : Nat → AgdaInt → Bool → Either ByteError ByteVector
+write-signed-result width value False = Left (SignedOverflow width value)
+write-signed-result width value True =
+  Right (signed-octets-unchecked width value)
+
+i32 : AgdaInt → Either ByteError ByteVector
+i32 value = write-signed 4 value
+
+i64 : AgdaInt → Either ByteError ByteVector
+i64 value = write-signed 8 value
+
+| A negative displacement -(n) becomes negsuc(n-1) exactly.
+negative-natural : Nat → AgdaInt
+negative-natural Z = pos Z
+negative-natural (S n) = negsuc n
+
+signed-difference : Nat → Nat → AgdaInt
+signed-difference a b =
+  signed-difference-result a b (not (nat-less? a b))
+
+signed-difference-result : Nat → Nat → Bool → AgdaInt
+signed-difference-result a b True = pos (nat-sub a b)
+signed-difference-result a b False = negative-natural (nat-sub b a)
+
+
+;;; V. Independent reads, slices, offsets and patches
+
+read-unsigned : List Nat → Nat
+read-unsigned [] = 0
+read-unsigned (head ∷ rest) =
+  nat-add head (nat-mul 256 (read-unsigned rest))
+
+read-at : Nat → List Nat → Maybe Nat
+read-at _ [] = Nothing
+read-at Z (head ∷ _) = Just head
+read-at (S offset) (_ ∷ rest) = read-at offset rest
+
+take-octets : Nat → List Nat → ByteVector
+take-octets Z _ = []
+take-octets (S _) [] = []
+take-octets (S n) (head ∷ rest) = head ∷ take-octets n rest
+
+drop-octets : Nat → List Nat → ByteVector
+drop-octets Z bytes = bytes
+drop-octets (S _) [] = []
+drop-octets (S n) (_ ∷ rest) = drop-octets n rest
+
+read-range : Nat → Nat → ByteVector → Either ByteError ByteVector
+read-range offset count bytes =
+  read-range-result offset count bytes
+    (nat-less? (length bytes) (nat-add offset count))
+
+read-range-result : Nat → Nat → ByteVector → Bool →
+                    Either ByteError ByteVector
+read-range-result offset count _ True = Left (InvalidSlice offset count)
+read-range-result offset count bytes False =
+  Right (take-octets count (drop-octets offset bytes))
+
+patch-range : Nat → ByteVector → ByteVector → Either ByteError ByteVector
+patch-range offset payload original =
+  patch-range-result offset payload original
+    (valid-octets? payload)
+    (nat-less? (length original) (nat-add offset (length payload)))
+
+patch-range-result : Nat → ByteVector → ByteVector → Bool → Bool →
+                     Either ByteError ByteVector
+patch-range-result _ _ _ False _ = Left InvalidByteStream
+patch-range-result offset payload original True True =
+  Left (InvalidPatch offset (length payload))
+patch-range-result offset payload original True False =
+  Right (_++_ (take-octets offset original)
+              (_++_ payload
+                    (drop-octets (nat-add offset (length payload)) original)))
+
+patch-signed32 : Nat → AgdaInt → ByteVector →
+                 Either ByteError ByteVector
+patch-signed32 offset displacement original =
+  i32 displacement
+    | Left err = Left err
+    | Right replacement = patch-range offset replacement original
+
+slice-zero? : Nat → Nat → ByteVector → Bool
+slice-zero? offset count bytes =
+  read-range offset count bytes
+    | Left _ = False
+    | Right selected = byte-vector=? selected (zero-bytes count)
+
+
+;;; VI. Alignment is part of the layout, not a linker guess
+
+alignment-gap : Nat → Nat → Either ByteError Nat
+alignment-gap _ Z = Left (InvalidAlignment 0)
+alignment-gap position alignment =
+  divide-positive position alignment
+    | Divided _ Z = Right 0
+    | Divided _ remainder = Right (nat-sub alignment remainder)
+
+pad-to : Nat → ByteVector → Either ByteError ByteVector
+pad-to alignment bytes =
+  alignment-gap (length bytes) alignment
+    | Left err = Left err
+    | Right padding = Right (bytes ++ zero-bytes padding)
+
+align-offset : Nat → Nat → Either ByteError Nat
+align-offset offset alignment =
+  alignment-gap offset alignment
+    | Left err = Left err
+    | Right gap = Right (nat-add offset gap)
+
+aligned? : Nat → Nat → Bool
+aligned? _ Z = False
+aligned? value modulus = _≡ᵇ_ (remainder-of (divide-positive value modulus)) 0
+
+
+;;; VII. UTF-8 symbols: accept ASCII, never confuse scalars with bytes
+
+ascii-octets : List Char → Either ByteError ByteVector
+ascii-octets [] = Right []
+ascii-octets (head ∷ rest) =
+  ascii-octets-after-code (primByteCharToNat head) rest
+
+ascii-octets-after-code : Nat → List Char → Either ByteError ByteVector
+ascii-octets-after-code code rest =
+  ascii-octets-code-result code rest
+    (nat-less? code 128)
+    (_≡ᵇ_ code 0)
+
+ascii-octets-code-result : Nat → List Char → Bool → Bool →
+                           Either ByteError ByteVector
+ascii-octets-code-result code _ False _ = Left (NonAsciiName code)
+ascii-octets-code-result _ _ True True = Left EmbeddedZeroName
+ascii-octets-code-result code rest True False =
+  ascii-octets rest
+    | Left err = Left err
+    | Right tail = Right (code ∷ tail)
+
+encode-name : String → Either ByteError ByteVector
+encode-name name =
+  primStringToList name
+    | [] = Left EmptyName
+    | characters = ascii-octets characters
+
+nul-terminated-name : String → Either ByteError ByteVector
+nul-terminated-name name =
+  encode-name name
+    | Left err = Left err
+    | Right bytes = Right (bytes ++ [0])
+
+valid-symbol-character? : Nat → Bool
+valid-symbol-character? b =
+  (or? (and? (not (nat-less? b 48)) (not (nat-less? 57 b)))
+       (or? (and? (not (nat-less? b 65)) (not (nat-less? 90 b)))
+            (or? (and? (not (nat-less? b 97)) (not (nat-less? 122 b)))
+                 (or? (_≡ᵇ_ b 95)
+                      (or? (_≡ᵇ_ b 46) (_≡ᵇ_ b 36))))))
+
+valid-symbol-bytes? : List Nat → Bool
+valid-symbol-bytes? [] = True
+valid-symbol-bytes? (head ∷ rest) =
+  and? (valid-symbol-character? head) (valid-symbol-bytes? rest)
+
+encode-linker-name : String → Either ByteError ByteVector
+encode-linker-name name = encode-linker-result (encode-name name)
+
+encode-linker-result : Either ByteError ByteVector →
+                       Either ByteError ByteVector
+encode-linker-result (Left err) = Left err
+encode-linker-result (Right bytes) =
+  encode-linker-bytes bytes (valid-symbol-bytes? bytes)
+
+encode-linker-bytes : ByteVector → Bool → Either ByteError ByteVector
+encode-linker-bytes bytes True = Right bytes
+encode-linker-bytes _ False = Left InvalidByteStream
+
+
+;;; VIII. Compositional byte-sequence laws (directly executable)
+
+roundtrip-u32? : Nat → Bool
+roundtrip-u32? n =
+  u32 n
+    | Left _ = not (fits-unsigned? 4 n)
+    | Right bytes =
+        and? (_≡ᵇ_ (length bytes) 4) (_≡ᵇ_ (read-unsigned bytes) n)
+
+roundtrip-positive-i32? : Nat → Bool
+roundtrip-positive-i32? n =
+  i32 (pos n)
+    | Left _ = not (fits-signed-width? 4 (pos n))
+    | Right bytes =
+        and? (_≡ᵇ_ (length bytes) 4) (_≡ᵇ_ (read-unsigned bytes) n)
+
+define [negative-one-law :: Bool]
+  (match (write-signed 8 (negsuc Z)) with
+    | (Left _) -> False
+    | (Right bytes) -> byte-vector=? bytes (repeat-octet 8 255))
+
+patch-preserves-length? : Nat → ByteVector → ByteVector → Bool
+patch-preserves-length? at replacement original =
+  patch-range at replacement original
+    | Left _ = True
+    | Right result = _≡ᵇ_ (length result) (length original)
+
+patch-preserves-prefix? : Nat → ByteVector → ByteVector → Bool
+patch-preserves-prefix? at replacement original =
+  patch-range at replacement original
+    | Left _ = True
+    | Right result =
+        byte-vector=? (take-octets at original) (take-octets at result)
+
+patch-preserves-suffix? : Nat → ByteVector → ByteVector → Bool
+patch-preserves-suffix? at replacement original =
+  patch-range at replacement original
+    | Left _ = True
+    | Right result =
+        byte-vector=?
+          (drop-octets (nat-add at (length replacement)) original)
+          (drop-octets (nat-add at (length replacement)) result)

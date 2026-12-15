@@ -1,0 +1,526 @@
+;;; Verify.mon --- Independent admission of a call-bearing relocatable function
+
+:author   Laluxx
+:version  0.5.0
+:keywords compiler verified-call elf readback provenance liveness
+
+;;; Commentary:
+
+ The producer is not the oracle.  This verifier checks the accepted Cycle 3
+ witness, validates insertion points, runs an independent physical-register
+ liveness analysis, confirms that every original native fragment is present
+ unchanged, and executes each inserted call fragment in an independent
+ symbolic machine.  It then checks actual local-branch displacement bytes,
+ CALL opcode/relocation alignment, and the serialized ELF section records.
+
+ Calls are not represented as ordinary Cycle 3 instructions.  The accepted
+ artifact contains a new witness that the only changes are explicit call
+ effects inserted at declared fragment boundaries, not forged replacements
+ of already certified instructions.  A caller may inspect the certificate
+ to tell source-level authority from backend structural correctness.
+
+ ELF admission reads the actual bytes back and compares section/symbol and
+ RELA records against the nominal imports.  It never treats successful
+ invocation of the ELF writer as a proof by itself.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Verify
+import Compiler.Support.Bytes
+import Compiler.Target.X64.Encode
+import Compiler.Format.ELF64.Write
+import Compiler.Target.X64.Layout
+import Compiler.Format.ELF64.Verify
+import Compiler.IR.CallPlan
+import Compiler.Target.X64.Calls.Frame
+import Compiler.Analysis.Liveness.NativeCalls
+import Compiler.Target.X64.Calls.Lower
+import Compiler.Semantics.NativeCalls
+import Compiler.Target.X64.Calls.Layout
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Target.X64.Calls.Verify where
+
+
+;;; I. Return a concrete failure instead of accepting an inconsistent frame
+
+call-frames=? : FramePlan → FramePlan → Bool
+call-frames=? a b =
+  (nat-equal? (frame-spills a) (frame-spills b)) and
+  (nat-equal? (frame-bytes a) (frame-bytes b)) and
+  parameter-homes-equal? (frame-parameters a) (frame-parameters b)
+
+verify-call-frame : String → CallProgram → Either CallError CallFrame
+verify-call-frame owner candidate =
+  (verify-call-frame-result candidate
+    (prepare-call-frame (call-original candidate) owner
+                        (call-manifest candidate)))
+
+verify-call-frame-result : CallProgram → Either CallError CallPreparation →
+                           Either CallError CallFrame
+verify-call-frame-result _ (Left err) = Left err
+verify-call-frame-result candidate (Right (PreparedFrame planned expectedPrologue)) =
+  verify-prepared-call-frame candidate planned expectedPrologue
+
+verify-prepared-call-frame : CallProgram → CallFrame → List Instruction →
+                             Either CallError CallFrame
+verify-prepared-call-frame candidate planned expectedPrologue
+  | not (call-frames=? (call-native-frame planned) (call-frame candidate)) ->
+      Left CallFrameWrongLayout
+  | not (instructions=? (call-prologue candidate) expectedPrologue) ->
+      Left MissingFrameReservation
+  | otherwise -> Right planned
+
+
+;;; II. Match a candidate insertion with a declared site by position
+
+call-check-insertion : FramePlan → CallFrame → CallSite →
+                       List CallRequest → List (List CallAtom) →
+                       Either CallError (List (List CallAtom))
+call-check-insertion source frame site requests candidates =
+  (call-check-insertion-result source frame site candidates
+    (call-request-at site requests))
+
+call-check-insertion-result : FramePlan → CallFrame → CallSite →
+                              List (List CallAtom) → Maybe CallRequest →
+                              Either CallError (List (List CallAtom))
+call-check-insertion-result _ _ _ candidates Nothing = Right candidates
+call-check-insertion-result source frame site candidates (Just request) =
+  call-check-insertion-candidate source frame site request candidates
+
+call-check-insertion-candidate : FramePlan → CallFrame → CallSite →
+                                CallRequest → List (List CallAtom) →
+                                Either CallError (List (List CallAtom))
+call-check-insertion-candidate _ _ site _ [] =
+  Left (WrongCallFragment site)
+call-check-insertion-candidate source frame site request (candidate ∷ tail)
+  | not (nat-equal? (count-call-atoms candidate) 1) ->
+      Left (WrongCallFragment site)
+  | not (foreign-call-correct? source frame request candidate) ->
+      Left (WrongCallFragment site)
+  | otherwise -> Right tail
+
+call-check-fragments : FramePlan → CallFrame → BlockId → Nat →
+                       List (List Instruction) → List CallRequest →
+                       List (List CallAtom) → Either CallError ()
+call-check-fragments source_frame frame block index [] requests candidates =
+  call-check-final-insertion block
+    (call-check-insertion source_frame frame (Boundary block index)
+                          requests candidates)
+call-check-fragments source_frame frame block index (fragment ∷ rest) requests candidates =
+  call-check-insertion source_frame frame (Boundary block index) requests candidates
+    | Left err = Left err
+    | Right [] = Left (WrongCallProgramStructure block)
+    | Right (candidate ∷ tail)
+      | not (call-atoms=? candidate (call-fragment-instructions fragment)) ->
+          Left (WrongCallProgramStructure block)
+      | otherwise ->
+          call-check-fragments source_frame frame block (S index) rest requests tail
+
+
+call-check-final-insertion : BlockId → Either CallError (List (List CallAtom)) →
+                             Either CallError ()
+call-check-final-insertion _ (Left err) = Left err
+call-check-final-insertion _ (Right []) = Right ()
+call-check-final-insertion block (Right _) =
+  Left (WrongCallProgramStructure block)
+
+call-check-block : FramePlan → CallFrame → List CallRequest →
+                   NativeBlock → CallBlock → Either CallError ()
+call-check-block source frame requests original proposed
+  | not (nat-equal? (native-block-id original) (call-block-name proposed)) ->
+      Left (WrongCallProgramStructure (native-block-id original))
+  | not (terminal=? (native-block-end original)
+                  (call-block-terminal proposed)) ->
+      Left (WrongCallProgramStructure (native-block-id original))
+  | not (call-atoms=?
+          (call-fragment-instructions (native-block-preparation original))
+          (call-block-preparation proposed)) ->
+      Left (WrongCallProgramStructure (native-block-id original))
+  | otherwise ->
+      call-check-fragments source frame (native-block-id original) 0
+        (native-block-fragments original) requests
+        (call-block-fragments proposed)
+
+call-check-blocks : FramePlan → CallFrame → List CallRequest →
+                    List NativeBlock → List CallBlock → Either CallError ()
+call-check-blocks _ _ _ [] [] = Right ()
+call-check-blocks source frame requests (head ∷ originals)
+                  (candidate ∷ candidates) =
+  call-check-block source frame requests head candidate
+    | Left err = Left err
+    | Right _ =
+        call-check-blocks source frame requests originals candidates
+call-check-blocks _ _ _ (head ∷ _) [] =
+  Left (WrongCallProgramStructure (native-block-id head))
+call-check-blocks _ _ _ [] (head ∷ _) =
+  Left (WrongCallProgramStructure (call-block-name head))
+
+
+;;; III. Simultaneously verify frame layout, control-flow and live-through
+
+data VerifiedCalls :: Set
+  CallsAccepted : CallProgram → List NativeLiveRow → VerifiedCalls
+
+accepted-call-program : VerifiedCalls → CallProgram
+accepted-call-program (CallsAccepted proposed _) = proposed
+
+accepted-call-liveness : VerifiedCalls → List NativeLiveRow
+accepted-call-liveness (CallsAccepted _ rows) = rows
+
+
+data CallVerificationFailure :: Set
+  CallProposalRejected : CallError → CallVerificationFailure
+  CallRegisterLivenessRejected : NativeLivenessFailure → CallVerificationFailure
+  CallBranchRejected : BranchFailure → CallVerificationFailure
+  CallELFReadbackRejected : ELFReadFailure → CallVerificationFailure
+  CallNativeCompilationRejected : NativeCompilationFailure → CallVerificationFailure
+
+verify-call-program : String → CallProgram →
+                      Either CallVerificationFailure VerifiedCalls
+verify-call-program owner proposed =
+  (verify-call-program-frame-result proposed
+    (verify-call-frame owner proposed))
+
+verify-call-program-frame-result :
+  CallProgram → Either CallError CallFrame →
+  Either CallVerificationFailure VerifiedCalls
+verify-call-program-frame-result _ (Left err) =
+  Left (CallProposalRejected err)
+verify-call-program-frame-result proposed (Right frame) =
+  (verify-call-program-liveness-result proposed frame
+    (certify-call-liveness (call-original proposed)
+                           (call-manifest proposed)))
+
+verify-call-program-liveness-result :
+  CallProgram → CallFrame →
+  Either NativeLivenessFailure (List NativeLiveRow) →
+  Either CallVerificationFailure VerifiedCalls
+verify-call-program-liveness-result _ _ (Left err) =
+  Left (CallRegisterLivenessRejected err)
+verify-call-program-liveness-result proposed frame (Right rows) =
+  (verify-call-program-block-result proposed rows
+    (call-check-blocks (call-source-frame proposed)
+      frame (call-manifest proposed)
+      (call-source-blocks proposed) (call-blocks proposed)))
+
+verify-call-program-block-result :
+  CallProgram → List NativeLiveRow → Either CallError () →
+  Either CallVerificationFailure VerifiedCalls
+verify-call-program-block-result _ _ (Left err) =
+  Left (CallProposalRejected err)
+verify-call-program-block-result proposed rows (Right _) =
+  Right (CallsAccepted proposed rows)
+
+
+;;; IV. Reconcile actual relocations with the requested symbol multiset
+
+call-count-name : String → List String → Nat
+call-count-name _ [] = 0
+call-count-name wanted (head ∷ rest)
+  | primStringEquality wanted head -> S (call-count-name wanted rest)
+call-count-name wanted (_ ∷ rest) = call-count-name wanted rest
+
+call-relocation-names : List ExternalRelocation → List String
+call-relocation-names [] = []
+call-relocation-names (head ∷ rest) =
+  relocation-name head ∷ call-relocation-names rest
+
+call-multiset-names? : List String → List String → Bool
+call-multiset-names? left right =
+  nat-equal? (length left) (length right) and
+  call-name-counts-match? left left right
+
+call-name-counts-match? : List String → List String → List String → Bool
+call-name-counts-match? [] _ _ = True
+call-name-counts-match? (head ∷ rest) left right =
+  nat-equal? (call-count-name head left) (call-count-name head right) and
+  call-name-counts-match? rest left right
+
+call-expected-relocations? : CallProgram → LaidOutCalls → Bool
+call-expected-relocations? proposed laid =
+  call-multiset-names?
+    (call-request-names (call-manifest proposed))
+    (call-relocation-names (call-text-relocations laid)) and
+  nat-equal? (length (call-text-relocations laid))
+    (count-program-calls (call-blocks proposed))
+
+
+;;; IVa. Recompute every relocation address from the proposed atom stream
+
+| A mere multiset of import names is insufficient: two distinct symbols
+| could be swapped between two CALL sites while the counts still match.
+| This second traversal derives each field address independently of the
+| relocation writer.  It shares instruction *widths* with the ISA encoder,
+| but does not inspect the writer's relocation metadata to obtain locations.
+
+data ExpectedCallReference :: Set
+  ExpectedCallAt : Nat → String → ExpectedCallReference
+
+data CallCursor :: Set
+  AtCallCursor : Nat → List ExpectedCallReference → CallCursor
+
+call-cursor-offset : CallCursor → Nat
+call-cursor-offset (AtCallCursor at _) = at
+
+call-cursor-references : CallCursor → List ExpectedCallReference
+call-cursor-references (AtCallCursor _ refs) = refs
+
+call-scan-atom : FramePlan → CallCursor → CallAtom →
+                 Either CallError CallCursor
+call-scan-atom frame (AtCallCursor at refs)
+               (ExistingInstruction instruction) =
+  instruction-width frame instruction
+    | Left _ = Left CallInstructionEncodingRejected
+    | Right width = Right (AtCallCursor (nat-add at width) refs)
+call-scan-atom _ (AtCallCursor at refs) (ExternalJumpAndLink name) =
+  Right (AtCallCursor (nat-add at 5)
+    (refs ++ [ExpectedCallAt (nat-add at 1) name]))
+
+call-scan-atoms : FramePlan → CallCursor → List CallAtom →
+                  Either CallError CallCursor
+call-scan-atoms _ cursor [] = Right cursor
+call-scan-atoms frame cursor (head ∷ tail) =
+  call-scan-atom frame cursor head
+    | Left err = Left err
+    | Right next = call-scan-atoms frame next tail
+
+call-scan-fragments : FramePlan → CallCursor → List (List CallAtom) →
+                      Either CallError CallCursor
+call-scan-fragments _ cursor [] = Right cursor
+call-scan-fragments frame cursor (head ∷ tail) =
+  call-scan-atoms frame cursor head
+    | Left err = Left err
+    | Right next = call-scan-fragments frame next tail
+
+call-scan-block : FramePlan → CallCursor → CallBlock →
+                  Either CallError CallCursor
+call-scan-block frame cursor block =
+  call-scan-fragments frame cursor (call-block-fragments block)
+    | Left err = Left err
+    | Right middle =
+        call-scan-atoms frame middle (call-block-preparation block)
+          | Left err = Left err
+          | Right end =
+              Right (AtCallCursor
+                (nat-add (call-cursor-offset end)
+                         (terminal-width (call-block-terminal block)))
+                (call-cursor-references end))
+
+call-scan-blocks : FramePlan → CallCursor → List CallBlock →
+                   Either CallError CallCursor
+call-scan-blocks _ cursor [] = Right cursor
+call-scan-blocks frame cursor (head ∷ rest) =
+  call-scan-block frame cursor head
+    | Left err = Left err
+    | Right next = call-scan-blocks frame next rest
+
+call-find-relocation : Nat → List ExternalRelocation → Maybe ExternalRelocation
+call-find-relocation _ [] = Nothing
+call-find-relocation at (head ∷ rest)
+  | nat-equal? (relocation-site head) at -> Just head
+call-find-relocation at (_ ∷ rest) = call-find-relocation at rest
+
+call-expect-relocation? : ExpectedCallReference → List ExternalRelocation → Bool
+call-expect-relocation? (ExpectedCallAt at name) references =
+  call-find-relocation at references
+    | Nothing = False
+    | Just (ReferenceAt offset actual PLTRelative32 addend) =
+        nat-equal? offset at and primStringEquality actual name and
+        integer-equal? addend (negsuc 3)
+    | Just _ = False
+
+call-expect-relocations? : List ExpectedCallReference →
+                           List ExternalRelocation → Bool
+call-expect-relocations? [] _ = True
+call-expect-relocations? (head ∷ rest) references =
+  call-expect-relocation? head references and
+  call-expect-relocations? rest references
+
+call-check-relocation-provenance : CallProgram → LaidOutCalls → Bool
+call-check-relocation-provenance proposed laid =
+  (call-check-relocation-header-result proposed laid
+    (encode-instructions (call-frame proposed) (call-prologue proposed)))
+
+call-check-relocation-header-result : CallProgram → LaidOutCalls →
+                                     Either CallError ByteVector → Bool
+call-check-relocation-header-result _ _ (Left _) = False
+call-check-relocation-header-result proposed laid (Right header) =
+  (call-check-relocation-cursor-result laid
+    (call-scan-blocks (call-frame proposed)
+      (AtCallCursor (nat-add (length header) 5) [])
+      (call-blocks proposed)))
+
+call-check-relocation-cursor-result :
+  LaidOutCalls → Either CallError CallCursor → Bool
+call-check-relocation-cursor-result _ (Left _) = False
+call-check-relocation-cursor-result laid (Right cursor) =
+  nat-equal? (call-cursor-offset cursor) (length (call-text-bytes laid)) and
+  nat-equal? (length (call-cursor-references cursor))
+    (length (call-text-relocations laid)) and
+  call-expect-relocations? (call-cursor-references cursor)
+                            (call-text-relocations laid)
+
+
+;;; V. Inspect local branch opcodes and extents in actual bytes
+
+call-check-terminal-extent : ByteVector → List BranchPatch →
+                             List BlockExtent → CallBlock → Bool
+call-check-terminal-extent bytes patches extents block =
+  (call-check-terminal-extent-result bytes patches block
+    (find-extent (call-block-name block) extents))
+
+call-check-terminal-extent-result : ByteVector → List BranchPatch →
+                                    CallBlock → Maybe BlockExtent → Bool
+call-check-terminal-extent-result _ _ _ Nothing = False
+call-check-terminal-extent-result bytes patches block (Just extent) =
+  block-terminal-sites-correct? extent (call-block-terminal block) patches and
+  block-terminal-bytes-correct? extent (call-block-terminal block) bytes
+
+call-check-terminal-extents : ByteVector → List BranchPatch →
+                              List BlockExtent → List CallBlock → Bool
+call-check-terminal-extents _ _ _ [] = True
+call-check-terminal-extents bytes patches extents (head ∷ rest) =
+  call-check-terminal-extent bytes patches extents head and
+  call-check-terminal-extents bytes patches extents rest
+
+call-branch-hole-count : List CallBlock → Nat
+call-branch-hole-count [] = 1
+call-branch-hole-count (head ∷ rest) =
+  nat-add (terminal-hole-count (call-block-terminal head))
+          (call-branch-hole-count rest)
+
+call-check-local-branches : CallProgram → LaidOutCalls →
+                            Either CallVerificationFailure ()
+call-check-local-branches proposed laid
+  | not (nat-equal? (length (call-text-branches laid))
+      (call-branch-hole-count (call-blocks proposed))) ->
+      Left (CallProposalRejected (CallInvariantViolation 203))
+  | not (all-extents-valid? (length (call-text-bytes laid))
+          (call-text-extents laid)) ->
+      Left (CallProposalRejected (CallInvariantViolation 204))
+  | not (call-check-terminal-extents (call-text-bytes laid)
+          (call-text-branches laid) (call-text-extents laid)
+          (call-blocks proposed)) ->
+      Left (CallProposalRejected (CallInvariantViolation 205))
+  | otherwise ->
+      call-check-branch-result
+        (verify-branches (call-text-bytes laid)
+          (call-text-labels laid) (call-text-branches laid))
+
+call-check-branch-result :
+  Either BranchFailure (List VerifiedBranch) →
+  Either CallVerificationFailure ()
+call-check-branch-result (Left err) = Left (CallBranchRejected err)
+call-check-branch-result (Right _) = Right ()
+
+
+;;; VI. ELF readback and executable call displacement are independent
+
+data VerifiedCallObject :: Set
+  AcceptedCallObject : VerifiedCalls → LaidOutCalls → ELFObject →
+                       VerifiedCallObject
+
+accepted-call-object-file : VerifiedCallObject → ByteVector
+accepted-call-object-file (AcceptedCallObject _ _ elf) = elf-file-bytes elf
+
+accepted-call-object-text : VerifiedCallObject → ByteVector
+accepted-call-object-text (AcceptedCallObject _ laid _) = call-text-bytes laid
+
+accepted-call-object-manifest : VerifiedCallObject → List CallRequest
+accepted-call-object-manifest (AcceptedCallObject accepted _ _) =
+  call-manifest (accepted-call-program accepted)
+
+accepted-call-object-relocations : VerifiedCallObject → List ExternalRelocation
+accepted-call-object-relocations (AcceptedCallObject _ laid _) =
+  call-text-relocations laid
+
+encode-verified-calls : String → VerifiedCalls →
+                        Either CallVerificationFailure VerifiedCallObject
+encode-verified-calls owner certificate =
+  encode-call-object-proposal owner certificate
+    (accepted-call-program certificate)
+
+encode-call-object-proposal : String → VerifiedCalls → CallProgram →
+                              Either CallVerificationFailure VerifiedCallObject
+encode-call-object-proposal owner certificate proposed =
+  call-write-object owner proposed
+    | Left err = Left (CallProposalRejected err)
+    | Right (LinkedCalls laid elf) =
+        admit-laid-call-object certificate proposed laid elf
+
+admit-laid-call-object : VerifiedCalls → CallProgram → LaidOutCalls →
+                         ELFObject →
+                         Either CallVerificationFailure VerifiedCallObject
+admit-laid-call-object certificate proposed laid elf
+  | not (call-layout-invariants? laid) ->
+      Left (CallProposalRejected (CallInvariantViolation 206))
+  | not (call-expected-relocations? proposed laid) ->
+      Left (CallProposalRejected (CallInvariantViolation 207))
+  | not (call-check-relocation-provenance proposed laid) ->
+      Left (CallProposalRejected (CallInvariantViolation 208))
+  | otherwise ->
+      verify-laid-call-branches certificate proposed laid elf
+
+verify-laid-call-branches : VerifiedCalls → CallProgram → LaidOutCalls →
+                            ELFObject →
+                            Either CallVerificationFailure VerifiedCallObject
+verify-laid-call-branches certificate proposed laid elf =
+  verify-laid-call-branches-result certificate proposed laid elf
+    (call-check-local-branches proposed laid)
+
+verify-laid-call-branches-result :
+  VerifiedCalls → CallProgram → LaidOutCalls → ELFObject →
+  Either CallVerificationFailure () →
+  Either CallVerificationFailure VerifiedCallObject
+verify-laid-call-branches-result _ _ _ _ (Left err) = Left err
+verify-laid-call-branches-result certificate proposed laid elf (Right _) =
+  readback-laid-call-object certificate proposed laid elf
+
+readback-laid-call-object : VerifiedCalls → CallProgram → LaidOutCalls →
+                            ELFObject →
+                            Either CallVerificationFailure VerifiedCallObject
+readback-laid-call-object certificate proposed laid elf =
+  readback-elf elf (call-imports (call-manifest proposed))
+    | Left err = Left (CallELFReadbackRejected err)
+    | Right admitted =
+        Right (AcceptedCallObject certificate laid admitted)
+
+
+;;; VII. Two user-facing entries: from a native witness or the full pipeline
+
+compile-native-with-calls : VerifiedNative → String → List CallRequest →
+                            Either CallVerificationFailure VerifiedCallObject
+compile-native-with-calls original owner requests =
+  propose-calls original owner requests
+    | Left err = Left (CallProposalRejected err)
+    | Right proposed =
+        verify-call-program owner proposed
+          | Left err = Left err
+          | Right admitted = encode-verified-calls owner admitted
+
+compile-source-with-calls : Nat → RegisterBank → List RegisterBinding →
+                            SourceCFG → String → List CallRequest →
+                            Either CallVerificationFailure VerifiedCallObject
+compile-source-with-calls fuel bank bindings source owner requests =
+  compile-to-native fuel bank bindings source
+    | Left err = Left (CallNativeCompilationRejected err)
+    | Right native = compile-native-with-calls native owner requests

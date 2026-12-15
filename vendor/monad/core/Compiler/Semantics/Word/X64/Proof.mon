@@ -1,0 +1,256 @@
+;;; Proof.mon --- Proof-relevant finite-trace simulation and compositionality
+
+:author Laluxx
+:version 0.13.0
+:keywords dependent proof compiler simulation induction correctness
+
+;;; Commentary:
+
+| The proof layer must be categorically different from a passing test.
+| Here the premises of an accepted *derivation* have identity types,
+| not Booleans: a concrete native step and a symbolic step must each
+| equal Right of the claimed next state, and the next states must be
+| related by an actual equality of denotations.
+|
+| A value of CoupledTrace ρ code S C S' C' (if checked by Monad's kernel)
+| implies both executions succeed and have the claimed terminal states.
+| The proof is structural induction over the trace constructor. The
+| composition theorem glues two such derivations without any rechecking
+| or reliance on a finite test collection.
+|
+| A per-input executable TraceClaim from Simulation.mon is *not* upgraded
+| automatically to CoupledTrace: it carries computed observations, not
+| the kernel identity witnesses used here. Creating the latter requires
+| checked equational proofs of each local commuting square.
+|
+| Mathematical side conditions for the supported arithmetic:
+|
+|   (a + b) mod 2^64, (a - b) mod 2^64,
+|   (a * b) mod 2^64, -(a) mod 2^64
+|
+| are already owned by Canonical.mon. For signed comparisons the explicit
+| CMP/SF/OF case proof is recorded in Flags.mon. Those facts plus Intel
+| instruction semantics are the local preservation lemmas required by
+| the universal instance of the simulation theorem. This module proves
+| the *general* theorem that such local evidence composes.
+|
+| Proof status must not be overstated: without executing the Monad kernel
+| we have source-level proof terms, not a confirmed type-checked proof;
+| and no universal local arithmetic lemma is claimed complete here.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Builtin.Equality
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+
+module Compiler.Semantics.Word.X64.Proof where
+
+
+;;; I. Propositions assert exact computation, not opaque boolean success
+
+| Refines ρ S C means C is the interpretation of S, checked by equality
+| elimination. No public constructor converts a Bool into a Refines.
+
+data Refines (ρ : Valuation) (S : MachineState)
+             (C : ConcreteState) :: Set
+  DenotationIdentity : denote-state ρ S ≡ Right C → Refines ρ S C
+
+refines-identity : {ρ : Valuation} {S : MachineState}
+                   {C : ConcreteState} →
+                   Refines ρ S C → denote-state ρ S ≡ Right C
+refines-identity (DenotationIdentity equality) = equality
+
+
+;;; II. Proof-relevant paired execution of a finite instruction list
+
+| The two equalities carry independent operational premises.
+| The successor relation is not guessed from an Opcode or an asserted
+| target state. Only the existing small-step semantics occurs here.
+
+data CoupledTrace (ρ : Valuation) ::
+  List Instruction → MachineState → ConcreteState →
+  MachineState → ConcreteState → Set
+  CoupledDone : {S : MachineState} {C : ConcreteState} →
+                Refines ρ S C →
+                CoupledTrace ρ [] S C S C
+  CoupledStep : {code : List Instruction}
+                {S S₁ S₂ : MachineState}
+                {C C₁ C₂ : ConcreteState} →
+                (instruction : Instruction) →
+                Refines ρ S C →
+                step-native instruction S ≡ Right S₁ →
+                concrete-step instruction C ≡ Right C₁ →
+                Refines ρ S₁ C₁ →
+                CoupledTrace ρ code S₁ C₁ S₂ C₂ →
+                CoupledTrace ρ (instruction ∷ code) S C S₂ C₂
+
+
+;;; III. The terminal relation follows by structural induction
+
+coupled-final-related :
+  {ρ : Valuation} {code : List Instruction}
+  {S S' : MachineState} {C C' : ConcreteState} →
+  CoupledTrace ρ code S C S' C' → Refines ρ S' C'
+coupled-final-related (CoupledDone evidence) = evidence
+coupled-final-related (CoupledStep _ _ _ _ _ rest) =
+  coupled-final-related rest
+
+| Initial relatedness is a premise, not an accidental consequence of
+| determinism. In particular, a proof cannot start from arbitrary unrelated
+| physical/register valuations and justify them only after overwriting them.
+coupled-initial-related :
+  {ρ : Valuation} {code : List Instruction}
+  {S S' : MachineState} {C C' : ConcreteState} →
+  CoupledTrace ρ code S C S' C' → Refines ρ S C
+coupled-initial-related (CoupledDone evidence) = evidence
+coupled-initial-related (CoupledStep _ before _ _ _ _) = before
+
+coupled-final-denotation :
+  {ρ : Valuation} {code : List Instruction}
+  {S S' : MachineState} {C C' : ConcreteState} →
+  CoupledTrace ρ code S C S' C' → denote-state ρ S' ≡ Right C'
+coupled-final-denotation proof =
+  refines-identity (coupled-final-related proof)
+
+
+;;; IV. Both complete executions succeed, by induction on the derivation
+
+| The head-step identity rewrites the concrete interpreter's case split;
+| induction supplies the equality for the remaining instruction list.
+
+coupled-symbolic-execution :
+  {ρ : Valuation} {code : List Instruction}
+  {S S' : MachineState} {C C' : ConcreteState} →
+  CoupledTrace ρ code S C S' C' → execute-native code S ≡ Right S'
+coupled-symbolic-execution (CoupledDone _) = refl
+coupled-symbolic-execution (CoupledStep _ _ refl _ _ rest) =
+  coupled-symbolic-execution rest
+
+coupled-concrete-execution :
+  {ρ : Valuation} {code : List Instruction}
+  {S S' : MachineState} {C C' : ConcreteState} →
+  CoupledTrace ρ code S C S' C' → concrete-run code C ≡ Right C'
+coupled-concrete-execution (CoupledDone _) = refl
+coupled-concrete-execution (CoupledStep _ _ _ refl _ rest) =
+  coupled-concrete-execution rest
+
+
+;;; V. Strong composition (the central reusable theorem)
+
+| Given two adjacent certified traces, their concatenation is certified.
+| No runtime fuel, sample count, or certificate inspection occurs here.
+
+compose-coupled :
+  {ρ : Valuation} {first second : List Instruction}
+  {S M T : MachineState} {C N D : ConcreteState} →
+  CoupledTrace ρ first S C M N →
+  CoupledTrace ρ second M N T D →
+  CoupledTrace ρ (first ++ second) S C T D
+compose-coupled (CoupledDone _) suffix = suffix
+compose-coupled (CoupledStep instruction before symbolic concrete after prefix)
+                suffix =
+  CoupledStep instruction before symbolic concrete after
+    (compose-coupled prefix suffix)
+
+
+;;; VI. The right identity is witnessed by an empty execution
+
+identity-coupled :
+  {ρ : Valuation} {S : MachineState} {C : ConcreteState} →
+  Refines ρ S C → CoupledTrace ρ [] S C S C
+identity-coupled evidence = CoupledDone evidence
+
+right-identity-coupled :
+  {ρ : Valuation} {code : List Instruction}
+  {S M : MachineState} {C N : ConcreteState} →
+  CoupledTrace ρ code S C M N →
+  CoupledTrace ρ (code ++ []) S C M N
+right-identity-coupled prefix =
+  compose-coupled prefix
+    (identity-coupled (coupled-final-related prefix))
+
+
+;;; VII. Failure cannot enter an indexed trace derivation
+
+| For illustration the following statements are *not* constructors:
+|
+|   StepFailure  : step-native i S = Left err  -> CoupledTrace ...
+|   Unchecked    : Bool -> CoupledTrace ...
+|   ConvertTest  : StepObservation -> CoupledTrace ...
+|
+| There is no such path. The only nonempty constructor requires both
+| operations to reduce to Right and an exact intermediate denotation.
+|
+| In particular, the existence of CoupledTrace proves the target cannot
+| trap or silently read a missing stack word along this finite code path.
+
+coupled-target-success :
+  {ρ : Valuation} {code : List Instruction}
+  {S S' : MachineState} {C C' : ConcreteState} →
+  CoupledTrace ρ code S C S' C' → concrete-run code C ≡ Right C'
+coupled-target-success = coupled-concrete-execution
+
+coupled-source-success :
+  {ρ : Valuation} {code : List Instruction}
+  {S S' : MachineState} {C C' : ConcreteState} →
+  CoupledTrace ρ code S C S' C' → execute-native code S ≡ Right S'
+coupled-source-success = coupled-symbolic-execution
+
+
+;;; VIII. A law about serial execution, independent of simulations
+
+| The exception-propagating continuation makes append associativity
+| precise even when the prefix may fail. Under the definition of run,
+| the proof is ordinary structural induction on the instruction list.
+
+continue-concrete : Either ConcreteError ConcreteState →
+                    List Instruction → Either ConcreteError ConcreteState
+continue-concrete (Left err) _ = Left err
+continue-concrete (Right state) rest = concrete-run rest state
+
+concrete-run-append :
+  (first second : List Instruction) → (state : ConcreteState) →
+  concrete-run (first ++ second) state ≡
+  continue-concrete (concrete-run first state) second
+concrete-run-append [] second state = refl
+concrete-run-append (instruction ∷ rest) second state
+  | concrete-step instruction state
+    | Left _ = refl
+    | Right next = concrete-run-append rest second next
+
+continue-symbolic : Either StepError MachineState →
+                    List Instruction → Either StepError MachineState
+continue-symbolic (Left err) _ = Left err
+continue-symbolic (Right state) rest = execute-native rest state
+
+symbolic-run-append :
+  (first second : List Instruction) → (state : MachineState) →
+  execute-native (first ++ second) state ≡
+  continue-symbolic (execute-native first state) second
+symbolic-run-append [] second state = refl
+symbolic-run-append (instruction ∷ rest) second state
+  | step-native instruction state
+    | Left _ = refl
+    | Right next = symbolic-run-append rest second next
+
+
+;;; IX. A useful fully closed equality witness
+
+| The empty trace is definitional equality even when the state is symbolic.
+| It provides a small kernel-facing regression for both interpreters.
+
+empty-concrete-law : (state : ConcreteState) →
+                     concrete-run [] state ≡ Right state
+empty-concrete-law state = refl
+
+empty-symbolic-law : (state : MachineState) →
+                     execute-native [] state ≡ Right state
+empty-symbolic-law state = refl

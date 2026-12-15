@@ -1,0 +1,202 @@
+;;; KernelWeakHeadNormalization.mon --- Bounded weak-head computation with proofs
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core weak-head normalisation typed reduction fuel kernel
+
+;;; Commentary:
+
+ This algorithm closes the deliberately small HEAD computation fragment:
+ a curried beta spine, a constructor-headed case, a projection of a
+ directly visible annotated pair, or J at a visibly reflexive path.
+
+ It does not invent reductions under a binder or inside an arbitrary
+ argument. It does not prove strong normalization, decidable conversion,
+ or reduction of recursive function definitions. Its normality witness
+ means *no redex among these five directly observable head forms*.
+
+ Unlike a best-effort evaluator, exhaustion of fuel in the presence of
+ a redex is FAILURE. An ill-typed recognized redex is also FAILURE,
+ not an excuse to present it as a normal form. Every successful step is
+ exactly the certificate produced by KernelUnifiedReplay. Thus each
+ accepted finite computation proves typed conversion of its endpoints.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Bool
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelUnifiedReduction
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelUnifiedReplay
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelWeakHeadNormalization where
+
+
+;;; I. Pure shape selection is never trusted as a typing judgment
+
+| A curried spine has a lambda at its left-most reducible application.
+| We never reduce its argument to make the spine eligible.
+beta-spine-head : Term n → Bool
+beta-spine-head (App (Lam _ _) _) = True
+beta-spine-head (App f _) = beta-spine-head f
+beta-spine-head _ = False
+
+| Every recognized candidate is subsequently replayed against the
+| immutable kernel. Syntactic recognition does not authorize reduction.
+head-instruction : Term n → Maybe UnifiedInstruction
+head-instruction (App f argument) =
+  beta-spine-head (App f argument)
+    | True → Just ReduceNativeBeta
+    | False → Nothing
+head-instruction (Case (Con id arguments) motive arms) =
+  Just ReduceNativeIota
+head-instruction (First (Pair x y (Sigma A B))) =
+  Just ReduceNativeFirst
+head-instruction (Second (Pair x y (Sigma A B))) =
+  Just ReduceNativeSecond
+head-instruction (ElimJ A x motive base y (Refl D z)) =
+  Just ReduceNativeJ
+head-instruction _ = Nothing
+
+
+;;; II. Weak-head normality means only the stated fragment
+
+data KernelHeadNormal :: Term n → Set
+  HeadNormal : head-instruction term ≡ Nothing → KernelHeadNormal term
+
+| A normal result retains every intermediate typing derivation, the
+| transitive kernel equality, and evidence that no supported head step
+| remains. A caller cannot supply a normality bit or observed result.
+data CheckedWeakHead :: KernelSignature Σ keys → Context n →
+                        Term n → Term n → Set
+  WeakHeadFound : (target : Term n) →
+    (instructions : List UnifiedInstruction) →
+    KernelUnifiedSteps kernel Γ source A instructions target →
+    KernelHeadNormal target →
+    CheckedWeakHead kernel Γ source A
+
+weak-head-target :
+  CheckedWeakHead kernel Γ source A → Term n
+weak-head-target (WeakHeadFound target _ _ _) = target
+
+weak-head-type :
+  (normal : CheckedWeakHead kernel Γ source A) →
+  KernelHasType kernel Γ (weak-head-target normal) A
+weak-head-type (WeakHeadFound _ _ proof _) = unified-steps-target proof
+
+weak-head-converts :
+  (normal : CheckedWeakHead kernel Γ source A) →
+  KernelConverts kernel Γ source (weak-head-target normal)
+weak-head-converts (WeakHeadFound _ _ proof _) = unified-steps-converts proof
+
+weak-head-steps : CheckedWeakHead kernel Γ source A → Nat
+weak-head-steps (WeakHeadFound _ instructions _ _) =
+  unified-instruction-count instructions
+
+
+;;; III. Total normalization by decreasing fuel
+
+data WeakHeadError :: Set
+  WeakHeadFuelExhausted : WeakHeadError
+  WeakHeadStartRejected : NativeCheckError → WeakHeadError
+  WeakHeadReductionRejected : UnifiedReplayError → WeakHeadError
+  WeakHeadAt : Nat → WeakHeadError → WeakHeadError
+  WeakHeadWrongTarget : WeakHeadError
+
+normalize-head-from : (budget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source A : Term n) → KernelHasType kernel Γ source A →
+  Either WeakHeadError (CheckedWeakHead kernel Γ source A)
+normalize-head-from Z checkFuel kernel Γ source A typed =
+  head-instruction source
+    | Nothing → Right (WeakHeadFound source [] (UnifiedDone typed)
+        (HeadNormal refl))
+    | Just _ → Left WeakHeadFuelExhausted
+normalize-head-from (S budget) checkFuel kernel Γ source A typed =
+  head-instruction source
+    | Nothing → Right (WeakHeadFound source [] (UnifiedDone typed)
+        (HeadNormal refl))
+    | Just tag →
+        replay-unified-one checkFuel kernel Γ source A typed tag
+          | Left err → Left (WeakHeadAt Z (WeakHeadReductionRejected err))
+          | Right (UnifiedStepFound middle step) →
+              normalize-head-from budget checkFuel kernel Γ middle A
+                (unified-step-target step)
+                | Left (WeakHeadAt position err) →
+                    Left (WeakHeadAt (S position) err)
+                | Left err → Left err
+                | Right (WeakHeadFound target rest tail normal) →
+                    Right (WeakHeadFound target (tag ∷ rest)
+                      (UnifiedTake step tail) normal)
+
+
+;;; IV. Exact public entrypoint checks source and claimed normal endpoint
+
+data ExactWeakHead :: KernelSignature Σ keys → Context n →
+                      Term n → Term n → Term n → Set
+  WeakHeadExact :
+    (result : CheckedWeakHead kernel Γ source A) →
+    weak-head-target result ≡ target →
+    ExactWeakHead kernel Γ source target A
+
+exact-weak-head-source :
+  ExactWeakHead kernel Γ source target A →
+  KernelHasType kernel Γ source A
+exact-weak-head-source (WeakHeadExact (WeakHeadFound _ _ proof _) refl) =
+  weak-steps-source proof
+
+| Recurse on the original derivation, not on a reconstructed expression.
+weak-steps-source :
+  KernelUnifiedSteps kernel Γ source A instructions target →
+  KernelHasType kernel Γ source A
+weak-steps-source (UnifiedDone typed) = typed
+weak-steps-source (UnifiedTake first _) = unified-step-source first
+
+exact-weak-head-target :
+  ExactWeakHead kernel Γ source target A →
+  KernelHasType kernel Γ target A
+exact-weak-head-target (WeakHeadExact result refl) = weak-head-type result
+
+exact-weak-head-equality :
+  ExactWeakHead kernel Γ source target A →
+  KernelConverts kernel Γ source target
+exact-weak-head-equality (WeakHeadExact result refl) = weak-head-converts result
+
+replay-exact-weak-head : (fuel budget : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) →
+  Either WeakHeadError (ExactWeakHead kernel Γ source target A)
+replay-exact-weak-head Z _ _ _ _ _ _ = Left WeakHeadFuelExhausted
+replay-exact-weak-head (S fuel) budget kernel Γ source target A =
+  check-native-term fuel kernel Γ source A
+    | Left err → Left (WeakHeadStartRejected err)
+    | Right (NativeDone typed) →
+        normalize-head-from budget fuel kernel Γ source A typed
+          | Left err → Left err
+          | Right result →
+              same-scoped (weak-head-target result) target
+                | Nothing → Left WeakHeadWrongTarget
+                | Just refl → Right (WeakHeadExact result refl)
+
+
+;;; V. The observation API does not grant proof authority
+
+data WeakHeadReport :: Set
+  WeakHeadAccepted : Nat → WeakHeadReport
+  WeakHeadRejected : WeakHeadError → WeakHeadReport
+
+inspect-weak-head : (fuel budget : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) → WeakHeadReport
+inspect-weak-head fuel budget kernel Γ source target A =
+  replay-exact-weak-head fuel budget kernel Γ source target A
+    | Left err → WeakHeadRejected err
+    | Right (WeakHeadExact result _) →
+        WeakHeadAccepted (weak-head-steps result)

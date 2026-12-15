@@ -1,0 +1,385 @@
+;;; Polynomial.mon --- Canonical max-plus universe polynomials with flexible holes
+
+:author   Laluxx
+:version  0.1.0
+:keywords dependent universes max-plus semilattice metavariables canonicalization
+
+;;; Commentary:
+
+  A level is interpreted in (ℕ, max, successor, 0).  In the presence of
+  unresolved elaboration holes this is a FREE max-plus polynomial, not a
+  closed universe level.  We keep rigid parameters and flexible holes
+  distinct, even when they happen to have equal printed representations.
+
+  A normalized polynomial is the finite supremum
+
+    c ⊔ ⋁ᵢ (ρ(xᵢ) + kᵢ) ⊔ ⋁ⱼ (?αⱼ + mⱼ).
+
+  This module does not certify typing, equality, or satisfiability.  It
+  supplies deterministic arithmetic to an elaborator.  Rigid kernel
+  comparisons are delegated to the pre-existing LevelConstraints checker.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Logic.Derivation.DependentCore
+import Logic.Derivation.LevelConstraints
+
+module Logic.Derivation.Universe.Polynomial where
+
+
+;;; I. The free pointed max-plus semilattice
+
+| The two kinds of generator inhabit disjoint namespaces.  A flexible
+| variable is not an object-language parameter until elaboration commits.
+data Generator :: Set
+  Rigid    : String → Generator
+  Flexible : Nat → Generator
+
+
+data Monomial :: Set
+  _+ᵘ_ : Generator → Nat → Monomial
+
+
+data Polynomial :: Set
+  _⊔ᵘ_ : Nat → List Monomial → Polynomial
+
+
+| Distinguish a malformed source name from an unassigned meta.  Missing
+| metavariable assignments are not malformed source syntax.
+data AlgebraError :: Set
+  InvalidParameter : String → AlgebraError
+  InvalidPolynomial : AlgebraError
+  InvalidMetaId : Nat → AlgebraError
+  AlgebraOutOfFuel : AlgebraError
+
+
+| Equality and ordering are *data operations* here, not equality proofs.
+| Identifiers are validated at the boundary, before the canonicalizer.
+generator=? : Generator → Generator → Bool
+generator=? (Rigid x) (Rigid y) = x == y
+generator=? (Flexible x) (Flexible y) = x == y
+generator=? _ _ = False
+
+
+generator-before? : Generator → Generator → Bool
+generator-before? (Rigid x) (Rigid y) = unicode-before? x y
+generator-before? (Rigid _) (Flexible _) = True
+generator-before? (Flexible _) (Rigid _) = False
+generator-before? (Flexible x) (Flexible y) = x < y
+
+
+monomial-generator : Monomial → Generator
+monomial-generator (x +ᵘ _) = x
+
+
+monomial-offset : Monomial → Nat
+monomial-offset (_ +ᵘ k) = k
+
+
+has-generator : Generator → List Monomial → Bool
+has-generator _ [] = False
+has-generator x ((y +ᵘ _) :: ys) =
+  generator=? x y or has-generator x ys
+
+
+| The insertion algorithm is idempotent and selects the larger offset.
+| A sorted, duplicate-free representation is essential for reproducible
+| constraints, error messages, hashing, and incremental elaboration.
+insert-monomial : Monomial → List Monomial → List Monomial
+insert-monomial m [] = [m]
+insert-monomial (x +ᵘ i) ((y +ᵘ j) :: rest)
+  | generator=? x y = (x +ᵘ max i j) :: rest
+  | generator-before? x y = (x +ᵘ i) :: (y +ᵘ j) :: rest
+  | otherwise = (y +ᵘ j) :: insert-monomial (x +ᵘ i) rest
+
+
+canonical-monomials : List Monomial → List Monomial
+canonical-monomials xs = foldl (λ acc m → insert-monomial m acc) [] xs
+
+
+| A constant c is subsumed by x+k when k ≥ c and x ranges over ℕ.
+| We keep the zero constant canonically, even for an empty supremum.
+constant-subsumed : Nat → List Monomial → Bool
+constant-subsumed _ [] = False
+constant-subsumed c (term :: rest) =
+  c <= monomial-offset term or constant-subsumed c rest
+
+
+canonical-terms : Nat → List Monomial → Polynomial
+canonical-terms c terms = canonical-terms-result c terms (constant-subsumed c terms)
+
+
+canonical-terms-result : Nat → List Monomial → Bool → Polynomial
+canonical-terms-result c terms True = Z ⊔ᵘ terms
+canonical-terms-result c terms False = c ⊔ᵘ terms
+
+
+canonical : Nat → List Monomial → Polynomial
+canonical c xs = canonical-terms c (canonical-monomials xs)
+
+
+zeroᵘ : Polynomial
+zeroᵘ = Z ⊔ᵘ []
+
+
+rigidᵘ : String → Polynomial
+rigidᵘ name = canonical Z [Rigid name +ᵘ Z]
+
+
+metaᵘ : Nat → Polynomial
+metaᵘ id = canonical Z [Flexible id +ᵘ Z]
+
+
+suc-monomial : Monomial → Monomial
+suc-monomial (x +ᵘ k) = x +ᵘ S k
+
+
+↑ᵘ : Polynomial → Polynomial
+↑ᵘ (c ⊔ᵘ xs) = canonical (S c) (map suc-monomial xs)
+
+
+_⊔_ : Polynomial → Polynomial → Polynomial
+(c ⊔ᵘ xs) ⊔ (d ⊔ᵘ ys) = canonical (max c d) (xs ++ ys)
+
+
+shiftᵘ : Nat → Polynomial → Polynomial
+shiftᵘ Z p = p
+shiftᵘ (S k) p = ↑ᵘ (shiftᵘ k p)
+
+
+join-all : List Polynomial → Polynomial
+join-all = foldl _⊔_ zeroᵘ
+
+
+constant-of : Polynomial → Nat
+constant-of (c ⊔ᵘ _) = c
+
+
+monomials-of : Polynomial → List Monomial
+monomials-of (_ ⊔ᵘ xs) = xs
+
+
+;;; II. Raw DCLevel becomes a canonical *symbolic* polynomial
+
+| A flexible DCMeta is retained as Flexible, never encoded as Rigid.
+| This is the precise distinction that rigid-only normalization cannot
+| express while solving a constraint batch.
+polynomial-of : DCLevel → Either AlgebraError Polynomial
+polynomial-of DCZero = Right zeroᵘ
+polynomial-of (DCParameter x)
+  | valid-universe-name? x = Right (rigidᵘ x)
+  | otherwise = Left (InvalidParameter x)
+polynomial-of (DCMeta id) = Right (metaᵘ id)
+polynomial-of (DCSuccessor ℓ) =
+  polynomial-of ℓ
+    | Left error = Left error
+    | Right p = Right (↑ᵘ p)
+polynomial-of (DCMaximum ℓ κ) =
+  polynomial-of ℓ
+    | Left error = Left error
+    | Right p → polynomial-of κ
+        | Left error = Left error
+        | Right q = Right (p ⊔ q)
+
+
+| Reification is deterministic and does not change the mathematical level.
+| The right spine is canonical, so different source parses have the same
+| normalized output before any assignment is attempted.
+reify-generator : Generator → DCLevel
+reify-generator (Rigid x) = DCParameter x
+reify-generator (Flexible id) = DCMeta id
+
+
+reify-monomial : Monomial → DCLevel
+reify-monomial (x +ᵘ Z) = reify-generator x
+reify-monomial (x +ᵘ S k) = DCSuccessor (reify-monomial (x +ᵘ k))
+
+
+reify-join : DCLevel → List Monomial → DCLevel
+reify-join base [] = base
+reify-join base (m :: ms) =
+  reify-join (DCMaximum base (reify-monomial m)) ms
+
+
+reify : Polynomial → DCLevel
+reify (c ⊔ᵘ terms) = reify-join (closed-constant c) terms
+
+
+closed-constant : Nat → DCLevel
+closed-constant Z = DCZero
+closed-constant (S n) = DCSuccessor (closed-constant n)
+
+
+;;; III. Dependency and support operations
+
+flexible-support-monomial : Monomial → List Nat
+flexible-support-monomial (Rigid _ +ᵘ _) = []
+flexible-support-monomial (Flexible id +ᵘ _) = [id]
+
+
+rigid-support-monomial : Monomial → List String
+rigid-support-monomial (Rigid x +ᵘ _) = [x]
+rigid-support-monomial (Flexible _ +ᵘ _) = []
+
+
+insert-nat : Nat → List Nat → List Nat
+insert-nat n [] = [n]
+insert-nat n (x :: xs)
+  | n == x = x :: xs
+  | n < x = n :: x :: xs
+  | otherwise = x :: insert-nat n xs
+
+
+insert-name : String → List String → List String
+insert-name n [] = [n]
+insert-name n (x :: xs)
+  | n == x = x :: xs
+  | unicode-before? n x = n :: x :: xs
+  | otherwise = x :: insert-name n xs
+
+
+flexible-support : Polynomial → List Nat
+flexible-support (_ ⊔ᵘ xs) =
+  foldl (λ acc m → foldl (λ ys n → insert-nat n ys)
+                         acc (flexible-support-monomial m)) [] xs
+
+
+rigid-support : Polynomial → List String
+rigid-support (_ ⊔ᵘ xs) =
+  foldl (λ acc m → foldl (λ ys n → insert-name n ys)
+                         acc (rigid-support-monomial m)) [] xs
+
+
+closed-rigid? : Polynomial → Bool
+closed-rigid? p = empty? (flexible-support p)
+
+
+occurs-flexible? : Nat → Polynomial → Bool
+occurs-flexible? id p = contains? id (flexible-support p)
+
+
+all-generators : Polynomial → List Generator
+all-generators (_ ⊔ᵘ xs) = map monomial-generator xs
+
+
+;;; IV. Polynomial observation and exact rigid comparison
+
+| The interpretation of an unsolved meta is unspecified.  This operation
+| therefore returns Nothing whenever any generator lacks a valuation.
+data Valuation :: Set
+  AtRigid : String → Nat → Valuation
+  AtMeta : Nat → Nat → Valuation
+
+
+valuation-of : Generator → List Valuation → Maybe Nat
+valuation-of _ [] = Nothing
+valuation-of (Rigid x) (AtRigid y n :: rest)
+  | x == y = Just n
+  | otherwise = valuation-of (Rigid x) rest
+valuation-of (Flexible x) (AtMeta y n :: rest)
+  | x == y = Just n
+  | otherwise = valuation-of (Flexible x) rest
+valuation-of x (_ :: rest) = valuation-of x rest
+
+
+value-of-monomial : List Valuation → Monomial → Maybe Nat
+value-of-monomial ρ (x +ᵘ k) =
+  valuation-of x ρ
+    | Nothing = Nothing
+    | Just n = Just (n + k)
+
+
+value-of-polynomial : List Valuation → Polynomial → Maybe Nat
+value-of-polynomial ρ (c ⊔ᵘ xs) = value-of-terms ρ c xs
+
+
+value-of-terms : List Valuation → Nat → List Monomial → Maybe Nat
+value-of-terms _ c [] = Just c
+value-of-terms ρ c (x :: xs) =
+  value-of-monomial ρ x
+    | Nothing = Nothing
+    | Just n = value-of-terms ρ (max c n) xs
+
+
+| When all metas disappear we use the *existing* exact rigid checker.
+| This avoids a second and potentially divergent equality authority.
+rigid-comparison : Polynomial → Polynomial → LevelDecision
+rigid-comparison p q
+  | not (closed-rigid? p) = Unknown
+  | not (closed-rigid? q) = Unknown
+  | otherwise = decide-level-constraint (SameLevel (reify p) (reify q))
+
+
+rigid-below : Polynomial → Polynomial → LevelDecision
+rigid-below p q
+  | not (closed-rigid? p) = Unknown
+  | not (closed-rigid? q) = Unknown
+  | otherwise = decide-level-constraint (BelowLevel (reify p) (reify q))
+
+
+;;; V. Stable syntactic fingerprints: never used as typing authority
+
+polynomial-same? : Polynomial → Polynomial → Bool
+polynomial-same? (c ⊔ᵘ xs) (d ⊔ᵘ ys) =
+  c == d and monomials-same? xs ys
+
+
+monomials-same? : List Monomial → List Monomial → Bool
+monomials-same? [] [] = True
+monomials-same? [] (_ :: _) = False
+monomials-same? (_ :: _) [] = False
+monomials-same? ((x +ᵘ k) :: xs) ((y +ᵘ j) :: ys) =
+  generator=? x y and k == j and monomials-same? xs ys
+
+
+| Normalization is idempotent; this is an executable check, not the
+| universally quantified correctness theorem of the polynomial algebra.
+canonical-idempotent? : Polynomial → Bool
+canonical-idempotent? (c ⊔ᵘ ms) =
+  polynomial-same? (canonical c ms)
+                   (let (d ⊔ᵘ ns) = canonical c ms in canonical d ns)
+
+
+| An elaborator may use this to detect malformed canonical input, but
+| cannot thereby construct an inhabitant of a kernel equality judgment.
+canonical-input? : Polynomial → Bool
+canonical-input? p =
+  let (c ⊔ᵘ xs) = p in polynomial-same? p (canonical c xs)
+
+
+;;; VI. Algebraic laws as executable sanity checks
+
+law-join-idempotent : Polynomial → Bool
+law-join-idempotent p = polynomial-same? (p ⊔ p) (canonicalize p)
+
+
+law-join-commutative : Polynomial → Polynomial → Bool
+law-join-commutative p q = polynomial-same? (p ⊔ q) (q ⊔ p)
+
+
+law-join-associative : Polynomial → Polynomial → Polynomial → Bool
+law-join-associative p q r =
+  polynomial-same? ((p ⊔ q) ⊔ r) (p ⊔ (q ⊔ r))
+
+
+law-successor-join : Polynomial → Polynomial → Bool
+law-successor-join p q =
+  polynomial-same? (↑ᵘ (p ⊔ q)) ((↑ᵘ p) ⊔ (↑ᵘ q))
+
+
+canonicalize : Polynomial → Polynomial
+canonicalize (c ⊔ᵘ xs) = canonical c xs
+
+
+| The rigid checker is authoritative even when canonical structures
+| happen to be unequal; rigid functional equivalence is broader than
+| textual equality of arbitrary input syntax.
+rigid-equivalent? : DCLevel → DCLevel → LevelDecision
+rigid-equivalent? ℓ κ = decide-level-constraint (SameLevel ℓ κ)
+
+
+rigid-ordered? : DCLevel → DCLevel → LevelDecision
+rigid-ordered? ℓ κ = decide-level-constraint (BelowLevel ℓ κ)

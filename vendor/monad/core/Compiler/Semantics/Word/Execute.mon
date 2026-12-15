@@ -1,0 +1,415 @@
+;;; Execute.mon --- Concrete word-level RuntimeHIR interpreter with effect trace
+
+:author Laluxx
+:version 0.12.0
+:keywords compiler operational semantics CFG phi edges calls word refinement
+
+;;; Commentary:
+
+| This interpreter executes the EXISTING RuntimeHIR syntax. It does not
+| define another HIR, operation enum, or foreign signature algebra.
+| Each primitive instruction passes through the independent dual-model
+| evaluator. Calls are external observations supplied as a reply ledger,
+| never invented pure functions. The ledger is consumed in exact order.
+|
+| Block parameters are assigned simultaneously: the complete predecessor
+| edge's atoms are read before writing any destination binder. This matters
+| for swaps and self-loops. A bounded fuel is consumed on each block entry;
+| infinite loops cannot be mistaken for successful termination.
+|
+| This model witnesses concrete source-HIR behavior. Cycle 9's SSA erasure
+| auditor checks *structure*, but native binary equivalence still requires
+| a separate executable machine-code simulation/proof. This module does
+| not claim native code was executed by monadc.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Refinement
+
+module Compiler.Semantics.Word.Execute where
+
+
+;;; I. Observable foreign interactions, never silently pure
+
+data ExternalReply :: Set
+  Reply : String → List TypedWord → TypedWord → ExternalReply
+
+data ExternalEvent :: Set
+  Called : Nat → String → List TypedWord → TypedWord → ExternalEvent
+
+reply-name : ExternalReply → String
+reply-name (Reply name _ _) = name
+
+reply-inputs : ExternalReply → List TypedWord
+reply-inputs (Reply _ arguments _) = arguments
+
+reply-result : ExternalReply → TypedWord
+reply-result (Reply _ _ result) = result
+
+event-ordinal : ExternalEvent → Nat
+event-ordinal (Called ordinal _ _ _) = ordinal
+
+event-name : ExternalEvent → String
+event-name (Called _ name _ _) = name
+
+event-inputs : ExternalEvent → List TypedWord
+event-inputs (Called _ _ inputs _) = inputs
+
+event-result : ExternalEvent → TypedWord
+event-result (Called _ _ _ result) = result
+
+external-event=? : ExternalEvent → ExternalEvent → Bool
+external-event=? (Called i name args result)
+                 (Called j other inputs returned) =
+  i == j and primStringEquality name other and
+  same-typed-words? args inputs and same-typed-word? result returned
+
+external-events=? : List ExternalEvent → List ExternalEvent → Bool
+external-events=? [] [] = True
+external-events=? (x ∷ xs) (y ∷ ys) =
+  external-event=? x y and external-events=? xs ys
+external-events=? _ _ = False
+
+
+;;; II. Fail-closed operational errors
+
+data ExecutionError :: Set
+  InvalidRuntimeProgram : RuntimeError → ExecutionError
+  WrongParameterArity : Nat → Nat → ExecutionError
+  InvalidParameterAt : Nat → WordError → ExecutionError
+  MissingLocalAt : BlockId → LocalId → ExecutionError
+  MissingParameterAt : BlockId → ParamId → ExecutionError
+  WrongAtomAt : BlockId → RuntimeType → RuntimeType → ExecutionError
+  InvalidAtomAt : BlockId → WordError → ExecutionError
+  MissingBlockAt : BlockId → ExecutionError
+  WrongEdgeArity : BlockId → Nat → Nat → ExecutionError
+  WrongInstruction : BlockId → Nat → RefinementError → ExecutionError
+  MissingPrimitiveSignature : BlockId → Nat → Operation → ExecutionError
+  MissingForeignSignature : BlockId → Nat → String → ExecutionError
+  MissingForeignReply : String → ExecutionError
+  ForeignReplyOrder : String → String → ExecutionError
+  ForeignReplyArguments : String → ExecutionError
+  ForeignReplyType : String → RuntimeType → RuntimeType → ExecutionError
+  ForeignReplyMalformed : String → WordError → ExecutionError
+  NonBooleanConditionAt : BlockId → ExecutionError
+  ExecutionFuelExhausted : BlockId → ExecutionError
+  UnconsumedReply : String → ExecutionError
+  WrongReturnAt : BlockId → ExecutionError
+
+
+;;; III. Machine state, canonical nominal lookup and immutable writes
+
+data WordState :: Set
+  State : BlockId → List (ParamId, TypedWord) →
+          List (LocalId, TypedWord) →
+          List ExternalReply → List ExternalEvent → WordState
+
+state-location : WordState → BlockId
+state-location (State block _ _ _ _) = block
+
+state-parameters : WordState → List (ParamId, TypedWord)
+state-parameters (State _ params _ _ _) = params
+
+state-locals : WordState → List (LocalId, TypedWord)
+state-locals (State _ _ locals _ _) = locals
+
+state-replies : WordState → List ExternalReply
+state-replies (State _ _ _ replies _) = replies
+
+state-events : WordState → List ExternalEvent
+state-events (State _ _ _ _ events) = events
+
+lookup-word : Nat → List (Nat, TypedWord) → Maybe TypedWord
+lookup-word _ [] = Nothing
+lookup-word wanted ((id , value) ∷ rest)
+  | wanted == id -> Just value
+lookup-word wanted (_ ∷ rest) = lookup-word wanted rest
+
+write-local : LocalId → TypedWord → WordState → WordState
+write-local id value (State block params locals replies events) =
+  State block params ((id , value) ∷ locals) replies events
+
+write-locals : List (LocalId, TypedWord) → WordState → WordState
+write-locals [] state = state
+write-locals ((id , word) ∷ rest) state =
+  write-locals rest (write-local id word state)
+
+state-with-location : BlockId → WordState → WordState
+state-with-location block (State _ params locals replies events) =
+  State block params locals replies events
+
+consume-reply : WordState → ExternalEvent → WordState
+consume-reply (State block params locals (reply ∷ remaining) events)
+              event =
+  State block params locals remaining (events ++ [event])
+consume-reply state _ = state
+
+
+;;; IV. Parameters and literals checked at the canonical type boundary
+
+bind-entry-parameters : Nat → List RuntimeParameter → List TypedWord →
+                        Either ExecutionError (List (ParamId, TypedWord))
+bind-entry-parameters _ [] [] = Right []
+bind-entry-parameters index (parameter ∷ parameters) (word ∷ words) =
+  check-typed-argument index (parameter-representation parameter) word
+    | Left err = Left (InvalidParameterAt index err)
+    | Right accepted =
+        bind-entry-parameters (S index) parameters words
+          | Left err = Left err
+          | Right remaining =
+              Right ((parameter-identity parameter , accepted) ∷ remaining)
+bind-entry-parameters _ params values =
+  Left (WrongParameterArity (length params) (length values))
+
+read-atom : WordState → RuntimeType → RuntimeAtom →
+            Either ExecutionError TypedWord
+read-atom state typ (LiteralAtom literal) =
+  check-word-literal typ literal
+    | Left err = Left (InvalidAtomAt (state-location state) err)
+    | Right value = Right value
+read-atom state typ (LocalAtom name) =
+  lookup-word name (state-locals state)
+    | Nothing = Left (MissingLocalAt (state-location state) name)
+    | Just value
+      | runtime-type=? (typed-kind value) typ -> Right value
+      | otherwise -> Left
+          (WrongAtomAt (state-location state) typ (typed-kind value))
+read-atom state typ (ParamAtom name) =
+  lookup-word name (state-parameters state)
+    | Nothing = Left (MissingParameterAt (state-location state) name)
+    | Just value
+      | runtime-type=? (typed-kind value) typ -> Right value
+      | otherwise -> Left
+          (WrongAtomAt (state-location state) typ (typed-kind value))
+
+read-atoms : WordState → List RuntimeType → List RuntimeAtom →
+             Either ExecutionError (List TypedWord)
+read-atoms _ [] [] = Right []
+read-atoms state (typ ∷ types) (atom ∷ atoms) =
+  read-atom state typ atom
+    | Left err = Left err
+    | Right value =
+        read-atoms state types atoms
+          | Left err = Left err
+          | Right remaining = Right (value ∷ remaining)
+read-atoms state types atoms =
+  Left (WrongEdgeArity (state-location state)
+                      (length types) (length atoms))
+
+
+;;; V. Block arguments are staged before any destination writes
+
+bind-block-arguments : List RuntimeBinder → List TypedWord →
+  List (LocalId, TypedWord)
+bind-block-arguments [] [] = []
+bind-block-arguments (binder ∷ binders) (value ∷ values) =
+  (binder-identity binder , value) ∷ bind-block-arguments binders values
+bind-block-arguments _ _ = []
+
+transfer-edge : RuntimeFunction → WordState → RuntimeTarget →
+                Either ExecutionError WordState
+transfer-edge function state edge =
+  find-runtime-block (runtime-target-name edge) (runtime-blocks function)
+    | Nothing = Left (MissingBlockAt (runtime-target-name edge))
+    | Just destination =
+        read-atoms state
+          (binder-representations (runtime-block-parameters destination))
+          (runtime-target-arguments edge)
+          | Left err = Left err
+          | Right staged =
+              Right (state-with-location (runtime-target-name edge)
+                (write-locals
+                  (bind-block-arguments (runtime-block-parameters destination)
+                                        staged)
+                  state))
+
+
+;;; VI. Call result and effect trace after exactly one reply
+
+foreign-call : WordState → String → List TypedWord → RuntimeType →
+               Either ExecutionError (TypedWord, WordState)
+foreign-call state name actual expected =
+  state-replies state
+    | [] = Left (MissingForeignReply name)
+    | Reply other planned returned ∷ rest
+      | not (primStringEquality name other) ->
+          Left (ForeignReplyOrder name other)
+      | not (same-typed-words? actual planned) ->
+          Left (ForeignReplyArguments name)
+      | not (runtime-type=? expected (typed-kind returned)) ->
+          Left (ForeignReplyType name expected (typed-kind returned))
+      | otherwise ->
+          check-typed-word returned
+            | Left err = Left (ForeignReplyMalformed name err)
+            | Right accepted =
+                Called (length (state-events state)) name actual accepted
+                  | event ->
+                      Right (accepted , consume-reply state event)
+
+
+;;; VII. Instruction transitions; each pure step is dual-checked
+
+execute-instruction : RuntimeFunction → Nat → RuntimeInstruction →
+                      WordState → Either ExecutionError WordState
+execute-instruction function index
+                    (HPrimitive binder operation operands) state =
+  primitive-signature (binder-representation binder) operation
+    | Nothing = Left (MissingPrimitiveSignature
+                       (state-location state) index operation)
+    | Just signature =
+        read-atoms state (signature-arguments signature) operands
+          | Left err = Left err
+          | Right arguments =
+              check-primitive-step (binder-representation binder)
+                                   operation arguments
+                | Left err = Left (WrongInstruction
+                                   (state-location state) index err)
+                | Right step =
+                    Right (write-local (binder-identity binder)
+                                       (checked-result step) state)
+execute-instruction function index
+                    (HCall binder symbol operands) state =
+  find-runtime-foreign symbol (runtime-foreigns function)
+    | Nothing = Left (MissingForeignSignature
+                       (state-location state) index symbol)
+    | Just foreign =
+        read-atoms state (foreign-arguments foreign) operands
+          | Left err = Left err
+          | Right arguments =
+              foreign-call state symbol arguments (foreign-result foreign)
+                | Left err = Left err
+                | Right (value , afterCall) =
+                    Right (write-local (binder-identity binder) value afterCall)
+
+execute-instructions : RuntimeFunction → Nat →
+  List RuntimeInstruction → WordState → Either ExecutionError WordState
+execute-instructions _ _ [] state = Right state
+execute-instructions function index (head ∷ rest) state =
+  execute-instruction function index head state
+    | Left err = Left err
+    | Right next = execute-instructions function (S index) rest next
+
+
+;;; VIII. Observable completion; exhausted fuel is a failure
+
+data ConcreteOutcome :: Set
+  Complete : TypedWord → List ExternalEvent → ConcreteOutcome
+  Aborted : Nat → List ExternalEvent → ConcreteOutcome
+
+outcome-events : ConcreteOutcome → List ExternalEvent
+outcome-events (Complete _ events) = events
+outcome-events (Aborted _ events) = events
+
+outcome-value : ConcreteOutcome → Maybe TypedWord
+outcome-value (Complete value _) = Just value
+outcome-value (Aborted _ _) = Nothing
+
+same-outcome? : ConcreteOutcome → ConcreteOutcome → Bool
+same-outcome? (Complete x events) (Complete y other) =
+  same-typed-word? x y and external-events=? events other
+same-outcome? (Aborted code events) (Aborted other trace) =
+  code == other and external-events=? events trace
+same-outcome? _ _ = False
+
+check-no-leftover-replies : WordState → Either ExecutionError ()
+check-no-leftover-replies state =
+  state-replies state
+    | [] = Right ()
+    | Reply name _ _ ∷ _ = Left (UnconsumedReply name)
+
+execute-terminator : Nat → RuntimeFunction → RuntimeTerminator →
+                     WordState → Either ExecutionError ConcreteOutcome
+execute-terminator fuel function (HJump edge) state =
+  transfer-edge function state edge
+    | Left err = Left err
+    | Right next = execute-block fuel function next
+execute-terminator fuel function (HBranch test yes no) state =
+  read-atom state Boolean64 test
+    | Left _ = Left (NonBooleanConditionAt (state-location state))
+    | Right boolean =
+        word-bool (typed-bits boolean)
+          | Nothing = Left (NonBooleanConditionAt (state-location state))
+          | Just True = execute-terminator fuel function (HJump yes) state
+          | Just False = execute-terminator fuel function (HJump no) state
+execute-terminator _ function (HReturn atom) state =
+  read-atom state (runtime-result function) atom
+    | Left _ = Left (WrongReturnAt (state-location state))
+    | Right value =
+        check-no-leftover-replies state
+          | Left err = Left err
+          | Right _ = Right (Complete value (state-events state))
+execute-terminator _ _ (HTrap code) state =
+  check-no-leftover-replies state
+    | Left err = Left err
+    | Right _ = Right (Aborted code (state-events state))
+
+execute-block : Nat → RuntimeFunction → WordState →
+                Either ExecutionError ConcreteOutcome
+execute-block Z _ state = Left (ExecutionFuelExhausted (state-location state))
+execute-block (S fuel) function state =
+  find-runtime-block (state-location state) (runtime-blocks function)
+    | Nothing = Left (MissingBlockAt (state-location state))
+    | Just block =
+        execute-instructions function 0
+          (runtime-block-instructions block) state
+          | Left err = Left err
+          | Right afterInstructions =
+              execute-terminator fuel function
+                (runtime-block-terminator block) afterInstructions
+
+
+;;; IX. One public checked source-level interpreter
+
+execute-runtime-words : Nat → RuntimeFunction → List TypedWord →
+  List ExternalReply → Either ExecutionError ConcreteOutcome
+execute-runtime-words fuel function arguments replies =
+  check-runtime-hir function
+    | Left err = Left (InvalidRuntimeProgram err)
+    | Right _ =
+        bind-entry-parameters 0 (runtime-parameters function) arguments
+          | Left err = Left err
+          | Right parameters =
+              execute-block fuel function
+                (State (runtime-entry function) parameters [] replies [])
+
+runtime-word-accepts? : Nat → RuntimeFunction → List TypedWord →
+                        List ExternalReply → Bool
+runtime-word-accepts? fuel function arguments replies =
+  execute-runtime-words fuel function arguments replies
+    | Left _ = False
+    | Right _ = True
+
+runtime-word-rejects? : Nat → RuntimeFunction → List TypedWord →
+                        List ExternalReply → Bool
+runtime-word-rejects? fuel function arguments replies =
+  not (runtime-word-accepts? fuel function arguments replies)
+
+runtime-word-observed-call-count : ConcreteOutcome → Nat
+runtime-word-observed-call-count outcome = length (outcome-events outcome)
+
+
+;;; X. Safety and semantic boundaries
+
+| 1. Every pure instruction checks the canonical and independent circuit.
+| 2. Every foreign call consumes exactly one observable reply with the
+|    expected symbol, argument words, and declared runtime result type.
+| 3. Source typing uses existing RuntimeHIR admission; the Core kernel's
+|    dependent judgments must be replayed separately by the driver.
+| 4. Block parameters have parallel assignment semantics. A Phi swap
+|    never becomes two consecutive destructive register writes here.
+| 5. A forged public State/Scalar is not accepted at the public entry:
+|    its original declarations and arguments are checked again.
+| 6. Fuel exhaustion returns an error, not proof of a loop's termination.
+| 7. Passing this interpreter does not establish object-code simulation.

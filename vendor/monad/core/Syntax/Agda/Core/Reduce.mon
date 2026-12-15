@@ -1,0 +1,290 @@
+;;; Reduce.mon --- An executable head-reduction machine in Monad
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core evaluation beta zeta sigma J normalization
+
+;;; Commentary:
+
+ The first Monad-native evaluator over Term n. It is intentionally separate
+ from *type checking*: the latter may compare only checked, universe-closed
+ terms. Evaluation is fuel-bounded and can return Exhausted, never a fake
+ equality witness. Agda.Core.Reduce uses a richer environment/stack machine;
+ this evaluator is an initial implementation for the shared λΠΣ𝒰Id grammar.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Logic.Derivation.ScopedKernel
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Reduce.ConstructorCase
+
+module Syntax.Agda.Core.Reduce where
+
+
+;;; I. Computational head rules, not propositional axioms
+
+step : (n : Nat) → Term n → Maybe (Term n)
+step n (SCApplication function argument) =
+  step-application-result n function argument (step n function)
+step n (SCFirst value) = step-first-result n value (step n value)
+step n (SCSecond value) = step-second-result n value (step n value)
+step n (SCLet _ value body) = Just (instantiate n body value)
+step n (SCAnnotation term _) = Just term
+step n (SCJ typ value motive base target path) =
+  step-identity-result n typ value motive base target path (step n path)
+step n (SCCase scrutinee motive branches) =
+  step-case-result n scrutinee motive branches (step n scrutinee)
+step n (SCProjection field record) =
+  step-projection-result n field record (step n record)
+step _ _ = Nothing
+
+step-application-result : (n : Nat) → Term n → Term n → Maybe (Term n) →
+                          Maybe (Term n)
+step-application-result n (SCLambda _ body) argument _ =
+  Just (instantiate n body argument)
+step-application-result _ function argument (Just function_prime) =
+  Just (application-term function_prime argument)
+step-application-result _ _ _ Nothing = Nothing
+
+application-term : Term n → Term n → Term n
+application-term function argument = SCApplication function argument
+
+step-first-result : (n : Nat) → Term n → Maybe (Term n) → Maybe (Term n)
+step-first-result _ (SCPair first _ _) _ = Just first
+step-first-result _ _ (Just value_prime) = Just (first-term value_prime)
+step-first-result _ _ Nothing = Nothing
+
+first-term : Term n → Term n
+first-term value = SCFirst value
+
+step-second-result : (n : Nat) → Term n → Maybe (Term n) → Maybe (Term n)
+step-second-result _ (SCPair _ second _) _ = Just second
+step-second-result _ _ (Just value_prime) = Just (second-term value_prime)
+step-second-result _ _ Nothing = Nothing
+
+second-term : Term n → Term n
+second-term value = SCSecond value
+
+step-identity-result : (n : Nat) → Term n → Term n → Term (S (S n)) →
+                       Term n → Term n → Term n → Maybe (Term n) →
+                       Maybe (Term n)
+step-identity-result _ _ _ _ base _ (SCReflexivity _ _) _ = Just base
+step-identity-result _ typ value motive base target path (Just path_prime) =
+  Just (identity-elim-term typ value motive base target path_prime)
+step-identity-result _ _ _ _ _ _ _ Nothing = Nothing
+
+identity-elim-term : Term n → Term n → Term (S (S n)) →
+                     Term n → Term n → Term n → Term n
+identity-elim-term typ value motive base target path =
+  SCJ typ value motive base target path
+
+step-case-result : (n : Nat) → Term n → Term (S n) →
+                   List (Nat, Term n) → Maybe (Term n) → Maybe (Term n)
+step-case-result _ (SCConstructor constructor arguments) _ branches _ =
+  reduce-constructor-case constructor arguments branches
+step-case-result _ scrutinee motive branches (Just next) =
+  Just (case-term next motive branches)
+step-case-result _ _ _ _ Nothing = Nothing
+
+case-term : Term n → Term (S n) → List (Nat, Term n) → Term n
+case-term scrutinee motive branches = SCCase scrutinee motive branches
+
+step-projection-result : (n : Nat) → Nat → Term n → Maybe (Term n) →
+                         Maybe (Term n)
+step-projection-result _ field (SCRecordValue record fields) _ =
+  project-record field (SCRecordValue record fields)
+step-projection-result _ field record (Just next) =
+  Just (projection-term field next)
+step-projection-result _ _ _ Nothing = Nothing
+
+projection-term : Nat → Term n → Term n
+projection-term field record = SCProjection field record
+
+;;; II. Bounded weak-head normalization
+
+data EvalError :: Set
+  Exhausted : EvalError
+
+whnf : (fuel : Nat) → (n : Nat) → Term n →
+       Either EvalError (Term n)
+whnf fuel n term = whnf-result fuel n term (step n term)
+
+whnf-result : (fuel : Nat) → (n : Nat) → Term n → Maybe (Term n) →
+             Either EvalError (Term n)
+whnf-result _ _ term Nothing = Right term
+whnf-result Z _ _ (Just _) = Left Exhausted
+whnf-result (S fuel) n _ (Just next) =
+  whnf-result fuel n next (step n next)
+
+
+;;; III. Full normalization, under binders
+
+| normalize traverses *every* SCExpr constructor, including the two-binder
+| motive of J. No `other → other` shortcut may conceal unsubstituted terms.
+normalize : (fuel : Nat) → (n : Nat) → Term n →
+            Either EvalError (Term n)
+normalize Z _ _ = Left Exhausted
+normalize (S fuel) n term =
+  whnf fuel n term
+    | Left error = Left error
+    | Right head = normalize-head fuel n head
+
+normalize-arguments : Nat → Nat → List (Term n) →
+                      Either EvalError (List (Term n))
+normalize-arguments _ _ [] = Right []
+normalize-arguments fuel n (argument ∷ rest) =
+  normalize fuel n argument
+    | Left error = Left error
+    | Right argument_prime =
+        normalize-arguments fuel n rest
+          | Left error = Left error
+          | Right rest_prime =
+              Right (argument_prime ∷ rest_prime)
+
+normalize-fields : Nat → Nat → List (Nat, Term n) →
+                   Either EvalError (List (Nat, Term n))
+normalize-fields _ _ [] = Right []
+normalize-fields fuel n ((field, value) ∷ rest) =
+  normalize fuel n value
+    | Left error = Left error
+    | Right value_prime =
+        normalize-fields fuel n rest
+          | Left error = Left error
+          | Right rest_prime =
+              Right ((field, value_prime) ∷ rest_prime)
+
+normalize-head : Nat → Nat → Term n → Either EvalError (Term n)
+normalize-head _ _ (SCVariable index) = Right (SCVariable index)
+normalize-head _ _ (SCGlobal id) = Right (SCGlobal id)
+normalize-head _ _ (SCSort level) = Right (SCSort level)
+normalize-head fuel n (SCProduct typ body) =
+  normalize fuel n typ
+    | Left error = Left error
+    | Right typ_prime =
+        normalize fuel (S n) body
+          | Left error = Left error
+          | Right body_prime = Right (SCProduct typ_prime body_prime)
+normalize-head fuel n (SCLambda typ body) =
+  normalize fuel n typ
+    | Left error = Left error
+    | Right typ_prime =
+        normalize fuel (S n) body
+          | Left error = Left error
+          | Right body_prime = Right (SCLambda typ_prime body_prime)
+normalize-head fuel n (SCApplication function argument) =
+  normalize fuel n function
+    | Left error = Left error
+    | Right function_prime =
+        normalize fuel n argument
+          | Left error = Left error
+          | Right argument_prime =
+              normalize-step fuel n
+                (application-term function_prime argument_prime)
+normalize-head fuel n (SCSum typ body) =
+  normalize fuel n typ
+    | Left error = Left error
+    | Right typ_prime =
+        normalize fuel (S n) body
+          | Left error = Left error
+          | Right body_prime = Right (SCSum typ_prime body_prime)
+normalize-head fuel n (SCPair first second pair-type) =
+  normalize fuel n first
+    | Left error = Left error
+    | Right first_prime =
+        normalize fuel n second
+          | Left error = Left error
+          | Right second_prime =
+              normalize fuel n pair-type
+                | Left error = Left error
+                | Right pair_type_prime =
+                    Right (SCPair first_prime second_prime pair_type_prime)
+normalize-head fuel n (SCFirst input-pair) =
+  normalize fuel n input-pair
+    | Left error = Left error
+    | Right pair_prime = normalize-step fuel n (first-term pair_prime)
+normalize-head fuel n (SCSecond input-pair) =
+  normalize fuel n input-pair
+    | Left error = Left error
+    | Right pair_prime = normalize-step fuel n (second-term pair_prime)
+normalize-head _ _ SCUnit = Right SCUnit
+normalize-head _ _ SCStar = Right SCStar
+normalize-head fuel n (SCIdentity typ left right) =
+  normalize fuel n typ
+    | Left error = Left error
+    | Right typ_prime =
+        normalize fuel n left
+          | Left error = Left error
+          | Right left_prime =
+              normalize fuel n right
+                | Left error = Left error
+                | Right right_prime =
+                    Right (SCIdentity typ_prime left_prime right_prime)
+normalize-head fuel n (SCReflexivity typ value) =
+  normalize fuel n typ
+    | Left error = Left error
+    | Right typ_prime =
+        normalize fuel n value
+          | Left error = Left error
+          | Right value_prime = Right (SCReflexivity typ_prime value_prime)
+normalize-head fuel n (SCJ typ value motive base target path) =
+  normalize fuel n typ
+    | Left error = Left error
+    | Right typ_prime =
+        normalize fuel n value
+          | Left error = Left error
+          | Right value_prime =
+              normalize fuel (S (S n)) motive
+                | Left error = Left error
+                | Right motive_prime =
+                    normalize fuel n base
+                      | Left error = Left error
+                      | Right base_prime =
+                          normalize fuel n target
+                            | Left error = Left error
+                            | Right target_prime =
+                                normalize fuel n path
+                                  | Left error = Left error
+                                  | Right path_prime =
+                                      normalize-step fuel n (SCJ typ_prime value_prime motive_prime base_prime target_prime path_prime)
+normalize-head fuel n (SCConstructor id arguments) =
+  normalize-arguments fuel n arguments
+    | Left error = Left error
+    | Right arguments_prime =
+        Right (SCConstructor id arguments_prime)
+normalize-head fuel n (SCRecordValue id fields) =
+  normalize-fields fuel n fields
+    | Left error = Left error
+    | Right fields_prime = Right (SCRecordValue id fields_prime)
+normalize-head fuel n (SCProjection field record) =
+  normalize fuel n record
+    | Left error = Left error
+    | Right record_prime =
+        normalize-step fuel n (projection-term field record_prime)
+normalize-head fuel n (SCCase scrutinee motive branches) =
+  normalize fuel n scrutinee
+    | Left error = Left error
+    | Right scrutinee_prime =
+        normalize fuel (S n) motive
+          | Left error = Left error
+          | Right motive_prime =
+              normalize-fields fuel n branches
+                | Left error = Left error
+                | Right branches_prime =
+                    normalize-step fuel n
+                      (case-term scrutinee_prime motive_prime branches_prime)
+normalize-head fuel n (SCLet _ value body) =
+  normalize fuel n (instantiate n body value)
+normalize-head fuel n (SCAnnotation term _) = normalize fuel n term
+
+normalize-step : Nat → Nat → Term n → Either EvalError (Term n)
+normalize-step fuel n term =
+  step n term
+    | Nothing = Right term
+    | Just next = normalize fuel n next
+

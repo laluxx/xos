@@ -1,0 +1,393 @@
+;;; Substitution.mon --- Scope-indexed substitutions and proof-preserving instantiation
+
+:author   Laluxx
+:version  0.1.0
+:keywords derivations intrinsic-typing substitution de-bruijn weakening binders proof-preservation
+
+;;; Commentary:
+
+ Abstract
+
+ Substitution is not textual replacement. A substitution Γ ⇒ Δ maps each
+ typed variable of Γ to a well-typed term in Δ. It preserves the result
+ type by construction and cannot capture a binder: extending a substitution
+ under λ shifts every old image into Δ ▷ A and maps the new variable Here
+ to itself. These operations are written wholly in Monad, independently of
+ the reader, the unifier, and the ambient sealed =Proof= constructor.
+
+ A finite environment is preferable here to an opaque polymorphic
+ function: it has an inspectable inductive structure, a structurally
+ recursive lookup, an explicit identity, and an auditable composition.
+ It also makes repeated assignments to different variables of the same
+ type unambiguous. No string-based binder lookup is involved.
+
+ Formal calculus
+
+                   Γ ⊢ σ : Δ       Γ ⊢ i : A
+                ─────────────────────────────  Lookup
+                         Δ ⊢ σ(i) : A
+
+                 Γ ⊢ σ : Δ       Γ ▷ A ⊢ Here : A
+              ─────────────────────────────────────  Lift
+                    Γ ▷ A ⊢ σ↑ : Δ ▷ A
+
+                  Γ ⊢ e : A       Γ ⊢ σ : Δ
+                ─────────────────────────────  Subst
+                         Δ ⊢ e[σ] : A
+
+ Note that =Γ ⊢ σ : Δ= is a meta-judgment about an environment whose
+ SOURCE variables are in Γ and whose images live in Δ. The notation does
+ not alter or expand the trusted kernel's typing rules. Under a binder:
+
+   (λx. e)[σ] ≡ λx. e[σ↑]
+   σ↑(Here) ≡ Local Here
+   σ↑(There i) ≡ weaken (σ(i))
+
+ Source and destination contexts are explicit indices. These equalities
+ specify what the implementation must compute; they are not registered
+ as axioms or automatically imported into ambient definitional equality.
+
+ Substitution algebra
+
+   e[id]                 ≡ e                            Identity
+   e[σ][τ]               ≡ e[σ ; τ]                      Composition
+   (λx. body) argument   ↦ body[Here := argument]       β
+   rename ρ e            ≡ e[map ρ id]                  Renaming
+
+ Composition order is left-to-right: =compose-sub σ τ= first applies σ,
+ then τ. The proof-relevant form of these equations transports a value
+ =Derives Γ e A= into =Derives Δ (subst-judged σ e) A=. The output
+ judgment is indexed by the EXACT substituted expression, not just A.
+
+ The proof transformer is derivable by induction on the five constructors
+ of =Derives=. In the variable case, it uses the proof obtained from the
+ corresponding intrinsically typed environment image. In the lambda case,
+ it lifts σ under the binder. It is not a conversion from untrusted
+ Boolean results or from a search outcome into proof evidence.
+
+ Distinct boundaries
+
+ The terms in this module inhabit the five-rule object language of
+ =Logic.Derivation.Indexed= and =Logic.Derivation.Judgment=. In particular,
+ this is not a complete dependent Π/Σ substitution calculus, higher-order
+ metavariable assignment, normalization-by-evaluation, or an extension
+ of the universe hierarchy. Full dependent substitution additionally
+ requires terms indexed by contexts of types depending on earlier terms,
+ and must be checked by the production monadc typechecker. The native
+ compiler's treatment of these GADT indices remains UNVERIFIED.
+
+;;; Navigation:
+
+  Substitution · typed, capture-free environments
+  ├─ Finite simultaneous substitutions and lookup
+  ├─ Weakening, binder lifting and environment composition
+  ├─ Capture-avoiding term substitution and β contraction
+  ├─ Erasure and expression-indexed derivation transport
+  └─ Executable laws and independent-checker examples
+
+;;; Code:
+
+import Data.Bool
+import Data.Eq
+import Data.Tuple
+import Logic.Derivation
+import Logic.Derivation.Indexed
+import Logic.Derivation.Judgment
+
+module Logic.Derivation.Substitution where
+  :types
+    Substitution
+  :constructors
+    NoImages ExtendImages
+  :environments
+    identity-sub lookup-image rename-images lift-images compose-images
+  :terms
+    substitute-term substitute-top contract-head
+  :judgments
+    erase-typed substitute-expression derive-typed substitute-derivation
+  :examples
+    beta-body beta-reduced captured-body capture-free
+    open-addition-evidence closed-addition-evidence
+  :unexported
+    composition-left-result composition-right-result
+
+
+;;; Finite simultaneous substitutions
+
+| =Substitution Γ Δ= supplies precisely one typed image in Δ for every
+| binding of Γ. Constructor indices forbid omissions and type changes.
+| =ExtendImages= puts the newest binding's image at the head.
+;;; I. Mathematical declarations and constructors
+
+data Substitution :: Scope → Scope → Set
+  NoImages     : Substitution Empty delta
+  ExtendImages : Substitution gamma delta → Typed delta a →
+                 Substitution (Push a gamma) delta
+
+
+| The constructor =Here= selects the newest image. =There= skips it.
+lookup-image : Substitution gamma delta → Member gamma a → Typed delta a
+lookup-image NoImages _ = error "lookup-image: impossible empty substitution lookup"
+lookup-image (ExtendImages _ value) Here = value
+lookup-image (ExtendImages older _) (There position) = lookup-image older position
+
+
+| Transport a complete environment by the existing, typed embedding.
+| Each image is renamed exactly once; the source telescope is unchanged.
+rename-images : Embedding delta epsilon → Substitution gamma delta →
+                        Substitution gamma epsilon
+rename-images _ NoImages = NoImages
+rename-images embedding (ExtendImages older value) =
+    ExtendImages (rename-images embedding older) (rename-term embedding value)
+
+
+| Under λ, existing images must be weakened; the freshly bound variable
+| must remain =Here=, even if an older variable has the same type.
+lift-images : Substitution gamma delta →
+                      Substitution (Push a gamma) (Push a delta)
+lift-images images =
+    ExtendImages (rename-images (SkipEmbed IdEmbed) images) (Local Here)
+
+
+| The identity environment is generated structurally, not by a cast.
+identity-sub : (gamma : Scope) → Substitution gamma gamma
+identity-sub Empty = NoImages
+identity-sub (Push _ outer) = lift-images (identity-sub outer)
+
+
+| In =σ ; τ= the second environment transforms the images of the first.
+| No traversal of terms outside σ's finite images is needed.
+compose-images : Substitution gamma delta → Substitution delta epsilon →
+                         Substitution gamma epsilon
+compose-images NoImages _ = NoImages
+compose-images (ExtendImages older value) next =
+    ExtendImages (compose-images older next) (substitute-term next value)
+
+
+;;; Capture-avoiding substitution and a derived β-step
+
+| The lambda branch uses the lifted environment. This is the crucial
+| distinction from substitution by textual binder names.
+substitute-term : Substitution gamma delta → Typed gamma a → Typed delta a
+substitute-term images (Local position) = lookup-image images position
+substitute-term _ (Literal value) = Literal value
+substitute-term images (Addition left right) =
+    Addition (substitute-term images left) (substitute-term images right)
+substitute-term images (Abstraction domain body) =
+    Abstraction domain (substitute-term (lift-images images) body)
+substitute-term images (Apply inputTy function argument) =
+    Apply inputTy (substitute-term images function)
+      (substitute-term images argument)
+
+
+| Replace precisely the newest binding, retaining every older coordinate.
+define (substitute-top [gamma : Scope] [body : Typed (Push a gamma) b] [argument : Typed gamma a] -> Typed gamma b)
+  gamma body argument -> substitute-term (ExtendImages (identity-sub gamma) argument) body
+
+
+| This is a single head contraction, NOT an unbounded normalizer.
+| A function that is not syntactically a lambda is returned unchanged.
+contract-head : (gamma : Scope) → Typed gamma a → Typed gamma a
+contract-head gamma (Apply domain (Abstraction _ body) argument) =
+    (substitute-top gamma body argument)
+contract-head _ expression = expression
+
+
+;;; Transport of exact expression-indexed typing judgments
+
+| Erase only the intrinsic typing indices. The resulting expression
+| remains well scoped but can be independently typechecked.
+erase-typed : (gamma : Scope) → (a : Ty) →
+                      Typed gamma a → JudgedExpr gamma
+erase-typed _ a (Local position) = At a position
+erase-typed _ _ (Literal value) = Constant value
+erase-typed gamma _ (Addition left right) =
+    Sum (erase-typed gamma TInt left) (erase-typed gamma TInt right)
+erase-typed gamma (Arrow domain codomain) (Abstraction _ body) =
+    Binder domain (erase-typed (Push domain gamma) codomain body)
+erase-typed gamma codomain (Apply domain function argument) =
+    Call (erase-typed gamma (Arrow domain codomain) function)
+         (erase-typed gamma domain argument)
+
+
+| The term representation of a variable image is used consistently by
+| the expression substitution and the derivation transport below.
+substitute-expression : (delta : Scope) →
+substitute-expression Substitution gamma delta = JudgedExpr gamma -> JudgedExpr delta
+substitute-expression delta images (At ty position) =
+    erase-typed delta ty (lookup-image images position)
+substitute-expression _ _ (Constant value) = Constant value
+substitute-expression delta images (Sum left right) =
+    Sum (substitute-expression delta images left)
+        (substitute-expression delta images right)
+substitute-expression delta images (Binder domain body) =
+    Binder domain
+      (substitute-expression (Push domain delta) (lift-images images) body)
+substitute-expression delta images (Call function argument) =
+    Call (substitute-expression delta images function)
+         (substitute-expression delta images argument)
+
+
+| Structural evidence that the erasure of a typed term has its index type.
+| This is induction over intrinsically typed constructors, not search.
+derive-typed : (gamma : Scope) → (a : Ty) →
+                       (expression : Typed gamma a) →
+                       Derives gamma (erase-typed gamma a expression) a
+derive-typed _ a (Local position) = DVariable a position
+derive-typed _ _ (Literal value) = DInteger value
+derive-typed gamma _ (Addition left right) =
+    DPlus (erase-typed gamma TInt left) (erase-typed gamma TInt right)
+      (derive-typed gamma TInt left) (derive-typed gamma TInt right)
+derive-typed gamma (Arrow domain codomain) (Abstraction _ body) =
+    DLambda domain
+      (erase-typed (Push domain gamma) codomain body) codomain
+      (derive-typed (Push domain gamma) codomain body)
+derive-typed gamma codomain (Apply domain function argument) =
+    DApplication (erase-typed gamma (Arrow domain codomain) function)
+      (erase-typed gamma domain argument) domain codomain
+      (derive-typed gamma (Arrow domain codomain) function)
+      (derive-typed gamma domain argument)
+
+
+| A term substitution induces a derivation transformation. This is the
+| substitution lemma for the five-rule indexed object calculus:
+|
+|       Γ ⊢ e : A        Γ ⊢ σ : Δ
+|      ────────────────────────────  Preservation
+|             Δ ⊢ e[σ] : A
+|
+| The lambda case transports the premise under an extended context.
+substitute-derivation : (gamma : Scope) → (delta : Scope) →
+                        (expression : JudgedExpr gamma) → (a : Ty) →
+                        (images : Substitution gamma delta) →
+                        Derives gamma expression a →
+                        Derives delta (substitute-expression delta images expression) a
+substitute-derivation _ delta _ a images (DVariable _ position) =
+    derive-typed delta a (lookup-image images position)
+substitute-derivation _ _ _ _ _ (DInteger value) = DInteger value
+substitute-derivation gamma delta _ _ images (DPlus left right lhs rhs) =
+    DPlus (substitute-expression delta images left)
+      (substitute-expression delta images right)
+      (substitute-derivation gamma delta left TInt images lhs)
+      (substitute-derivation gamma delta right TInt images rhs)
+substitute-derivation gamma delta _ _ images (DLambda domain body codomain premise) =
+    DLambda domain
+      (substitute-expression (Push domain delta) (lift-images images) body)
+      codomain
+      (substitute-derivation (Push domain gamma) (Push domain delta)
+        body codomain (lift-images images) premise)
+substitute-derivation gamma delta _ _ images (DApplication function argument domain codomain premise actual) =
+    DApplication (substitute-expression delta images function)
+      (substitute-expression delta images argument) domain codomain
+      (substitute-derivation gamma delta function (Arrow domain codomain)
+        images premise)
+      (substitute-derivation gamma delta argument domain images actual)
+
+
+;;; Concrete observations and arrow-free laws
+
+beta-body : Typed (Push TInt Empty) TInt
+beta-body = Addition (Local Here) (Literal 3)
+
+
+beta-reduced : Typed Empty TInt
+beta-reduced = (substitute-top Empty beta-body (Literal 4))
+
+
+| The body =λy. x + y= is open in the outer binding x. Replacing x
+| with 7 must leave the inner =Here= bound to y, with no name capture.
+captured-body = Abstraction TInt (Addition (Local (There Here)) (Local Here))
+
+
+capture-free : Typed Empty (Arrow TInt TInt)
+capture-free = (substitute-top Empty captured-body (Literal 7))
+
+
+application-function : Typed Empty (Arrow TInt TInt)
+application-function = Abstraction TInt (Addition (Local Here) (Literal 3))
+
+
+applied-typed-term : Typed Empty TInt
+applied-typed-term = Apply TInt application-function (Literal 4)
+
+
+applied-erasure = erase-typed Empty TInt applied-typed-term
+
+
+applied-evidence = derive-typed Empty TInt applied-typed-term
+
+
+applied-evidence-valid? : Bool
+applied-evidence-valid? = (match (checked-evidence Empty applied-erasure TInt applied-evidence) with | nil -> False | _ -> True)
+
+
+open-addition-evidence : Derives (Push TInt Empty) (Sum (At TInt Here) (Constant 3)) TInt
+open-addition-evidence = DPlus (At TInt Here) (Constant 3) (DVariable TInt Here) (DInteger 3)
+
+
+closed-addition-evidence : Derives Empty (Sum (Constant 4) (Constant 3)) TInt
+closed-addition-evidence = substitute-derivation (Push TInt Empty) Empty (Sum (At TInt Here) (Constant 3)) TInt (ExtendImages NoImages (Literal 4)) open-addition-evidence
+
+
+beta-contracts? : Bool
+beta-contracts? = term-equal? (quote-term Empty beta-reduced) (TPlus (TInteger 4) (TInteger 3))
+
+
+binder-does-not-capture? : Bool
+binder-does-not-capture? = term-equal? (quote-term Empty capture-free) (TLambda "v0" TInt (TPlus (TInteger 7) (TVar "v0")))
+
+
+substitution-preserves-typing? : Bool
+substitution-preserves-typing? = and (quotation-valid? Empty TInt beta-reduced) (quotation-valid? Empty (Arrow TInt TInt) capture-free)
+
+
+substitution-preserves-judgment? : Bool
+substitution-preserves-judgment? = (match (checked-evidence Empty (Sum (Constant 4) (Constant 3)) TInt closed-addition-evidence) with | nil -> False | certificate -> check-derivation (Typing empty-context (TPlus (TInteger 4) (TInteger 3)) TInt) certificate)
+
+
+identity-is-neutral? : Bool
+identity-is-neutral? = term-equal? (quote-term (Push TInt Empty) (substitute-term (identity-sub (Push TInt Empty)) (Local Here))) (quote-term (Push TInt Empty) (Local Here))
+
+
+composition-left-result : Typed Empty TInt
+composition-left-result = substitute-term (compose-images (ExtendImages NoImages (Addition (Local Here) (Literal 2))) (ExtendImages NoImages (Literal 3))) (Local Here)
+
+composition-right-result : Typed Empty TInt
+composition-right-result = substitute-term (ExtendImages NoImages (Literal 3)) (substitute-term (ExtendImages NoImages (Addition (Local Here) (Literal 2))) (Local Here))
+
+composition-action-agrees? : Bool
+composition-action-agrees? = term-equal? (quote-term Empty composition-left-result) (quote-term Empty composition-right-result)
+
+
+class SubstitutionLaws where
+  law beta-contracts :: Bool
+    beta-contracts?
+
+  law binder-does-not-capture :: Bool
+    binder-does-not-capture?
+
+  law substitution-preserves-typing :: Bool
+    substitution-preserves-typing?
+
+  law substitution-preserves-judgment :: Bool
+    substitution-preserves-judgment?
+
+  law identity-is-neutral :: Bool
+    identity-is-neutral?
+
+  law composition-action-agrees :: Bool
+    composition-action-agrees?
+
+
+tests
+  :derivation-substitution:
+  assert-eq (quotation-valid? Empty TInt beta-reduced) True
+    "β-contraction preserves the intrinsic result type"
+  assert-eq (quotation-valid? Empty (Arrow TInt TInt) capture-free) True
+    "Substitution under a nested lambda does not capture its binding"
+  assert-eq (term-equal? (quote-term Empty beta-reduced)
+    (TPlus (TInteger 4) (TInteger 3))) True
+    "Newest variable is replaced; literal is preserved"
+  assert-eq applied-evidence-valid? True
+    "Application reconstruction validates the erased expression"
+  :derivation-substitution:

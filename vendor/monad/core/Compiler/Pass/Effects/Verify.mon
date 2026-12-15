@@ -1,0 +1,620 @@
+;;; Verify.mon --- Independent dominance and effect-order admission
+
+:author   Laluxx
+:version  0.6.0
+:keywords compiler SSA calls dominance phi effects verification
+
+;;; Commentary:
+
+ SSA dominance is a property of individual use sites, not merely graph
+ reachability. A call result is a definition at its instruction index:
+ it cannot appear in its own arguments or in an earlier instruction, but
+ can be used by the next instruction or as a successor's incoming φ value.
+ A phi input is checked at the *exit of its named predecessor*, including
+ the loop backedge. This is fundamentally different from checking the phi
+ input at the beginning of the target block.
+
+ The independent checker derives predecessor and dominator sets from the
+ source CFG. It rejects phantom edges, duplicate definitions, undefined
+ registers, unbound parameters, invalid symbols, unsupported word arithmetic,
+ unreachable blocks, and a call whose source is not available at that site.
+ No compiled artifact is admitted by merely returning a nonerror producer.
+
+ This module deliberately does not pretend to establish the original
+ dependently typed program's kernel judgment. Admissibility here means
+ structurally valid word-level, effect-ordered SSA suitable for lowering.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Data.Maybe
+import Data.Tuple
+import Compiler.IR.CFG
+import Compiler.Analysis.Dataflow.Source
+import Compiler.Support.Bytes
+import Compiler.IR.EffectSSA
+import Compiler.Target.X64.Capabilities
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+import Compiler.Analysis.Validate.Source
+
+module Compiler.Pass.Effects.Verify where
+
+same-natural? : Nat → Nat → Bool
+same-natural? Z Z = True
+same-natural? (S left) (S right) = same-natural? left right
+same-natural? _ _ = False
+
+contains-natural? : Nat → List Nat → Bool
+contains-natural? _ [] = False
+contains-natural? value (head ∷ rest) =
+  same-natural? value head or contains-natural? value rest
+
+
+;;; I. Verification errors specify the failing stage and program point
+
+data EffectError :: Set
+  MissingEffectEntry : BlockId → EffectError
+  RepeatedEffectBlock : BlockId → EffectError
+  RepeatedEffectParameter : ParamId → EffectError
+  UnknownEffectSuccessor : BlockId → BlockId → EffectError
+  UnreachableEffectBlock : BlockId → EffectError
+  EffectDominanceFailure : EffectSite → ValueId → EffectError
+  EffectPhiDominanceFailure : BlockId → BlockId → ValueId → EffectError
+  RepeatedEffectDefinition : ValueId → EffectError
+  UnknownEffectValue : ValueId → EffectError
+  UnknownEffectParameter : ParamId → EffectError
+  InvalidEffectArity : BlockId → Nat → Nat → EffectError
+  InvalidEffectPrimitive : BlockId → Nat → EffectError
+  InvalidEffectSymbol : BlockId → Nat → String → EffectError
+  InvalidEffectLiteral : BlockId → Int → EffectError
+  EffectPhiPredecessors : BlockId → ValueId → EffectError
+  RepeatedEffectPhiEdge : BlockId → BlockId → EffectError
+  DuplicateEffectCase : BlockId → ConId → EffectError
+  UnsupportedEffectSwitch : BlockId → EffectError
+  EffectReachabilityBudget : EffectError
+  EffectDominanceBudget : EffectError
+  InvalidEffectGraph : EffectError
+
+
+data VerifiedEffects :: Set
+  AcceptedEffects : EffectCFG → List Dominators → VerifiedEffects
+
+verified-effects-source : VerifiedEffects → EffectCFG
+verified-effects-source (AcceptedEffects source _) = source
+
+verified-effects-dom : VerifiedEffects → List Dominators
+verified-effects-dom (AcceptedEffects _ dom) = dom
+
+
+;;; II. Definitions remember lexical position, including phi entry
+
+data DefinitionPoint :: Set
+  PhiAtEntry : DefinitionPoint
+  DefinedAt : Nat → DefinitionPoint
+
+
+data EffectDefinition :: Set
+  Declared : ValueId → BlockId → DefinitionPoint → EffectDefinition
+
+declared-id : EffectDefinition → ValueId
+declared-id (Declared id _ _) = id
+
+declared-block : EffectDefinition → BlockId
+declared-block (Declared _ block _) = block
+
+declared-point : EffectDefinition → DefinitionPoint
+declared-point (Declared _ _ point) = point
+
+phi-declarations : BlockId → List Phi → List EffectDefinition
+phi-declarations _ [] = []
+phi-declarations block (head ∷ rest) =
+  (Declared (phi-output head) block PhiAtEntry) ∷ (phi-declarations block rest)
+
+instruction-declarations : BlockId → Nat → List EffectInstruction →
+                           List EffectDefinition
+instruction-declarations _ _ [] = []
+instruction-declarations block index (head ∷ rest) =
+  (Declared (effect-definition head) block (DefinedAt index)) ∷ (instruction-declarations block (S index) rest)
+
+block-declarations : EffectBlock → List EffectDefinition
+block-declarations block =
+  (phi-declarations (effect-name block) (effect-phis block)) ++
+  instruction-declarations (effect-name block) 0
+                           (effect-instructions block)
+
+all-declarations : List EffectBlock → List EffectDefinition
+all-declarations [] = []
+all-declarations (block ∷ rest) =
+  (block-declarations block) ++ all-declarations rest
+
+find-declaration : ValueId → List EffectDefinition → Maybe EffectDefinition
+find-declaration _ [] = Nothing
+find-declaration name (head ∷ rest) =
+  find-declaration-result name head rest
+    (same-natural? name (declared-id head))
+
+find-declaration-result : ValueId → EffectDefinition →
+                          List EffectDefinition → Bool →
+                          Maybe EffectDefinition
+find-declaration-result _ declaration _ True = Just declaration
+find-declaration-result name _ rest False = find-declaration name rest
+
+declaration-ids : List EffectDefinition → List ValueId
+declaration-ids [] = []
+declaration-ids (head ∷ rest) =
+  declared-id head ∷ declaration-ids rest
+
+
+;;; III. Total graph edge validation and reachability closure
+
+check-target-list : BlockId → List BlockId → List BlockId →
+                    Either EffectError ()
+check-target-list _ _ [] = Right ()
+check-target-list source known (dest ∷ rest) =
+  check-target-result source known dest rest
+    (contains-natural? dest known)
+
+check-target-result : BlockId → List BlockId → BlockId → List BlockId →
+                      Bool → Either EffectError ()
+check-target-result source known _ rest True =
+  check-target-list source known rest
+check-target-result source _ dest _ False =
+  Left (UnknownEffectSuccessor source dest)
+
+check-block-targets : List BlockId → List EffectBlock →
+                      Either EffectError ()
+check-block-targets _ [] = Right ()
+check-block-targets known (block ∷ rest) =
+  check-target-list (effect-name block) known (effect-successors block)
+    | Left err = Left err
+    | Right _ = check-block-targets known rest
+
+step-reachable : List BlockId → List EffectBlock → List BlockId
+step-reachable [] _ = []
+step-reachable (block ∷ rest) graph =
+  find-effect-block block graph
+    | Nothing = step-reachable rest graph
+    | Just found =
+        (effect-successors found) ∪ (step-reachable rest graph)
+
+close-reachable : Nat → List BlockId → List EffectBlock →
+                  Either EffectError (List BlockId)
+close-reachable Z _ _ = Left EffectReachabilityBudget
+close-reachable (S fuel) reachable blocks =
+  canonicalⁿ (reachable ∪ step-reachable reachable blocks)
+    | next = close-reachable-step fuel next blocks (set=? next reachable)
+
+close-reachable-step : Nat → List BlockId → List EffectBlock → Bool →
+                       Either EffectError (List BlockId)
+close-reachable-step _ next _ True = Right next
+close-reachable-step fuel next blocks False =
+  close-reachable fuel next blocks
+
+first-unreachable : List BlockId → List BlockId → Maybe BlockId
+first-unreachable [] _ = Nothing
+first-unreachable (head ∷ rest) visited =
+  first-unreachable-result head rest visited
+    (contains-natural? head visited)
+
+first-unreachable-result : BlockId → List BlockId → List BlockId → Bool →
+                          Maybe BlockId
+first-unreachable-result _ rest visited True =
+  first-unreachable rest visited
+first-unreachable-result head _ _ False = Just head
+
+check-reachability : EffectCFG → Either EffectError ()
+check-reachability (EffectGraph entry params blocks) =
+  check-reachability-names entry params blocks (effect-block-names blocks)
+
+check-reachability-names : BlockId → List ParamId → List EffectBlock →
+                           List BlockId → Either EffectError ()
+check-reachability-names entry params blocks names =
+  check-reachability-entry entry params blocks names
+    (contains-natural? entry names)
+
+check-reachability-entry : BlockId → List ParamId → List EffectBlock →
+                          List BlockId → Bool → Either EffectError ()
+check-reachability-entry entry params blocks names False =
+  Left (MissingEffectEntry entry)
+check-reachability-entry entry params blocks names True =
+  first-repeated names
+    | Just repeated = Left (RepeatedEffectBlock repeated)
+    | Nothing = check-reachability-parameters entry params blocks names
+
+check-reachability-parameters : BlockId → List ParamId →
+                                List EffectBlock → List BlockId →
+                                Either EffectError ()
+check-reachability-parameters entry params blocks names =
+  first-repeated params
+    | Just repeated = Left (RepeatedEffectParameter repeated)
+    | Nothing = check-reachability-targets entry blocks names
+
+check-reachability-targets : BlockId → List EffectBlock → List BlockId →
+                             Either EffectError ()
+check-reachability-targets entry blocks names =
+  check-block-targets names blocks
+    | Left err = Left err
+    | Right _ = close-reachable (S (length blocks))
+        [entry] blocks
+        | Left err = Left err
+        | Right visited =
+            first-unreachable names visited
+              | Just missing = Left (UnreachableEffectBlock missing)
+              | Nothing = Right ()
+
+
+;;; IV. Predecessor-identity checks for all phi assignments
+
+incoming-keys : List (BlockId, SSAOperand) → List BlockId
+incoming-keys [] = []
+incoming-keys (incoming ∷ rest) =
+  (incoming-key incoming) ∷ incoming-keys rest
+
+incoming-key : (BlockId, SSAOperand) → BlockId
+incoming-key (from , _) = from
+
+find-incoming : BlockId → List (BlockId, SSAOperand) → Maybe SSAOperand
+find-incoming _ [] = Nothing
+find-incoming from (incoming ∷ rest) =
+  find-incoming-entry from incoming rest
+
+find-incoming-entry : BlockId → (BlockId, SSAOperand) →
+                      List (BlockId, SSAOperand) → Maybe SSAOperand
+find-incoming-entry from (edge , operand) rest =
+  if (same-natural? from edge)
+    (Just operand)
+    (find-incoming from rest)
+
+check-one-phi : BlockId → List BlockId → Phi → Either EffectError ()
+check-one-phi block predecessors (Merge _ value []) =
+  Left (EffectPhiPredecessors block value)
+check-one-phi block predecessors (Merge _ value incoming) =
+  first-repeated (incoming-keys incoming)
+    | Just edge = Left (RepeatedEffectPhiEdge block edge)
+    | Nothing = check-one-phi-set block predecessors value incoming
+        (set=? predecessors (incoming-keys incoming))
+
+check-one-phi-set : BlockId → List BlockId → ValueId →
+                    List (BlockId, SSAOperand) → Bool →
+                    Either EffectError ()
+check-one-phi-set block _ value _ False =
+  Left (EffectPhiPredecessors block value)
+check-one-phi-set _ _ _ _ True = Right ()
+
+check-phis : BlockId → List BlockId → List Phi → Either EffectError ()
+check-phis _ _ [] = Right ()
+check-phis block predecessors (phi ∷ rest) =
+  check-one-phi block predecessors phi
+    | Left err = Left err
+    | Right _ = check-phis block predecessors rest
+
+check-all-phis : List EffectBlock → List EffectBlock → Either EffectError ()
+check-all-phis _ [] = Right ()
+check-all-phis graph (block ∷ rest) =
+  check-phis (effect-name block)
+             (effect-predecessors (effect-name block) graph)
+             (effect-phis block)
+    | Left err = Left err
+    | Right _ = check-all-phis graph rest
+
+
+;;; V. Dominance facts are derived from CFG edges alone
+
+make-effect-facts : List EffectBlock → List EffectBlock → List NodeFacts
+make-effect-facts _ [] = []
+make-effect-facts all (block ∷ rest) =
+  Facts (effect-name block) [] []
+        (effect-predecessors (effect-name block) all)
+        (canonicalⁿ (effect-successors block)) ∷
+  make-effect-facts all rest
+
+check-effect-dom : Nat → EffectCFG → Either EffectError (List Dominators)
+check-effect-dom fuel (EffectGraph entry _ blocks) =
+  make-effect-facts blocks blocks
+    | facts =
+        solve-dominators fuel entry facts
+          (seed-dominators entry (effect-block-names blocks)
+                                (effect-block-names blocks))
+          | Left _ = Left EffectDominanceBudget
+          | Right dom = Right dom
+
+
+;;; VI. SSA visibility before an instruction or on predecessor exit
+
+visible-before? : Nat → DefinitionPoint → Bool
+visible-before? _ PhiAtEntry = True
+visible-before? index (DefinedAt definition) = definition < index
+
+visible-on-exit? : DefinitionPoint → Bool
+visible-on-exit? _ = True
+
+visible-at? : List Dominators → BlockId → Nat → EffectDefinition → Bool
+visible-at? dom block index definition =
+  visible-at-result dom block index definition
+    (same-natural? (declared-block definition) block)
+
+visible-at-result : List Dominators → BlockId → Nat → EffectDefinition →
+                    Bool → Bool
+visible-at-result dom block index definition True =
+  visible-before? index (declared-point definition)
+visible-at-result dom block index definition False =
+  dominates? (declared-block definition) block dom
+
+visible-on-edge? : List Dominators → BlockId → EffectDefinition → Bool
+visible-on-edge? dom predecessor definition =
+  dominates? (declared-block definition) predecessor dom
+
+check-effect-operand : List Dominators → List EffectDefinition → List ParamId → EffectSite → SSAOperand → Either EffectError ()
+check-effect-operand dom definitions params (AtEffect block index) (Register name) =
+  find-declaration name definitions
+    | Nothing = Left (UnknownEffectValue name)
+    | Just definition =
+        check-effect-definition dom block index name definition
+check-effect-operand _ _ params _ (Parameter name) =
+  check-effect-parameter name params (contains-natural? name params)
+check-effect-operand _ _ _ _ (Constant _) = Right ()
+
+check-effect-definition : List Dominators → BlockId → Nat → ValueId →
+                          EffectDefinition → Either EffectError ()
+check-effect-definition dom block index name definition =
+  (check-effect-definition-visible dom block index name definition
+    (visible-at? dom block index definition))
+
+check-effect-definition-visible : List Dominators → BlockId → Nat → ValueId →
+                                 EffectDefinition → Bool →
+                                 Either EffectError ()
+check-effect-definition-visible dom block index name definition True = Right ()
+check-effect-definition-visible dom block index name definition False =
+  Left (EffectDominanceFailure (AtEffect block index) name)
+
+check-effect-parameter : ParamId → List ParamId → Bool →
+                        Either EffectError ()
+check-effect-parameter name params True = Right ()
+check-effect-parameter name params False =
+  Left (UnknownEffectParameter name)
+
+check-effect-operands : List Dominators → List EffectDefinition →
+                        List ParamId → EffectSite → List SSAOperand →
+                        Either EffectError ()
+check-effect-operands _ _ _ _ [] = Right ()
+check-effect-operands dom definitions params site (value ∷ rest) =
+  check-effect-operand dom definitions params site value
+    | Left err = Left err
+    | Right _ = check-effect-operands dom definitions params site rest
+
+check-edge-operand : List Dominators → List EffectDefinition →
+                     List ParamId → BlockId → BlockId → SSAOperand →
+                     Either EffectError ()
+check-edge-operand dom definitions _ source target (Register id) =
+  find-declaration id definitions
+    | Nothing = Left (UnknownEffectValue id)
+    | Just declaration =
+        check-edge-declaration dom source target id declaration
+check-edge-operand _ _ params _ _ (Parameter id) =
+  check-effect-parameter id params (contains-natural? id params)
+check-edge-operand _ _ _ _ _ (Constant _) = Right ()
+
+check-edge-declaration : List Dominators → BlockId → BlockId → ValueId →
+                         EffectDefinition → Either EffectError ()
+check-edge-declaration dom source target id declaration =
+  (check-edge-declaration-visible source target id
+    (visible-on-edge? dom source declaration))
+
+check-edge-declaration-visible : BlockId → BlockId → ValueId → Bool →
+                                Either EffectError ()
+check-edge-declaration-visible source target id True = Right ()
+check-edge-declaration-visible source target id False =
+  Left (EffectPhiDominanceFailure target source id)
+
+check-phi-incoming : List Dominators → List EffectDefinition →
+                     List ParamId → BlockId →
+                     List (BlockId, SSAOperand) → Either EffectError ()
+check-phi-incoming _ _ _ _ [] = Right ()
+check-phi-incoming dom definitions params target ((edge , value) ∷ rest) =
+  check-edge-operand dom definitions params edge target value
+    | Left err = Left err
+    | Right _ = check-phi-incoming dom definitions params target rest
+
+check-phi-uses : List Dominators → List EffectDefinition →
+                 List ParamId → BlockId → List Phi → Either EffectError ()
+check-phi-uses _ _ _ _ [] = Right ()
+check-phi-uses dom definitions params block (phi ∷ rest) =
+  check-phi-incoming dom definitions params block (phi-inputs phi)
+    | Left err = Left err
+    | Right _ = check-phi-uses dom definitions params block rest
+
+
+;;; VII. Machine legality is checked before invoking any backend producer
+
+| The supported word fragment is target-owned (X64.Capabilities).
+
+check-constant : BlockId → SSAOperand → Either EffectError ()
+check-constant block (Constant literal) =
+  i64 literal
+    | Left _ = Left (InvalidEffectLiteral block literal)
+    | Right _ = Right ()
+check-constant _ _ = Right ()
+
+check-constants : BlockId → List SSAOperand → Either EffectError ()
+check-constants _ [] = Right ()
+check-constants block (head ∷ rest) =
+  check-constant block head
+    | Left err = Left err
+    | Right _ = check-constants block rest
+
+check-effect-instruction : BlockId → Nat → EffectInstruction →
+                           Either EffectError ()
+check-effect-instruction block index (Compute _ operation inputs) =
+  check-effect-compute block index operation inputs
+    (word-primitive? operation)
+check-effect-instruction block index (Invoke _ name inputs) =
+  encode-linker-name name
+    | Left _ = Left (InvalidEffectSymbol block index name)
+    | Right _ = check-constants block inputs
+
+check-effect-compute : BlockId → Nat → Operation → List SSAOperand → Bool →
+                       Either EffectError ()
+check-effect-compute block index operation inputs False =
+  Left (InvalidEffectPrimitive block index)
+check-effect-compute block index operation inputs True =
+  check-effect-compute-arity block index operation inputs
+    (same-natural? (length inputs) (operation-arity operation))
+
+check-effect-compute-arity : BlockId → Nat → Operation → List SSAOperand →
+                             Bool → Either EffectError ()
+check-effect-compute-arity block index operation inputs False =
+  Left (InvalidEffectArity block index (length inputs))
+check-effect-compute-arity block _ _ inputs True =
+  check-constants block inputs
+
+check-effect-instructions : BlockId → Nat → List EffectInstruction →
+                            Either EffectError ()
+check-effect-instructions _ _ [] = Right ()
+check-effect-instructions block index (head ∷ rest) =
+  check-effect-instruction block index head
+    | Left err = Left err
+    | Right _ = check-effect-instructions block (S index) rest
+
+check-effect-terminal : BlockId → SSATerminator → Either EffectError ()
+check-effect-terminal block (SSASwitch _ _ _) =
+  Left (UnsupportedEffectSwitch block)
+check-effect-terminal block (SSABranch operand _ _) =
+  check-constant block operand
+check-effect-terminal block (SSAReturn operand) =
+  check-constant block operand
+check-effect-terminal _ _ = Right ()
+
+check-effect-body : List Dominators → List EffectDefinition →
+                    List ParamId → BlockId → Nat →
+                    List EffectInstruction → Either EffectError ()
+check-effect-body _ _ _ _ _ [] = Right ()
+check-effect-body dom defs params block index (head ∷ rest) =
+  check-effect-operands dom defs params (AtEffect block index)
+                        (effect-operands head)
+    | Left err = Left err
+    | Right _ = check-effect-body dom defs params block (S index) rest
+
+terminal-operand : SSATerminator → List SSAOperand
+terminal-operand (SSABranch test _ _) = [test]
+terminal-operand (SSASwitch test _ _) = [test]
+terminal-operand (SSAReturn value) = [value]
+terminal-operand _ = []
+
+check-effect-block : List Dominators → List EffectDefinition →
+                     List ParamId → EffectBlock → Either EffectError ()
+check-effect-block dom defs params block =
+  check-phi-uses dom defs params (effect-name block) (effect-phis block)
+    | Left err = Left err
+    | Right _ =
+        check-effect-instructions (effect-name block) 0
+                                  (effect-instructions block)
+          | Left err = Left err
+          | Right _ =
+              check-effect-body dom defs params (effect-name block) 0
+                                (effect-instructions block)
+                | Left err = Left err
+                | Right _ =
+                    check-effect-terminal (effect-name block)
+                                          (effect-terminal block)
+                      | Left err = Left err
+                      | Right _ =
+                          check-effect-operands dom defs params
+                            (AtEffect (effect-name block)
+                                      (length (effect-instructions block)))
+                            (terminal-operand (effect-terminal block))
+
+check-effect-blocks : List Dominators → List EffectDefinition →
+                      List ParamId → List EffectBlock → Either EffectError ()
+check-effect-blocks _ _ _ [] = Right ()
+check-effect-blocks dom defs params (head ∷ rest) =
+  check-effect-block dom defs params head
+    | Left err = Left err
+    | Right _ = check-effect-blocks dom defs params rest
+
+check-phi-constant : BlockId → Phi → Either EffectError ()
+check-phi-constant block (Merge _ _ inputs) =
+  check-phi-constants block inputs
+
+check-phi-constants : BlockId → List (BlockId, SSAOperand) →
+                      Either EffectError ()
+check-phi-constants _ [] = Right ()
+check-phi-constants block ((_ , value) ∷ rest) =
+  check-constant block value
+    | Left err = Left err
+    | Right _ = check-phi-constants block rest
+
+check-block-phi-constants : List EffectBlock → Either EffectError ()
+check-block-phi-constants [] = Right ()
+check-block-phi-constants (block ∷ rest) =
+  check-list-phi-constants (effect-name block) (effect-phis block)
+    | Left err = Left err
+    | Right _ = check-block-phi-constants rest
+
+check-list-phi-constants : BlockId → List Phi → Either EffectError ()
+check-list-phi-constants _ [] = Right ()
+check-list-phi-constants block (phi ∷ rest) =
+  check-phi-constant block phi
+    | Left err = Left err
+    | Right _ = check-list-phi-constants block rest
+
+
+;;; VIII. The only entry that constructs the phase acceptance witness
+
+verify-effect-ssa : Nat → EffectCFG → Either EffectError VerifiedEffects
+verify-effect-ssa fuel source =
+  check-reachability source
+    | Left err = Left err
+    | Right _ =
+        check-all-phis (effect-blocks source) (effect-blocks source)
+          | Left err = Left err
+          | Right _ =
+              all-declarations (effect-blocks source)
+                | definitions =
+                    first-repeated (declaration-ids definitions)
+                      | Just name = Left (RepeatedEffectDefinition name)
+                      | Nothing =
+                          check-effect-dom fuel source
+                            | Left err = Left err
+                            | Right dom =
+                                check-block-phi-constants (effect-blocks source)
+                                  | Left err = Left err
+                                  | Right _ =
+                                      check-effect-blocks dom definitions
+                                        (effect-parameters source)
+                                        (effect-blocks source)
+                                        | Left err = Left err
+                                        | Right _ = Right (AcceptedEffects source dom)
+
+
+;;; IX. Audit projections independent of a proposed code emitter
+
+count-ssa-definition-sites : EffectCFG → Nat
+count-ssa-definition-sites graph =
+  length (all-declarations (effect-blocks graph))
+
+accepted-call-count : VerifiedEffects → Nat
+accepted-call-count accepted =
+  program-call-count (effect-blocks (verified-effects-source accepted))
+
+accepted-names : VerifiedEffects → List BlockId
+accepted-names accepted =
+  effect-block-names (effect-blocks (verified-effects-source accepted))
+
+accepted-unique-definition-count : VerifiedEffects → Nat
+accepted-unique-definition-count accepted =
+  length (declaration-ids
+    (all-declarations (effect-blocks (verified-effects-source accepted))))
+
+accepted-has-effects? : VerifiedEffects → Bool
+accepted-has-effects? accepted = accepted-call-count accepted > 0

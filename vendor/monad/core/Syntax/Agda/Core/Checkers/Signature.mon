@@ -1,0 +1,119 @@
+;;; Signature.mon --- Total, prefix-checked global declaration admission
+
+:author Laluxx
+:version 0.2.0
+:keywords agda-core signature admission forward-reference atomic dependent
+
+;;; Commentary:
+
+ Signature n is raw syntax. Every extension is checked against the prefix
+ that precedes it. That ordering is what makes δ-unfolding acyclic: a body
+ cannot refer to its own identifier or a not-yet-admitted global. Opaque
+ definitions are checked with the same rules as transparent definitions;
+ opacity only controls later reduction, never admission or typing.
+
+ All operations are pure. An Either error yields no changed signature; the
+ caller receives the *new* signature only after the entire batch succeeds.
+ This is an executable decision procedure in Monad, not a HasType witness
+ or a compiler-issued theorem certificate. A malicious constructor-built
+ Signature must be revalidated before being used as trusted state.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Sigma
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Checkers.TypeCheck
+import Syntax.Agda.Core.Checkers.GlobalTypeCheck
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Checkers.CertifiedSignature
+
+module Syntax.Agda.Core.Checkers.Signature where
+
+
+;;; I. Rejections preserve the responsible phase
+
+data AdmissionError :: Set
+  ReusedName         : Nat → AdmissionError
+  InvalidType        : Nat → TypeError → AdmissionError
+  InvalidBody        : Nat → TypeError → AdmissionError
+  InvalidPredecessor : AdmissionError → AdmissionError
+
+
+;;; II. Acyclic declarations checked against their immediate predecessor
+
+admit : (fuel : Nat) → Signature n → Definition →
+        Either AdmissionError (Signature (S n))
+admit fuel Γ d =
+  contains Γ (identifier d)
+    | True → Left (ReusedName (identifier d))
+    | False →
+        infer-sort-in fuel Γ 0 Empty (declared-type d)
+          | Left err → Left (InvalidType (identifier d) err)
+          | Right _ →
+              check-closed-in fuel Γ (definition-body d) (declared-type d)
+                | Left err → Left (InvalidBody (identifier d) err)
+                | Right _ → Right (SigSnoc Γ d)
+
+
+;;; III. Recheck an untrusted, externally supplied spine from scratch
+
+validate : (fuel : Nat) → Signature n → Either AdmissionError (Signature n)
+validate _ SigNil = Right SigNil
+validate fuel (SigSnoc Γ d) =
+  validate fuel Γ
+    | Left err  → Left (InvalidPredecessor err)
+    | Right Γ′  → admit fuel Γ′ d
+
+
+;;; IV. Batch staging; no intermediate signature escapes on Left
+
+| The dependent result carries the precise final number of declarations.
+| Invalid intermediate steps never become externally visible. A production
+| kernel must keep this staged value private until transaction commit.
+apply-batch : (fuel : Nat) → Signature n → List Definition →
+              Either AdmissionError (Σ Nat (λ k → Signature k))
+apply-batch _ Γ [] = Right (signature-length Γ , Γ)
+apply-batch fuel Γ (d ∷ ds) = do
+  Γ′ ← admit fuel Γ d
+  apply-batch fuel Γ′ ds
+
+check-and-apply : (fuel : Nat) → Signature n → List Definition →
+                  Either AdmissionError (Σ Nat (λ k → Signature k))
+check-and-apply fuel Γ ds = do
+  Γ′ ← validate fuel Γ
+  apply-batch fuel Γ′ ds
+
+
+;;; V. Closed, non-axiomatic declarations
+
+| An opaque body is still a checked term. This rejects the tempting but
+| unsound representation of an 'opaque definition' with a missing body.
+opaque : Nat → Term 0 → Term 0 → Definition
+opaque id A body = Define id A body Opaque
+
+transparent : Nat → Term 0 → Term 0 → Definition
+transparent id A body = Define id A body Transparent
+
+
+;;; VI. Typed admission: the recommended compiler-facing entrypoint
+
+| This consumes a proof-carrying prefix rather than promoting the Boolean
+| checks in admit/validate into a trusted witness. Both APIs remain useful:
+| the former for diagnostic compatibility, the latter for mathematical TCB.
+
+admit-with-proof : (fuel : Nat) → (prefix : CheckedSignature Σ) →
+                   (d : Definition) →
+                   Either CertificationError (CheckedSignature (SigSnoc Σ d))
+admit-with-proof = certify-extension
+
+validate-with-proof : (fuel : Nat) → (Σ : Signature k) →
+                      Either CertificationError (CheckedSignature Σ)
+validate-with-proof = certify
+
+admit-all-with-proof : (fuel : Nat) → (prefix : CheckedSignature Σ) →
+                       List Definition → Either CertificationError CertifiedBatch
+admit-all-with-proof = certify-batch

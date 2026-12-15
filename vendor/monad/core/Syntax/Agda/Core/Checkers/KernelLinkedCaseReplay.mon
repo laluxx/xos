@@ -1,0 +1,169 @@
+;;; KernelLinkedCaseReplay.mon --- Elimination from prefix-certified closed families
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core linked-inductives dependent-elimination checked-branches
+
+;;; Commentary:
+
+ The ordinary global signature contains neither an axiom for a previously
+ admitted linked datatype nor a synthetic definition standing in its place.
+ A linked case is therefore reconstructed against the SAME ordered kernel
+ signature that admitted its constructors. The eliminator requires:
+
+   1. An original LinkedDataMember in the immutable kernel signature.
+   2. A scrutinee of exactly the original family, checked by KernelHasType.
+   3. A motive formed under the dependent context Γ, x : D.
+   4. One branch for each constructor in the original admitted inventory.
+   5. An independently checked branch body at its dependent branch-goal.
+
+   K ; Γ ⊢ s : D       K ; Γ, x:D ⊢ P(x) : U ℓ
+   (∀ cᵢ ∈ constructors D) K ; Γ ⊢ bᵢ : Bᵢ(P)
+   ------------------------------------------------- case(D)
+              K ; Γ ⊢ case s P b : P(s)
+
+ The syntax is still SCExpr.Case, the derivation is still KernelHasType,
+ and the signature is still KernelSignature. The checker neither assumes
+ that an arbitrary indexed family is eliminable nor silently grants an
+ induction hypothesis for a self-recursive field. It implements ONE LAYER
+ of dependent case analysis, not induction over the recursive structure.
+
+ A successful replay is a proof-indexed value, not a Boolean success tag.
+ The compiler may use it only for the exact requested family, source term,
+ motive, branch inventory, resulting case term, and type.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelLinkedCaseReplay where
+
+
+;;; I. Intrinsic elimination certificate for an admitted linked family
+
+| This type is indexed by the actual original family declaration. The
+| membership is recovered from the certificate, not read from a name map.
+data LinkedCaseCertificate :: KernelSignature Σ keys → Context n →
+                              Nat → Term n → Term (S n) →
+                              List (Nat, Term n) → Term n → Term n → Set
+  LinkedCaseCertified :
+    (declaration : DataFamily 0) →
+    (membership : LinkedDataMember kernel declaration) →
+    (s : Term n) → (P : Term (S n)) →
+    KernelHasType kernel Γ s (Global (family-id declaration)) →
+    (ℓ : Level) →
+    KernelHasType kernel (Extend Γ (Global (family-id declaration))) P (U ℓ) →
+    (branches : KernelCheckedBranches kernel Γ
+      (rename-closed-constructors n (closed-constructors declaration)) P) →
+    family ≡ family-id declaration →
+    scrutinee ≡ s →
+    motive ≡ P →
+    arms ≡ kernel-native-alternatives branches →
+    result ≡ Case s P (kernel-native-alternatives branches) →
+    A ≡ instantiate n P s →
+    LinkedCaseCertificate kernel Γ family scrutinee motive arms result A
+
+linked-case-typing :
+  LinkedCaseCertificate kernel Γ family scrutinee motive arms result A →
+  KernelHasType kernel Γ result A
+linked-case-typing
+  (LinkedCaseCertified declaration member s P typed ℓ formed branches
+    refl refl refl refl refl refl) =
+  KNativeCase (KernelLinkedCaseRule declaration member
+    s P typed ℓ formed branches)
+
+linked-case-conversion-source :
+  LinkedCaseCertificate kernel Γ family s P branches result A → Term n
+linked-case-conversion-source _ = result
+
+
+;;; II. Precise diagnostic distinctions
+
+data LinkedCaseReplayError :: Set
+  LinkedCaseOutOfFuel : LinkedCaseReplayError
+  LinkedCaseIllTyped : NativeCheckError → LinkedCaseReplayError
+  LinkedCaseNotNative : LinkedCaseReplayError
+  LinkedCaseNotLinked : LinkedCaseReplayError
+  LinkedCaseWrongFamily : LinkedCaseReplayError
+  LinkedCaseWrongScrutinee : LinkedCaseReplayError
+  LinkedCaseWrongMotive : LinkedCaseReplayError
+  LinkedCaseWrongInventory : LinkedCaseReplayError
+  LinkedCaseWrongResult : LinkedCaseReplayError
+  LinkedCaseWrongType : LinkedCaseReplayError
+
+
+;;; III. Source-origin replay, with every dependent index checked
+
+| Unlike case compilation, this operation does not accept a trusted
+| KernelNativeCase. It reconstructs the derivation by synthesizing the raw
+| SCExpr.Case and only then checks its link to the compiler's claimed goal.
+replay-linked-case : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (family : Nat) → (scrutinee : Term n) →
+  (motive : Term (S n)) → (arms : List (Nat, Term n)) →
+  (result A : Term n) →
+  Either LinkedCaseReplayError
+    (LinkedCaseCertificate kernel Γ family scrutinee motive arms result A)
+replay-linked-case Z _ _ _ _ _ _ _ _ = Left LinkedCaseOutOfFuel
+replay-linked-case (S fuel) kernel Γ family scrutinee P arms result A =
+  public-synth-native fuel kernel Γ (Case scrutinee P arms)
+    | Left err → Left (LinkedCaseIllTyped err)
+    | Right (NativeInferred recovered
+        (KNativeCase
+          (KernelLinkedCaseRule declaration member s motive
+            typed ℓ formed branches))) →
+        same-identifier family (family-id declaration)
+          | Nothing → Left LinkedCaseWrongFamily
+          | Just refl →
+              same-scoped scrutinee s
+                | Nothing → Left LinkedCaseWrongScrutinee
+                | Just refl →
+                    same-scoped P motive
+                      | Nothing → Left LinkedCaseWrongMotive
+                      | Just refl →
+                          same-fields arms (kernel-native-alternatives branches)
+                            | Nothing → Left LinkedCaseWrongInventory
+                            | Just refl →
+                                same-scoped result
+                                  (Case s motive (kernel-native-alternatives branches))
+                                  | Nothing → Left LinkedCaseWrongResult
+                                  | Just refl →
+                                      same-scoped A (instantiate n motive s)
+                                        | Nothing → Left LinkedCaseWrongType
+                                        | Just refl →
+                                            Right (LinkedCaseCertified declaration
+                                              member s motive typed ℓ formed branches
+                                              refl refl refl refl refl refl)
+    | Right _ → Left LinkedCaseNotLinked
+
+
+;;; IV. Observe evidence without weakening the judgment
+
+| Neither this report nor any associated source span carries typing
+| authority. The proof returned by replay-linked-case remains the only
+| source of an admissible linked elimination in this fragment.
+data LinkedCaseReport :: Set
+  LinkedCaseRejected : LinkedCaseReplayError → LinkedCaseReport
+  LinkedCaseAccepted : Nat → LinkedCaseReport
+
+inspect-linked-case : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (family : Nat) → (scrutinee : Term n) → (P : Term (S n)) →
+  (arms : List (Nat, Term n)) → (result A : Term n) → LinkedCaseReport
+inspect-linked-case fuel kernel Γ family s P arms result A =
+  replay-linked-case fuel kernel Γ family s P arms result A
+    | Left err → LinkedCaseRejected err
+    | Right _ → LinkedCaseAccepted family
+
+| Scope preservation is inherited from Term n, not from a second name
+| resolver. The source-level ordering of arms is checked against the
+| canonical original inventory; a permutation can be normalized during
+| elaboration, but replay never silently changes the checked expression.

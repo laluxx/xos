@@ -1,0 +1,195 @@
+;;; TypeCheck.mon --- Executable bidirectional dependent checking in Monad
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-typechecker synthesis checking Pi Sigma Id J
+
+;;; Commentary:
+
+ This is a MONAD implementation of the checker, not a declaration of future
+ compiler primitives and not a Python/C++ program. A checked universe level,
+ a context telescope, substitution and bounded conversion are required at
+ every introduction/elimination rule. The result type is an inference result,
+ NOT a trusted `Proof` or a derivation certificate: a correct-by-construction
+ derivation-producing checker is the next separate implementation layer.
+
+ Inference is intentionally bidirectional. An unannotated lambda needs an
+ expected Π; its annotation can be supplied with `Ascribe`. Exhausted
+ reduction remains an error, never equality. Erasure and type-safe global
+ signature lookup are outside the grammar accepted here.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Unit
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Reduce
+import Syntax.Agda.Core.Rules.Conversion
+
+module Syntax.Agda.Core.Checkers.TypeCheck where
+
+
+;;; I. Typecheck rejection is an ordinary sum; never a theorem
+
+data TypeError :: Set
+  UnsolvedUniverse     : TypeError
+  NotAType             : TypeError
+  NotAFunction         : TypeError
+  NotAPair             : TypeError
+  CannotInfer          : TypeError
+  TypeMismatch         : TypeError
+  ReductionBudget      : TypeError
+  UnknownGlobal        : TypeError
+  UncertifiedInductive : TypeError
+
+from-reduction : EvalError → TypeError
+from-reduction Exhausted = ReductionBudget
+
+expect-conversion : (fuel n : Nat) → Term n → Term n → Either TypeError Builtin.Unit.Unit
+expect-conversion fuel n A B =
+  convert fuel n A B
+    | Left e      → Left (from-reduction e)
+    | Right True  → Right Builtin.Unit.tt
+    | Right False → Left TypeMismatch
+
+head-type : (fuel n : Nat) → Term n → Either TypeError (Term n)
+head-type fuel n A =
+  whnf fuel n A
+    | Left e   → Left (from-reduction e)
+    | Right nf → Right nf
+
+
+;;; II. Mutually recursive inference, checking, and sort formation
+
+mutual
+  infer-sort : (fuel n : Nat) → Context n → Term n → Either TypeError Level
+  infer-sort fuel n Γ A = do
+    ty ← infer fuel n Γ A
+    head ← head-type fuel n ty
+    head
+      | U ℓ →
+          closed-level? ℓ
+            | True  → Right ℓ
+            | False → Left UnsolvedUniverse
+      _ → Left NotAType
+
+  check : (fuel n : Nat) → Context n → Term n → Term n → Either TypeError Builtin.Unit.Unit
+  check fuel n Γ (Lam annotation body) expected = do
+    expected′ ← head-type fuel n expected
+    expected′
+      | Pi A B → do
+          _ ← infer-sort fuel n Γ annotation
+          _ ← expect-conversion fuel n annotation A
+          check fuel (S n) (Extend Γ A) body B
+      _ → Left NotAFunction
+  check fuel n Γ (Pair a b indicated) expected = do
+    expected′ ← head-type fuel n expected
+    expected′
+      | Sigma A B → do
+          _ ← expect-conversion fuel n indicated expected
+          _ ← check fuel n Γ a A
+          check fuel n Γ b (instantiate n B a)
+      _ → Left NotAPair
+  check fuel n Γ term expected = do
+    actual ← infer fuel n Γ term
+    expect-conversion fuel n actual expected
+
+  infer : (fuel n : Nat) → Context n → Term n → Either TypeError (Term n)
+  infer fuel n Γ (V i) = Right (lookup-type n Γ i)
+  infer _ _ _ (Global _) = Left UnknownGlobal
+  infer fuel n Γ (U level) =
+    closed-level? level
+      | True  → Right (U (DCSuccessor level))
+      | False → Left UnsolvedUniverse
+  infer fuel n Γ (Pi A B) = do
+    ℓ ← infer-sort fuel n Γ A
+    k ← infer-sort fuel (S n) (Extend Γ A) B
+    Right (U (DCMaximum ℓ k))
+  infer fuel n Γ (Sigma A B) = do
+    ℓ ← infer-sort fuel n Γ A
+    k ← infer-sort fuel (S n) (Extend Γ A) B
+    Right (U (DCMaximum ℓ k))
+  infer _ _ _ (Lam _ _) = Left CannotInfer
+  infer fuel n Γ (App f x) = do
+    function-type ← infer fuel n Γ f
+    head ← head-type fuel n function-type
+    head
+      | Pi A B → do
+          _ ← check fuel n Γ x A
+          Right (instantiate n B x)
+      _ → Left NotAFunction
+  infer fuel n Γ (Pair a b indicated) = do
+    head ← head-type fuel n indicated
+    head
+      | Sigma A B → do
+          _ ← infer-sort fuel n Γ indicated
+          _ ← check fuel n Γ a A
+          _ ← check fuel n Γ b (instantiate n B a)
+          Right indicated
+      _ → Left NotAPair
+  infer fuel n Γ (First pair) = do
+    pair-type ← infer fuel n Γ pair
+    head ← head-type fuel n pair-type
+    head
+      | Sigma A _ → Right A
+      _         → Left NotAPair
+  infer fuel n Γ (Second pair) = do
+    pair-type ← infer fuel n Γ pair
+    head ← head-type fuel n pair-type
+    head
+      | Sigma _ B → Right (instantiate n B (First pair))
+      _         → Left NotAPair
+  infer _ _ _ Unit = Right (U DCZero)
+  infer _ _ _ Trivial = Right Unit
+  infer fuel n Γ (Equal A a b) = do
+    ℓ ← infer-sort fuel n Γ A
+    _ ← check fuel n Γ a A
+    _ ← check fuel n Γ b A
+    Right (U ℓ)
+  infer fuel n Γ (Refl A a) = do
+    _ ← infer-sort fuel n Γ A
+    _ ← check fuel n Γ a A
+    Right (Equal A a a)
+  infer fuel n Γ (ElimJ A anchor motive base target path) = do
+    _ ← infer-sort fuel n Γ A
+    _ ← check fuel n Γ anchor A
+    _ ← check fuel n Γ target A
+    _ ← check fuel n Γ path (Equal A anchor target)
+    let Ay = weaken n A
+        xy = weaken n anchor
+        Γy = Extend Γ A
+        Γyp = Extend Γy (Equal Ay xy (V FZ))
+    _ ← infer-sort fuel (S (S n)) Γyp motive
+    _ ← check fuel n Γ base
+          (instantiate-twice n motive anchor (Refl A anchor))
+    Right (instantiate-twice n motive target path)
+  infer fuel n Γ (Let A value body) = do
+    _ ← infer-sort fuel n Γ A
+    _ ← check fuel n Γ value A
+    B ← infer fuel (S n) (Extend Γ A) body
+    Right (instantiate n B value)
+  infer _ _ _ (Con _ _) = Left UncertifiedInductive
+  infer _ _ _ (Record _ _) = Left UncertifiedInductive
+  infer _ _ _ (Proj _ _) = Left UncertifiedInductive
+  infer _ _ _ (Case _ _ _) = Left UncertifiedInductive
+  infer fuel n Γ (Ascribe term A) = do
+    _ ← infer-sort fuel n Γ A
+    _ ← check fuel n Γ term A
+    Right A
+
+
+;;; III. Context formation, recursively over the entire prefix
+
+check-context : (fuel n : Nat) → Context n → Either TypeError Builtin.Unit.Unit
+check-context fuel Z Empty = Right Builtin.Unit.tt
+check-context fuel (S n) (Extend Γ A) = do
+  _ ← check-context fuel n Γ
+  _ ← infer-sort fuel n Γ A
+  Right Builtin.Unit.tt
+
+check-closed : (fuel : Nat) → Term 0 → Term 0 → Either TypeError Builtin.Unit.Unit
+check-closed fuel term A = do
+  _ ← check-context fuel 0 Empty
+  check fuel 0 Empty term A

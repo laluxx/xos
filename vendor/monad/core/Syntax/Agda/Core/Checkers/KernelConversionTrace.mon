@@ -1,0 +1,144 @@
+;;; KernelConversionTrace.mon --- Recheckable finite conversion transcripts
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core conversion-trace typed-case native-bootstrap
+
+;;; Commentary:
+
+ The compiler may request a finite sequence of ordinary beta/delta
+ conversion and certified closed-family iota reductions. This interpreter
+ reconstructs each proof using the original checked signature. Its input
+ is an untrusted TRACE RECIPE, not a new expression language. A trace may
+ produce KernelConverts only if every intermediate endpoint is exactly
+ the next step's source. A missing case certificate cannot be bypassed by
+ preceding ordinary steps or by presenting a misleading final term.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelConversion
+import Syntax.Agda.Core.Checkers.KernelConversionReplay
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelConversionTrace where
+
+
+;;; I. Instructions are requests, never derivations
+
+| A constructor-case instruction names a family origin in the SAME kernel.
+| It does not contain a constructor inventory or a forged typing proof.
+data KernelTraceInstruction :: Nat → Set
+  OrdinaryTo : Term n → KernelTraceInstruction n
+  ClosedIotaTo : Nat → Term n → KernelTraceInstruction n
+
+| Only the requested target is exposed: the authority for choosing the
+| branch still comes from the rechecked ClosedEliminator and its inventory.
+instruction-target : KernelTraceInstruction n → Term n
+instruction-target (OrdinaryTo target) = target
+instruction-target (ClosedIotaTo _ target) = target
+
+
+data KernelTraceError :: Set
+  TraceFuelExhausted    : KernelTraceError
+  TraceOldStepRejected  : KernelConversionError → KernelTraceError
+  TraceIotaStepRejected : KernelReplayError → KernelTraceError
+  TraceNotACase         : KernelTraceError
+  TraceSourceChanged    : KernelTraceError
+  TraceTargetChanged    : KernelTraceError
+
+
+;;; II. One checked rewrite step fixes both endpoints
+
+data SomeKernelTraceStep :: KernelSignature Σ keys → Context n → Term n → Set
+  VerifiedTraceStep : (target : Term n) →
+                      KernelConverts kernel Γ source target →
+                      SomeKernelTraceStep kernel Γ source
+
+| A plain conversion is computed from the old proof-producing converter.
+| A family instruction replays a completely RAW case expression, not a
+| preexisting ClosedEliminator proof handed to us by the code generator.
+recheck-trace-step : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source : Term n) → KernelTraceInstruction n →
+  Either KernelTraceError (SomeKernelTraceStep kernel Γ source)
+recheck-trace-step fuel kernel Γ source (OrdinaryTo target) =
+  check-old-kernel-conversion fuel kernel Γ source target
+    | Left err → Left (TraceOldStepRejected err)
+    | Right proof → Right (VerifiedTraceStep target proof)
+recheck-trace-step fuel kernel Γ (Case scrutinee P arms)
+    (ClosedIotaTo family expected) =
+  replay-inferred-iota fuel kernel Γ family scrutinee P arms
+    | Left err → Left (TraceIotaStepRejected err)
+    | Right (ReplayedExistential source target A witness) →
+        same-scoped source (Case scrutinee P arms)
+          | Nothing → Left TraceSourceChanged
+          | Just refl →
+              same-scoped expected target
+                | Nothing → Left TraceTargetChanged
+                | Just refl →
+                    Right (VerifiedTraceStep expected
+                      (replay-conversion-proof witness))
+recheck-trace-step _ _ _ _ (ClosedIotaTo _ _) = Left TraceNotACase
+
+
+;;; III. Structural transcript replay constructs a single proof
+
+| The trace's starting expression is an index, not an editable field
+| in a final certificate. The resulting endpoint is an existential.
+data SomeKernelTrace :: KernelSignature Σ keys → Context n → Term n → Set
+  VerifiedKernelTrace : (end : Term n) →
+                        KernelConverts kernel Γ start end →
+                        SomeKernelTrace kernel Γ start
+
+trace-endpoint : SomeKernelTrace kernel Γ start → Term n
+trace-endpoint (VerifiedKernelTrace end _) = end
+
+| All steps are checked in order and composed using genuine KCTransitive.
+| Fuel is strictly consumed, even if an untrusted transcript repeats a
+| reflexive conversion many times. In particular exhaustion is never
+| interpreted as a successful proof of a difficult conversion.
+replay-kernel-trace : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (start : Term n) → List (KernelTraceInstruction n) →
+  Either KernelTraceError (SomeKernelTrace kernel Γ start)
+replay-kernel-trace fuel kernel Γ start [] =
+  Right (VerifiedKernelTrace start (KCOrdinary ConvRefl))
+replay-kernel-trace Z _ _ _ (_ ∷ _) = Left TraceFuelExhausted
+replay-kernel-trace (S fuel) kernel Γ start (step ∷ more) =
+  recheck-trace-step fuel kernel Γ start step
+    | Left err → Left err
+    | Right (VerifiedTraceStep middle first) →
+        replay-kernel-trace fuel kernel Γ middle more
+          | Left err → Left err
+          | Right (VerifiedKernelTrace final rest) →
+              Right (VerifiedKernelTrace final (KCTransitive first rest))
+
+
+;;; IV. The final claimed goal must equal the actually replayed endpoint
+
+| Without this final check a caller could exploit a valid prefix to claim
+| an unrelated conversion, even though no trace computes that endpoint.
+replay-kernel-goal : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (start wanted : Term n) →
+  List (KernelTraceInstruction n) →
+  Either KernelTraceError (KernelConverts kernel Γ start wanted)
+replay-kernel-goal fuel kernel Γ start wanted instructions =
+  replay-kernel-trace fuel kernel Γ start instructions
+    | Left err → Left err
+    | Right (VerifiedKernelTrace final proof) →
+        same-scoped final wanted
+          | Nothing → Left TraceTargetChanged
+          | Just refl → Right proof
+
+| A certified conversion trace does not by itself prove a typing theorem
+| for arbitrary terms. Typed iota steps are checked individually; for a
+| FULL typed compiler transcript, the eventual native replay interface
+| must carry a KernelHasType derivation for its starting term as well.

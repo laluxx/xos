@@ -1,0 +1,378 @@
+;;; Theorem.mon --- Universal forward simulation by proof-carrying block laws
+
+:author   Laluxx
+:version  0.16.0
+:keywords simulation theorem dependent pairs finite prefixes divergence
+
+;;; Commentary:
+
+| CompCert's forward_simulation_plus is particularly appropriate here:
+| a source BLOCK transition expands into at least one target microstep.
+| The crucial missing premise is NOT an experiment on a chosen input;
+| it is a transformation valid for EVERY related entry configuration.
+|
+| This module spells that premise as a dependent function. A universal
+| validator must construct it, not merely return True. Our concrete lasso
+| checker cannot manufacture this function: it proves a specific orbit.
+|
+| Once a universal block law is supplied, a structurally recursive map
+| translates an arbitrary finite source block prefix into a target path
+| whose segments each carry a positive native instruction cost.
+|
+| Infinite behavior is expressed as the family of ALL finite prefixes.
+| For deterministic total small-step semantics such a family is a valid
+| nontermination characterization, provided prefixes agree. Coherence
+| and source progress are explicit assumptions, not consequences of one
+| fuel-exhausted run. We deliberately avoid inventing unsupported `codata`
+| syntax in Monad's production parser.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Proof
+import Compiler.Semantics.Word.X64.CFG.Progress
+import Compiler.Semantics.Word.X64.CFG.Shape
+
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.X64.Denotation
+module Compiler.Semantics.Word.X64.CFG.Universal.Theorem where
+
+
+;;; I. A source step is tied to ORIGINAL CFG lookup and evaluation
+
+data SourceBlockStep (rho : Valuation) (bindings : List RegisterBinding)
+                     (machine : MachineCFG)
+                     (S : AbstractConfiguration)
+                     (event : ControlAction)
+                     (S' : AbstractConfiguration) :: Set
+  OriginalBlockStep :
+    (label : BlockId) →
+    (block : MachineBlock) →
+    abstract-position S ≡ AtAbstract label 0 →
+    find-machine-block label (machine-blocks machine) ≡ Just block →
+    execute-abstract-block rho bindings block (abstract-data S) ≡
+      Right (AbstractBlockDone S' event) →
+    SourceBlockStep rho bindings machine S event S'
+
+
+;;; II. A target match cannot omit one of its semantic obligations
+
+data MatchedBlockStep (rho : Valuation) (bindings : List RegisterBinding)
+                      (machine : MachineCFG) (native : NativeProgram)
+                      (S S' : AbstractConfiguration)
+                      (T : NativeConfiguration)
+                      (event : ControlAction) :: Set
+  TargetBlockWitness :
+    (T' : NativeConfiguration) →
+    (sourceBlock : MachineBlock) →
+    (targetBlock : NativeBlock) →
+    (body : List Instruction) →
+    BlockCommutes rho bindings machine native
+      sourceBlock targetBlock S S' T T' event →
+    body-without-epilogue targetBlock ≡ Just body →
+    MatchedBlockStep rho bindings machine native S S' T event
+
+matched-after :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {S S' : AbstractConfiguration} {T : NativeConfiguration}
+  {event : ControlAction} →
+  MatchedBlockStep rho bindings machine native S S' T event →
+  NativeConfiguration
+matched-after (TargetBlockWitness after _ _ _ _ _) = after
+
+
+;;; III. No unchecked assertion of a selected operation's correctness
+
+| A compiler-wide law is a FUNCTION: for every admitted source step and
+| every related native state, it supplies a commuting diagram. It has no
+| constructor taking a Bool, a filename, a test count, or an SMT summary.
+
+data UniversalCFGStep (rho : Valuation) (bindings : List RegisterBinding)
+                      (machine : MachineCFG) (native : NativeProgram) :: Set
+  CoversAllSourceSteps :
+    ((S S' : AbstractConfiguration) →
+     (T : NativeConfiguration) →
+     (event : ControlAction) →
+     SourceBlockStep rho bindings machine S event S' →
+     RelatedFrontier rho S T →
+     MatchedBlockStep rho bindings machine native S S' T event) →
+    UniversalCFGStep rho bindings machine native
+
+
+;;; IV. A source prefix has exactly n completed block transitions
+
+data SourcePrefix (rho : Valuation) (bindings : List RegisterBinding)
+                  (machine : MachineCFG) ::
+                  Nat → AbstractConfiguration → Set
+  SourcePrefixNil :
+    {start : AbstractConfiguration} →
+    SourcePrefix rho bindings machine 0 start
+  SourcePrefixNext :
+    {start next : AbstractConfiguration} {n : Nat} →
+    (event : ControlAction) →
+    SourceBlockStep rho bindings machine start event next →
+    SourcePrefix rho bindings machine n next →
+    SourcePrefix rho bindings machine (S n) start
+
+
+;;; V. A mapped prefix retains the target successor and body cost
+
+data MappedPrefix (rho : Valuation) (bindings : List RegisterBinding)
+                  (machine : MachineCFG) (native : NativeProgram) ::
+                  Nat → AbstractConfiguration → NativeConfiguration → Set
+  MappedPrefixNil :
+    {start : AbstractConfiguration} {target : NativeConfiguration} →
+    RelatedFrontier rho start target →
+    MappedPrefix rho bindings machine native 0 start target
+  MappedPrefixNext :
+    {start next : AbstractConfiguration}
+    {target : NativeConfiguration}
+    {n : Nat} →
+    (event : ControlAction) →
+    (step : MatchedBlockStep rho bindings machine native start next target event) →
+    MappedPrefix rho bindings machine native n next (matched-after step) →
+    MappedPrefix rho bindings machine native (S n) start target
+
+
+;;; VI. Constructive finite-prefix refinement from the universal law
+
+map-source-prefix :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {n : Nat} {S : AbstractConfiguration} →
+  UniversalCFGStep rho bindings machine native →
+  SourcePrefix rho bindings machine n S →
+  (T : NativeConfiguration) →
+  RelatedFrontier rho S T →
+  MappedPrefix rho bindings machine native n S T
+map-source-prefix _ SourcePrefixNil T relation =
+  MappedPrefixNil relation
+map-source-prefix law (SourcePrefixNext event step rest) T relation =
+  law
+    | CoversAllSourceSteps cover =
+        cover _ _ T event step relation
+          | TargetBlockWitness after sourceBlock targetBlock body square shape =
+              MappedPrefixNext event
+                (TargetBlockWitness after sourceBlock targetBlock body square shape)
+                (map-source-prefix law rest after (square-after-related square))
+
+
+;;; VII. Prefix families describe divergence, not bounded suspension
+
+| It is illegal to replace (n : Nat) → ... by `run fuel = Suspended`.
+| The function must be total for arbitrary n. A stream construction
+| requires one new successful block transition at every successor index.
+
+data SourceAllPrefixes (rho : Valuation) (bindings : List RegisterBinding)
+                       (machine : MachineCFG)
+                       (initial : AbstractConfiguration) :: Set
+  UnboundedSource :
+    ((n : Nat) → SourcePrefix rho bindings machine n initial) →
+    SourceAllPrefixes rho bindings machine initial
+
+
+data TargetAllPrefixes (rho : Valuation) (bindings : List RegisterBinding)
+                       (machine : MachineCFG) (native : NativeProgram)
+                       (initialS : AbstractConfiguration)
+                       (initialT : NativeConfiguration) :: Set
+  UnboundedTarget :
+    ((n : Nat) → MappedPrefix rho bindings machine native
+                 n initialS initialT) →
+    TargetAllPrefixes rho bindings machine native initialS initialT
+
+
+;;; VIII. The forall-prefix theorem has no fuel or sampled valuation bound
+
+preserve-all-prefixes :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {S : AbstractConfiguration} {T : NativeConfiguration} →
+  UniversalCFGStep rho bindings machine native →
+  SourceAllPrefixes rho bindings machine S →
+  RelatedFrontier rho S T →
+  TargetAllPrefixes rho bindings machine native S T
+preserve-all-prefixes law (UnboundedSource everySource) relation =
+  UnboundedTarget (λ n → map-source-prefix law (everySource n) _ relation)
+
+
+;;; IX. The positive-cost witness rules out zero-step target blocks
+
+matched-work-positive :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {start next : AbstractConfiguration} {target : NativeConfiguration}
+  {event : ControlAction} →
+  (step : MatchedBlockStep rho bindings machine native start next target event) →
+  PositiveWork (S (length (matched-body step)))
+matched-work-positive (TargetBlockWitness _ _ _ body _ _) =
+  HasWork (length body)
+
+matched-body :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {S S' : AbstractConfiguration} {T : NativeConfiguration}
+  {event : ControlAction} →
+  MatchedBlockStep rho bindings machine native S S' T event →
+  List Instruction
+matched-body (TargetBlockWitness _ _ _ body _ _) = body
+
+
+;;; X. A constructive count is attached to each mapped prefix
+
+mapped-target-cost :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {start : AbstractConfiguration} {target : NativeConfiguration}
+  {n : Nat} →
+  MappedPrefix rho bindings machine native n start target → Nat
+mapped-target-cost (MappedPrefixNil _) = 0
+mapped-target-cost (MappedPrefixNext event step rest) =
+  S (length (matched-body step)) + mapped-target-cost rest
+
+mapped-block-count :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {start : AbstractConfiguration} {target : NativeConfiguration}
+  {n : Nat} →
+  MappedPrefix rho bindings machine native n start target → Nat
+mapped-block-count (MappedPrefixNil _) = 0
+mapped-block-count (MappedPrefixNext event step rest) =
+  S (mapped-block-count rest)
+
+
+;;; XI. The cost lower bound is a constructive indexed theorem
+
+| A target block costs 1 + its executable body length. The inductive
+| relation below proves that the cost of n blocks is at least n WITHOUT
+| an unchecked arithmetic Boolean or a sample of concrete executions.
+| Its constructors permit exactly zero blocks or a strictly positive
+| additional block. No constructor permits zero native work for a new
+| source block, which is the non-stuttering condition.
+
+data CostAtLeast :: Nat → Nat → Set
+  ZeroBound : (actual : Nat) → CostAtLeast 0 actual
+  AddPositiveBlock :
+    {needed actual : Nat} →
+    (extra : Nat) →
+    CostAtLeast needed actual →
+    CostAtLeast (S needed) (S (extra + actual))
+
+
+mapped-cost-lower-bound :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {start : AbstractConfiguration} {target : NativeConfiguration}
+  {n : Nat} →
+  (trace : MappedPrefix rho bindings machine native n start target) →
+  CostAtLeast n (mapped-target-cost trace)
+mapped-cost-lower-bound (MappedPrefixNil _) = ZeroBound 0
+mapped-cost-lower-bound (MappedPrefixNext event step rest) =
+  AddPositiveBlock (length (matched-body step))
+    (mapped-cost-lower-bound rest)
+
+
+;;; XII. Source and target event lists agree by structural recursion
+
+source-prefix-events :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {n : Nat} {start : AbstractConfiguration} →
+  SourcePrefix rho bindings machine n start → List ControlAction
+source-prefix-events SourcePrefixNil = []
+source-prefix-events (SourcePrefixNext event _ rest) =
+  event ∷ source-prefix-events rest
+
+mapped-prefix-events :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {n : Nat} {start : AbstractConfiguration} {target : NativeConfiguration} →
+  MappedPrefix rho bindings machine native n start target → List ControlAction
+mapped-prefix-events (MappedPrefixNil _) = []
+mapped-prefix-events (MappedPrefixNext event _ rest) =
+  event ∷ mapped-prefix-events rest
+
+prepend-equality :
+  {A : Set} {first second : List A} →
+  (x : A) → first ≡ second → (x ∷ first) ≡ (x ∷ second)
+prepend-equality _ refl = refl
+
+mapped-event-theorem :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {n : Nat} {start : AbstractConfiguration} →
+  (law : UniversalCFGStep rho bindings machine native) →
+  (source : SourcePrefix rho bindings machine n start) →
+  (target : NativeConfiguration) →
+  (related : RelatedFrontier rho start target) →
+  source-prefix-events source ≡
+    mapped-prefix-events (map-source-prefix law source target related)
+mapped-event-theorem _ SourcePrefixNil target related = refl
+mapped-event-theorem law (SourcePrefixNext event step tail) target related =
+  law
+    | CoversAllSourceSteps cover =
+        cover _ _ target event step related
+          | TargetBlockWitness after from to body square shape =
+              prepend-equality event
+                (mapped-event-theorem law tail after
+                  (square-after-related square))
+
+
+;;; XIII. Indexed cardinality is exact, not an approximate budget
+
+source-prefix-count :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {n : Nat} {start : AbstractConfiguration} →
+  SourcePrefix rho bindings machine n start → Nat
+source-prefix-count SourcePrefixNil = 0
+source-prefix-count (SourcePrefixNext _ _ rest) = S (source-prefix-count rest)
+
+successor-equality : {a b : Nat} → a ≡ b → S a ≡ S b
+successor-equality refl = refl
+
+source-index-exact :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {n : Nat} {start : AbstractConfiguration} →
+  (prefix : SourcePrefix rho bindings machine n start) →
+  source-prefix-count prefix ≡ n
+source-index-exact SourcePrefixNil = refl
+source-index-exact (SourcePrefixNext _ _ rest) =
+  successor-equality (source-index-exact rest)
+
+mapped-index-exact :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {n : Nat} {start : AbstractConfiguration} {target : NativeConfiguration} →
+  (prefix : MappedPrefix rho bindings machine native n start target) →
+  mapped-block-count prefix ≡ n
+mapped-index-exact (MappedPrefixNil _) = refl
+mapped-index-exact (MappedPrefixNext _ _ rest) =
+  successor-equality (mapped-index-exact rest)
+
+
+;;; XIV. The still missing universal semantic bridge is explicit
+
+| mapped-target-cost counts 1+length(body) for each accepted block.
+| This is a positive structural measure, but the theorem additionally
+| needs an instruction-step derivation of that length and a proof that
+| executing the body+terminal matches execute-native-block universally.
+| Microstep.mon checks that equality at concrete states; it is NOT a
+| term inhabiting the universal identity type.
+|
+| Therefore preserve-all-prefixes is a genuine conditional theorem over
+| indexed block execution, not a claim that the entire native compiler
+| already satisfies CoversAllSourceSteps. Source-to-ELF semantic adequacy,
+| ABI frame semantics, and representation erasure remain further premises.
+
+;;; End of Theorem.mon

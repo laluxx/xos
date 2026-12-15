@@ -1,0 +1,174 @@
+;;; RegisterFrameInduction.mon --- General read-over-write-other theorem
+
+:author Laluxx
+:version 0.19.0
+:keywords finite maps separation frames structural induction zero assumptions
+
+;;; Commentary:
+
+| This closes the complementary part of the register map theorem: a
+| first-hit update leaves the observable value of every distinct GPR
+| unchanged. The proof is over the actual first-hit list implementation,
+| with an exhaustive reflected decision for each encountered key.
+|
+| The hard branch is when both the written and observed keys select the
+| same head. With the hypothesis `register=? written observed = False`,
+| constructor injectivity and transitivity make this branch impossible.
+| We *eliminate* that contradiction; we do not return refl in a branch
+| whose endpoints have not been shown definitionally equal.
+|
+| This yields a genuine universal read-over-write-other theorem for all
+| lists (including duplicates). Uniqueness of the map still matters for
+| the compiler's resource ownership, but is not necessary for this lemma.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Builtin.Empty
+import Compiler.Target.X64.ABI
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.KeyReflection
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.RegisterFrameInduction where
+
+;;; I. Generic empty-elimination (never an `error` or `postulate`)
+
+contradiction-elim : {A : Set} → ⊥ → A
+contradiction-elim ()
+
+;;; II. Reduction of the three consistent head cases
+
+observer-skips-written-head :
+  (written observer head : GPR) →
+  (new old : Word64) → (tail : List (GPR, Word64)) →
+  register=? written head ≡ True →
+  register=? observer head ≡ False →
+  lookup-concrete-register observer
+     (replace-concrete-register written new ((head , old) ∷ tail)) ≡
+  lookup-concrete-register observer ((head , old) ∷ tail)
+observer-skips-written-head written observer head new old tail writeHit observeMiss
+  rewrite writeHit | observeMiss = refl
+
+observer-stops-before-write :
+  (written observer head : GPR) →
+  (new old : Word64) → (tail : List (GPR, Word64)) →
+  register=? written head ≡ False →
+  register=? observer head ≡ True →
+  lookup-concrete-register observer
+     (replace-concrete-register written new ((head , old) ∷ tail)) ≡
+  lookup-concrete-register observer ((head , old) ∷ tail)
+observer-stops-before-write written observer head new old tail writeMiss observeHit
+  rewrite writeMiss | observeHit = refl
+
+observer-skips-both-heads :
+  (written observer head : GPR) →
+  (new old : Word64) → (tail : List (GPR, Word64)) →
+  register=? written head ≡ False →
+  register=? observer head ≡ False →
+  lookup-concrete-register observer
+      (replace-concrete-register written new tail) ≡
+    lookup-concrete-register observer tail →
+  lookup-concrete-register observer
+      (replace-concrete-register written new ((head , old) ∷ tail)) ≡
+    lookup-concrete-register observer ((head , old) ∷ tail)
+observer-skips-both-heads written observer head new old tail
+                          writeMiss observeMiss suffixProof
+  rewrite writeMiss | observeMiss = suffixProof
+
+;;; III. The universally quantified theorem by actual map recursion
+
+register-read-other :
+  (written observer : GPR) → (value : Word64) →
+  (entries : List (GPR, Word64)) →
+  register=? written observer ≡ False →
+  lookup-concrete-register observer
+     (replace-concrete-register written value entries) ≡
+  lookup-concrete-register observer entries
+register-read-other written observer value [] distinct = refl
+register-read-other written observer value ((head , old) ∷ tail) distinct =
+  reflect-register written head
+    | SameRegister writtenEq writeHit =
+        reflect-register observer head
+          | SameRegister observerEq observeHit =
+              contradiction-elim
+                (register-disequality distinct
+                  (trans writtenEq (sym observerEq)))
+          | DistinctRegister _ observeMiss =
+              observer-skips-written-head written observer head value old tail
+                writeHit observeMiss
+    | DistinctRegister _ writeMiss =
+        reflect-register observer head
+          | SameRegister _ observeHit =
+              observer-stops-before-write written observer head value old tail
+                writeMiss observeHit
+          | DistinctRegister _ observeMiss =
+              observer-skips-both-heads written observer head value old tail
+                writeMiss observeMiss
+                (register-read-other written observer value tail distinct)
+
+;;; IV. An accessible frame theorem with decidable inequality
+
+data RegisterSeparation (written observer : GPR) :: Set
+  SeparateRegisters : register=? written observer ≡ False →
+                      RegisterSeparation written observer
+
+register-separation : (written observer : GPR) →
+                      Maybe (RegisterSeparation written observer)
+register-separation written observer =
+  reflect-register written observer
+    | SameRegister _ _ = Nothing
+    | DistinctRegister _ proof = Just (SeparateRegisters proof)
+
+read-separated-register :
+  (written observer : GPR) → (value : Word64) →
+  (entries : List (GPR, Word64)) →
+  RegisterSeparation written observer →
+  lookup-concrete-register observer
+    (replace-concrete-register written value entries) ≡
+  lookup-concrete-register observer entries
+read-separated-register written observer value entries
+                        (SeparateRegisters proof) =
+  register-read-other written observer value entries proof
+
+;;; V. Two sequential writes to disjoint GPRs: exact observations
+
+second-write-keeps-first :
+  (first second : GPR) → (firstValue secondValue : Word64) →
+  (entries : List (GPR, Word64)) →
+  register=? first second ≡ False →
+  lookup-concrete-register first
+    (replace-concrete-register second secondValue
+      (replace-concrete-register first firstValue entries)) ≡
+  lookup-concrete-register first
+    (replace-concrete-register first firstValue entries)
+second-write-keeps-first first second firstValue secondValue entries distinct =
+  register-read-other second first secondValue
+     (replace-concrete-register first firstValue entries)
+     (register-distinct-symmetric first second distinct)
+
+register-distinct-symmetric :
+  (a b : GPR) → register=? a b ≡ False → register=? b a ≡ False
+register-distinct-symmetric a b notEqual =
+  reflect-register a b
+    | SameRegister equality _ =
+        contradiction-elim (register-disequality notEqual equality)
+    | DistinctRegister deny _ =
+        reflect-register b a
+          | SameRegister reversed _ =
+              contradiction-elim (deny (sym reversed))
+          | DistinctRegister _ reverseFalse = reverseFalse
+
+;;; VI. Scope
+
+| The proof does not assert physical alias separation between ISA.Memory
+| and registers; those belong to different state components. It also
+| cannot justify spilled locations without the ABI's address-layout proof.
+|
+| The theorem is intentionally phrased in the actual `register=?` and
+| actual lookup/replace operations, so connecting it to the existing
+| machine-state preservation theorem requires no translation of models.

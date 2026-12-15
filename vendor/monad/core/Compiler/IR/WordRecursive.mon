@@ -1,0 +1,257 @@
+;;; WordRecursive.mon --- A call-preserving, word-slot intermediate language
+
+:author Laluxx
+:version 0.9.0
+:keywords CakeML WordLang DataLang explicit words live cutsets self-hosting
+
+;;; Commentary:
+
+| DataLang atoms have two independent namespaces, parameters and locals.
+| WordLang makes their allocation explicit and disjoint. All slots are
+| symbolic unbounded naturals, not machine addresses or spilled registers.
+| Slots 0 and 1 are reserved; arguments use 4*n+2, locals use 4*n+4.
+| This prevents an alias between ParamAtom 0 and LocalAtom 0.
+|
+| An ordinary call includes its *exact* logical live-out cutset, excluding
+| the newly bound result. On return only these values must be restored.
+| A terminal tail transfer saves no continuation and carries no cutset.
+| There is no heap representation, allocation or GC theorem at this stage.
+| No constructor asserts that a physical x86-64 register has been allocated.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.Operation
+import Compiler.IR.Names
+import Compiler.IR.Closure
+import Compiler.IR.RuntimeHIR
+
+module Compiler.IR.WordRecursive where
+
+
+;;; I. The word namespace has disjoint source-variable origins
+
+type WordSlot = Nat
+
+
+data WordOrigin :: Set
+  WordParameterOrigin : WordOrigin
+  WordLocalOrigin : WordOrigin
+
+
+data WordFormal :: Set
+  WordFormalAt : ParamId → WordSlot → RuntimeType → WordFormal
+
+
+data WordBinder :: Set
+  WordBoundAt : LocalId → WordSlot → RuntimeType → WordBinder
+
+
+data WordAtom :: Set
+  WParameter : ParamId → WordSlot → WordAtom
+  WLocal : LocalId → WordSlot → WordAtom
+  WConstant : Int → WordAtom
+
+
+word-parameter-slot : ParamId → WordSlot
+word-parameter-slot name = nat-add (nat-mul 4 name) 2
+
+
+word-local-slot : LocalId → WordSlot
+word-local-slot name = nat-add (nat-mul 4 name) 4
+
+
+word-formal-source : WordFormal → ParamId
+word-formal-source (WordFormalAt name _ _) = name
+
+
+word-formal-slot : WordFormal → WordSlot
+word-formal-slot (WordFormalAt _ slot _) = slot
+
+
+word-formal-type : WordFormal → RuntimeType
+word-formal-type (WordFormalAt _ _ ty) = ty
+
+
+word-binder-source : WordBinder → LocalId
+word-binder-source (WordBoundAt name _ _) = name
+
+
+word-binder-slot : WordBinder → WordSlot
+word-binder-slot (WordBoundAt _ slot _) = slot
+
+
+word-binder-type : WordBinder → RuntimeType
+word-binder-type (WordBoundAt _ _ ty) = ty
+
+
+word-atom-slot : WordAtom → Maybe WordSlot
+word-atom-slot (WParameter _ slot) = Just slot
+word-atom-slot (WLocal _ slot) = Just slot
+word-atom-slot (WConstant _) = Nothing
+
+
+word-atom-to-runtime : WordAtom → RuntimeAtom
+word-atom-to-runtime (WParameter _ slot) = ParamAtom slot
+word-atom-to-runtime (WLocal _ slot) = LocalAtom slot
+word-atom-to-runtime (WConstant value) = LiteralAtom value
+
+
+word-atoms-to-runtime : List WordAtom → List RuntimeAtom
+word-atoms-to-runtime [] = []
+word-atoms-to-runtime (atom ∷ rest) =
+  word-atom-to-runtime atom ∷ word-atoms-to-runtime rest
+
+
+word-binder-to-runtime : WordBinder → RuntimeBinder
+word-binder-to-runtime (WordBoundAt _ slot ty) = RuntimeBind slot ty
+
+
+word-formal-to-runtime : WordFormal → RuntimeParameter
+word-formal-to-runtime (WordFormalAt _ slot ty) = RuntimeParam slot ty
+
+
+word-formals-to-runtime : List WordFormal → List RuntimeParameter
+word-formals-to-runtime [] = []
+word-formals-to-runtime (formal ∷ rest) =
+  word-formal-to-runtime formal ∷ word-formals-to-runtime rest
+
+
+;;; II. Operational instructions retain ordered foreign effects
+
+data WordInstruction :: Set
+  WPrimitive : WordBinder → Operation → List WordAtom → WordInstruction
+  WForeign : WordBinder → String → List WordAtom → WordInstruction
+
+
+data WordStep :: Set
+  WSave : ClosureId → Nat → List WordAtom → WordStep
+  WExecute : WordInstruction → WordStep
+  WCall : WordBinder → Nat → ClosureId → List WordAtom →
+          List WordSlot → WordStep
+  WIfZero : WordAtom → List WordStep → List WordStep → WordStep
+
+
+data WordExit :: RuntimeType → Set
+  WReturn : WordAtom → WordExit result
+  WTail : Nat → ClosureId → List WordAtom → WordExit result
+  WExitIfZero : WordAtom → WordExit result → WordExit result →
+                WordExit result
+
+
+word-instruction-binder : WordInstruction → WordBinder
+word-instruction-binder (WPrimitive binder _ _) = binder
+word-instruction-binder (WForeign binder _ _) = binder
+
+
+word-instruction-operands : WordInstruction → List WordAtom
+word-instruction-operands (WPrimitive _ _ atoms) = atoms
+word-instruction-operands (WForeign _ _ atoms) = atoms
+
+
+word-step-call-cutset : WordStep → List WordSlot
+word-step-call-cutset (WCall _ _ _ _ cutset) = cutset
+word-step-call-cutset _ = []
+
+
+;;; III. First-order code tables and tail-typed exits
+
+data WordCode :: Set
+  WCode : CodeId → Nat → List WordFormal → List WordFormal →
+          (result : RuntimeType) → List WordStep → WordExit result →
+          WordCode
+
+
+data WordProgram :: Set
+  WProgram : String → List WordFormal → List RuntimeForeign →
+             (result : RuntimeType) → List WordCode → List WordStep →
+             WordExit result → WordProgram
+
+
+word-code-source : WordCode → CodeId
+word-code-source (WCode source _ _ _ _ _ _) = source
+
+
+word-code-label : WordCode → Nat
+word-code-label (WCode _ label _ _ _ _ _) = label
+
+
+word-code-captures : WordCode → List WordFormal
+word-code-captures (WCode _ _ captures _ _ _ _) = captures
+
+
+word-code-arguments : WordCode → List WordFormal
+word-code-arguments (WCode _ _ _ args _ _ _) = args
+
+
+word-code-formals : WordCode → List WordFormal
+word-code-formals code =
+  _++_ (word-code-captures code) (word-code-arguments code)
+
+
+word-code-result : WordCode → RuntimeType
+word-code-result (WCode _ _ _ _ result _ _) = result
+
+
+word-code-steps : WordCode → List WordStep
+word-code-steps (WCode _ _ _ _ _ steps _) = steps
+
+
+find-word-code : Nat → List WordCode → Maybe WordCode
+find-word-code _ [] = Nothing
+find-word-code label (code ∷ rest) =
+  if (nat-equal? label (word-code-label code))
+    (Just code)
+    (find-word-code label rest)
+
+
+word-program-codes : WordProgram → List WordCode
+word-program-codes (WProgram _ _ _ _ codes _ _) = codes
+
+
+word-program-formals : WordProgram → List WordFormal
+word-program-formals (WProgram _ formals _ _ _ _ _) = formals
+
+
+word-program-steps : WordProgram → List WordStep
+word-program-steps (WProgram _ _ _ _ _ steps _) = steps
+
+
+word-code-count : WordProgram → Nat
+word-code-count program = length (word-program-codes program)
+
+
+push-word-step-children : WordStep → List (List WordStep) →
+                         List (List WordStep)
+push-word-step-children (WIfZero _ yes no) pending = yes ∷ no ∷ pending
+push-word-step-children _ pending = pending
+
+word-step-count-pending : List WordStep → List (List WordStep) → Nat
+word-step-count-pending [] [] = 0
+word-step-count-pending [] (next ∷ pending) =
+  word-step-count-pending next pending
+word-step-count-pending (step ∷ rest) pending = S (word-step-count-pending rest (push-word-step-children step pending))
+
+word-step-count : List WordStep → Nat
+word-step-count steps = word-step-count-pending steps []
+
+
+word-program-storage : WordProgram → Nat
+word-program-storage (WProgram _ _ _ _ codes main _) =
+  nat-add (word-step-count main) (word-code-storage codes)
+
+
+word-code-step-storage : WordCode → Nat
+word-code-step-storage (WCode _ _ _ _ _ steps _) = word-step-count steps
+
+word-code-storage : List WordCode → Nat
+word-code-storage [] = 0
+word-code-storage (code ∷ rest) =
+  nat-add (word-code-step-storage code) (word-code-storage rest)

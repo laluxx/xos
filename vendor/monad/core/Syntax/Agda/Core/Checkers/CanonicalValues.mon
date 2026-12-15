@@ -1,0 +1,127 @@
+;;; CanonicalValues.mon --- Typed saturated constructor values from the kernel
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core constructor-values elaboration canonical-syntax
+
+;;; Commentary:
+
+ Generated ADT literals are usable terms, not compiler-side registration
+ tables. They become canonical values only after their original constructor
+ is resolved from the checked kernel and every dependent field is checked.
+
+ The result type is the computed end of the original constructor telescope.
+ No caller may supply a free-standing claimed result type. This module is
+ deliberately strict about saturation: partial applications are ordinary
+ constructor-headed terms, but they are not canonical constructor *values*.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.CanonicalHeads
+import Syntax.Agda.Core.Checkers.ConstructorElaboration
+
+module Syntax.Agda.Core.Checkers.CanonicalValues where
+
+
+;;; I. Intrinsically checked saturation of a closed-family constructor
+
+data CanonicalValue :: (kernel : KernelSignature Σ keys) →
+                       Context n → Term n → Term n → Set
+  ValueOf : (head : KernelClosedHead kernel) →
+            (args : List (Term n)) →
+            CheckedConstructorArguments Σ Γ
+              (rename-constructor (empty-renaming n) (head-constructor head))
+              args result →
+            CanonicalValue kernel Γ (Con (closed-head-id head) args) result
+
+head-constructor : KernelClosedHead kernel → Constructor 0
+head-constructor (ClosedHead _ _ _ constructor _) = constructor
+
+| An unparameterized constructor is raised into Γ without fabricating a
+| new nominal identity. The canonical renaming on zero variables is total.
+empty-renaming : (n : Nat) → Ren 0 n
+empty-renaming n ()
+
+
+;;; II. Existentially packaged result type and terms
+
+data SomeCanonicalValue :: KernelSignature Σ keys → Context n → Set
+  FoundCanonicalValue : (term result : Term n) →
+                        CanonicalValue kernel Γ term result →
+                        SomeCanonicalValue kernel Γ
+
+data CanonicalValueError :: Set
+  UnknownFamily : Nat → CanonicalValueError
+  UnknownHead   : Nat → CanonicalValueError
+  BadFields     : CheckedArgumentsError → CanonicalValueError
+
+check-canonical-value : (fuel : Nat) →
+                        (kernel : KernelSignature Σ keys) →
+                        (Γ : Context n) →
+                        (family head : Nat) → (args : List (Term n)) →
+                        Either CanonicalValueError (SomeCanonicalValue kernel Γ)
+check-canonical-value fuel kernel Γ family head args =
+  lookup-kernel-data kernel family
+    | Nothing → Left (UnknownFamily family)
+    | Just _ →
+        lookup-closed-head kernel family head
+          | Nothing → Left (UnknownHead head)
+          | Just found →
+              check-arguments-proof fuel (kernel-globals kernel) Γ
+                (rename-constructor (empty-renaming n) (head-constructor found)) args
+                | Left err → Left (BadFields err)
+                | Right (FullyApplied result proof) →
+                    Right (FoundCanonicalValue (Con head args) result
+                      (ValueOf found args proof))
+
+canonical-term : SomeCanonicalValue kernel Γ → Term n
+canonical-term (FoundCanonicalValue term _ _) = term
+
+canonical-type : SomeCanonicalValue kernel Γ → Term n
+canonical-type (FoundCanonicalValue _ result _) = result
+
+canonical-field-count : SomeCanonicalValue kernel Γ → Nat
+canonical-field-count (FoundCanonicalValue (Con _ args) _ _) = length args
+
+
+;;; III. Comparison is only of verified canonical values
+
+| A pair of candidates at different families is not an equality problem:
+| only a same-family membership lookup is allowed to produce a conflict.
+data CanonicalComparison :: KernelSignature Σ keys → Context n → Set
+  EqualCanonicalHead         : (a b : SomeCanonicalValue kernel Γ) →
+                               CanonicalComparison kernel Γ
+  DistinctCanonicalHead      : (a b : SomeCanonicalValue kernel Γ) →
+                               Apart (canonical-head a) (canonical-head b) →
+                               CanonicalComparison kernel Γ
+  CanonicalComparisonBlocked : CanonicalComparison kernel Γ
+
+canonical-head : SomeCanonicalValue kernel Γ → Nat
+canonical-head (FoundCanonicalValue (Con id _) _ _) = id
+
+compare-canonical : (kernel : KernelSignature Σ keys) →
+                    (family left right : Nat) →
+                    (Γ : Context n) →
+                    (xs ys : List (Term n)) →
+                    (fuel : Nat) →
+                    Either CanonicalValueError (CanonicalComparison kernel Γ)
+compare-canonical kernel family left right Γ xs ys fuel = do
+  a ← check-canonical-value fuel kernel Γ family left xs
+  b ← check-canonical-value fuel kernel Γ family right ys
+  compare-closed-heads kernel family left right
+    | MatchedClosedHead _ → Right (EqualCanonicalHead a b)
+    | ApartClosedHeads _ _ distinct →
+        Right (DistinctCanonicalHead a b distinct)
+    | UnknownClosedHead → Right CanonicalComparisonBlocked
+
+| DistinctCanonicalHead is an observation of canonical head separation.
+| Promotion to identity-type contradiction needs an independently checked
+| no-confusion eliminator for the family, not a tag comparison.

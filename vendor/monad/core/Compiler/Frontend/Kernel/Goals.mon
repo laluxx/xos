@@ -1,0 +1,213 @@
+;;; Goals.mon --- Exact source-anchor ledger for independent kernel replay
+
+:author Laluxx
+:version 0.10.0
+:keywords compiler proof-ledger replay source-locations original-terms
+
+;;; Commentary:
+
+ An ordered ledger is reconstructed from the ORIGINAL SourceFunction. It
+ cannot be populated by a purported proof status supplied by a frontend.
+ Every retained or erased binder and external proof formal has a real
+ GoalTerm; the authoritative kernel reconstructs its typing derivation.
+
+ A ledger is useful for diagnostics, but the only admission mechanism is
+ replay-raw-kernel-program. Counts, positions and names carry no authority.
+ In particular, the root function anchor is not silently dropped, and
+ binder annotations in unreachable blocks are still type-checked.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Rules.KernelProgramGoals
+import Syntax.Agda.Core.Checkers.KernelProgramAdmission
+import Syntax.Agda.Core.Checkers.KernelAdmission
+import Compiler.Frontend.Kernel.Source
+
+module Compiler.Frontend.Kernel.Goals where
+
+
+;;; I. Source-position names belong to the compiler, not the kernel
+
+data AnchorSite :: Set
+  FunctionSite : AnchorSite
+  SourceParameterSite : Nat → AnchorSite
+  ForeignFormalSite : Nat → Nat → AnchorSite
+  BlockParameterSite : Nat → Nat → AnchorSite
+  DefinitionSite : Nat → Nat → AnchorSite
+
+data EvidenceObligation :: Nat → Set
+  Obligation : AnchorSite → KernelAnchor n → EvidenceObligation n
+
+obligation-site : EvidenceObligation n → AnchorSite
+obligation-site (Obligation site _) = site
+
+obligation-anchor : EvidenceObligation n → KernelAnchor n
+obligation-anchor (Obligation _ anchor) = anchor
+
+obligation-goal : EvidenceObligation n → KernelGoal n
+obligation-goal (Obligation _ (KernelOriginal term typ)) = GoalTerm term typ
+
+ledger-goals : List (EvidenceObligation n) → List (KernelGoal n)
+ledger-goals [] = []
+ledger-goals (entry ∷ rest) =
+  obligation-goal entry ∷ ledger-goals rest
+
+ledger-size : List (EvidenceObligation n) → Nat
+ledger-size [] = 0
+ledger-size (_ ∷ rest) = S (ledger-size rest)
+
+
+;;; II. Parameter and type-directed FFI obligations
+
+parameter-ledger : Nat → List (SourceParameter n) →
+                   List (EvidenceObligation n)
+parameter-ledger _ [] = []
+parameter-ledger position (parameter ∷ rest) =
+  Obligation (SourceParameterSite position)
+             (source-parameter-anchor parameter) ∷
+  parameter-ledger (S position) rest
+
+formal-ledger : Nat → Nat → List (SourceFormal n) →
+                List (EvidenceObligation n)
+formal-ledger _ _ [] = []
+formal-ledger foreignIndex argIndex (WordFormal _ ∷ rest) =
+  formal-ledger foreignIndex (S argIndex) rest
+formal-ledger foreignIndex argIndex (ProofFormal anchor ∷ rest) =
+  Obligation (ForeignFormalSite foreignIndex argIndex) anchor ∷
+  formal-ledger foreignIndex (S argIndex) rest
+
+external-ledger : Nat → List (SourceForeign n) →
+                 List (EvidenceObligation n)
+external-ledger _ [] = []
+external-ledger index (external ∷ rest) =
+  formal-ledger index 0 (source-foreign-formals external) ++
+  external-ledger (S index) rest
+
+
+;;; III. Block argument and instruction obligations
+
+block-parameter-ledger : Nat → Nat → List (SourceBinder n) →
+                         List (EvidenceObligation n)
+block-parameter-ledger _ _ [] = []
+block-parameter-ledger blockIndex position (binder ∷ rest) =
+  Obligation (BlockParameterSite blockIndex position)
+             (source-binder-anchor binder) ∷
+  block-parameter-ledger blockIndex (S position) rest
+
+instruction-ledger : Nat → Nat → List (SourceInstruction n) →
+                     List (EvidenceObligation n)
+instruction-ledger _ _ [] = []
+instruction-ledger blockIndex position (instruction ∷ rest) =
+  Obligation (DefinitionSite blockIndex position)
+             (source-instruction-anchor instruction) ∷
+  instruction-ledger blockIndex (S position) rest
+
+block-ledger : Nat → SourceBlock n → List (EvidenceObligation n)
+block-ledger position block =
+  block-parameter-ledger position 0 (source-block-parameters block) ++
+  instruction-ledger position 0 (source-block-instructions block)
+
+blocks-ledger : Nat → List (SourceBlock n) →
+                List (EvidenceObligation n)
+blocks-ledger _ [] = []
+blocks-ledger position (block ∷ rest) =
+  block-ledger position block ++ blocks-ledger (S position) rest
+
+
+;;; IV. Construct goals ONLY from the whole original source
+
+source-evidence-ledger : SourceFunction n → List (EvidenceObligation n)
+source-evidence-ledger source =
+  Obligation FunctionSite (source-function-anchor source) ∷
+  (parameter-ledger 0 (source-function-parameters source) ++
+   external-ledger 0 (source-function-foreigns source) ++
+   blocks-ledger 0 (source-function-blocks source))
+
+source-evidence-goals : SourceFunction n → List (KernelGoal n)
+source-evidence-goals source =
+  ledger-goals (source-evidence-ledger source)
+
+source-proof-obligations : SourceFunction n → Nat
+source-proof-obligations source =
+  ledger-size (source-evidence-ledger source)
+
+| A request may contain original inductive declarations. Those are not
+| trusted merely because the request describes them; the kernel will admit
+| the batch against the raw, independently certified prefix.
+source-kernel-program : List KernelRequest → SourceFunction n → KernelProgram n
+source-kernel-program requests source =
+  Program requests (source-evidence-goals source)
+
+
+;;; V. Positional observation utilities, useful only *after* replay
+
+anchor-site=? : AnchorSite → AnchorSite → Bool
+anchor-site=? FunctionSite FunctionSite = True
+anchor-site=? (SourceParameterSite a) (SourceParameterSite b) = a == b
+anchor-site=? (ForeignFormalSite a x) (ForeignFormalSite b y) =
+  a == b and x == y
+anchor-site=? (BlockParameterSite a x) (BlockParameterSite b y) =
+  a == b and x == y
+anchor-site=? (DefinitionSite a x) (DefinitionSite b y) =
+  a == b and x == y
+anchor-site=? _ _ = False
+
+find-anchor-site : AnchorSite → List (EvidenceObligation n) →
+                   Maybe (KernelAnchor n)
+find-anchor-site _ [] = Nothing
+find-anchor-site wanted (Obligation site anchor ∷ rest)
+  | anchor-site=? wanted site -> Just anchor
+find-anchor-site wanted (_ ∷ rest) = find-anchor-site wanted rest
+
+ledger-position : AnchorSite → Nat → List (EvidenceObligation n) → Maybe Nat
+ledger-position _ _ [] = Nothing
+ledger-position wanted index (Obligation site _ ∷ rest)
+  | anchor-site=? wanted site -> Just index
+ledger-position wanted index (_ ∷ rest) =
+  ledger-position wanted (S index) rest
+
+ledger-goal-at : AnchorSite → SourceFunction n → Maybe (KernelGoal n)
+ledger-goal-at site source =
+  find-anchor-site site (source-evidence-ledger source)
+    | Nothing = Nothing
+    | Just (KernelOriginal term typ) = Just (GoalTerm term typ)
+
+| All runtime-projected instructions have a corresponding kernel goal,
+| while source-only proof definitions have goals but NO machine instructions.
+| This asymmetry is intentional: erasure must delete proofs, not their
+| typing obligations.
+source-required-goal-count : SourceFunction n → Nat
+source-required-goal-count source =
+  1 + length (source-function-parameters source) +
+  external-proof-goal-count (source-function-foreigns source) +
+  block-proof-goal-count (source-function-blocks source)
+
+external-proof-goal-count : List (SourceForeign n) → Nat
+external-proof-goal-count [] = 0
+external-proof-goal-count (external ∷ rest) =
+  source-erased-formal-count (source-foreign-formals external) +
+  external-proof-goal-count rest
+
+block-proof-goal-count : List (SourceBlock n) → Nat
+block-proof-goal-count [] = 0
+block-proof-goal-count (block ∷ rest) =
+  length (source-block-parameters block) +
+  length (source-block-instructions block) +
+  block-proof-goal-count rest
+
+ledger-complete? : SourceFunction n → Bool
+ledger-complete? source =
+  source-proof-obligations source == source-required-goal-count source
+
+;;; VI. No proof laundering
+
+| The first component of an Obligation can be forged, and the KernelOriginal
+| constructor is public. A successfully checked GoalTerm, reconstructed
+| by KernelProgramReplay against ORIGINAL signature/context, is the only
+| authority used by the compiler gate. A ledger position alone never
+| implies Γ ⊢ t : A and may not authorize code generation.

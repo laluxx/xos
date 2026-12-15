@@ -1,0 +1,96 @@
+;;; Demand.mon --- Strict demand in nonescaping closure bodies
+
+:author   Laluxx
+:version  0.34.0
+:keywords compiler functional relevance strict evaluation demand
+
+;;; Commentary:
+
+ In an ANF body the evaluation of an actual argument precedes its use.
+ Consequently removing a formal does not license removing its producer.
+ We solve demand inside each isolated code body, not across invocation
+ boundaries. A backward scan suffices because body definitions are
+ immutable and instructions have no backward references.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.Analysis.Demand.Graph
+import Compiler.Support.NatSet
+
+module Compiler.Pass.Closure.Usage.Demand where
+
+
+| Formal and local identities inhabit distinct namespaces, even when
+| their numeric representations coincide.
+record BodyDemand : Set where
+  constructor DemandAt
+  field
+    demanded-formals : List ParamId
+    demanded-locals  : List LocalId
+
+
+| Atoms denote already evaluated words; literals introduce no demand.
+demand-atom : RuntimeAtom → BodyDemand → BodyDemand
+demand-atom (ParamAtom p) (DemandAt ps xs) = DemandAt (insertⁿ p ps) xs
+demand-atom (LocalAtom x) (DemandAt ps xs) = DemandAt ps (insertⁿ x xs)
+demand-atom (LiteralAtom _) demand = demand
+
+
+| Operand demand is a union, independent of the order of accumulation.
+demand-atoms : List RuntimeAtom → BodyDemand → BodyDemand
+demand-atoms [] demand = demand
+demand-atoms (a ∷ as) demand = demand-atoms as (demand-atom a demand)
+
+
+| A discarded result does not imply a discarded evaluation. In particular,
+| a foreign call or quotient remains even when no later atom names it.
+body-observable? : RuntimeInstruction → Bool
+body-observable? (HCall _ _ _) = True
+body-observable? (HPrimitive _ operation _) = not (removable-word? operation)
+
+
+record BodySlice : Set where
+  constructor SliceBody
+  field
+    slice-demand : BodyDemand
+    slice-body   : List RuntimeInstruction
+
+
+| Transfer the demand of the suffix across one definition. We do not
+| remove the result from the set: admission guarantees unique binders,
+| so its identity cannot influence any earlier retention decision.
+retain-definition : RuntimeInstruction → BodySlice → BodySlice
+retain-definition instruction (SliceBody demand body) =
+  body-observable? instruction or
+  _∈?_ (binder-identity (runtime-instruction-binder instruction)) (demanded-locals demand)
+    | False = SliceBody demand body
+    | True  = SliceBody
+        (demand-atoms (runtime-instruction-operands instruction) demand)
+        (instruction ∷ body)
+
+
+| The returned atom is an unconditional observation. Process the suffix
+| first, retaining every transitive dependency of an observable result.
+| For an admitted body this computes the least backward demand relation.
+slice-instructions : List RuntimeInstruction → RuntimeAtom → BodySlice
+slice-instructions [] returned = SliceBody (demand-atom returned (DemandAt [] [])) []
+slice-instructions (i ∷ is) returned = retain-definition i (slice-instructions is returned)
+
+
+slice-code : ClosureCode → BodySlice
+slice-code code = slice-instructions (code-instructions code) (code-return code)
+
+
+| A mask is in source telescope order, not in numerical identity order.
+| Captures and arguments share the same formal namespace, but use separate
+| masks because their actuals are supplied at different evaluation events.
+formal-mask : List ParamId → List RuntimeParameter → List Bool
+formal-mask _ [] = []
+formal-mask demanded (p ∷ ps) =
+  _∈?_ (parameter-identity p) demanded ∷ formal-mask demanded ps

@@ -1,0 +1,191 @@
+;;; Elaboration.mon --- A checked boundary between proof sessions and type constraints
+
+:author   Laluxx
+:version  0.1.0
+:keywords proof-state elaboration metavariable constraints checked-certification
+
+;;; Commentary:
+
+ Abstract
+
+ A proof session and a type-constraint problem are distinct objects with
+ distinct authorities. A proof session holds exact indexed refinement
+ evidence; a unifier holds speculative assignments. =Elaboration= pairs
+ them so editing cannot silently discard either side's obligations.
+
+ Closing every proof hole does not close the metavariable problem. The
+ export gate requires an independently replayed solution *and* successful
+ =certify-session=. It never turns a unification assignment into a
+ =SameTy=, a =Derives= constructor, or the ambient sealed =Proof=.
+
+ This module intentionally does not implement dependent unification or
+ reflection of type holes into the native Monad elaborator. Its type
+ equations are auxiliary, closed- or locally-scoped object-type constraints
+ associated with a session, not equality coercions between its GADT indices.
+
+;;; Navigation:
+
+  Elaboration · the two independent obligations
+  ├─ Persistent proof state paired with speculative type constraints
+  ├─ Explicit new metavariables and collected equations
+  ├─ Transactional bounded solving and goal edits
+  └─ Certification requiring BOTH independently checked conditions
+
+;;; Code:
+
+import Data.Bool
+import Logic.Derivation
+import Logic.Derivation.Indexed
+import Logic.Derivation.Admissibility
+import Logic.Derivation.Judgment
+import Logic.Derivation.Navigation
+import Logic.Derivation.Refinement
+import Logic.Derivation.Session
+import Logic.Derivation.Unification
+
+module Logic.Derivation.Elaboration where
+  :types
+    Elaboration FreshElaboration ElaborationSolve ElaborationUpdate
+    ElaborationCertificate
+  :constructors
+    Elaborating TypeHoleAdded
+    ConstraintsSolved ConstraintsSuspended ConstraintsRejected ConstraintsInvalid
+    ProofEdited ProofStale ProofUnchanged ProofInvalid
+    ElaborationCertified ElaborationOpen ElaborationInvalid
+  :construction
+    begin-elaboration add-type-equation fresh-type-hole
+  :editing
+    edit-proof solve-type-constraints
+  :checking
+    elaboration-valid? certify-elaboration
+  :presentation
+    pending-elaboration-equations
+
+
+;;; Goal identities and type-hole identities use separate namespaces
+
+;;; I. Mathematical declarations and constructors
+
+data Elaboration :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  Elaborating : Session tel gamma expression ty → Unifier →
+                Elaboration tel gamma expression ty
+
+
+begin-elaboration : (tel : PremiseTel) → (gamma : Scope) →
+                            (expression : JudgedExpr gamma) → (ty : Ty) →
+                            Session tel gamma expression ty →
+                            Elaboration tel gamma expression ty
+begin-elaboration session = Elaborating session empty-unifier
+
+
+data FreshElaboration :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  TypeHoleAdded : MetaId → Elaboration tel gamma expression ty →
+                  FreshElaboration tel gamma expression ty
+
+
+fresh-type-hole : (tel : PremiseTel) → (gamma : Scope) →
+                          (expression : JudgedExpr gamma) → (ty : Ty) →
+                          Int → Elaboration tel gamma expression ty →
+                          FreshElaboration tel gamma expression ty
+fresh-type-hole depth (Elaborating session unifier) =
+    fresh-meta depth unifier
+      | Fresh id extended -> TypeHoleAdded id (Elaborating session extended)
+
+
+add-type-equation : (tel : PremiseTel) → (gamma : Scope) →
+                            (expression : JudgedExpr gamma) → (ty : Ty) →
+                            UType → UType → Elaboration tel gamma expression ty →
+                            Elaboration tel gamma expression ty
+add-type-equation left right (Elaborating session unifier) =
+    Elaborating session (constrain-type left right unifier)
+
+
+elaboration-valid? : (tel : PremiseTel) → (gamma : Scope) →
+                             (expression : JudgedExpr gamma) → (ty : Ty) →
+                             Elaboration tel gamma expression ty → Bool
+elaboration-valid? (Elaborating session unifier) =
+    valid-session? session and valid-unifier? unifier
+
+
+;;; Neither solving nor editing destroys the other component
+
+data ElaborationSolve :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  ConstraintsSolved    : Elaboration tel gamma expression ty →
+                         ElaborationSolve tel gamma expression ty
+  ConstraintsSuspended : Elaboration tel gamma expression ty →
+                         ElaborationSolve tel gamma expression ty
+  ConstraintsRejected  : UnificationFailure →
+                         ElaborationSolve tel gamma expression ty
+  ConstraintsInvalid   : ElaborationSolve tel gamma expression ty
+
+
+solve-type-constraints : (tel : PremiseTel) → (gamma : Scope) →
+                                 (expression : JudgedExpr gamma) → (ty : Ty) →
+                                 Int → Elaboration tel gamma expression ty →
+                                 ElaborationSolve tel gamma expression ty
+solve-type-constraints fuel (Elaborating session unifier)
+    | not (valid-session? session) = ConstraintsInvalid
+    _ =
+      unify-types fuel unifier
+        | Unified solved -> ConstraintsSolved (Elaborating session solved)
+        | Suspended paused -> ConstraintsSuspended (Elaborating session paused)
+        | UnificationRejected failure -> ConstraintsRejected failure
+        | InvalidUnifier -> ConstraintsInvalid
+
+
+data ElaborationUpdate :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  ProofEdited    : Elaboration tel gamma expression ty →
+                   ElaborationUpdate tel gamma expression ty
+  ProofStale     : ElaborationUpdate tel gamma expression ty
+  ProofUnchanged : ElaborationUpdate tel gamma expression ty
+  ProofInvalid   : ElaborationUpdate tel gamma expression ty
+
+
+edit-proof : (tel : PremiseTel) → (gamma : Scope) →
+                     (expression : JudgedExpr gamma) → (ty : Ty) →
+                     Elaboration tel gamma expression ty → GoalKey → Command →
+                     ElaborationUpdate tel gamma expression ty
+edit-proof (Elaborating session unifier) key command
+    | !(valid-unifier? unifier) = ProofInvalid
+    _ =
+      step-session session key command
+        | SessionUpdated updated -> ProofEdited (Elaborating updated unifier)
+        | StaleGoal -> ProofStale
+        | NoProgress -> ProofUnchanged
+        | InvalidSession -> ProofInvalid
+
+
+pending-elaboration-equations : (tel : PremiseTel) → (gamma : Scope) →
+                                         (expression : JudgedExpr gamma) → (ty : Ty) →
+                                         Elaboration tel gamma expression ty → Int
+pending-elaboration-equations (Elaborating _ unifier) = pending-types unifier
+
+
+;;; Only the original independent derivation checker may authorize export
+
+data ElaborationCertificate :: PremiseTel → (gamma : Scope) →
+                               JudgedExpr gamma → Ty → Set
+  ElaborationCertified : RulePlan tel gamma expression ty →
+                         Derives gamma expression ty → Derivation →
+                         ElaborationCertificate tel gamma expression ty
+  ElaborationOpen      : Int → ElaborationCertificate tel gamma expression ty
+  ElaborationInvalid   : ElaborationCertificate tel gamma expression ty
+
+
+certify-elaboration : (tel : PremiseTel) → (gamma : Scope) →
+                              (expression : JudgedExpr gamma) → (ty : Ty) →
+                              PremiseEvidence tel → Int →
+                              Elaboration tel gamma expression ty →
+                              ElaborationCertificate tel gamma expression ty
+certify-elaboration values fuel state
+    | !(elaboration-valid? state) = ElaborationInvalid
+    | Elaborating session unifier ->
+      solution-valid? fuel unifier
+        | False -> ElaborationInvalid
+        _ ->
+          certify-session values session
+            | SessionCertified plan evidence certificate ->
+              ElaborationCertified plan evidence certificate
+            | SessionOpen n -> ElaborationOpen n
+            _ -> ElaborationInvalid
+

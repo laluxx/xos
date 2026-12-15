@@ -1,0 +1,242 @@
+;;; Interface.mon --- Nominal typed interfaces for incremental Monad bootstrapping
+
+:author Laluxx
+:version 0.14.0
+:keywords compiler bootstrap module interfaces ABI staged compilation
+
+;;; Commentary:
+
+| A RuntimeFunction is an untrusted machine-word *candidate*, not an Agda
+| definition and not an independently kernel-accepted module. Each function
+| exports exactly one ELF symbol. Its HCall foreign declarations describe
+| links to other functions, or to separately declared host interfaces.
+|
+| This representation is intentionally narrower than Agda's general
+| hierarchical module and dependent signature calculus. Syntax.Agda owns
+| scoped nominal declarations, telescopes, relevance and kernel admission;
+| this compiler-facing view only projects the fixed-width runtime signature.
+| Reusing a printed name never establishes a kernel declaration identity.
+|
+| The ABI has four source representations, but the current System V backend
+| passes each through one 64-bit integer/pointer class. Equality here is
+| exact RuntimeType equality, not accidental equality of machine registers.
+| In particular a pointer and an Unsigned64 have different contracts.
+|
+| See CakeML's compiler/bootstrap/translation/dependency-order for the
+| prerequisite-ordered translation discipline. The actual CakeML translator
+| also emits proof theorems; this file never claims that status.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Unit
+import Builtin.String
+import Data.Maybe
+import Compiler.IR.RuntimeHIR
+
+module Compiler.Bootstrap.Interface where
+
+
+;;; I. Source and host capabilities are not interchangeable
+
+data BootstrapUnit :: Set
+  UnitSource : RuntimeFunction → BootstrapUnit
+
+
+data BootstrapHost :: Set
+  HostInterface : String → List RuntimeType → RuntimeType → BootstrapHost
+
+
+data BootstrapManifest :: Set
+  Manifest : List BootstrapUnit → List BootstrapHost → BootstrapManifest
+
+
+unit-source : BootstrapUnit → RuntimeFunction
+unit-source (UnitSource source) = source
+
+
+unit-name : BootstrapUnit → String
+unit-name unit = runtime-owner (unit-source unit)
+
+
+unit-entry : BootstrapUnit → Nat
+unit-entry unit = runtime-entry (unit-source unit)
+
+
+unit-foreigns : BootstrapUnit → List RuntimeForeign
+unit-foreigns unit = runtime-foreigns (unit-source unit)
+
+
+unit-parameters : BootstrapUnit → List RuntimeParameter
+unit-parameters unit = runtime-parameters (unit-source unit)
+
+
+unit-result : BootstrapUnit → RuntimeType
+unit-result unit = runtime-result (unit-source unit)
+
+
+manifest-units : BootstrapManifest → List BootstrapUnit
+manifest-units (Manifest units _) = units
+
+
+manifest-hosts : BootstrapManifest → List BootstrapHost
+manifest-hosts (Manifest _ hosts) = hosts
+
+
+host-name : BootstrapHost → String
+host-name (HostInterface name _ _) = name
+
+
+host-parameters : BootstrapHost → List RuntimeType
+host-parameters (HostInterface _ parameters _) = parameters
+
+
+host-result : BootstrapHost → RuntimeType
+host-result (HostInterface _ _ result) = result
+
+
+;;; II. Runtime ABI projection, independent of the emitter
+
+runtime-param-types : List RuntimeParameter → List RuntimeType
+runtime-param-types [] = []
+runtime-param-types (RuntimeParam _ representation ∷ rest) =
+  representation ∷ runtime-param-types rest
+
+
+runtime-abi-types=? : List RuntimeType → List RuntimeType → Bool
+runtime-abi-types=? [] [] = True
+runtime-abi-types=? (actual ∷ rest) (expected ∷ remaining) =
+  runtime-type=? actual expected and
+  runtime-abi-types=? rest remaining
+runtime-abi-types=? _ _ = False
+
+
+runtime-abi-parameters=? : RuntimeFunction → List RuntimeType → Bool
+runtime-abi-parameters=? function expected =
+  runtime-abi-types=? (runtime-param-types (runtime-parameters function))
+                       expected
+
+
+runtime-abi-result=? : RuntimeFunction → RuntimeType → Bool
+runtime-abi-result=? function expected =
+  runtime-type=? (runtime-result function) expected
+
+
+provider-matches? : RuntimeFunction → RuntimeForeign → Bool
+provider-matches? provider (ForeignWord name arguments result) =
+  primStringEquality (runtime-owner provider) name and
+  runtime-abi-parameters=? provider arguments and
+  runtime-abi-result=? provider result
+
+
+host-matches? : BootstrapHost → RuntimeForeign → Bool
+host-matches? (HostInterface name parameters result) (ForeignWord requested arguments expected) =
+  primStringEquality name requested and
+  runtime-abi-types=? parameters arguments and
+  runtime-type=? result expected
+
+
+;;; III. Nominal lookup keeps ambiguous and absent names distinct
+
+find-unit : String → List BootstrapUnit → Maybe BootstrapUnit
+find-unit _ [] = Nothing
+find-unit name (unit ∷ rest) =
+  if primStringEquality name (unit-name unit)
+  then Just unit
+  else find-unit name rest
+
+
+find-host : String → List BootstrapHost → Maybe BootstrapHost
+find-host _ [] = Nothing
+find-host name (host ∷ rest) =
+  if primStringEquality name (host-name host)
+  then Just host
+  else find-host name rest
+
+
+unit-present? : String → List BootstrapUnit → Bool
+unit-present? name units =
+  find-unit name units
+    | Nothing = False
+    | Just _ = True
+
+
+host-present? : String → List BootstrapHost → Bool
+host-present? name hosts =
+  find-host name hosts
+    | Nothing = False
+    | Just _ = True
+
+
+;;; IV. Source interface inventories for independent auditing
+
+unit-names : List BootstrapUnit → List String
+unit-names [] = []
+unit-names (unit ∷ rest) = unit-name unit ∷ unit-names rest
+
+
+host-names : List BootstrapHost → List String
+host-names [] = []
+host-names (host ∷ rest) = host-name host ∷ host-names rest
+
+
+foreign-names : List RuntimeForeign → List String
+foreign-names [] = []
+foreign-names (foreign ∷ rest) =
+  foreign-name foreign ∷ foreign-names rest
+
+
+name-member? : String → List String → Bool
+name-member? _ [] = False
+name-member? name (candidate ∷ rest) =
+  primStringEquality name candidate or name-member? name rest
+
+
+first-duplicate-name : List String → Maybe String
+first-duplicate-name [] = Nothing
+first-duplicate-name (name ∷ rest) =
+  if name-member? name rest
+  then Just name
+  else first-duplicate-name rest
+
+
+has-empty-name? : List String → Bool
+has-empty-name? [] = False
+has-empty-name? (name ∷ rest) =
+  primStringEquality name "" or has-empty-name? rest
+
+
+all-hosts-explicit? : BootstrapManifest → Bool
+all-hosts-explicit? manifest =
+  not (has-empty-name? (host-names (manifest-hosts manifest)))
+
+
+closed-bootstrap-manifest? : BootstrapManifest → Bool
+closed-bootstrap-manifest? (Manifest _ []) = True
+closed-bootstrap-manifest? _ = False
+
+
+;;; V. Admissible word-level forms; no hidden proof erasure
+
+| Dynamic calls, general dependent arguments, heap objects and curried
+| closures are not representable as bootstrap exports in this cycle.
+| A caller must not infer their absence in an arbitrary Agda Core term.
+data BootstrapCapability :: Set
+  ScalarSystemV : BootstrapCapability
+  DirectSymbolCall : BootstrapCapability
+  RelocatableELF64 : BootstrapCapability
+  AgdaKernelAdmissionRequired : BootstrapCapability
+  HostRuntimeMayBeRequired : BootstrapCapability
+
+
+bootstrap-capabilities : Unit → List BootstrapCapability
+bootstrap-capabilities tt =
+  [ ScalarSystemV
+  , DirectSymbolCall
+  , RelocatableELF64
+  , AgdaKernelAdmissionRequired
+  , HostRuntimeMayBeRequired
+  ]

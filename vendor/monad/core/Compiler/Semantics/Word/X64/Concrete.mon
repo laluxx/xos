@@ -1,0 +1,373 @@
+;;; Concrete.mon --- Small-step execution of the existing typed x86-64 ISA
+
+:author Laluxx
+:version 0.13.0
+:keywords AMD64 Word64 concrete semantics flags interpreter refinement
+
+;;; Commentary:
+
+| This is a concrete interpreter for the *existing* Compiler.Target.X64.ISA.
+| It deliberately does not define another machine instruction language,
+| word algebra, compiler operation, register kind, or memory address space.
+|
+| An environment contains exact 64-bit words for the already admitted
+| registers and frame locations. Registers are keyed by canonical GPR and
+| memory is keyed by canonical ISA.Memory. Reads of absent locations fail;
+| writes to absent memory fail rather than silently creating a fresh slot.
+| A separate CFG/frame validator must still validate ownership and aliasing.
+|
+| Compare64 and Test64 update the observed EFLAGS. MOV preserves them.
+| Arithmetic invalidates our *knowledge* of flags; Intel may define them,
+| but this semantics permits reading only flags freshly produced by CMP
+| or TEST. This restriction mirrors Compiler.Semantics.X64.
+|
+| Crucial low-byte fact: SETcc changes exactly bits 0..7 of its destination,
+| leaving the high 56 bits unchanged. A preceding MOV r, 0 is therefore
+| necessary for a canonical machine Boolean. XOR r,r is NOT an equivalent
+| zeroing move here: it destroys flags from CMP.
+|
+| This is a total, error-returning semantics of supported body instructions.
+| Prologue/epilogue instructions and calls belong to separate boundaries.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+
+module Compiler.Semantics.Word.X64.Concrete where
+
+
+;;; I. Physical state and observation
+
+data ConcreteState :: Set
+  MachineWords : List (GPR, Word64) → List (Memory, Word64) →
+                 FlagKnowledge → ConcreteState
+
+concrete-registers : ConcreteState → List (GPR, Word64)
+concrete-registers (MachineWords registers _ _) = registers
+
+concrete-memory : ConcreteState → List (Memory, Word64)
+concrete-memory (MachineWords _ memory _) = memory
+
+concrete-flags : ConcreteState → FlagKnowledge
+concrete-flags (MachineWords _ _ flags) = flags
+
+
+;;; II. Fail-closed observations of the physical namespace
+
+data ConcreteError :: Set
+  UnknownRegister : GPR → ConcreteError
+  UnknownMemory : Memory → ConcreteError
+  InvalidWord : Nat → ConcreteError
+  ImmediateOutsideSigned32 : Int → ConcreteError
+  ImmediateOutsideSigned64 : Int → ConcreteError
+  InvalidBodyInstruction : ConcreteError
+  MultiplyImmediateWithoutRegister : ConcreteError
+  DifferentTestRegisters : GPR → GPR → ConcreteError
+  InvalidFlagRead : FlagError → ConcreteError
+  MalformedMachineState : ConcreteError
+
+lookup-concrete-register : GPR → List (GPR, Word64) → Maybe Word64
+lookup-concrete-register _ [] = Nothing
+lookup-concrete-register wanted ((register , word) ∷ rest)
+  | register=? wanted register -> Just word
+lookup-concrete-register wanted (_ ∷ rest) =
+  lookup-concrete-register wanted rest
+
+lookup-concrete-memory : Memory → List (Memory, Word64) → Maybe Word64
+lookup-concrete-memory _ [] = Nothing
+lookup-concrete-memory wanted ((address , word) ∷ rest)
+  | memory=? wanted address -> Just word
+lookup-concrete-memory wanted (_ ∷ rest) =
+  lookup-concrete-memory wanted rest
+
+read-concrete-register : GPR → ConcreteState → Either ConcreteError Word64
+read-concrete-register register state =
+  lookup-concrete-register register (concrete-registers state)
+    | Nothing = Left (UnknownRegister register)
+    | Just word
+      | word-in-range? word -> Right word
+      | otherwise -> Left (InvalidWord (word-magnitude word))
+
+read-concrete-memory : Memory → ConcreteState → Either ConcreteError Word64
+read-concrete-memory address state =
+  lookup-concrete-memory address (concrete-memory state)
+    | Nothing = Left (UnknownMemory address)
+    | Just word
+      | word-in-range? word -> Right word
+      | otherwise -> Left (InvalidWord (word-magnitude word))
+
+
+;;; III. Ownership-preserving finite map updates
+
+replace-concrete-register : GPR → Word64 → List (GPR, Word64) →
+                            List (GPR, Word64)
+replace-concrete-register _ _ [] = []
+replace-concrete-register wanted word ((register , old) ∷ rest)
+  | register=? wanted register -> (register , word) ∷ rest
+replace-concrete-register wanted word (head ∷ rest) =
+  head ∷ replace-concrete-register wanted word rest
+
+replace-concrete-memory : Memory → Word64 → List (Memory, Word64) →
+                          List (Memory, Word64)
+replace-concrete-memory _ _ [] = []
+replace-concrete-memory wanted word ((address , old) ∷ rest)
+  | memory=? wanted address -> (address , word) ∷ rest
+replace-concrete-memory wanted word (head ∷ rest) =
+  head ∷ replace-concrete-memory wanted word rest
+
+update-concrete-register : GPR → Word64 → ConcreteState →
+                           Either ConcreteError ConcreteState
+update-concrete-register register word state =
+  read-concrete-register register state
+    | Left err = Left err
+    | Right _
+      | not (word-in-range? word) -> Left (InvalidWord (word-magnitude word))
+      | otherwise ->
+          Right (MachineWords
+            (replace-concrete-register register word (concrete-registers state))
+            (concrete-memory state) (concrete-flags state))
+
+update-concrete-memory : Memory → Word64 → ConcreteState →
+                         Either ConcreteError ConcreteState
+update-concrete-memory address word state =
+  read-concrete-memory address state
+    | Left err = Left err
+    | Right _
+      | not (word-in-range? word) -> Left (InvalidWord (word-magnitude word))
+      | otherwise ->
+          Right (MachineWords
+            (concrete-registers state)
+            (replace-concrete-memory address word (concrete-memory state))
+            (concrete-flags state))
+
+update-concrete-flags : FlagKnowledge → ConcreteState → ConcreteState
+update-concrete-flags flags state =
+  MachineWords (concrete-registers state) (concrete-memory state) flags
+
+invalidate-concrete-flags : ConcreteState → ConcreteState
+invalidate-concrete-flags = update-concrete-flags UntrackedFlags
+
+
+;;; IV. Read the existing operand syntax exactly
+
+read-concrete-source : WordSource → ConcreteState →
+                       Either ConcreteError Word64
+read-concrete-source (FromGPR register) state =
+  read-concrete-register register state
+read-concrete-source (FromMemory address) state =
+  read-concrete-memory address state
+read-concrete-source (FromSigned32 number) _
+  | fits-signed32? number -> Right (word-of-int number)
+read-concrete-source (FromSigned32 number) _ =
+  Left (ImmediateOutsideSigned32 number)
+
+
+;;; V. Independent destination and flags effects
+
+| The arithmetic itself comes exclusively from the canonical Word64
+| semantics. Neither the ISA nor the machine interpreter owns extra ops.
+
+concrete-binary : (Word64 → Word64 → Word64) →
+                  GPR → WordSource → ConcreteState →
+                  Either ConcreteError ConcreteState
+concrete-binary operation destination source state =
+  read-concrete-register destination state
+    | Left err = Left err
+    | Right first =
+        read-concrete-source source state
+          | Left err = Left err
+          | Right second =
+              update-concrete-register destination
+                (operation first second) state
+                | Left err = Left err
+                | Right after = Right (invalidate-concrete-flags after)
+
+concrete-unary : (Word64 → Word64) → GPR → ConcreteState →
+                 Either ConcreteError ConcreteState
+concrete-unary operation destination state =
+  read-concrete-register destination state
+    | Left err = Left err
+    | Right before =
+        update-concrete-register destination (operation before) state
+          | Left err = Left err
+          | Right after = Right (invalidate-concrete-flags after)
+
+concrete-compare : GPR → WordSource → ConcreteState →
+                   Either ConcreteError ConcreteState
+concrete-compare first second state =
+  read-concrete-register first state
+    | Left err = Left err
+    | Right left =
+        read-concrete-source second state
+          | Left err = Left err
+          | Right right =
+              Right (update-concrete-flags
+                (comparison-flags left right) state)
+
+concrete-test : GPR → GPR → ConcreteState →
+                Either ConcreteError ConcreteState
+concrete-test first second state
+  | not (register=? first second) ->
+      Left (DifferentTestRegisters first second)
+  | otherwise ->
+      read-concrete-register first state
+        | Left err = Left err
+        | Right word =
+            Right (update-concrete-flags (test-register-flags word) state)
+
+
+;;; VI. Crucial SETcc low-byte architecture semantics
+
+low-byte : Word64 → Nat
+low-byte word = remainder-of (divide-positive (word-unsigned word) 256)
+
+high-byte-region : Word64 → Nat
+high-byte-region word = word-unsigned word - low-byte word
+
+| Given a canonical Word64 and a canonical Boolean, this is exactly
+| (old & 0xFFFF_FFFF_FFFF_FF00) | bit. There is no full-register write.
+set-low-byte-value : Word64 → Bool → Word64
+set-low-byte-value old truth =
+  canonical-word (high-byte-region old + word-unsigned (word-of-bool truth))
+
+low-byte-preserves-upper? : Word64 → Bool → Bool
+low-byte-preserves-upper? old truth =
+  high-byte-region (set-low-byte-value old truth) == high-byte-region old
+
+low-byte-canonical-if-zero? : Bool → Bool
+low-byte-canonical-if-zero? truth =
+  word-equal? (set-low-byte-value word-zero truth) (word-of-bool truth)
+
+| A stale upper half cannot be erased by SETcc alone.
+low-byte-does-not-zero-upper? : Word64 → Bool → Bool
+low-byte-does-not-zero-upper? old truth =
+  high-byte-region old > 0 and
+  high-byte-region (set-low-byte-value old truth) > 0
+
+concrete-set-condition : Condition → GPR → ConcreteState →
+                         Either ConcreteError ConcreteState
+concrete-set-condition condition destination state =
+  decode-condition condition (concrete-flags state)
+    | Left err = Left (InvalidFlagRead err)
+    | Right truth =
+        read-concrete-register destination state
+          | Left err = Left err
+          | Right old =
+              update-concrete-register destination
+                (set-low-byte-value old truth) state
+
+
+;;; VII. Instruction-by-instruction x86-64 interpreter
+
+concrete-step : Instruction → ConcreteState →
+                Either ConcreteError ConcreteState
+concrete-step PushFramePointer _ = Left InvalidBodyInstruction
+concrete-step SetFramePointer _ = Left InvalidBodyInstruction
+concrete-step (ReserveFrame _) _ = Left InvalidBodyInstruction
+concrete-step ReleaseFrame _ = Left InvalidBodyInstruction
+concrete-step (Move64 register source) state =
+  read-concrete-source source state
+    | Left err = Left err
+    | Right value = update-concrete-register register value state
+concrete-step (Move64ToMemory address source) state =
+  read-concrete-register source state
+    | Left err = Left err
+    | Right value = update-concrete-memory address value state
+concrete-step (MoveImmediate64 register immediate) state
+  | not (fits-signed64? immediate) ->
+      Left (ImmediateOutsideSigned64 immediate)
+  | otherwise ->
+      update-concrete-register register (word-of-int immediate) state
+concrete-step (Add64 register source) state =
+  concrete-binary add-word register source state
+concrete-step (Sub64 register source) state =
+  concrete-binary subtract-word register source state
+concrete-step (Multiply64 _ (FromSigned32 _)) _ =
+  Left MultiplyImmediateWithoutRegister
+concrete-step (Multiply64 register source) state =
+  concrete-binary multiply-word register source state
+concrete-step (And64 register source) state =
+  concrete-binary and-word register source state
+concrete-step (Or64 register source) state =
+  concrete-binary or-word register source state
+concrete-step (Xor64 register source) state =
+  concrete-binary xor-word register source state
+concrete-step (Neg64 register) state =
+  concrete-unary negate-word register state
+concrete-step (Compare64 register source) state =
+  concrete-compare register source state
+concrete-step (Test64 first second) state =
+  concrete-test first second state
+concrete-step (SetLowByte condition register) state =
+  concrete-set-condition condition register state
+
+concrete-run : List Instruction → ConcreteState →
+               Either ConcreteError ConcreteState
+concrete-run [] state = Right state
+concrete-run (instruction ∷ rest) state =
+  concrete-step instruction state
+    | Left err = Left err
+    | Right after = concrete-run rest after
+
+
+;;; VIII. Two-way state correspondence, including extra-state rejection
+
+register-entries-equal? : List (GPR, Word64) →
+                          List (GPR, Word64) → Bool
+register-entries-equal? [] _ = True
+register-entries-equal? ((register , word) ∷ rest) other =
+  lookup-concrete-register register other
+    | Nothing = False
+    | Just value =
+        word-equal? word value and register-entries-equal? rest other
+
+memory-entries-equal? : List (Memory, Word64) →
+                        List (Memory, Word64) → Bool
+memory-entries-equal? [] _ = True
+memory-entries-equal? ((address , word) ∷ rest) other =
+  lookup-concrete-memory address other
+    | Nothing = False
+    | Just value =
+        word-equal? word value and memory-entries-equal? rest other
+
+concrete-state-equal? : ConcreteState → ConcreteState → Bool
+concrete-state-equal? a b =
+  length (concrete-registers a) == length (concrete-registers b) and
+  length (concrete-memory a) == length (concrete-memory b) and
+  register-entries-equal? (concrete-registers a) (concrete-registers b) and
+  register-entries-equal? (concrete-registers b) (concrete-registers a) and
+  memory-entries-equal? (concrete-memory a) (concrete-memory b) and
+  memory-entries-equal? (concrete-memory b) (concrete-memory a) and
+  flag-knowledge-equal? (concrete-flags a) (concrete-flags b)
+
+
+;;; IX. Inventory uniqueness and canonical value checks
+
+register-unique? : List (GPR, Word64) → Bool
+register-unique? [] = True
+register-unique? ((register , word) ∷ rest) =
+  lookup-concrete-register register rest
+    | Nothing = word-in-range? word and register-unique? rest
+    | Just _ = False
+
+memory-unique? : List (Memory, Word64) → Bool
+memory-unique? [] = True
+memory-unique? ((address , word) ∷ rest) =
+  lookup-concrete-memory address rest
+    | Nothing = word-in-range? word and memory-unique? rest
+    | Just _ = False
+
+valid-concrete-state? : ConcreteState → Bool
+valid-concrete-state? state =
+  register-unique? (concrete-registers state) and
+  memory-unique? (concrete-memory state)

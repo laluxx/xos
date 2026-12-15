@@ -1,0 +1,698 @@
+;;; Derivation.mon --- First-class typing derivations and constructive proof search
+
+:author   Laluxx
+:version  0.1.0
+:keywords derivation judgment inference-rule bidirectional-typing proof-search certificate normalization tree-renderer schema reader-syntax
+
+;;; Commentary:
+
+ Abstract
+
+ A derivation is a finite tree of rule applications. It is a mathematical
+ object, not an exception-free promise that a compiler has proved a theorem.
+ This module owns a small, closed typing calculus, its constructors, a
+ structural certificate checker, a bounded proof-search procedure, and a
+ source-level printer. Every definition below is ordinary Monad Core code.
+
+ A typing judgment has three components: an immutable context Γ, an object-
+ language term e, and an object-language type A. The notation Γ ⊢ e : A
+ presents a Judgment value. The reader elaborates this notation into the
+ =judgment= constructor; the compiler must not manufacture a sealed Proof
+ merely because such a value is constructed. A Derivation is evidence only
+ after =check-derivation= has independently reconstructed its conclusion.
+
+ This first executable calculus contains variables, integer literals,
+ addition, typed lambda abstraction and application. It is deliberately
+ smaller than Monad's complete type theory. Its search procedure is a total
+ bounded search over this syntax-directed calculus, not a general theorem
+ prover for arbitrary propositions. Exhaustion of fuel means Unknown, not
+ False. Contextual equality, dependent indices, universe levels, effects,
+ linear resources and proof irrelevance need separate admissible rules.
+
+ Mathematical judgments and rules
+
+ The premises and conclusions below use Unicode mathematics. The lines are
+ genuine metatheoretic inference bars, not executable delimiter tokens.
+ Rule names are part of a finite checked schema vocabulary.
+
+                   (x : A) ∈ Γ
+        ───────────────────────────────  Var
+                 Γ ⊢ x : A
+
+                      n ∈ ℤ
+        ───────────────────────────────  Int
+                 Γ ⊢ n : Int
+
+          Γ ⊢ e₁ : Int       Γ ⊢ e₂ : Int
+        ─────────────────────────────────────  Plus
+                Γ ⊢ e₁ + e₂ : Int
+
+                 Γ, x : A ⊢ e : B
+        ─────────────────────────────────────  Lambda
+             Γ ⊢ λx : A. e : A → B
+
+          Γ ⊢ f : A → B         Γ ⊢ x : A
+        ─────────────────────────────────────  Apply
+                  Γ ⊢ f x : B
+
+ The Var rule consults the nearest binder. The Lambda rule discharges only
+ its own binder. No rule is valid merely because an untrusted rule name is
+ present in a certificate. The checker reconstructs the conclusion by
+ recursively checking premises and matching their inferred types.
+
+ First-class proof search
+
+ A =Goal= is a value (Γ, e, A). A =SearchRequest= carries a finite fuel
+ budget and a Goal. =search= returns either Found derivation or an explicit
+ failure with a reason. =search-infer= synthesizes a typing derivation for a
+ term; =search-check= checks a supplied target type. This is the usual
+ bidirectional division Γ ⊢ e ⇒ A / Γ ⊢ e ⇐ A. Because this first term
+ calculus has typed lambdas, synthesis is available for all its constructors.
+
+ A successful search never directly returns the ambient sealed Proof type.
+ Only a trusted bridge, if and when implemented, may turn an independently
+ checked derivation into that stronger evidence. The compiler is free to
+ optimize, cache or parallelize search; it is not free to change the Core
+ validity judgment or interpret running out of fuel as refutation.
+
+ Schemas and syntax ownership
+
+ =Rule= is a first-class enumeration of admissible primitive rules. =rule-of=
+ and =premises= expose the instance tree to ordinary programs. In future,
+ user-defined =schema= blocks may compile to indexed GADT constructors with
+ premises and conclusion as type indices, but they must be admitted only
+ after their admissibility is derived from trusted rules. A horizontal
+ derivation bar is reader syntax for a schema declaration, not a new kernel
+ axiom. This module supplies the object-language interpretation and printer;
+ native grammar registration for Unicode bars requires reader integration.
+
+ Reader notation and textual presentation
+
+ The declaration =reader-syntax Judgment= below requests that expressions
+ such as ={x : Int} ⊢ x + 3 : Int= elaborate to =Typing Γ e A= after their
+ three captures have been elaborated into Context, Term and Ty. The reader
+ must distinguish object-language typing from the already existing Monad
+ expression-position colon that constructs a sealed Proof. There is NO
+ implicit conversion between the two. HIR should preserve source spans and
+ the origin of each generated rule application.
+
+ The tree printer uses a source-level recursive renderer with the fixed
+ glyphs ├──, └──, │ and spaces. Its label and child order are semantic:
+ premises are visited in the same order as in their inference rules. The
+ printed tree is a view of the Derivation value, never the trusted evidence.
+
+ Conformance and release boundary
+
+ The provided types and functions constitute a portable mathematical
+ reference implementation. The uploaded Core archive has no production
+ monadc executable or checked proof-kernel interface. Native parsing of the
+ new judgment reader, typechecking the module, and integrating the ambient
+ Proof type remain explicit acceptance gates; no passing reference test
+ should be described as a successful native compilation.
+
+;;; Navigation:
+
+   Derivation · a first-class language of evidence
+   ├─ Object language and contexts
+   ├─ Judgments and canonical rules
+   ├─ Independent certificate reconstruction
+   ├─ Bidirectional bounded proof search
+   ├─ Structural schemas and introspection
+   ├─ Unicode derivation rendering
+   └─ Executable examples and laws
+
+;;; Code:
+
+import Data.Bool
+import Data.Eq
+import Data.Either
+import Data.Tuple
+import Sequence
+import Data.Semigroup
+import Text.Show
+import Text.Format
+import Text.Unicode
+
+module Logic.Derivation where
+  :types
+    Ty Term Binding Context Judgment JudgmentOption Derivation Rule RuleSchema Goal SearchRequest
+    SearchFailure SearchResult
+  :constructors
+    TInt Arrow TVar TInteger TPlus TLambda TApply
+    Assume ContextValue Typing NoJudgment HasJudgment
+    Variable IntegerLiteral Plus Lambda Application
+    VariableRule IntegerRule PlusRule LambdaRule ApplicationRule SchemaDescription
+    GoalValue SearchRequestValue
+    UnboundVariable TypeMismatch InvalidApplication InvalidCertificate OutOfFuel
+    Found Rejected
+  :context
+    empty-context extend-context lookup-context
+  :judgments
+    judgment type-equal? term-equal? check-derivation conclusion
+  :search
+    goal request search search-infer search-check search-request
+  :inspection
+    rule-of rule-name rule-schema premises root-type
+  :rendering
+    render-type render-term render-schema render-derivation
+  :examples
+    example-term example-goal example-derivation
+  :unexported
+    lookup-binding
+    lookup-binding-entry
+    infer-certificate
+    render-branch render-children render-leaf render-detail render-premises
+    render-spaces render-rulebar center-ruleline larger-int
+    infer-with-fuel
+    search-plus-left-result search-plus-right-result search-lambda-result
+    search-application-function-result search-application-conclusion-result
+    search-application-argument-result
+    search-example-valid-result? search-example-exhausted-result?
+    search-example-unbound-result?
+
+
+;;; Object language and contexts
+
+| Types are syntax objects of this calculus. They do not replace Monad's
+| universe Set ℓ, and a constructor called TInt never becomes the native Int.
+;;; I. Mathematical declarations and constructors
+
+data Ty :: Type
+  TInt  : Ty
+  Arrow : Ty → Ty → Ty
+
+
+data Term :: Type
+  TVar     : String → Term
+  TInteger : Int → Term
+  TPlus    : Term → Term → Term
+  TLambda  : String → Ty → Term → Term
+  TApply   : Term → Term → Term
+
+
+data Binding :: Type
+  Assume : String → Ty → Binding
+
+
+data Context :: Type
+  ContextValue : [Binding] → Context
+
+
+data Judgment :: Type
+  Typing : Context → Term → Ty → Judgment
+
+
+data JudgmentOption :: Type
+  NoJudgment : JudgmentOption
+  HasJudgment : Judgment → JudgmentOption
+
+
+data Derivation :: Type
+  Variable       : String → Ty → Derivation
+  IntegerLiteral : Int → Derivation
+  Plus           : Derivation → Derivation → Derivation
+  Lambda         : String → Ty → Derivation → Derivation
+  Application    : Derivation → Derivation → Derivation
+
+
+data Rule :: Type
+  VariableRule    : Rule
+  IntegerRule     : Rule
+  PlusRule        : Rule
+  LambdaRule      : Rule
+  ApplicationRule : Rule
+
+
+| A schema is an inspectable PRESENTATION of an admissible rule, not
+| independently authoritative evidence. Its constructors do not affect the
+| checked derivation calculus and cannot install new kernel rules.
+data RuleSchema :: Type
+  SchemaDescription : Rule → [String] → String → RuleSchema
+
+
+data Goal :: Type
+  GoalValue : Context → Term → Ty → Goal
+
+
+data SearchRequest :: Type
+  SearchRequestValue : Int → Goal → SearchRequest
+
+
+data SearchFailure :: Type
+  UnboundVariable    : String → SearchFailure
+  TypeMismatch       : SearchFailure
+  InvalidApplication : SearchFailure
+  InvalidCertificate : SearchFailure
+  OutOfFuel          : SearchFailure
+
+
+data SearchResult :: Type
+  Found    : Derivation → SearchResult
+  Rejected : SearchFailure → SearchResult
+
+
+| This reader is an object-language elaboration contract, NOT an override of
+| the ambient checked-expression syntax =(e : A)=.
+reader-syntax Judgment
+  |Γ ⊢ e : A| Typing
+
+
+define [empty-context :: Context] (ContextValue [])
+
+
+extend-context : String → Ty → Context → Context
+extend-context name ty (ContextValue bindings) = ContextValue (prepend (Assume name ty) bindings)
+
+
+lookup-context : Context → String → Ty?
+lookup-context (ContextValue bindings) name = lookup-binding bindings name
+
+
+lookup-binding : [Binding] → String → Ty?
+lookup-binding [] _ = nil
+lookup-binding [binding|rest] name = lookup-binding-entry binding rest name
+
+
+lookup-binding-entry : Binding → [Binding] → String → Ty?
+lookup-binding-entry (Assume bound ty) rest name =
+    (if (eq? bound name)
+        ty
+        (lookup-binding rest name))
+
+
+judgment : Context → Term → Ty → Judgment
+judgment context term ty = Typing context term ty
+
+
+type-equal? : Ty → Ty → Bool
+type-equal? TInt TInt = True
+type-equal? (Arrow a b) (Arrow c d) =
+    and? (type-equal? a c) (type-equal? b d)
+type-equal? _ _ = False
+
+
+term-equal? : Term → Term → Bool
+term-equal? (TVar x) (TVar y) = eq? x y
+term-equal? (TInteger x) (TInteger y) = eq? x y
+term-equal? (TPlus a b) (TPlus c d) =
+    and? (term-equal? a c) (term-equal? b d)
+term-equal? (TLambda x a b) (TLambda y c d) =
+    and? (eq? x y) (and? (type-equal? a c) (term-equal? b d))
+term-equal? (TApply f x) (TApply g y) =
+    and? (term-equal? f g) (term-equal? x y)
+term-equal? _ _ = False
+
+
+define reader-syntax-judgment :: Judgment
+  |ContextValue [] ⊢ TInteger 3 : TInt|
+
+
+define [reader-syntax-judgment-valid? :: Bool]
+  (check-derivation reader-syntax-judgment (IntegerLiteral 3))
+
+
+;;; Independent certificate reconstruction
+
+| The certificate carries syntax constructors, never a freely claimed
+| Judgment. The checker must RECONSTRUCT both expression and type.
+| Context lookup is scope-sensitive: the leftmost binding wins.
+infer-certificate : Context → Derivation → JudgmentOption
+infer-certificate context proof =
+  (match proof with
+    | (Variable name claimed) ->
+        (match (lookup-context context name) with
+          | nil -> NoJudgment
+          | found ->
+              (if (type-equal? claimed found)
+                  (HasJudgment (Typing context (TVar name) found))
+                  NoJudgment)
+          | _ -> NoJudgment)
+    | (IntegerLiteral value) ->
+        (HasJudgment (Typing context (TInteger value) TInt))
+    | (Plus left right) ->
+        (match (infer-certificate context left) with
+          | (HasJudgment (Typing _ lhs TInt)) ->
+              (match (infer-certificate context right) with
+                | (HasJudgment (Typing _ rhs TInt)) ->
+                    (HasJudgment (Typing context (TPlus lhs rhs) TInt))
+                | _ -> NoJudgment)
+          | _ -> NoJudgment)
+    | (Lambda name input body) ->
+        (match (infer-certificate
+          (extend-context name input context) body) with
+          | (HasJudgment (Typing _ expression result)) ->
+              (HasJudgment
+                (Typing context (TLambda name input expression)
+                  (Arrow input result)))
+          | _ -> NoJudgment)
+    | (Application function argument) ->
+        (match (infer-certificate context function) with
+          | (HasJudgment (Typing _ f (Arrow domain codomain))) ->
+              (match (infer-certificate context argument) with
+                | (HasJudgment (Typing _ x actual)) ->
+                    (if (type-equal? domain actual)
+                        (HasJudgment (Typing context (TApply f x) codomain))
+                        NoJudgment)
+                | _ -> NoJudgment)
+          | _ -> NoJudgment))
+
+
+conclusion : Context → Derivation → JudgmentOption
+conclusion context proof = infer-certificate context proof
+
+
+check-derivation : Judgment → Derivation → Bool
+check-derivation (Typing context expected desired) proof =
+    (match (conclusion context proof) with
+      | NoJudgment -> False
+      | (HasJudgment (Typing _ actual inferred)) ->
+          and? (term-equal? expected actual) (type-equal? desired inferred))
+
+
+root-type : Context → Derivation → Ty?
+root-type context tree = root-type-from-conclusion (conclusion context tree)
+
+
+root-type-from-conclusion : JudgmentOption → Ty?
+root-type-from-conclusion NoJudgment = nil
+root-type-from-conclusion (HasJudgment (Typing _ _ ty)) = ty
+
+
+;;; Bidirectional bounded proof search
+
+| Typed rule search is structural and deterministic in this first calculus.
+| The fuel bound prevents accidental unbounded reconstruction when the
+| calculus is extended to rules that may grow goals.
+infer-with-fuel : Int → Context → Term → SearchResult
+infer-with-fuel fuel _ _ | fuel <= 0 = Rejected OutOfFuel
+
+infer-with-fuel _ context (TVar name) =
+    lookup-context context name
+      | nil -> Rejected (UnboundVariable name)
+      | ty -> Found (Variable name ty)
+
+infer-with-fuel _ _ (TInteger value) = Found (IntegerLiteral value)
+
+infer-with-fuel fuel context (TPlus lhs rhs) =
+    search-plus-left-result fuel context lhs rhs
+      (search-check (fuel - 1) context lhs TInt)
+
+infer-with-fuel fuel context (TLambda name domain body) =
+    search-lambda-result name domain
+      (infer-with-fuel (fuel - 1) (extend-context name domain context) body)
+
+infer-with-fuel fuel context (TApply function argument) =
+    search-application-function-result fuel context argument
+      (infer-with-fuel (fuel - 1) context function)
+
+
+search-plus-left-result : Int → Context → Term → Term → SearchResult → SearchResult
+search-plus-left-result fuel context lhs rhs (Found left) =
+    search-plus-right-result left
+      (search-check (fuel - 1) context rhs TInt)
+search-plus-left-result _ _ _ _ (Rejected reason) = Rejected reason
+
+
+search-plus-right-result : Derivation → SearchResult → SearchResult
+search-plus-right-result left (Found right) = Found (Plus left right)
+search-plus-right-result _ (Rejected reason) = Rejected reason
+
+
+search-lambda-result : String → Ty → SearchResult → SearchResult
+search-lambda-result name domain (Found body) = Found (Lambda name domain body)
+search-lambda-result _ _ (Rejected reason) = Rejected reason
+
+
+search-application-function-result : Int → Context → Term → SearchResult → SearchResult
+search-application-function-result fuel context argument (Found function) =
+    search-application-conclusion-result fuel context function argument
+      (conclusion context function)
+search-application-function-result _ _ _ (Rejected reason) = Rejected reason
+
+
+search-application-conclusion-result : Int → Context → Derivation → Term → JudgmentOption → SearchResult
+search-application-conclusion-result fuel context function argument NoJudgment = Rejected InvalidApplication
+search-application-conclusion-result fuel context function argument (HasJudgment (Typing _ _ (Arrow domain _))) =
+    search-application-argument-result function
+      (search-check (fuel - 1) context argument domain)
+search-application-conclusion-result _ _ _ _ (HasJudgment (Typing _ _ _)) = Rejected InvalidApplication
+
+
+| This reader is an object-language elaboration contract, NOT an override of
+| the ambient checked-expression syntax =(e : A)=.
+reader-syntax Judgment
+  |Γ ⊢ e : A| Typing
+
+
+search-application-argument-result : Derivation → SearchResult → SearchResult
+search-application-argument-result function (Found argument) = Found (Application function argument)
+search-application-argument-result _ (Rejected reason) = Rejected reason
+
+
+search-infer : Int → Context → Term → SearchResult
+search-infer fuel context term = infer-with-fuel fuel context term
+
+
+| For an expected type, infer a candidate and then reconstruct its complete
+| judgment independently. The checker is authoritative over the searcher.
+define search-check :: Int -> Context -> Term -> Ty -> SearchResult
+  fuel context term expected ->
+    (match (infer-with-fuel fuel context term) with
+      (Found candidate) ->
+        (if (check-derivation (Typing context term expected) candidate)
+            (Found candidate)
+            (Rejected TypeMismatch))
+      (Rejected reason) -> (Rejected reason))
+
+
+goal : Context → Term → Ty → Goal
+goal context term ty = GoalValue context term ty
+
+
+request : Int → Goal → SearchRequest
+request fuel target = SearchRequestValue fuel target
+
+
+search-request : SearchRequest → SearchResult
+search-request (SearchRequestValue fuel (GoalValue context term ty)) =
+    search-check fuel context term ty
+
+
+search : Int → Goal → SearchResult
+search fuel target = search-request (request fuel target)
+
+
+;;; Structural rule schemas and introspection
+
+| These are admissible rule names for a CLOSED calculus. User-supplied rule
+| descriptors must not be able to impersonate one of these constructors.
+rule-of : Derivation → Rule
+rule-of (Variable _ _)    = VariableRule
+rule-of (IntegerLiteral _) = IntegerRule
+rule-of (Plus _ _)        = PlusRule
+rule-of (Lambda _ _ _)    = LambdaRule
+rule-of (Application _ _) = ApplicationRule
+
+
+rule-name : Rule → String
+rule-name VariableRule    = "Variable"
+rule-name IntegerRule     = "IntegerLiteral"
+rule-name PlusRule        = "Plus"
+rule-name LambdaRule      = "Lambda"
+rule-name ApplicationRule = "Application"
+
+
+premises : Derivation → [Derivation]
+premises (Variable _ _)    = []
+premises (IntegerLiteral _) = []
+premises (Plus left right) = [left right]
+premises (Lambda _ _ body) = [body]
+premises (Application f x) = [f x]
+
+
+| Rule schemas are data and can be displayed or compared without admitting
+| new typing rules. The admissible primitive semantics remain the recursive
+| checker's five constructor cases.
+rule-schema : Rule → RuleSchema
+rule-schema VariableRule = SchemaDescription VariableRule ["(x : A) ∈ Γ"] "Γ ⊢ x : A"
+rule-schema IntegerRule = SchemaDescription IntegerRule ["n ∈ ℤ"] "Γ ⊢ n : Int"
+rule-schema PlusRule = SchemaDescription PlusRule ["Γ ⊢ e₁ : Int" "Γ ⊢ e₂ : Int"] "Γ ⊢ e₁ + e₂ : Int"
+rule-schema LambdaRule = SchemaDescription LambdaRule ["Γ, x : A ⊢ e : B"] "Γ ⊢ λx : A. e : A → B"
+rule-schema ApplicationRule = SchemaDescription ApplicationRule ["Γ ⊢ f : A → B" "Γ ⊢ x : A"] "Γ ⊢ f x : B"
+
+
+;;; Unicode derivation rendering
+
+| Rule-schema formatting is deliberately a separate operation from the
+| certificate tree printer: a decorative inference bar cannot be evidence.
+render-premises : [String] → String
+render-premises [] = ""
+render-premises [first] = first
+render-premises [first|remaining] = first ++ "     " ++ (render-premises remaining)
+
+
+| These helpers operate on Unicode scalar counts rather than UTF-8 byte
+| lengths. Terminal display-cell width is a separate renderer concern.
+larger-int : Int → Int → Int
+larger-int left right = (if (left >= right) left right)
+
+
+render-spaces : Int → String
+render-spaces n | n <= 0 = ""
+render-spaces n = " " ++ (render-spaces (n - 1))
+
+
+render-rulebar : Int → String
+render-rulebar n | n <= 0 = ""
+render-rulebar n = "─" ++ (render-rulebar (n - 1))
+
+
+define center-ruleline :: Int -> String -> String
+  width line ->
+    def remainder (width - (scalar-count line))
+    (render-spaces (if (remainder > 0) (remainder / 2) 0)) ++ line
+
+
+render-schema : RuleSchema → String
+render-schema (SchemaDescription rule assumptions result) =
+    def premise (render-premises assumptions)
+        extent (larger-int 40 (larger-int (scalar-count premise) (scalar-count result)))
+    (center-ruleline extent premise) ++ "\n" ++ (render-rulebar extent) ++ "  " ++ (rule-name rule) ++ "\n" ++ (center-ruleline extent result)
+
+
+render-type : Ty → String
+render-type TInt = "Int"
+render-type (Arrow source target) =
+    "(" ++ (render-type source) ++ " → " ++ (render-type target) ++ ")"
+
+
+render-term : Term → String
+render-term (TVar name) = name
+render-term (TInteger value) = (int->text value)
+render-term (TPlus lhs rhs) = "(" ++ (render-term lhs) ++ " + " ++ (render-term rhs) ++ ")"
+render-term (TLambda name ty body) =
+    "(λ" ++ name ++ " : " ++ (render-type ty) ++ ". " ++ (render-term body) ++ ")"
+render-term (TApply function argument) =
+    "(" ++ (render-term function) ++ " " ++ (render-term argument) ++ ")"
+
+
+| Each leaf carries its observed evidence as a separate final child.
+| The renderer never inserts an untrusted claim into the evidence object.
+render-detail : Derivation → String
+render-detail (Variable name ty) = name ++ " : " ++ (render-type ty)
+render-detail (IntegerLiteral value) = (int->text value) ++ " : Int"
+render-detail _ = ""
+
+
+render-leaf : Derivation → String → String
+render-leaf node prefix = prefix ++ "└── " ++ (render-detail node) ++ "\n"
+
+
+render-children : Derivation → String → String
+render-children (Variable name ty) prefix = render-leaf (Variable name ty) prefix
+render-children (IntegerLiteral value) prefix = render-leaf (IntegerLiteral value) prefix
+render-children (Lambda _ _ body) prefix = render-branch body prefix True
+render-children (Plus left right) prefix =
+    (render-branch left prefix False) ++ (render-branch right prefix True)
+render-children (Application function argument) prefix =
+    (render-branch function prefix False) ++ (render-branch argument prefix True)
+
+
+define render-branch :: Derivation -> String -> Bool -> String
+  tree prefix final ->
+    prefix ++ (if final "└" "├") ++ (render-rulebar 2) ++ " " ++ (rule-name (rule-of tree)) ++ "\n" ++ (render-children tree (prefix ++ (if final "    " "│   ")))
+
+
+render-derivation : Derivation → String
+render-derivation proof = "Derivation\n" ++ (render-branch proof "" True)
+
+
+instance Show Derivation
+  render proof -> render-derivation proof
+
+
+;;; Executable examples and laws
+
+| This value is the requested tree, constructed entirely by Monad functions.
+define [example-term :: Term]
+  (TLambda "x" TInt (TPlus (TVar "x") (TInteger 3)))
+
+
+define [example-goal :: Goal]
+  (GoalValue empty-context example-term (Arrow TInt TInt))
+
+
+define [example-derivation :: Derivation]
+  (Lambda "x" TInt (Plus (Variable "x" TInt) (IntegerLiteral 3)))
+
+
+class DerivationLaws where
+  law example-is-valid :: Bool
+    check-derivation (Typing empty-context example-term (Arrow TInt TInt))
+      example-derivation
+
+  law search-reconstructs :: Bool
+    search-example-valid?
+
+  law wrong-conclusion-rejected :: Bool
+    not (check-derivation (Typing empty-context example-term TInt)
+         example-derivation)
+
+  law search-fuel-is-explicit :: Bool
+    search-example-exhausted?
+
+
+
+| Small first-class observations keep acceptance checks readable, with
+| no separate untyped pattern-dispatch syntax for a computed outcome.
+define [search-example-valid? :: Bool]
+  (search-example-valid-result? (search 8 example-goal))
+
+
+search-example-valid-result? : SearchResult → Bool
+search-example-valid-result? (Found proof) =
+    check-derivation (Typing empty-context example-term (Arrow TInt TInt)) proof
+search-example-valid-result? _ = False
+
+
+define [search-example-exhausted? :: Bool]
+  (search-example-exhausted-result? (search 0 example-goal))
+
+
+search-example-exhausted-result? : SearchResult → Bool
+search-example-exhausted-result? (Rejected OutOfFuel) = True
+search-example-exhausted-result? _ = False
+
+
+define [search-example-unbound? :: Bool]
+  (search-example-unbound-result? (search 8 (goal empty-context (TVar "unknown") TInt)))
+
+
+search-example-unbound-result? : SearchResult → Bool
+search-example-unbound-result? (Rejected (UnboundVariable _)) = True
+search-example-unbound-result? _ = False
+
+tests
+  :derivations:
+  assert-eq (check-derivation (Typing empty-context example-term (Arrow TInt TInt)) example-derivation)
+    True "Derivation validates the lambda/addition certificate"
+  assert-eq (check-derivation (Typing empty-context example-term TInt) example-derivation)
+    False "Derivation rejects incorrect conclusions"
+  assert-eq reader-syntax-judgment-valid? True
+    "Unicode three-hole judgment syntax elaborates its three expressions"
+  assert-eq (render-derivation example-derivation)
+    "Derivation\n└── Lambda\n    └── Plus\n        ├── Variable\n        │   └── x : Int\n        └── IntegerLiteral\n            └── 3 : Int\n"
+    "Derivation renders the exact Unicode tree"
+  assert-eq (rule-name (rule-of example-derivation)) "Lambda"
+    "Derivation exposes the top rule"
+  assert-eq (render-schema (rule-schema PlusRule))
+    "     Γ ⊢ e₁ : Int     Γ ⊢ e₂ : Int\n────────────────────────────────────────  Plus\n           Γ ⊢ e₁ + e₂ : Int"
+    "Finite rule schemas are ordinary inspectable values"
+  :derivations:
+
+  :search:
+  assert-eq search-example-valid?
+    True "Bounded search returns independently checkable evidence"
+  assert-eq search-example-exhausted? True "Zero fuel is explicitly inconclusive"
+  assert-eq search-example-unbound? True "Unbound-variable search cannot fabricate evidence"
+  :search:

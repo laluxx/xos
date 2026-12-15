@@ -1,0 +1,134 @@
+;;; DeadCode.mon --- Typed projection of the least SSA demand set
+
+:author   Laluxx
+:version  0.22.0
+:keywords compiler SSA DCE block arguments typed projection
+
+;;; Commentary:
+
+ RuntimeHIR block parameters are phi results after erasure. Erasure keeps
+ their nominal identifiers, so the demanded SSA values select typed
+ instructions and block binders without a renaming map.
+
+ A binder mask belongs to the DESTINATION block and to its original
+ parameter order. Every incoming edge must use that same mask. Applying
+ a mask to an already shortened argument vector would corrupt a loop or
+ diamond; all projections here consult the original block inventory.
+
+ The producer is intentionally not an authority. It accepts a demand set
+ and emits a candidate; the independent audit compares both programs.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+
+module Compiler.Pass.Optimize.DeadCode where
+
+
+;;; I. Typed binders and instructions retain their identities and order
+
+live-binder? : List ValueId → RuntimeBinder → Bool
+live-binder? live binder = _∈?_ (binder-identity binder) live
+
+
+retain-binders : List ValueId → List RuntimeBinder → List RuntimeBinder
+retain-binders _ [] = []
+retain-binders live (binder ∷ rest) =
+  live-binder? live binder
+    | True = binder ∷ retain-binders live rest
+    | False = retain-binders live rest
+
+
+retain-instructions : List ValueId → List RuntimeInstruction →
+                      List RuntimeInstruction
+retain-instructions _ [] = []
+retain-instructions live (instruction ∷ rest) =
+  live-binder? live (runtime-instruction-binder instruction)
+    | True = instruction ∷ retain-instructions live rest
+    | False = retain-instructions live rest
+
+
+;;; II. Projection fails closed on missing targets or inconsistent arity
+
+data ProjectionFailure :: Set
+  ProjectionMissingTarget : BlockId → ProjectionFailure
+  ProjectionEdgeArity : BlockId → ProjectionFailure
+
+
+project-arguments : List ValueId → BlockId → List RuntimeBinder →
+                    List RuntimeAtom → Either ProjectionFailure (List RuntimeAtom)
+project-arguments _ _ [] [] = Right []
+project-arguments live target (binder ∷ rest) (atom ∷ atoms) =
+  project-arguments live target rest atoms
+    | Left failure = Left failure
+    | Right suffix =
+        live-binder? live binder
+          | True = Right (atom ∷ suffix)
+          | False = Right suffix
+project-arguments _ target _ _ = Left (ProjectionEdgeArity target)
+
+
+project-target : List RuntimeBlock → List ValueId → RuntimeTarget →
+                 Either ProjectionFailure RuntimeTarget
+project-target original live (HTarget target arguments) =
+  find-runtime-block target original
+    | Nothing = Left (ProjectionMissingTarget target)
+    | Just block =
+        project-arguments live target (runtime-block-parameters block) arguments
+          | Left failure = Left failure
+          | Right retained = Right (HTarget target retained)
+
+
+project-terminal : List RuntimeBlock → List ValueId → RuntimeTerminator →
+                   Either ProjectionFailure RuntimeTerminator
+project-terminal original live (HJump target) =
+  project-target original live target
+    | Left failure = Left failure
+    | Right retained = Right (HJump retained)
+project-terminal original live (HBranch test yes no) =
+  project-target original live yes
+    | Left failure = Left failure
+    | Right left =
+        project-target original live no
+          | Left failure = Left failure
+          | Right right = Right (HBranch test left right)
+project-terminal _ _ (HReturn atom) = Right (HReturn atom)
+project-terminal _ _ (HTrap reason) = Right (HTrap reason)
+
+
+;;; III. Rewrite all blocks against a single immutable source inventory
+
+project-block : List RuntimeBlock → List ValueId → RuntimeBlock →
+                Either ProjectionFailure RuntimeBlock
+project-block original live (HBlock name binders body terminal) =
+  project-terminal original live terminal
+    | Left failure = Left failure
+    | Right end = Right (HBlock name (retain-binders live binders)
+                            (retain-instructions live body) end)
+
+
+project-blocks : List RuntimeBlock → List ValueId → List RuntimeBlock →
+                 Either ProjectionFailure (List RuntimeBlock)
+project-blocks _ _ [] = Right []
+project-blocks original live (block ∷ rest) =
+  project-block original live block
+    | Left failure = Left failure
+    | Right retained =
+        project-blocks original live rest
+          | Left failure = Left failure
+          | Right suffix = Right (retained ∷ suffix)
+
+
+project-runtime : RuntimeFunction → List ValueId →
+                  Either ProjectionFailure RuntimeFunction
+project-runtime (HFunction owner entry parameters foreigns result blocks) live =
+  project-blocks blocks live blocks
+    | Left failure = Left failure
+    | Right retained = Right (HFunction owner entry parameters foreigns result retained)

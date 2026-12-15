@@ -1,0 +1,260 @@
+;;; OptimizeCycle27.mon --- Graph-theoretic and revision-bound regression canaries
+
+:author   Laluxx
+:version  0.27.0
+:keywords compiler dominance loops reducibility nested regions invalidation
+
+;;; Commentary:
+
+ The main example has two nested loops with sparse nominal labels.
+ The inner header has a genuine dedicated preheader; the outer header
+ is also entered from a dedicated preheader. The body of the outer
+ loop includes the inner loop. A separate irreducible example has two
+ entries into a strongly connected component and no natural loop.
+
+ These are source-level assertions, not a claim that the Monad kernel
+ has executed them. Several fixtures deliberately bypass typed runtime
+ admission to exercise the independent graph-only contract. The driver
+ fixture, in contrast, crosses the existing typed erasure boundary.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Control.Dominance
+import Compiler.Analysis.Control.DominanceAudit
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Audit
+import Compiler.Analysis.Loop.Queries
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Driver.OptimizedRuntime
+
+module Compiler.Test.OptimizeCycle27 where
+
+
+;;; I. A nested loop forest, with no reliance on dense block numbering
+
+nested-source : Int → RuntimeFunction
+nested-source value = HFunction "nested_loops" 0 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 40 [] [] (HBranch (ParamAtom 0) (HTarget 10 []) (HTarget 50 []))
+  , HBlock 0 [] [] (HJump (HTarget 10 []))
+  , HBlock 30 [] [] (HBranch (ParamAtom 0) (HTarget 20 []) (HTarget 40 []))
+  , HBlock 50 [] [] (HReturn (LiteralAtom value))
+  , HBlock 10 [] [] (HJump (HTarget 20 []))
+  , HBlock 20 [] [] (HJump (HTarget 30 [])) ]
+
+
+maybe-label? : BlockId → Maybe BlockId → Bool
+maybe-label? _ Nothing = False
+maybe-label? name (Just actual) = nat-equal? name actual
+
+
+nested-regions? : RuntimeFunction → LoopForest → Bool
+nested-regions? source forest =
+  find-loop 10 (forest-loops forest)
+    | Nothing = False
+    | Just outer =
+        find-loop 20 (forest-loops forest)
+          | Nothing = False
+          | Just inner =
+              set=? [10, 20, 30, 40] (loop-members outer) and
+              set=? [20, 30] (loop-members inner) and
+              set=? [40] (loop-latches outer) and set=? [30] (loop-latches inner) and
+              maybe-label? 10 (loop-parent forest inner) and
+              maybe-label? 0 (loop-preheader source outer) and
+              maybe-label? 10 (loop-preheader source inner) and
+              nat-equal? 1 (length (loop-exit-edges source inner))
+
+
+nested-law : Bool
+nested-law =
+  capture-loops (nested-source 7)
+    | Left _ = False
+    | Right snapshot = loop-snapshot-agrees? snapshot and
+        reducible-forest? (loop-snapshot-forest snapshot) and
+        nested-regions? (nested-source 7) (loop-snapshot-forest snapshot)
+
+
+dominance-law : Bool
+dominance-law =
+  capture-loops (nested-source 7)
+    | Left _ = False
+    | Right (SnapshotLoops source dom _) =
+        dominates-block? dom 10 40 and not (dominates-block? dom 30 10) and
+        maybe-label? 20 (immediate-dominator 30 (immediate-rows dom)) and
+        set=? [10, 20] (dominance-frontier source dom 20)
+
+
+;;; II. Multi-entry cyclic control flow is not an empty acyclic forest
+
+irreducible-source : RuntimeFunction
+irreducible-source = HFunction "irreducible" 0 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 0 [] [] (HBranch (ParamAtom 0) (HTarget 10 []) (HTarget 20 []))
+  , HBlock 10 [] [] (HJump (HTarget 20 []))
+  , HBlock 20 [] [] (HBranch (ParamAtom 0) (HTarget 10 []) (HTarget 30 []))
+  , HBlock 30 [] [] (HReturn (LiteralAtom 0)) ]
+
+
+irreducible-law : Bool
+irreducible-law =
+  capture-loops irreducible-source
+    | Left _ = False
+    | Right snapshot = loop-snapshot-agrees? snapshot and
+        nat-equal? 0 (length (forest-loops (loop-snapshot-forest snapshot))) and
+        not (reducible-forest? (loop-snapshot-forest snapshot))
+
+
+self-source : RuntimeFunction
+self-source = HFunction "self" 99 [] [] Signed64
+  [HBlock 99 [] [] (HJump (HTarget 99 []))]
+
+
+self-law : Bool
+self-law =
+  capture-loops self-source
+    | Left _ = False
+    | Right snapshot =
+        forest-loops (loop-snapshot-forest snapshot)
+          | [LoopRegion header latches body] =
+              nat-equal? header 99 and set=? [99] latches and set=? [99] body and
+              reducible-forest? (loop-snapshot-forest snapshot)
+          | _ = False
+
+
+multi-latch-source : RuntimeFunction
+multi-latch-source = HFunction "multi_latch" 0 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 0 [] [] (HJump (HTarget 10 []))
+  , HBlock 10 [] [] (HBranch (ParamAtom 0) (HTarget 20 []) (HTarget 30 []))
+  , HBlock 20 [] [] (HJump (HTarget 10 []))
+  , HBlock 30 [] [] (HJump (HTarget 10 [])) ]
+
+
+multi-latch-law : Bool
+multi-latch-law =
+  capture-loops multi-latch-source
+    | Left _ = False
+    | Right snapshot =
+        forest-loops (loop-snapshot-forest snapshot)
+          | [LoopRegion header latches body] =
+              nat-equal? header 10 and set=? [20, 30] latches and
+              set=? [10, 20, 30] body
+          | _ = False
+
+
+parallel-entry-source : RuntimeFunction
+parallel-entry-source = HFunction "parallel_entry" 0 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 0 [] [] (HBranch (ParamAtom 0) (HTarget 10 []) (HTarget 10 []))
+  , HBlock 10 [] [] (HBranch (ParamAtom 0) (HTarget 10 []) (HTarget 20 []))
+  , HBlock 20 [] [] (HReturn (LiteralAtom 0)) ]
+
+
+parallel-entry-law : Bool
+parallel-entry-law =
+  capture-loops parallel-entry-source
+    | Left _ = False
+    | Right snapshot =
+        find-loop 10 (forest-loops (loop-snapshot-forest snapshot))
+          | Nothing = False
+          | Just row =
+              loop-preheader parallel-entry-source row
+                | Nothing = nat-equal? 2 (length (loop-entry-edges parallel-entry-source row))
+                | Just _ = False
+
+
+;;; III. Reject malformed domains and forged analysis witnesses
+
+unreachable-source : RuntimeFunction
+unreachable-source = HFunction "unreachable" 0 [] [] Signed64
+  [ HBlock 0 [] [] (HReturn (LiteralAtom 0))
+  , HBlock 1 [] [] (HJump (HTarget 1 [])) ]
+
+
+reject-unreachable? : Bool
+reject-unreachable? = not (closed-reachable-graph? unreachable-source)
+
+
+reject-forged-dominance? : Bool
+reject-forged-dominance? =
+  not (dominance-agrees? self-source (DominanceOf [DominatorsOf 99 []] []))
+
+
+reject-forged-parent? : Bool
+reject-forged-parent? =
+  capture-loops (nested-source 7)
+    | Left _ = False
+    | Right (SnapshotLoops source dom _) =
+        not (dominance-agrees? source (DominanceOf (dominance-rows dom) []))
+
+
+reject-forged-loop? : Bool
+reject-forged-loop? =
+  capture-loops (nested-source 7)
+    | Left _ = False
+    | Right (SnapshotLoops source dom forest) =
+        not (forest-agrees? source dom (LoopForestOf [] (forest-residual forest)))
+
+
+reject-forged-acyclicity? : Bool
+reject-forged-acyclicity? =
+  capture-loops irreducible-source
+    | Left _ = False
+    | Right (SnapshotLoops source dom _) =
+        not (forest-agrees? source dom (LoopForestOf [] (ResidualGraph [0, 10, 20, 30] [])))
+
+
+;;; IV. Reuse only a validated, shape-compatible analysis revision
+
+refresh-law : Bool
+refresh-law =
+  capture-loops (nested-source 7)
+    | Left _ = False
+    | Right old =
+        refresh-loops (nested-source 8) old
+          | Left _ = False
+          | Right current = loop-snapshot-agrees? current and
+              nested-regions? (nested-source 8) (loop-snapshot-forest current)
+
+
+invalidate-law : Bool
+invalidate-law =
+  capture-loops (nested-source 7)
+    | Left _ = False
+    | Right old =
+        refresh-loops irreducible-source old
+          | Left _ = False
+          | Right current = loop-snapshot-agrees? current and
+              not (reducible-forest? (loop-snapshot-forest current))
+
+
+runtime-driver-law : Bool
+runtime-driver-law =
+  analyze-runtime-loops 256 (nested-source 7)
+    | Left _ = False
+    | Right snapshot = loop-snapshot-agrees? snapshot and
+        nested-regions? (nested-source 7) (loop-snapshot-forest snapshot)
+
+
+tests
+  :cycle27-loop-foundations:
+  assert-eq nested-law True "natural loops merge latches and nest by strict containment"
+  assert-eq dominance-law True "immediate dominators and self-frontiers follow path semantics"
+  assert-eq irreducible-law True "a multi-entry cycle is not an acyclic graph"
+  assert-eq self-law True "a self-loop is a singleton natural loop"
+  assert-eq multi-latch-law True "all latches of one header contribute one region"
+  assert-eq parallel-entry-law True "two transfer occurrences do not form one preheader"
+  assert-eq reject-unreachable? True "unreachable syntax has no vacuous dominance rows"
+  assert-eq reject-forged-dominance? True "deletion oracle rejects a missing reflexive fact"
+  assert-eq reject-forged-parent? True "parent rows must cover every non-entry vertex"
+  assert-eq reject-forged-loop? True "no natural-loop header may disappear"
+  assert-eq reject-forged-acyclicity? True "topological order cannot certify a residual cycle"
+  assert-eq refresh-law True "payload-only changes preserve the control shape"
+  assert-eq invalidate-law True "control rewrites invalidate a prior loop forest"
+  assert-eq runtime-driver-law True "typed runtime admission precedes loop analysis"

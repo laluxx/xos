@@ -1,0 +1,152 @@
+;;; Liveness.mon --- Independent logical call-frame obligations
+
+:author Laluxx
+:version 0.9.0
+:keywords CakeML data_to_wordProof code_rel cut_env proof liveness
+
+;;; Commentary:
+
+| The proof-side liveness algorithm does not import the producer analysis.
+| It computes must-preserve sets directly from original DataRec syntax.
+| Sets are intentionally extensional: ordering is not part of the calling
+| convention, but missing, duplicate and extra slots are rejected.
+| A return binder is killed before computing the caller's saved state.
+| This supplies a finite structural property, NOT a machine-checkable
+| universal simulation theorem or a garbage-collector root-map proof.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.DataRecursive
+import Compiler.IR.WordRecursive
+
+module Compiler.Proof.DataToWord.Liveness where
+
+
+;;; I. Extensional sets; each witness of membership is recomputed
+
+proof-member : WordSlot → List WordSlot → Bool
+proof-member _ [] = False
+proof-member slot (first ∷ rest) =
+  if nat-equal? first slot then True else proof-member slot rest
+
+
+proof-cons : WordSlot → List WordSlot → List WordSlot
+proof-cons slot rest =
+  if proof-member slot rest then rest else slot ∷ rest
+
+
+proof-union : List WordSlot → List WordSlot → List WordSlot
+proof-union [] ys = ys
+proof-union (slot ∷ xs) ys = proof-cons slot (proof-union xs ys)
+
+
+proof-without : WordSlot → List WordSlot → List WordSlot
+proof-without _ [] = []
+proof-without slot (first ∷ rest)
+  | nat-equal? first slot = proof-without slot rest
+  | otherwise = first ∷ proof-without slot rest
+
+
+proof-unique : List WordSlot → Bool
+proof-unique [] = True
+proof-unique (slot ∷ rest) =
+  not (proof-member slot rest) and proof-unique rest
+
+
+proof-subset : List WordSlot → List WordSlot → Bool
+proof-subset [] _ = True
+proof-subset (slot ∷ rest) right =
+  proof-member slot right and proof-subset rest right
+
+
+proof-exact-set : List WordSlot → List WordSlot → Bool
+proof-exact-set proposed required =
+  proof-unique proposed and proof-unique required and
+  proof-subset proposed required and proof-subset required proposed
+
+
+;;; II. An independent backwards free-operand relation
+
+proof-atom-used : RuntimeAtom → List WordSlot
+proof-atom-used (LocalAtom name) = [ 4 * name + 4 ]
+proof-atom-used (ParamAtom name) = [ 4 * name + 2 ]
+proof-atom-used (LiteralAtom _) = []
+
+
+proof-operands-used : List RuntimeAtom → List WordSlot
+proof-operands-used [] = []
+proof-operands-used (atom ∷ rest) =
+  proof-union (proof-atom-used atom) (proof-operands-used rest)
+
+
+proof-exit-used : DataRecExit result → List WordSlot
+proof-exit-used (DRReturn value) = proof-atom-used value
+proof-exit-used (DRTail _ _ args) = proof-operands-used args
+proof-exit-used (DRExitIfZero test yes no) =
+  proof-union (proof-atom-used test)
+    (proof-union (proof-exit-used yes) (proof-exit-used no))
+
+
+proof-before-step : DataRecStep → List WordSlot → List WordSlot
+proof-before-step (DRSave _ _ operands) following =
+  proof-union (proof-operands-used operands) following
+proof-before-step (DRWord instruction) following =
+  proof-union (proof-operands-used (runtime-instruction-operands instruction))
+    (proof-without
+      (4 * binder-identity (runtime-instruction-binder instruction) + 4)
+      following)
+proof-before-step (DRCall binder _ _ operands) following =
+  proof-union (proof-operands-used operands)
+    (proof-without (4 * binder-identity binder + 4) following)
+proof-before-step (DRIfZero condition yes no) following =
+  proof-union (proof-atom-used condition)
+    (proof-union (proof-before-steps yes following)
+                 (proof-before-steps no following))
+
+
+proof-before-steps : List DataRecStep → List WordSlot → List WordSlot
+proof-before-steps [] following = following
+proof-before-steps (instruction ∷ rest) following =
+  proof-before-step instruction (proof-before-steps rest following)
+
+
+proof-call-save : RuntimeBinder → List WordSlot → List WordSlot
+proof-call-save binder following =
+  proof-without (4 * binder-identity binder + 4) following
+
+
+proof-call-cutset : RuntimeBinder → List DataRecStep →
+                    DataRecExit result → List WordSlot
+proof-call-cutset binder rest exit =
+  proof-call-save binder (proof-before-steps rest (proof-exit-used exit))
+
+
+;;; III. Safety of logical slot naming, independently of the producer
+
+proof-valid-parameter : WordFormal → Bool
+proof-valid-parameter (WordFormalAt name slot _) =
+  nat-equal? slot (4 * name + 2)
+
+
+proof-valid-binder : WordBinder → Bool
+proof-valid-binder (WordBoundAt name slot _) =
+  nat-equal? slot (4 * name + 4)
+
+
+proof-valid-atom : WordAtom → Bool
+proof-valid-atom (WParameter name slot) =
+  nat-equal? slot (4 * name + 2)
+proof-valid-atom (WLocal name slot) =
+  nat-equal? slot (4 * name + 4)
+proof-valid-atom (WConstant _) = True
+
+
+proof-valid-cutset : List WordSlot → Bool
+proof-valid-cutset [] = True
+proof-valid-cutset (slot ∷ rest) =
+  not (nat-equal? slot 0) and not (nat-equal? slot 1) and
+  proof-valid-cutset rest

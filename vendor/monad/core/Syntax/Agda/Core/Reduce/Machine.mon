@@ -1,0 +1,170 @@
+;;; Machine.mon --- A sharing-conscious Agda Core abstract machine in Monad
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core reduce environment stack beta delta J evaluation
+
+;;; Commentary:
+
+ Direct Monad implementation of the core of Agda.Core.Reduce: a focus term,
+ a delayed substitution environment, and a stack of pending eliminations.
+ The ORIGINAL scope is constant even as beta and let extend the machine's
+ internal scope. No environment slot can contain an out-of-scope term.
+
+ This evaluator is deliberately driven by CheckedSignature, not by a raw
+ signature chosen by an untrusted client. Opaque globals stay neutral.
+ Evaluation is fuel-bounded: exhausted fuel is a failure, not a proof of
+ non-convertibility or of convergence. Machine stepping does not manufacture
+ HasType / Converts proofs; the proof-producing checker is still independent.
+
+ Evaluating untyped source is not a trust grant. Source terms must have an
+ independent HasType derivation before any result becomes theorem evidence.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.SignatureMembership
+import Syntax.Agda.Core.Reduce.Environment
+import Syntax.Agda.Core.Reduce.Stack
+import Syntax.Agda.Core.Reduce.ConstructorCase
+
+module Syntax.Agda.Core.Reduce.Machine where
+
+
+;;; I. Existential internal scope with one invariant ambient scope
+
+| The length m is part of the constructor. This is a real scope-indexed
+| state, not an untyped triple (environment, focus, frames).
+data Machine :: Nat → Set
+  Running : (m : Nat) → Environment n m → Term m → Stack m → Machine n
+
+initial : (n : Nat) → Term n → Machine n
+initial n term = Running n (empty-environment n) term empty-stack
+
+| Reify all pending eliminations before applying the delayed substitution.
+| The stack is newest-first, so plug-stack folds outward from its head.
+reconstruct : (n : Nat) → Machine n → Term n
+reconstruct n (Running m env focus frames) =
+  close-environment n env (plug-stack frames focus)
+
+
+;;; II. One operational transition, without any privileged proof coercion
+
+| A lookup that returns Nothing represents an original free variable.
+| It is a neutral head, not an error and not a fake closed substitution.
+advance : (valid : CheckedSignature Σ) → Machine n → Maybe (Machine n)
+advance valid (Running m env (V i) frames) =
+  lookup-bound m env i
+    | Just value → Just (Running m env value frames)
+    | Nothing    → Nothing
+
+| Push eliminations instead of evaluating their operands eagerly.
+advance valid (Running m env (App function argument) frames) =
+  Just (Running m env function (ApplyArgument argument ∷ frames))
+advance valid (Running m env (First pair) frames) =
+  Just (Running m env pair (ProjectFirst ∷ frames))
+advance valid (Running m env (Second pair) frames) =
+  Just (Running m env pair (ProjectSecond ∷ frames))
+advance valid (Running m env (Proj field record) frames) =
+  Just (Running m env record (ProjectNamed field ∷ frames))
+advance valid (Running m env (Case scrutinee motive branches) frames) =
+  Just (Running m env scrutinee (EliminateCase motive branches ∷ frames))
+advance valid (Running m env (ElimJ A a P base y path) frames) =
+  Just (Running m env path (EliminateJ A a P base y ∷ frames))
+
+| The β transition delays substitution by extending the environment.
+| Every pending frame is transported to the one-binder-larger scope.
+advance valid (Running m env (Lam A body) (ApplyArgument argument ∷ frames)) =
+  Just (Running (S m) (EnvExtend env argument) body (weaken-stack m frames))
+
+| ζ reduction has exactly the same environment-extension discipline.
+advance valid (Running m env (Let A value body) frames) =
+  Just (Running (S m) (EnvExtend env value) body (weaken-stack m frames))
+
+| Σ projections are eliminations. The other member is not evaluated.
+advance valid (Running m env (Pair first second T) (ProjectFirst ∷ frames)) =
+  Just (Running m env first frames)
+advance valid (Running m env (Pair first second T) (ProjectSecond ∷ frames)) =
+  Just (Running m env second frames)
+
+| Constructor iota first selects an arm by nominal identity, then
+| replays its curried field arguments through the SAME application machine.
+advance valid (Running m env (Con constructor arguments)
+                   (EliminateCase motive branches ∷ frames)) =
+  reduce-constructor-case constructor arguments branches
+    | Just result → Just (Running m env result frames)
+    | Nothing     → Nothing
+
+| Records reduce by the field identifier, not by an invented ordinal.
+| Duplicate fields cannot be used to smuggle a projection result.
+advance valid (Running m env (Record record fields)
+                   (ProjectNamed field ∷ frames)) =
+  project-record field (Record record fields)
+    | Just result → Just (Running m env result frames)
+    | Nothing     → Nothing
+
+| The J computation rule is restricted to the reflexivity constructor,
+| with its anchor, type and endpoint constrained by repeated patterns.
+| In particular arbitrary paths cannot be eliminated as if refl existed.
+advance valid (Running m env (Refl A a) (EliminateJ A a P base a ∷ frames)) =
+  Just (Running m env base frames)
+
+| δ reduction uses a PROOF-CARRYING signature's actual transparent member.
+| There is no operation to turn an opaque member into a reducible global.
+advance valid (Running m env (Global id) frames) =
+  transparent-checked valid id
+    | Just (TransparentMember A body member) →
+        Just (Running m env (embed-closed m body) frames)
+    | Nothing → Nothing
+
+| A typed annotation may be erased by evaluation, never by the typechecker.
+advance valid (Running m env (Ascribe term A) frames) =
+  Just (Running m env term frames)
+
+| The remaining heads are values or stuck neutrals. Do not step under Pi,
+| Sigma, lambda, Id or J motives in this *weak-head* machine.
+advance _ _ = Nothing
+
+
+;;; III. Bounded evaluation and resumable machine states
+
+data MachineError :: Set
+  MachineFuelExhausted : MachineError
+
+| Deliberately check for a next step before deciding that zero fuel fails.
+| A stable term can be returned with fuel zero; a reducible term cannot.
+run : (fuel : Nat) → (valid : CheckedSignature Σ) → (n : Nat) →
+      Machine n → Either MachineError (Term n)
+run fuel valid n state =
+  advance valid state
+    | Nothing → Right (reconstruct n state)
+    | Just next →
+        fuel
+          | Z      → Left MachineFuelExhausted
+          | S more → run more valid n next
+
+head-normalize : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                 (n : Nat) → Term n → Either MachineError (Term n)
+head-normalize fuel valid n term = run fuel valid n (initial n term)
+
+
+;;; IV. Keep state-based stepping available for metatheory and tracing
+
+| This observation exposes the next state without turning it into a theorem.
+| A future correct-by-construction evaluator must pair its transitions
+| with proof-relevant conversion evidence and a subject-reduction proof.
+observe-step : (valid : CheckedSignature Σ) → Machine n → Maybe (Machine n)
+observe-step = advance
+
+stuck-term : (valid : CheckedSignature Σ) → Machine n → Bool
+stuck-term valid state =
+  advance valid state
+    | Nothing → True
+    | Just _  → False
+
+| True here is a machine observation only. It MUST NOT inhabit Converts.

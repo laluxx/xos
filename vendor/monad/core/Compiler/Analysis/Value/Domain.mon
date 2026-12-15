@@ -1,0 +1,161 @@
+;;; Domain.mon --- Typed equations and block-local value representatives
+
+:author   Laluxx
+:version  0.24.0
+:keywords compiler value numbering congruence availability typed SSA
+
+;;; Commentary:
+
+ RuntimeHIR names are nominal and local to a block. Value equality is not
+ permission to introduce a reference to a name in another block. An equation
+ records that one *available* local denotes the result of a total primitive
+ on available operands. Its key includes the result representation.
+
+ We use a deliberately narrow congruence: identical primitive applications,
+ with an explicit commutative fragment, and substitution of established
+ equal values. There is no reassociation, speculation, alias analysis or
+ memory numbering. In particular, a foreign result is an opaque SSA atom.
+ The semantic contract is shared by the producer and the independent audit.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Demand.Graph
+import Compiler.Driver.RuntimeHIR
+
+module Compiler.Analysis.Value.Domain where
+
+
+;;; I. Keys denote typed, total word expressions
+
+numberable? : Operation → Bool
+numberable? Copy = False
+numberable? operation = removable-word? operation
+
+
+commutative-key? : Operation → Bool
+commutative-key? Add = True
+commutative-key? Mul = True
+commutative-key? Equal = True
+commutative-key? BitAnd = True
+commutative-key? BitOr = True
+commutative-key? BitXor = True
+commutative-key? _ = False
+
+
+operands-equivalent? : Operation → List RuntimeAtom → List RuntimeAtom → Bool
+operands-equivalent? operation [a, b] [c, d] =
+  same-runtime-atoms? [a, b] [c, d] or
+  (commutative-key? operation and same-runtime-atoms? [a, b] [d, c])
+operands-equivalent? _ a b = same-runtime-atoms? a b
+
+
+data ValueKey :: Set
+  WordKey : RuntimeType → Operation → List RuntimeAtom → ValueKey
+
+
+key-equal? : ValueKey → ValueKey → Bool
+key-equal? (WordKey a op args) (WordKey b other operands) =
+  runtime-type=? a b and operation-equal op other and
+  operands-equivalent? op args operands
+
+
+data ValueEquation :: Set
+  Denotes : LocalId → ValueKey → ValueEquation
+
+
+equation-equal? : ValueEquation → ValueEquation → Bool
+equation-equal? (Denotes a key) (Denotes b other) =
+  nat-equal? a b and key-equal? key other
+
+
+has-equation? : ValueEquation → List ValueEquation → Bool
+has-equation? _ [] = False
+has-equation? equation (other ∷ rest) =
+  equation-equal? equation other or has-equation? equation rest
+
+
+add-equation : ValueEquation → List ValueEquation → List ValueEquation
+add-equation equation equations =
+  has-equation? equation equations
+    | True = equations
+    | False = equation ∷ equations
+
+
+meet-equations : List ValueEquation → List ValueEquation → List ValueEquation
+meet-equations [] _ = []
+meet-equations (equation ∷ rest) other =
+  has-equation? equation other
+    | True = equation ∷ meet-equations rest other
+    | False = meet-equations rest other
+
+
+equations-contained? : List ValueEquation → List ValueEquation → Bool
+equations-contained? [] _ = True
+equations-contained? (equation ∷ rest) other =
+  has-equation? equation other and equations-contained? rest other
+
+
+;;; II. An entry invariant is a finite map of available equations
+
+data EntryEquations :: Set
+  AtEntry : BlockId → List ValueEquation → EntryEquations
+
+
+entry-equations : BlockId → List EntryEquations → List ValueEquation
+entry-equations _ [] = []
+entry-equations name (AtEntry other equations ∷ rest) =
+  nat-equal? name other
+    | True = equations
+    | False = entry-equations name rest
+
+
+| Sweep order is fixed by the original inventory; each row denotes a set.
+entry-tables-equal? : List EntryEquations → List EntryEquations → Bool
+entry-tables-equal? [] [] = True
+entry-tables-equal? (AtEntry name equations ∷ rest) (AtEntry other values ∷ rows) =
+  nat-equal? name other and equations-contained? equations values and
+  equations-contained? values equations and entry-tables-equal? rest rows
+entry-tables-equal? _ _ = False
+
+
+;;; III. Aliases are flattened at insertion, not recursively chased
+
+| An alias is inserted only after an instruction. Its representative is
+| already canonical and lexically available, so lookup requires one scan.
+| No alias crosses an edge; edge operands are rewritten in the old scope.
+data ValueAlias :: Set
+  Alias : LocalId → RuntimeAtom → ValueAlias
+
+
+representative : List ValueAlias → RuntimeAtom → RuntimeAtom
+representative [] atom = atom
+representative (Alias name value ∷ rest) (LocalAtom wanted) =
+  nat-equal? name wanted
+    | True = value
+    | False = representative rest (LocalAtom wanted)
+representative _ atom = atom
+
+
+representatives : List ValueAlias → List RuntimeAtom → List RuntimeAtom
+representatives _ [] = []
+representatives aliases (atom ∷ rest) =
+  representative aliases atom ∷ representatives aliases rest
+
+
+representative-key : List ValueAlias → ValueKey → ValueKey
+representative-key aliases (WordKey kind operation args) =
+  WordKey kind operation (representatives aliases args)
+
+
+remember-alias : List ValueAlias → RuntimeBinder → RuntimeAtom → List ValueAlias
+remember-alias aliases binder atom =
+  Alias (binder-identity binder) (representative aliases atom) ∷ aliases

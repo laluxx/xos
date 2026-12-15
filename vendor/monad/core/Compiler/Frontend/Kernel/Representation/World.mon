@@ -1,0 +1,275 @@
+;;; World.mon --- Explicit source-to-machine representation assumptions
+
+:author Laluxx
+:version 0.11.0
+:keywords compiler kernel representation theorem-obligations primitive semantic axioms
+
+;;; Commentary:
+
+ This module does not invent a second runtime type system. RuntimeType and
+ Operation are the unique owners of executable word semantics. The original
+ Core Term n remains the unique dependent type syntax. An externally supplied
+ World is an UNTRUSTED proposal of a *primitive interpretation boundary*.
+
+ A typed Core global is not automatically a signed integer, Boolean, or
+ address. A WordBridge explicitly records the machine interpretation that
+ the host/compiler integration promises to implement. Registry.check-world
+ validates consistency and nonambiguity, not truth of an arbitrary axiom.
+ The ensuing conditional correctness theorem must quantify over these host
+ axioms; verifying Core typing alone can never discharge them.
+
+ In particular there is NO coercion from arbitrary Core values into UInt64,
+ no compiled representation for dependent records, and no claim that
+ Pointer64 implies a safe or GC-managed pointer. Machine addresses remain
+ opaque and may not be constructed from a nonzero literal in RuntimeHIR.
+
+ We intentionally retain a local, closed-world nominal identity for each
+ builtin's Core type. Two types may share eight-byte ABI storage while
+ remaining distinct Core types. Values never cross an identity boundary via
+ an inferred cast. The exact identities and operation symbols must be
+ supplied by the primitive integration environment, not source annotations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Frontend.Kernel.Source
+
+module Compiler.Frontend.Kernel.Representation.World where
+
+
+;;; I. Supported machine interpretations are intentionally closed
+
+| These are promises about a *host primitive*, not machine proofs.
+| The ABI shape of all four types is the same, but their semantic laws differ.
+| The name SignedWrap64 specifically excludes mathematical unbounded Int.
+data ScalarInterpretation :: Set
+  SignedWrap64 : ScalarInterpretation
+  UnsignedWrap64 : ScalarInterpretation
+  CanonicalBool64 : ScalarInterpretation
+  OpaqueAddress64 : ScalarInterpretation
+
+scalar-result : ScalarInterpretation → RuntimeType
+scalar-result SignedWrap64 = Signed64
+scalar-result UnsignedWrap64 = Unsigned64
+scalar-result CanonicalBool64 = Boolean64
+scalar-result OpaqueAddress64 = Pointer64
+
+scalar-interpretation=? : ScalarInterpretation → ScalarInterpretation → Bool
+scalar-interpretation=? SignedWrap64 SignedWrap64 = True
+scalar-interpretation=? UnsignedWrap64 UnsignedWrap64 = True
+scalar-interpretation=? CanonicalBool64 CanonicalBool64 = True
+scalar-interpretation=? OpaqueAddress64 OpaqueAddress64 = True
+scalar-interpretation=? _ _ = False
+
+| A global's nominal identity is taken from the actual Core signature.
+| It is NOT an instruction to look up a similarly printed surface name.
+data WordBridge :: Set
+  Bridge : Nat → ScalarInterpretation → WordBridge
+
+word-bridge-id : WordBridge → Nat
+word-bridge-id (Bridge id _) = id
+
+word-bridge-interpretation : WordBridge → ScalarInterpretation
+word-bridge-interpretation (Bridge _ interpretation) = interpretation
+
+word-bridge-runtime : WordBridge → RuntimeType
+word-bridge-runtime bridge = scalar-result (word-bridge-interpretation bridge)
+
+word-bridge-type : WordBridge → Term n
+word-bridge-type (Bridge id _) = Global id
+
+word-bridge=? : WordBridge → WordBridge → Bool
+word-bridge=? (Bridge a x) (Bridge b y) =
+  nat-equal? a b and scalar-interpretation=? x y
+
+
+;;; II. Primitive symbol is an explicit semantic assumption
+
+| The compiler's Operation algebra owns instruction semantics. A link says:
+| the kernel's nominal global has precisely this machine-word interpretation.
+| The link is NOT accepted merely because the source has an application head.
+| Registry checks uniqueness, the canonical target signature and collisions.
+data PrimitiveBridge :: Set
+  PrimitiveBridge : Nat → Operation → PrimitiveBridge
+
+primitive-bridge-id : PrimitiveBridge → Nat
+primitive-bridge-id (PrimitiveBridge id _) = id
+
+primitive-bridge-operation : PrimitiveBridge → Operation
+primitive-bridge-operation (PrimitiveBridge _ operation) = operation
+
+primitive-bridge=? : PrimitiveBridge → PrimitiveBridge → Bool
+primitive-bridge=? (PrimitiveBridge a x) (PrimitiveBridge b y) =
+  nat-equal? a b and operation-equal x y
+
+| Semantic obligations live in the canonical Operation implementation and
+| the host primitive table. We deliberately do not introduce a parallel
+| compiler-local operation algebra or an unchecked semantic-law enum.
+
+
+;;; III. Foreign ABI descriptions are intentionally effectful
+
+| A foreign signature stores the original Core type for each RETAINED
+| argument. Nothing denotes a proof-only formal and has no ABI slot.
+| Neither matching symbols nor checking types proves a foreign function
+| pure, total, reentrant, or memory safe. All calls stay ordered effects.
+data ForeignBridge :: Nat → Set
+  ForeignBridgeEntry : String → Nat → List (Maybe (Term n)) → Term n →
+                       ForeignBridge n
+
+foreign-bridge-name : ForeignBridge n → String
+foreign-bridge-name (ForeignBridgeEntry name _ _ _) = name
+
+foreign-bridge-id : ForeignBridge n → Nat
+foreign-bridge-id (ForeignBridgeEntry _ id _ _) = id
+
+foreign-bridge-formals : ForeignBridge n → List (Maybe (Term n))
+foreign-bridge-formals (ForeignBridgeEntry _ _ args _) = args
+
+foreign-bridge-result : ForeignBridge n → Term n
+foreign-bridge-result (ForeignBridgeEntry _ _ _ result) = result
+
+foreign-bridge-arity : ForeignBridge n → Nat
+foreign-bridge-arity foreign = length (foreign-bridge-formals foreign)
+
+foreign-bridge-runtime-arity : ForeignBridge n → Nat
+foreign-bridge-runtime-arity foreign =
+  count-present (foreign-bridge-formals foreign)
+
+count-present : List (Maybe A) → Nat
+count-present [] = 0
+count-present (Nothing ∷ rest) = count-present rest
+count-present (Just _ ∷ rest) = S (count-present rest)
+
+
+;;; IV. The literal witness is a separate primitive obligation
+
+| No literal kernel encoding is fabricated by the word compiler. Instead,
+| its kernel term and claimed type must be explicit and independently typed.
+| For example, a host may register the Core numeral corresponding to I64 3.
+| An arbitrary Global with a forged pretty name is NOT enough to prove the
+| literal's value. Literal correspondences remain stated assumptions.
+data LiteralBridge :: Nat → Set
+  LiteralBridgeEntry : Int → RuntimeType → KernelAnchor n → LiteralBridge n
+
+literal-bridge-value : LiteralBridge n → Int
+literal-bridge-value (LiteralBridgeEntry number _ _) = number
+
+literal-bridge-runtime : LiteralBridge n → RuntimeType
+literal-bridge-runtime (LiteralBridgeEntry _ runtime _) = runtime
+
+literal-bridge-anchor : LiteralBridge n → KernelAnchor n
+literal-bridge-anchor (LiteralBridgeEntry _ _ anchor) = anchor
+
+literal-bridge-term : LiteralBridge n → Term n
+literal-bridge-term bridge = anchor-term (literal-bridge-anchor bridge)
+
+literal-bridge-type : LiteralBridge n → Term n
+literal-bridge-type bridge = anchor-type (literal-bridge-anchor bridge)
+
+
+;;; V. One world, whose contents will be independently checked
+
+| The result's Core type is stated explicitly. It is not inferred from a
+| similarly named RuntimeType, nor trusted based on the enclosing function
+| annotation. The result is checked against all return sites.
+data RepresentationWorld :: Nat → Set
+  World : List WordBridge → List PrimitiveBridge →
+          List (ForeignBridge n) → List (LiteralBridge n) →
+          Term n → RepresentationWorld n
+
+world-words : RepresentationWorld n → List WordBridge
+world-words (World words _ _ _ _) = words
+
+world-primitives : RepresentationWorld n → List PrimitiveBridge
+world-primitives (World _ primitives _ _ _) = primitives
+
+world-foreigns : RepresentationWorld n → List (ForeignBridge n)
+world-foreigns (World _ _ foreigns _ _) = foreigns
+
+world-literals : RepresentationWorld n → List (LiteralBridge n)
+world-literals (World _ _ _ literals _) = literals
+
+world-result-type : RepresentationWorld n → Term n
+world-result-type (World _ _ _ _ result) = result
+
+world-assumption-count : RepresentationWorld n → Nat
+world-assumption-count world =
+  nat-add (nat-add (length (world-words world))
+    (length (world-primitives world)))
+    (nat-add (length (world-foreigns world))
+      (length (world-literals world)))
+
+world-is-empty? : RepresentationWorld n → Bool
+world-is-empty? world = nat-zero? (world-assumption-count world)
+
+
+;;; VI. Lookup is total, deterministic and never infers a coercion
+
+find-word-bridge : Nat → List WordBridge → Maybe WordBridge
+find-word-bridge _ [] = Nothing
+find-word-bridge id (bridge ∷ rest) =
+  (if (nat-equal? id (word-bridge-id bridge))
+      (Just bridge)
+      (find-word-bridge id rest))
+
+find-primitive-bridge : Operation → List PrimitiveBridge →
+                        Maybe PrimitiveBridge
+find-primitive-bridge _ [] = Nothing
+find-primitive-bridge operation (bridge ∷ rest) =
+  (if (operation-equal operation (primitive-bridge-operation bridge))
+      (Just bridge)
+      (find-primitive-bridge operation rest))
+
+find-primitive-symbol : Nat → List PrimitiveBridge →
+                        Maybe PrimitiveBridge
+find-primitive-symbol _ [] = Nothing
+find-primitive-symbol id (bridge ∷ rest) =
+  (if (nat-equal? id (primitive-bridge-id bridge))
+      (Just bridge)
+      (find-primitive-symbol id rest))
+
+find-foreign-bridge : String → List (ForeignBridge n) →
+                      Maybe (ForeignBridge n)
+find-foreign-bridge _ [] = Nothing
+find-foreign-bridge name (bridge ∷ rest) =
+  (if (primStringEquality name (foreign-bridge-name bridge))
+      (Just bridge)
+      (find-foreign-bridge name rest))
+
+find-foreign-symbol : Nat → List (ForeignBridge n) →
+                      Maybe (ForeignBridge n)
+find-foreign-symbol _ [] = Nothing
+find-foreign-symbol id (bridge ∷ rest) =
+  (if (nat-equal? id (foreign-bridge-id bridge))
+      (Just bridge)
+      (find-foreign-symbol id rest))
+
+find-literal-bridge : Int → RuntimeType → List (LiteralBridge n) →
+                      Maybe (LiteralBridge n)
+find-literal-bridge _ _ [] = Nothing
+find-literal-bridge number typ (bridge ∷ rest) =
+  (if (and (= number (literal-bridge-value bridge))
+           (runtime-type=? typ (literal-bridge-runtime bridge)))
+      (Just bridge)
+      (find-literal-bridge number typ rest))
+
+
+;;; VII. Term equality is owned by Agda Core's conversion module
+
+| The verifier imports Syntax.Agda.Core.Rules.Conversion.same-term.
+| This world does not compare or normalize Core expressions itself.
+| In particular a syntactically different but convertible type will be
+| rejected until proof-producing conversion is integrated into admission.
+| The registry is NOT a cache of kernel conversion judgments.

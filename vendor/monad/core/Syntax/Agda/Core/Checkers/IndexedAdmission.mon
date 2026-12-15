@@ -1,0 +1,166 @@
+;;; IndexedAdmission.mon --- Immutable, proof-indexed staging of GADT families
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core indexed-constructor-admission positivity global-signature
+
+;;; Commentary:
+
+ The source language may construct any IndexedFamily. Publication is a
+ different judgment. A formed indexed body has a checked index telescope,
+ a positive, typed constructor inventory, a closed universe, and globally
+ fresh identities in the SAME signature as preceding ordinary definitions.
+
+ We deliberately call this FORMATION, not fully certified elimination: a
+ family can be staged for source syntax, but it does not acquire the kernel
+ disjointness, injectivity or TyCase constructors without proofs of those
+ extra rules. This prevents the common unsound short cut from declaration
+ syntax to logical authority.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.IndexedFamilies
+import Syntax.Agda.Core.Syntax.InductiveSignature
+import Syntax.Agda.Core.Rules.InductiveFormation
+import Syntax.Agda.Core.Rules.IndexTyping
+import Syntax.Agda.Core.Rules.IndexedUniverseBounds
+import Syntax.Agda.Core.Rules.IndexedConstructorFormation
+import Syntax.Agda.Core.Checkers.Derivations
+
+module Syntax.Agda.Core.Checkers.IndexedAdmission where
+
+
+;;; I. Formation is indexed by the exact instantiated family
+
+data FormedIndexed :: Signature k → AppliedIndexedFamily 0 → Set
+  IndexedWellFormed :
+                      (valid : CheckedSignature Σ) →
+                      ClosedLevel level →
+                      FormedIndices Σ Empty Δ →
+                      (constructors : IndexedConstructorInventory Σ id Empty Δ cs) →
+                      BoundedIndexedInventory constructors level →
+                      UniqueKeys (id ∷ moduleId ∷ constructor-identifiers cs) →
+                      FreshOrdinary Σ (id ∷ moduleId ∷ constructor-identifiers cs) →
+                      FormedIndexed Σ (AppliedIndexed id moduleId name level Δ cs)
+
+data IndexedAdmissionError :: Set
+  IndexedUniverseEscape : IndexedBoundError → IndexedAdmissionError
+  IndexedStillParameterized : IndexedAdmissionError
+  IndexedOpenUniverse       : Nat → IndexedAdmissionError
+  IndexedMalformedTelescope : IndexTypeError → IndexedAdmissionError
+  IndexedMalformedCtor      : IndexedFormationError → IndexedAdmissionError
+  IndexedDuplicateOrigin    : Nat → IndexedAdmissionError
+  IndexedGlobalCollision    : Nat → IndexedAdmissionError
+  IndexedWorldCollision     : Nat → IndexedAdmissionError
+
+| Only the fully instantiated source family can be submitted for formation.
+| Each proof field is constructed by a checker, never by parsing a marker.
+form-indexed : (fuel : Nat) → (valid : CheckedSignature Σ) →
+               (family : AppliedIndexedFamily 0) →
+               Either IndexedAdmissionError (FormedIndexed Σ family)
+form-indexed fuel valid (AppliedIndexed id mid name level Δ cs) =
+  closed-evidence level
+    | Nothing → Left (IndexedOpenUniverse id)
+    | Just universe →
+        check-index-telescope fuel valid Empty Δ
+          | Left err → Left (IndexedMalformedTelescope err)
+          | Right indices →
+              check-indexed-inventory fuel valid id Empty Δ cs
+                | Left err → Left (IndexedMalformedCtor err)
+                | Right constructors →
+                    bound-indexed-inventory level constructors
+                      | Left err → Left (IndexedUniverseEscape err)
+                      | Right bounded →
+                          unique-keys (id ∷ mid ∷ constructor-identifiers cs)
+                            | Nothing → Left (IndexedDuplicateOrigin id)
+                            | Just distinct →
+                                fresh-ordinary valid (id ∷ mid ∷ constructor-identifiers cs)
+                                  | Nothing → Left (IndexedGlobalCollision id)
+                                  | Just fresh →
+                                      Right (IndexedWellFormed valid universe
+                                        indices constructors bounded distinct fresh)
+
+
+;;; II. Explicitly extend the existing inductive world, not the global AST
+
+| The first argument is the SAME kernel-owned ordinary/inductive world
+| introduced by Cycle 73. An indexed extension never swaps its prefix for
+| a parser-created signature and never changes any existing declaration.
+data IndexedExtension :: InductiveWorld Σ old → List Nat → Set
+  NoIndexed  : IndexedExtension world []
+  AddIndexed : (previous : IndexedExtension world used) →
+               (family : AppliedIndexedFamily 0) →
+               FormedIndexed Σ family →
+               DisjointKeys (indexed-id (as-indexed family) ∷
+                 indexed-module-id (as-indexed family) ∷
+                 indexed-constructor-ids (as-indexed family)) (old ++ used) →
+               IndexedExtension world
+                 ((indexed-id (as-indexed family) ∷
+                   indexed-module-id (as-indexed family) ∷
+                   indexed-constructor-ids (as-indexed family)) ++ used)
+
+as-indexed : AppliedIndexedFamily n → IndexedFamily n
+as-indexed (AppliedIndexed id mid name level Δ cs) =
+  IndexedBody id mid name level Δ cs
+
+| Existential existential-size wrapper: the used-key index is kept real,
+| not flattened into an untrusted integer count.
+data SomeIndexedExtension :: InductiveWorld Σ old → Set
+  IndexedComplete : (used : List Nat) → IndexedExtension world used →
+                    SomeIndexedExtension world
+
+empty-indexed-extension : (world : InductiveWorld Σ old) →
+                          SomeIndexedExtension world
+empty-indexed-extension world = IndexedComplete [] NoIndexed
+
+| The base world's old keys must also be checked. The signature already
+| owns every ordinary global identifier; those checks occur in form-indexed.
+admit-indexed : (fuel : Nat) →
+                (world : InductiveWorld Σ old) →
+                SomeIndexedExtension world →
+                AppliedIndexedFamily 0 →
+                Either IndexedAdmissionError (SomeIndexedExtension world)
+admit-indexed fuel world (IndexedComplete used extension) family =
+  form-indexed fuel (world-signature world) family
+    | Left err → Left err
+    | Right formed →
+        disjoint-keys (indexed-keys (as-indexed family))
+          (world-occupied world ++ used)
+          | Nothing → Left (IndexedWorldCollision (applied-family-id family))
+          | Just joint →
+              Right (IndexedComplete
+                (indexed-keys (as-indexed family) ++ used)
+                (AddIndexed extension family formed joint))
+
+| Formation of a batch is transactional: a failure cannot return an
+| extension containing an accepted prefix of the rejected batch.
+admit-indexed-batch : (fuel : Nat) →
+                      (world : InductiveWorld Σ old) →
+                      SomeIndexedExtension world →
+                      List (AppliedIndexedFamily 0) →
+                      Either IndexedAdmissionError (SomeIndexedExtension world)
+admit-indexed-batch fuel world state [] = Right state
+admit-indexed-batch fuel world state (family ∷ rest) =
+  admit-indexed fuel world state family
+    | Left err → Left err
+    | Right next → admit-indexed-batch fuel world next rest
+
+
+;;; III. A formed family is NOT yet a disjointness or elimination axiom
+
+| An index equation may be simplified using trusted constructor rules
+| ONLY after the kernel has introduced genuine family disjointness. The
+| FormedIndexed constructor above provides no such witness. Keeping this
+| missing premise in the type prevents pattern coverage from fabricating
+| impossible-case evidence.
+data IndexedEliminationObligation :: Signature k → AppliedIndexedFamily 0 → Set
+  NeedsIndexedElimination : FormedIndexed Σ family →
+                            IndexedEliminationObligation Σ family

@@ -1,0 +1,625 @@
+;;; Select.mon --- Executable AMD64 word instruction selection and frame entry
+
+:author   Laluxx
+:version  0.3.0
+:keywords compiler x86-64 selection lowering sysv parameter-homes deterministic
+
+;;; Commentary:
+
+ This is an algorithm, not a list of desirable compiler properties.
+ Given a *verified* allocated CFG and an independently checked physical
+ binding, it generates legal x86-64 instruction forms.  It consumes the
+ fragment boundaries produced by the prior allocation verifier; it does
+ not reorder control flow, synthesize switch semantics, or assume operations
+ absent from the source runtime model.
+
+ Two disjoint scratch registers implement a conservative accumulator
+ discipline: evaluate the left operand into scratch₁, evaluate the right
+ without modifying its location, execute one two-address primitive, and
+ copy the result to the destination.  The second scratch is needed only
+ for large immediates and IMUL immediates.  Since the bank verifier proves
+ scratch disjoint from every allocated register, the accumulator never
+ changes a live input.  Spilled values already have explicit LoadSlot and
+ StoreSlot instructions in the preceding IR; selection does not invent
+ virtual-register homes.
+
+ Comparisons are deliberately signed for Less.  Equality and signed less
+ produce canonical machine Boolean 0/1 by CMP; MOV scratch₁,0; SETcc
+ scratch₁.low8.  MOV does not change flags.  A mistaken XOR-zero here would
+ clobber the comparison flags; a symbolic canary explicitly rejects it.
+
+ Unsupported forms fail with named diagnostics: Quot has fixed-register and
+ divide-exception obligations, shifts need CL and masking semantics, and
+ Tagged/Field require a runtime object layout and GC contract.  A constructor
+ switch cannot be lowered until the same representation is supplied.  These
+ deliberate failures prevent seemingly convincing but invalid native output.
+
+ No ELF encoder or object emission is claimed.  The product is a typed,
+ verified-for-structure native instruction plan awaiting encoding.  Its
+ word-semantics boundary is spelled out in ABI.mon and ISA.mon.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.Virtual
+import Compiler.IR.Machine
+import Compiler.Pass.Allocate.Verify
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Capabilities
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Target.X64.Select where
+
+
+;;; I. The checked finite domain of representable literal integers
+
+fits-signed32? : Int → Bool
+fits-signed32? (pos n) = n < 2147483648
+fits-signed32? (negsuc n) = n < 2147483648
+
+fits-signed64? : Int → Bool
+fits-signed64? (pos n) = n < 9223372036854775808
+fits-signed64? (negsuc n) = n < 9223372036854775808
+
+fits-all-immediates? : List Int → Bool
+fits-all-immediates? [] = True
+fits-all-immediates? (value ∷ rest) =
+  fits-signed64? value and fits-all-immediates? rest
+
+
+data SelectionError :: Set
+  TargetProfileRejected : TargetError → SelectionError
+  NoPrimaryScratch : SelectionError
+  NoSecondaryScratch : SelectionError
+  ScratchAliasError : SelectionError
+  ScratchOperandHazard : SelectionError
+  UnknownPhysicalRegister : PhysId → SelectionError
+  MissingParameterSnapshot : ParamId → SelectionError
+  InvalidSpillAddress : SlotId → SelectionError
+  UnrepresentableLiteral : Int → SelectionError
+  IncorrectPrimitiveArity : Operation → Nat → SelectionError
+  UnsupportedPrimitive : Operation → SelectionError
+  UnsupportedConstructorSwitch : BlockId → SelectionError
+  UnsupportedMachineForm : BlockId → SelectionError
+  MissingNativeEntry : BlockId → SelectionError
+
+
+data Selector :: Set
+  SelectWith : List RegisterBinding → FramePlan → GPR → GPR → Selector
+
+selector-bindings : Selector → List RegisterBinding
+selector-bindings (SelectWith bindings _ _ _) = bindings
+
+selector-frame : Selector → FramePlan
+selector-frame (SelectWith _ frame _ _) = frame
+
+primary-scratch : Selector → GPR
+primary-scratch (SelectWith _ _ first _) = first
+
+secondary-scratch : Selector → GPR
+secondary-scratch (SelectWith _ _ _ second) = second
+
+resolve-register : Selector → PhysId → Either SelectionError GPR
+resolve-register selector id =
+  resolve-physical id (selector-bindings selector)
+    | Nothing = Left (UnknownPhysicalRegister id)
+    | Just reg = Right reg
+
+same-gpr : GPR → GPR → Bool
+same-gpr left right =
+  _≡ᵇ_ (register-code left) (register-code right)
+
+select-scratch : RegisterBank → List RegisterBinding → FramePlan →
+                 Either SelectionError Selector
+select-scratch bank bindings frame =
+  select-scratch-ids bindings frame (bank-scratch-ids bank)
+
+select-scratch-ids : List RegisterBinding → FramePlan → List PhysId →
+                     Either SelectionError Selector
+select-scratch-ids _ _ [] = Left NoPrimaryScratch
+select-scratch-ids bindings frame [first-id|rest] =
+  select-scratch-ids-secondary bindings frame first-id rest
+
+select-scratch-ids-secondary : List RegisterBinding → FramePlan → PhysId →
+                               List PhysId → Either SelectionError Selector
+select-scratch-ids-secondary _ _ _ [] = Left NoSecondaryScratch
+select-scratch-ids-secondary bindings frame first-id [second-id|_] =
+  select-scratch-primary bindings frame first-id second-id
+    (resolve-physical first-id bindings)
+
+select-scratch-primary : List RegisterBinding → FramePlan → PhysId → PhysId →
+                         Maybe GPR → Either SelectionError Selector
+select-scratch-primary _ _ first-id _ Nothing =
+  Left (UnknownPhysicalRegister first-id)
+select-scratch-primary bindings frame first-id second-id (Just first) =
+  select-scratch-secondary bindings frame first second-id
+    (resolve-physical second-id bindings)
+
+select-scratch-secondary : List RegisterBinding → FramePlan → GPR → PhysId →
+                           Maybe GPR → Either SelectionError Selector
+select-scratch-secondary _ _ _ second-id Nothing =
+  Left (UnknownPhysicalRegister second-id)
+select-scratch-secondary bindings frame first _ (Just second)
+  | same-gpr first second -> Left ScratchAliasError
+select-scratch-secondary bindings frame first _ (Just second) =
+  Right (SelectWith bindings frame first second)
+
+
+;;; II. Every frame read is checked, including parameter lifetime
+
+checked-slot : Selector → SlotId → Either SelectionError Memory
+checked-slot selector slot
+  | slot < frame-spills (selector-frame selector) ->
+      Right (LocalWord slot)
+checked-slot _ slot = Left (InvalidSpillAddress slot)
+
+checked-parameter : Selector → ParamId → Either SelectionError Memory
+checked-parameter selector parameter =
+  find-parameter parameter (frame-parameters (selector-frame selector))
+    | Nothing = Left (MissingParameterSnapshot parameter)
+    | Just _ = Right (ParameterWord parameter)
+
+lower-word-source : Selector → MachineOperand →
+                    Either SelectionError WordSource
+lower-word-source selector (ReadPhysical physical) =
+  resolve-register selector physical
+    | Left err = Left err
+    | Right reg = Right (FromGPR reg)
+lower-word-source selector (ReadParameter parameter) =
+  checked-parameter selector parameter
+    | Left err = Left err
+    | Right home = Right (FromMemory home)
+lower-word-source _ (ReadImmediate value)
+  | fits-signed32? value -> Right (FromSigned32 value)
+lower-word-source _ (ReadImmediate value) =
+  Left (UnrepresentableLiteral value)
+
+
+;;; III. MOV: an entire word or an explicit failure
+
+move-resolved-into : GPR → GPR → Either SelectionError (List Instruction)
+move-resolved-into destination source
+  | same-gpr destination source -> Right []
+move-resolved-into destination source =
+  Right [Move64 destination (FromGPR source)]
+
+move-into : Selector → GPR → MachineOperand →
+            Either SelectionError (List Instruction)
+move-into selector destination (ReadPhysical physical) =
+  resolve-register selector physical
+    | Left err = Left err
+    | Right source = move-resolved-into destination source
+move-into selector destination (ReadParameter parameter) =
+  checked-parameter selector parameter
+    | Left err = Left err
+    | Right home = Right [Move64 destination (FromMemory home)]
+move-into _ destination (ReadImmediate constant)
+  | not (fits-signed64? constant) -> Left (UnrepresentableLiteral constant)
+  | fits-signed32? constant ->
+      Right [Move64 destination (FromSigned32 constant)]
+move-into _ destination (ReadImmediate constant) =
+  Right [MoveImmediate64 destination constant]
+
+
+;;; IV. Materialize second operands without illegal immediates
+
+;;; CMP, ADD, SUB and bitwise operations admit sign-extended imm32.
+;;; Two-operand IMUL admits only register or memory, not immediate.
+
+data PreparedOperand :: Set
+  ReadyRight : List Instruction → WordSource → PreparedOperand
+
+needs-register? : Bool → Int → Bool
+needs-register? mustRegister constant =
+  mustRegister or not (fits-signed32? constant)
+
+binary-right : Selector → GPR → Bool → MachineOperand →
+               Either SelectionError PreparedOperand
+binary-right selector accumulator mustRegister (ReadImmediate constant)
+  | not (fits-signed64? constant) -> Left (UnrepresentableLiteral constant)
+binary-right selector accumulator mustRegister (ReadImmediate constant)
+  | needs-register? mustRegister constant and
+    same-gpr accumulator (primary-scratch selector) ->
+      Right (ReadyRight
+        [MoveImmediate64 (secondary-scratch selector) constant]
+        (FromGPR (secondary-scratch selector)))
+binary-right selector _ mustRegister (ReadImmediate constant)
+  | needs-register? mustRegister constant ->
+      Right (ReadyRight
+        [MoveImmediate64 (primary-scratch selector) constant]
+        (FromGPR (primary-scratch selector)))
+binary-right _ _ _ (ReadImmediate constant) =
+  Right (ReadyRight [] (FromSigned32 constant))
+binary-right selector _ _ (ReadPhysical physical) =
+  resolve-register selector physical
+    | Left err = Left err
+    | Right reg = Right (ReadyRight [] (FromGPR reg))
+binary-right selector _ _ (ReadParameter parameter) =
+  checked-parameter selector parameter
+    | Left err = Left err
+    | Right memory = Right (ReadyRight [] (FromMemory memory))
+
+| If the right operand is also the proposed accumulator, copying the left
+| into it would destroy the right before a two-address operation.  It is
+| safe only when the left already inhabits that same register.  Try the
+| destination first, then both reserved scratch registers.  A target
+| with no non-clobbering accumulator fails rather than forging the result.
+operand-register : Selector → MachineOperand → Maybe GPR
+operand-register selector (ReadPhysical physical) =
+  resolve-physical physical (selector-bindings selector)
+operand-register _ _ = Nothing
+
+can-accumulate? : GPR → Maybe GPR → Maybe GPR → Bool
+can-accumulate? _ _ Nothing = True
+can-accumulate? candidate left (Just right) =
+  can-accumulate-right candidate left right (same-gpr candidate right)
+
+can-accumulate-right : GPR → Maybe GPR → GPR → Bool → Bool
+can-accumulate-right _ _ _ False = True
+can-accumulate-right candidate left _ True =
+  can-accumulate-left candidate left
+
+can-accumulate-left : GPR → Maybe GPR → Bool
+can-accumulate-left _ Nothing = False
+can-accumulate-left candidate (Just actualLeft) =
+  same-gpr actualLeft candidate
+
+choose-accumulator : Selector → GPR → MachineOperand → MachineOperand →
+                     Either SelectionError GPR
+choose-accumulator selector destination lhs rhs =
+  choose-accumulator-right selector destination
+    (operand-register selector lhs) (operand-register selector rhs)
+
+choose-accumulator-right : Selector → GPR → Maybe GPR → Maybe GPR →
+                           Either SelectionError GPR
+choose-accumulator-right selector destination left Nothing =
+  Right destination
+choose-accumulator-right selector destination left (Just right) =
+  choose-accumulator-candidate selector destination left right
+
+choose-accumulator-candidate : Selector → GPR → Maybe GPR → GPR →
+                              Either SelectionError GPR
+choose-accumulator-candidate selector destination left right
+  | can-accumulate? destination left (Just right) -> Right destination
+choose-accumulator-candidate selector destination left right
+  | can-accumulate? (primary-scratch selector) left (Just right) ->
+      Right (primary-scratch selector)
+choose-accumulator-candidate selector destination left right
+  | can-accumulate? (secondary-scratch selector) left (Just right) ->
+      Right (secondary-scratch selector)
+choose-accumulator-candidate _ _ _ _ = Left ScratchOperandHazard
+
+finish-accumulation : GPR → GPR → List Instruction
+finish-accumulation dest accumulator
+  | same-gpr dest accumulator -> []
+finish-accumulation dest accumulator =
+  [Move64 dest (FromGPR accumulator)]
+
+
+;;; V. An arity-checked two-address instruction selector
+
+emit-binary : Operation → GPR → WordSource →
+              Either SelectionError (List Instruction)
+emit-binary Add register rhs = Right [Add64 register rhs]
+emit-binary Sub register rhs = Right [Sub64 register rhs]
+emit-binary Mul register rhs =
+  rhs
+    | FromSigned32 _ = Left (UnsupportedPrimitive Mul)
+    | otherwise -> Right [Multiply64 register rhs]
+emit-binary BitAnd register rhs = Right [And64 register rhs]
+emit-binary BitOr register rhs = Right [Or64 register rhs]
+emit-binary BitXor register rhs = Right [Xor64 register rhs]
+emit-binary operation _ _ = Left (UnsupportedPrimitive operation)
+
+| Arity-specific selector legality is owned by X64.Capabilities.
+
+emit-comparison : Operation → GPR → WordSource →
+                  Either SelectionError (List Instruction)
+emit-comparison Equal result rhs =
+  Right [ Compare64 result rhs
+        , Move64 result (FromSigned32 0)
+        , SetLowByte IfEqual result
+        ]
+emit-comparison Less result rhs =
+  Right [ Compare64 result rhs
+        , Move64 result (FromSigned32 0)
+        , SetLowByte IfSignedLess result
+        ]
+emit-comparison operation _ _ = Left (UnsupportedPrimitive operation)
+
+select-binary : Selector → GPR → Operation →
+                MachineOperand → MachineOperand →
+                Either SelectionError (List Instruction)
+select-binary selector destination operation first second =
+  select-binary-after-accumulator selector destination operation first second
+    (choose-accumulator selector destination first second)
+
+select-binary-after-accumulator : Selector → GPR → Operation →
+                                 MachineOperand → MachineOperand →
+                                 Either SelectionError GPR →
+                                 Either SelectionError (List Instruction)
+select-binary-after-accumulator _ _ _ _ _ (Left err) = Left err
+select-binary-after-accumulator selector destination operation first second
+  (Right accumulator) =
+  select-binary-after-left selector destination operation accumulator second
+    (move-into selector accumulator first)
+
+select-binary-after-left : Selector → GPR → Operation → GPR → MachineOperand →
+                           Either SelectionError (List Instruction) →
+                           Either SelectionError (List Instruction)
+select-binary-after-left _ _ _ _ _ (Left err) = Left err
+select-binary-after-left selector destination operation accumulator second
+  (Right left) =
+  select-binary-after-right selector destination operation accumulator left
+    (binary-right selector accumulator
+      (operation-equal operation Mul) second)
+
+select-binary-after-right : Selector → GPR → Operation → GPR →
+                            List Instruction → Either SelectionError PreparedOperand →
+                            Either SelectionError (List Instruction)
+select-binary-after-right _ _ _ _ _ (Left err) = Left err
+select-binary-after-right selector destination operation accumulator left
+  (Right (ReadyRight preparation rhs)) =
+  select-binary-after-operation selector destination operation accumulator
+    left preparation rhs
+    (select-binary-op operation accumulator rhs)
+
+select-binary-after-operation : Selector → GPR → Operation → GPR →
+                               List Instruction → List Instruction →
+                               WordSource →
+                               Either SelectionError (List Instruction) →
+                               Either SelectionError (List Instruction)
+select-binary-after-operation _ _ _ _ _ _ _ (Left err) = Left err
+select-binary-after-operation _ destination _ accumulator left preparation _
+  (Right body) =
+  Right (left ++ preparation ++ body ++
+         finish-accumulation destination accumulator)
+
+
+select-binary-op : Operation → GPR → WordSource →
+                   Either SelectionError (List Instruction)
+select-binary-op Equal register source =
+  emit-comparison Equal register source
+select-binary-op Less register source =
+  emit-comparison Less register source
+select-binary-op operation register source =
+  emit-binary operation register source
+
+select-negate-after-move : Selector → GPR → List Instruction →
+                           Either SelectionError (List Instruction)
+select-negate-after-move selector destination before =
+  Right (before ++
+    [ Neg64 (primary-scratch selector)
+    , Move64 destination (FromGPR (primary-scratch selector)) ])
+
+select-unary : Selector → GPR → Operation → MachineOperand →
+               Either SelectionError (List Instruction)
+select-unary selector destination Copy operand =
+  move-into selector destination operand
+
+select-unary selector destination Negate operand =
+  move-into selector (primary-scratch selector) operand
+    | Left err = Left err
+    | Right before = select-negate-after-move selector destination before
+select-unary _ _ operation _ = Left (UnsupportedPrimitive operation)
+
+select-primitive : Selector → GPR → Operation → List MachineOperand →
+                   Either SelectionError (List Instruction)
+select-primitive selector destination operation operands
+  | not (word-primitive? operation) -> Left (UnsupportedPrimitive operation)
+select-primitive selector destination operation operands
+  | not (_≡ᵇ_ (length operands) (operation-arity operation)) ->
+      Left (IncorrectPrimitiveArity operation (length operands))
+select-primitive selector destination operation [one]
+  | is-unary-supported? operation ->
+      select-unary selector destination operation one
+select-primitive selector destination operation [left , right]
+  | is-binary-supported? operation ->
+      select-binary selector destination operation left right
+select-primitive _ _ operation _ = Left (UnsupportedPrimitive operation)
+
+
+;;; VI. Every prior machine instruction is lowered as its own fragment
+
+select-instruction : Selector → MachineInstruction →
+                     Either SelectionError (List Instruction)
+select-instruction selector (LoadSlot physical slot) =
+  resolve-register selector physical
+    | Left err = Left err
+    | Right register =
+        checked-slot selector slot
+          | Left err = Left err
+          | Right memory =
+              Right [Move64 register (FromMemory memory)]
+select-instruction selector (StoreSlot slot physical) =
+  checked-slot selector slot
+    | Left err = Left err
+    | Right memory =
+        resolve-register selector physical
+          | Left err = Left err
+          | Right register = Right [Move64ToMemory memory register]
+select-instruction selector (Transfer physical operand) =
+  resolve-register selector physical
+    | Left err = Left err
+    | Right register = move-into selector register operand
+select-instruction selector (Primitive physical operation inputs) =
+  resolve-register selector physical
+    | Left err = Left err
+    | Right register = select-primitive selector register operation inputs
+
+select-instructions : Selector → List MachineInstruction →
+                      Either SelectionError (List Instruction)
+select-instructions _ [] = Right []
+select-instructions selector (instruction ∷ rest) =
+  select-instruction selector instruction
+    | Left err = Left err
+    | Right head =
+        select-instructions selector rest
+          | Left err = Left err
+          | Right tail = Right (head ++ tail)
+
+select-fragments : Selector → List (List MachineInstruction) →
+                   Either SelectionError (List (List Instruction))
+select-fragments _ [] = Right []
+select-fragments selector (fragment ∷ rest) =
+  select-instructions selector fragment
+    | Left err = Left err
+    | Right head =
+        select-fragments selector rest
+          | Left err = Left err
+          | Right tail = Right (head ∷ tail)
+
+
+;;; VII. Branches and epilogues: no hidden fallthrough
+
+data SelectedEnd :: Set
+  EndReady : List Instruction → Terminal → SelectedEnd
+
+select-terminator : Selector → BlockId → MachineTerminator →
+                    Either SelectionError SelectedEnd
+select-terminator _ _ (MachineJump destination) =
+  Right (EndReady [] (JumpBlock destination))
+select-terminator selector _ (MachineBranch operand yes no) =
+  move-into selector (primary-scratch selector) operand
+    | Left err = Left err
+    | Right code =
+        Right (EndReady (code ++
+          [Test64 (primary-scratch selector) (primary-scratch selector)])
+          (BranchNonzero yes no))
+select-terminator _ block (MachineSwitch _ _ _) =
+  Left (UnsupportedConstructorSwitch block)
+select-terminator selector _ (MachineReturn operand) =
+  move-into selector RAX operand
+    | Left err = Left err
+    | Right code = Right (EndReady (code ++ [ReleaseFrame]) ReturnWord)
+select-terminator _ _ (MachineTrap reason) =
+  Right (EndReady [] (RaiseTrap reason))
+
+select-block : Selector → MachineBlock → Either SelectionError NativeBlock
+select-block selector (AllocatedBlock name fragments preparation end) =
+  select-fragments selector fragments
+    | Left err = Left err
+    | Right body =
+        select-instructions selector preparation
+          | Left err = Left err
+          | Right before =
+              select-terminator selector name end
+                | Left err = Left err
+                | Right (EndReady terminalCode terminal) =
+                    Right (NativeBasicBlock name body
+                      (before ++ terminalCode) terminal)
+
+select-blocks : Selector → List MachineBlock →
+                Either SelectionError (List NativeBlock)
+select-blocks _ [] = Right []
+select-blocks selector (block ∷ rest) =
+  select-block selector block
+    | Left err = Left err
+    | Right head =
+        select-blocks selector rest
+          | Left err = Left err
+          | Right tail = Right (head ∷ tail)
+
+
+;;; VIII. System V parameter capture, including arguments after the sixth
+
+capture-parameter : Selector → Nat → ParamId →
+                    Either SelectionError (List Instruction)
+capture-parameter selector index parameter =
+  checked-parameter selector parameter
+    | Left err = Left err
+    | Right destination =
+        incoming-at index
+          | IncomingRegister register =
+              Right [Move64ToMemory destination register]
+          | IncomingStack offset =
+              Right [ Move64 (primary-scratch selector)
+                       (FromMemory (IncomingArgument offset))
+                    , Move64ToMemory destination (primary-scratch selector) ]
+
+capture-parameters : Selector → Nat → List ParamId →
+                     Either SelectionError (List Instruction)
+capture-parameters _ _ [] = Right []
+capture-parameters selector index (parameter ∷ rest) =
+  capture-parameter selector index parameter
+    | Left err = Left err
+    | Right head =
+        capture-parameters selector (S index) rest
+          | Left err = Left err
+          | Right tail = Right (head ++ tail)
+
+make-prologue : Selector → List ParamId →
+                Either SelectionError (List Instruction)
+make-prologue selector params =
+  capture-parameters selector Z params
+    | Left err = Left err
+    | Right captures =
+        Right ([PushFramePointer , SetFramePointer ,
+                ReserveFrame (frame-bytes (selector-frame selector))] ++
+               captures)
+
+
+;;; IX. A checked end-to-end selector that consumes verified allocation
+
+propose-native : VerifiedMachine → List RegisterBinding →
+                 Either SelectionError NativeProgram
+propose-native accepted bindings =
+  accepted-machine accepted
+    | AllocatedCFG entry params spills blocks =
+        validate-bindings (accepted-bank accepted) bindings
+          | Left err = Left (TargetProfileRejected err)
+          | Right checked =
+              plan-frame spills params
+                | Left err = Left (TargetProfileRejected err)
+                | Right frame =
+                    select-scratch (accepted-bank accepted) checked frame
+                      | Left err = Left err
+                      | Right selector =
+                          make-prologue selector params
+                            | Left err = Left err
+                            | Right preface =
+                                select-blocks selector blocks
+                                  | Left err = Left err
+                                  | Right selected =
+                                      Right (NativeCFG entry params frame
+                                        preface selected)
+
+
+;;; X. Characteristic failures are observable and nonfatal
+
+selection-supported? : Operation → Bool
+selection-supported? Copy = True
+selection-supported? Negate = True
+selection-supported? operation = is-binary-supported? operation
+
+selection-rejected? : Operation → Bool
+selection-rejected? operation = not (selection-supported? operation)
+
+selection-has-entry? : NativeProgram → Bool
+selection-has-entry? program =
+  _∈?_ (native-entry program) (native-block-names (native-blocks program))
+
+count-selected-fragments : List NativeBlock → Nat
+count-selected-fragments [] = Z
+count-selected-fragments (block ∷ rest) =
+  nat-add (length (native-block-fragments block))
+    (count-selected-fragments rest)
+
+count-selected-code : NativeProgram → Nat
+count-selected-code program =
+  nat-add (length (native-prologue program))
+    (native-instruction-count (native-blocks program))

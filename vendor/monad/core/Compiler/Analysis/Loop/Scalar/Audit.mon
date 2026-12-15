@@ -1,0 +1,262 @@
+;;; Audit.mon --- Local obligations for affine recurrence soundness
+
+:author   Laluxx
+:version  0.30.0
+:keywords compiler translation validation recurrence induction edge obligations
+
+;;; Commentary:
+
+| The checker consumes the original syntax and a sparse set of claims.
+| It neither runs discovery nor builds the incidence index. The proof
+| argument is induction on execution between visits to the header,
+| followed by induction on the number of recurrence edges traversed.
+|
+| A certificate may be incomplete, but no claimed local may lack its
+| original definition or an inductive justification on every incoming
+| occurrence. These checks are executable premises of that argument,
+| not a kernel inhabitant of a semantic preservation theorem.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Driver.RuntimeHIR
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Queries
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Semantics.Word.Canonical
+import Compiler.Analysis.Loop.Scalar.Expression
+import Compiler.Analysis.Loop.Scalar.Normalise
+import Compiler.Analysis.Loop.Scalar.Recurrence
+import Compiler.Analysis.Loop.Scalar.Certificate
+
+module Compiler.Analysis.Loop.Scalar.Audit where
+
+
+;;; The domain of a witness
+
+| Find the original owner of a local within this loop. This includes
+| instruction results, but excludes every definition outside the region.
+loop-binder : NaturalLoop → LocalId → List RuntimeBlock → Maybe RuntimeBinder
+loop-binder _ _ [] = Nothing
+loop-binder row name (block ∷ rest) =
+  _∈?_ (runtime-block-name block) (loop-members row)
+    | False = loop-binder row name rest
+    | True =
+        find-runtime-binder name (runtime-block-binders block)
+          | Just binder = Just binder
+          | Nothing     = loop-binder row name rest
+
+
+| Check uniqueness and canonical coefficients before any algebraic
+| comparison. An out-of-range Word constructor cannot certify a fact.
+valid-facts? : NaturalLoop → List RuntimeBlock → List LocalId → AffineFacts → Bool
+valid-facts? _ _ _ [] = True
+valid-facts? row blocks seen (AffineAt name form ∷ rest) =
+  loop-binder row name blocks
+    | Just (RuntimeBind _ Signed64) =
+        not (_∈?_ name seen) and affine-valid? form and
+        valid-facts? row blocks (insertⁿ name seen) rest
+    | _ = False
+
+
+agrees-with-form? : AffineForm → Maybe AffineForm → Bool
+agrees-with-form? expected (Just actual) = affine-equal? expected actual
+agrees-with-form? _ Nothing = False
+
+
+| A new visit to the header resets the distinguished variable. No other
+| header parameter has an assumed affine relation to it, even if their
+| preheader actuals happen to coincide on the first visit.
+header-assumptions? : LocalId → AffineFacts → List RuntimeBinder → Bool
+header-assumptions? _ _ [] = True
+header-assumptions? seed facts (binder ∷ rest) =
+  nat-equal? seed (binder-identity binder)
+    | True = agrees-with-form? variable-form (affine-lookup seed facts) and
+        header-assumptions? seed facts rest
+    | False = no-header-fact? (affine-lookup (binder-identity binder) facts) and
+        header-assumptions? seed facts rest
+
+
+no-header-fact? : Maybe AffineForm → Bool
+no-header-fact? Nothing = True
+no-header-fact? (Just _) = False
+
+
+seed-present? : LocalId → List RuntimeBinder → Bool
+seed-present? _ [] = False
+seed-present? seed (RuntimeBind name Signed64 ∷ rest) =
+  nat-equal? seed name or seed-present? seed rest
+seed-present? seed (_ ∷ rest) = seed-present? seed rest
+
+
+;;; Lexical definitions
+
+| Absence is legitimate. Presence requires a supported primitive with
+| exactly the claimed form. Admission ensures each local operand is
+| already bound in the current lexical environment.
+body-fact? : AffineFacts → RuntimeInstruction → Maybe AffineForm → Bool
+body-fact? _ _ Nothing = True
+body-fact? facts (HPrimitive binder op operands) (Just expected) =
+  affine-operands facts operands
+    | Nothing = False
+    | Just forms = agrees-with-form? expected
+        (normalise-primitive (binder-representation binder) op forms)
+body-fact? _ (HCall _ _ _) (Just _) = False
+
+
+body-facts? : AffineFacts → List RuntimeInstruction → Bool
+body-facts? _ [] = True
+body-facts? facts (instruction ∷ rest) =
+  body-fact? facts instruction
+    (affine-lookup (binder-identity (runtime-instruction-binder instruction)) facts) and
+  body-facts? facts rest
+
+
+;;; Argument vectors, checked without constructing a substitution
+
+| The initial value must be the exact actual in the preheader jump,
+| not merely an expression with the same physical representation.
+entry-slot? : LocalId → RuntimeAtom → List RuntimeBinder → List RuntimeAtom → Bool
+entry-slot? seed initial (binder ∷ rest) (actual ∷ tail) =
+  nat-equal? seed (binder-identity binder)
+    | True  = same-runtime-atom? initial actual
+    | False = entry-slot? seed initial rest tail
+entry-slot? _ _ _ _ = False
+
+
+| On a nonheader edge, each claimed formal denotes the same expression
+| as its actual. Unclaimed formals impose no equality obligation.
+transport-slots? : AffineFacts → List RuntimeBinder → List RuntimeAtom → Bool
+transport-slots? _ [] [] = True
+transport-slots? facts (binder ∷ rest) (actual ∷ tail) =
+  transport-slot? facts (affine-lookup (binder-identity binder) facts) actual and
+  transport-slots? facts rest tail
+transport-slots? _ _ _ = False
+
+
+transport-slot? : AffineFacts → Maybe AffineForm → RuntimeAtom → Bool
+transport-slot? _ Nothing _ = True
+transport-slot? facts (Just form) atom = agrees-with-form? form (affine-atom facts atom)
+
+
+| At a recurrence edge the seed is not transported unchanged. Its next
+| value must be x+d, using x from the most recent header visit.
+recurrence-slot? : AffineFacts → LocalId → Word64 → List RuntimeBinder →
+                   List RuntimeAtom → Bool
+recurrence-slot? facts seed d (binder ∷ rest) (actual ∷ tail) =
+  nat-equal? seed (binder-identity binder)
+    | True  = agrees-with-form? (Affine word-one d) (affine-atom facts actual)
+    | False = recurrence-slot? facts seed d rest tail
+recurrence-slot? _ _ _ _ _ = False
+
+
+;;; Inspect original transfer occurrences
+
+check-region-target? : NaturalLoop → List RuntimeBlock → ScalarCertificate → Bool →
+                       BlockId → RuntimeTarget → Bool
+check-region-target? row blocks witness inside owner (HTarget dest actuals) =
+  _∈?_ dest (loop-members row)
+    | False = True
+    | True =
+        find-runtime-block dest blocks
+          | Nothing = False
+          | Just block = check-region-slots? witness inside owner dest
+              (runtime-block-parameters block) actuals
+
+
+check-region-slots? : ScalarCertificate → Bool → BlockId → BlockId →
+                      List RuntimeBinder → List RuntimeAtom → Bool
+check-region-slots? (ScalarWitness header pre seed (AddRec initial d) facts)
+  inside owner dest formals actuals =
+    nat-equal? dest header
+      | True = check-header-slots? inside owner pre seed initial d facts formals actuals
+      | False = inside and transport-slots? facts formals actuals
+
+
+check-header-slots? : Bool → BlockId → BlockId → LocalId → RuntimeAtom → Word64 →
+                      AffineFacts → List RuntimeBinder → List RuntimeAtom → Bool
+check-header-slots? True _ _ seed _ d facts formals actuals =
+  recurrence-slot? facts seed d formals actuals
+check-header-slots? False owner pre seed initial _ _ formals actuals =
+  nat-equal? owner pre and entry-slot? seed initial formals actuals
+
+
+check-region-term? : NaturalLoop → List RuntimeBlock → ScalarCertificate → Bool →
+                     BlockId → RuntimeTerminator → Bool
+check-region-term? row blocks witness inside owner (HJump target) =
+  check-region-target? row blocks witness inside owner target
+check-region-term? row blocks witness inside owner (HBranch _ yes no) =
+  check-region-target? row blocks witness inside owner yes and
+  check-region-target? row blocks witness inside owner no
+check-region-term? _ _ _ _ _ _ = True
+
+
+| Every source terminal is visited, including bypasses and both arms of
+| a branch. In particular no optimizer-provided predecessor list can
+| suppress an inconvenient recurrence edge from the audit.
+region-obligations? : NaturalLoop → List RuntimeBlock → ScalarCertificate →
+                      List RuntimeBlock → Bool
+region-obligations? _ _ _ [] = True
+region-obligations? row blocks witness (HBlock owner _ body term ∷ rest) =
+  check-region-term? row blocks witness (_∈?_ owner (loop-members row)) owner term and
+  check-member-body? (_∈?_ owner (loop-members row)) witness body and
+  region-obligations? row blocks witness rest
+
+
+check-member-body? : Bool → ScalarCertificate → List RuntimeInstruction → Bool
+check-member-body? False _ _ = True
+check-member-body? True (ScalarWitness _ _ _ _ facts) body = body-facts? facts body
+
+
+;;; The whole recurrence claim
+
+| Precondition: snapshot was audited against typed, reachable source.
+| The public snapshot API below enforces that precondition. All stride
+| claims are modular; none establish a trip count or a no-wrap fact.
+scalar-relation? : LoopSnapshot → ScalarCertificate → Bool
+scalar-relation? snapshot (ScalarWitness header pre seed recurrence facts) =
+  find-loop header (forest-loops (loop-snapshot-forest snapshot))
+    | Nothing = False
+    | Just row = check-scalar-region? (loop-snapshot-source snapshot) row
+        (ScalarWitness header pre seed recurrence facts)
+
+
+check-scalar-region? : RuntimeFunction → NaturalLoop → ScalarCertificate → Bool
+check-scalar-region? source row (ScalarWitness header pre seed (AddRec initial d) facts) =
+  loop-preheader source row
+    | Nothing = False
+    | Just actual = nat-equal? pre actual and word-in-range? d and
+        valid-facts? row (runtime-blocks source) [] facts and
+        check-header-block? seed facts (find-runtime-block header (runtime-blocks source)) and
+        region-obligations? row (runtime-blocks source)
+          (ScalarWitness header pre seed (AddRec initial d) facts) (runtime-blocks source)
+
+
+check-header-block? : LocalId → AffineFacts → Maybe RuntimeBlock → Bool
+check-header-block? seed facts (Just header) =
+  seed-present? seed (runtime-block-parameters header) and
+  header-assumptions? seed facts (runtime-block-parameters header)
+check-header-block? _ _ Nothing = False
+
+
+| A sparse witness list is not required to enumerate every possible
+| recurrence. It must, however, have unique (header, seed) keys.
+contains-claim? : BlockId → LocalId → List ScalarCertificate → Bool
+contains-claim? _ _ [] = False
+contains-claim? header seed (ScalarWitness h _ s _ _ ∷ rest) =
+  (nat-equal? header h and nat-equal? seed s) or contains-claim? header seed rest
+
+
+scalar-claims-agree? : LoopSnapshot → List ScalarCertificate → Bool
+scalar-claims-agree? _ [] = True
+scalar-claims-agree? snapshot (ScalarWitness h p s recurrence facts ∷ rest) =
+  not (contains-claim? h s rest) and
+  scalar-relation? snapshot (ScalarWitness h p s recurrence facts) and
+  scalar-claims-agree? snapshot rest

@@ -1,0 +1,529 @@
+;;; Calls.mon --- Positive and hostile call-lowering acceptance programs
+
+:author   Laluxx
+:version  0.5.0
+:keywords compiler executable-laws calls abi elf adversarial
+
+;;; Commentary:
+
+ This suite is written in Monad, not as a specification in external Python.
+ It deliberately separates local algorithmic canaries from end-to-end
+ compilation.  The local tests run without needing to construct a forged
+ `VerifiedNative`; full-pipeline cases obtain an accepted witness from the
+ earlier compiler phases.  They cannot claim success merely by constructing
+ the public data constructor for a verified object.
+
+ Observationally important cases include a two-register argument swap,
+ eight-word stack arguments, live RAX preservation while capturing another
+ return destination, deliberate wrong register shuffles, missing caller-save
+ restoration, invalid symbols, illegal scratch operands and incorrect RELA
+ addends.  All names below denote executable Boolean results or typed
+ results; no tests are silently marked as passed.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.Test.SSA.Construction
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Verify
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.IR.CallPlan
+import Compiler.Target.X64.Calls.Frame
+import Compiler.Target.X64.Calls.Lower
+import Compiler.Semantics.NativeCalls
+import Compiler.Target.X64.Calls.Layout
+import Compiler.Analysis.Liveness.NativeCalls
+import Compiler.Target.X64.Calls.Verify
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Test.X64.Calls where
+
+
+;;; I. A minimal ABI-correct frame and intentionally cyclic argument mapping
+
+call-test-frame : FramePlan
+call-test-frame = NativeFrame 2 [] 16
+
+call-swap-request : CallRequest
+call-swap-request =
+  CallExternal (Boundary 17 0) "sum8"
+    [ ArgumentRegister RSI
+    , ArgumentRegister RDI
+    , ArgumentLiteral 3
+    , ArgumentLiteral 4
+    , ArgumentLiteral 5
+    , ArgumentLiteral 6
+    , ArgumentLiteral 7
+    , ArgumentLiteral 8
+    ]
+    [RCX , RDX , RSI , RDI , R8 , R9]
+    (ReturnRegister RAX)
+
+call-keep-rax-request : CallRequest
+call-keep-rax-request =
+  CallExternal (Boundary 17 0) "returns_word"
+    [ArgumentLiteral 99 , ArgumentRegister RSI]
+    [RAX , RCX , RDI]
+    (ReturnRegister RDX)
+
+call-spill-result-request : CallRequest
+call-spill-result-request =
+  CallExternal (Boundary 17 0) "external_word"
+    [ArgumentSpill 1 , ArgumentLiteral 42]
+    [RAX , RCX]
+    (ReturnSpill 0)
+
+call-test-plan : Maybe CallFrame
+call-test-plan =
+  plan-call-frame call-test-frame [call-swap-request]
+    | Left _ = Nothing
+    | Right plan = Just plan
+
+call-maybe-nat=? : Maybe Nat → Maybe Nat → Bool
+call-maybe-nat=? Nothing Nothing = True
+call-maybe-nat=? (Just a) (Just b) = nat-equal? a b
+call-maybe-nat=? _ _ = False
+
+call-frame-laws : Bool
+call-frame-laws =
+  call-test-plan
+    | Nothing = False
+    | Just frame = call-frame-laws-for frame
+
+call-frame-laws-for : CallFrame → Bool
+call-frame-laws-for frame =
+  call-frame-structural-law frame and
+  nat-equal? (call-outgoing-slots frame) 2 and
+  nat-equal? (call-snapshot-slots frame) 8 and
+  nat-equal? (call-total-slots frame) 20 and
+  call-maybe-nat=? (call-outgoing-byte-offset frame 0) (Just 0) and
+  call-maybe-nat=? (call-outgoing-byte-offset frame 1) (Just 8) and
+  nat-equal? (frame-bytes (call-native-frame frame)) 160
+
+call-lower-swap-law : Bool
+call-lower-swap-law =
+  call-test-plan
+    | Nothing = False
+    | Just frame = call-lower-swap-law-for frame
+
+call-lower-swap-law-for : CallFrame → Bool
+call-lower-swap-law-for frame =
+  call-lower-swap-result frame
+    (lower-one-call frame call-swap-request)
+
+call-lower-swap-result : CallFrame → Either CallError (List CallAtom) → Bool
+call-lower-swap-result _ (Left _) = False
+call-lower-swap-result frame (Right atoms) =
+  nat-equal? (count-call-atoms atoms) 1 and
+  foreign-call-correct? call-test-frame frame call-swap-request atoms
+
+call-preserve-rax-law : Bool
+call-preserve-rax-law =
+  plan-call-frame call-test-frame [call-keep-rax-request]
+    | Left _ = False
+    | Right frame =
+        lower-one-call frame call-keep-rax-request
+          | Left _ = False
+          | Right atoms =
+              foreign-call-correct? call-test-frame frame
+                                    call-keep-rax-request atoms
+
+call-spill-result-law : Bool
+call-spill-result-law =
+  plan-call-frame call-test-frame [call-spill-result-request]
+    | Left _ = False
+    | Right frame =
+        lower-one-call frame call-spill-result-request
+          | Left _ = False
+          | Right atoms =
+              foreign-call-correct? call-test-frame frame
+                                    call-spill-result-request atoms
+
+
+;;; II. Deliberate sequence corruption must fail *independent* replay
+
+bad-swap-code : List CallAtom
+bad-swap-code =
+  [ ExistingInstruction (Move64 RDI (FromGPR RSI))
+  , ExistingInstruction (Move64 RSI (FromGPR RDI))
+  , ExternalJumpAndLink "sum8"
+  ]
+
+bad-live-code : List CallAtom
+bad-live-code =
+  [ ExistingInstruction (Move64 RDI (FromSigned32 99))
+  , ExistingInstruction (Move64 RSI (FromGPR RSI))
+  , ExternalJumpAndLink "returns_word"
+  , ExistingInstruction (Move64 RDX (FromGPR RAX))
+  ]
+
+bad-return-code : List CallAtom
+bad-return-code =
+  [ ExternalJumpAndLink "external_word"
+  , ExistingInstruction (Move64 RAX (FromSigned32 0))
+  , ExistingInstruction (Move64ToMemory (LocalWord 0) RAX)
+  ]
+
+call-replay-rejects-corruption : Bool
+call-replay-rejects-corruption =
+  call-test-plan
+    | Nothing = False
+    | Just frame = call-replay-rejects-corruption-for frame
+
+call-replay-rejects-corruption-for : CallFrame → Bool
+call-replay-rejects-corruption-for frame =
+  not (foreign-call-correct? call-test-frame frame
+         call-swap-request bad-swap-code) and
+  not (foreign-call-correct? call-test-frame frame
+         call-keep-rax-request bad-live-code) and
+  not (foreign-call-correct? call-test-frame frame
+         call-spill-result-request bad-return-code)
+
+
+;;; III. Input diagnostics: no illegal call silently accepts its source
+
+call-rejects? : CallRequest → Bool
+call-rejects? request =
+  check-call-request call-test-frame "my_function" request
+    | Left _ = True
+    | Right _ = False
+
+call-invalid-r10-argument : CallRequest
+call-invalid-r10-argument =
+  CallExternal (Boundary 17 0) "target"
+    [ArgumentRegister R10]
+    []
+    IgnoreReturn
+
+call-invalid-rsp-argument : CallRequest
+call-invalid-rsp-argument =
+  CallExternal (Boundary 17 0) "target"
+    [ArgumentRegister RSP]
+    []
+    IgnoreReturn
+
+call-invalid-spill-argument : CallRequest
+call-invalid-spill-argument =
+  CallExternal (Boundary 17 0) "target"
+    [ArgumentSpill 7]
+    []
+    IgnoreReturn
+
+call-invalid-parameter-argument : CallRequest
+call-invalid-parameter-argument =
+  CallExternal (Boundary 17 0) "target"
+    [ArgumentParameter 777]
+    []
+    IgnoreReturn
+
+call-invalid-literal-argument : CallRequest
+call-invalid-literal-argument =
+  CallExternal (Boundary 17 0) "target"
+    [ArgumentLiteral 9223372036854775808]
+    []
+    IgnoreReturn
+
+call-invalid-shadowed-symbol : CallRequest
+call-invalid-shadowed-symbol =
+  CallExternal (Boundary 17 0) "my_function"
+    []
+    []
+    IgnoreReturn
+
+call-invalid-duplicate-live : CallRequest
+call-invalid-duplicate-live =
+  CallExternal (Boundary 17 0) "target"
+    []
+    [RAX , RAX]
+    IgnoreReturn
+
+call-invalid-nonvolatile-live : CallRequest
+call-invalid-nonvolatile-live =
+  CallExternal (Boundary 17 0) "target"
+    []
+    [R11]
+    IgnoreReturn
+
+call-invalid-live-return : CallRequest
+call-invalid-live-return =
+  CallExternal (Boundary 17 0) "target"
+    []
+    [RAX]
+    (ReturnRegister RAX)
+
+call-invalid-preserved-return : CallRequest
+call-invalid-preserved-return =
+  CallExternal (Boundary 17 0) "target"
+    []
+    []
+    (ReturnRegister RBP)
+
+call-invalid-spill-return : CallRequest
+call-invalid-spill-return =
+  CallExternal (Boundary 17 0) "target"
+    []
+    []
+    (ReturnSpill 100)
+
+call-invalid-arguments : List CallRequest
+call-invalid-arguments =
+  [ call-invalid-r10-argument
+  , call-invalid-rsp-argument
+  , call-invalid-spill-argument
+  , call-invalid-parameter-argument
+  , call-invalid-literal-argument
+  , call-invalid-shadowed-symbol
+  , call-invalid-duplicate-live
+  , call-invalid-nonvolatile-live
+  , call-invalid-live-return
+  , call-invalid-preserved-return
+  , call-invalid-spill-return
+  ]
+
+call-all-invalid-rejected? : List CallRequest → Bool
+call-all-invalid-rejected? [] = True
+call-all-invalid-rejected? (head ∷ rest) =
+  call-rejects? head and call-all-invalid-rejected? rest
+
+call-input-rejection-law : Bool
+call-input-rejection-law =
+  call-all-invalid-rejected? call-invalid-arguments
+
+call-duplicate-site-law : Bool
+call-duplicate-site-law =
+  first-repeated-call-site (call-request-sites
+    [call-swap-request , call-keep-rax-request])
+    | Nothing = False
+    | Just site = call-site=? site (Boundary 17 0)
+
+
+;;; IIIa. Dataflow must discover values needed by later native blocks
+
+call-liveness-sample : NativeProgram
+call-liveness-sample =
+  NativeCFG 1 [] (NativeFrame 0 [] 0)
+    [PushFramePointer , SetFramePointer , ReserveFrame 0]
+    [ NativeBasicBlock 1 [] [] (JumpBlock 2)
+    , NativeBasicBlock 2 [[Add64 RAX (FromGPR RCX)]] [] ReturnWord
+    ]
+
+call-liveness-required : Bool
+call-liveness-required =
+  call-analyze-liveness call-liveness-sample
+    | Left _ = False
+    | Right rows =
+        call-boundary-live call-liveness-sample rows (Boundary 1 0)
+          | Left _ = False
+          | Right before =
+              register-member? RCX before and register-member? RAX before
+
+call-unsaved-rejected : Bool
+call-unsaved-rejected =
+  call-analyze-liveness call-liveness-sample
+    | Left _ = False
+    | Right rows =
+        check-call-live-through call-liveness-sample rows
+          (CallExternal (Boundary 1 0) "callee" [] [RAX]
+            IgnoreReturn)
+          | Left (NativeLivenessUnsaved RCX) = True
+          | _ = False
+
+call-preserved-accepted : Bool
+call-preserved-accepted =
+  call-analyze-liveness call-liveness-sample
+    | Left _ = False
+    | Right rows =
+        check-call-live-through call-liveness-sample rows
+          (CallExternal (Boundary 1 0) "callee" [] [RAX , RCX]
+            IgnoreReturn)
+          | Left _ = False
+          | Right _ = True
+
+call-return-defines-value : Bool
+call-return-defines-value =
+  call-analyze-liveness call-liveness-sample
+    | Left _ = False
+    | Right rows =
+        check-call-live-through call-liveness-sample rows
+          (CallExternal (Boundary 1 0) "callee" [] [RCX]
+            (ReturnRegister RAX))
+          | Left _ = False
+          | Right _ = True
+
+call-stack-pointer-attack : Bool
+call-stack-pointer-attack =
+  call-test-plan
+    | Nothing = False
+    | Just frame =
+        not (foreign-call-correct? call-test-frame frame call-swap-request
+          [ExistingInstruction (Move64 RSP (FromSigned32 0))
+          , ExternalJumpAndLink "sum8"])
+
+
+;;; IV. ELF CALL field and relocation invariants are byte-observable
+
+call-relocation-law : Bool
+call-relocation-law =
+  call-relocation-result
+    (encode-call-atom call-test-frame (ExternalJumpAndLink "sum8"))
+
+call-relocation-result : Either CallError EmittedAtoms → Bool
+call-relocation-result (Left _) = False
+call-relocation-result (Right (EmittedAtoms bytes references)) =
+  call-relocation-facts bytes references
+
+call-relocation-facts : ByteVector → List ExternalRelocation → Bool
+call-relocation-facts bytes references =
+  byte-vector=? bytes [232 , 0 , 0 , 0 , 0] and
+  nat-equal? (length references) 1 and
+  call-relocation-invariants? bytes references
+
+call-relocation-corruption-law : Bool
+call-relocation-corruption-law =
+  not (call-relocation-invariants? [232 , 0 , 0 , 0 , 0]
+          [ReferenceAt 1 "sum8" PLTRelative32 0])
+    and not (call-relocation-invariants? [233 , 0 , 0 , 0 , 0]
+          [ReferenceAt 1 "sum8" PLTRelative32 (negsuc 3)])
+    and not (call-relocation-invariants? [232 , 7 , 0 , 0 , 0]
+          [ReferenceAt 1 "sum8" PLTRelative32 (negsuc 3)])
+    and not (call-relocation-invariants? [232 , 0 , 0 , 0 , 0]
+          [ReferenceAt 1 "sum8" PCRelative32 (negsuc 3)])
+
+
+;;; V. Full pipeline canaries require genuine previous-cycle evidence
+
+call-canary-request : VerifiedNative → CallRequest
+call-canary-request accepted =
+  CallExternal (Boundary (native-entry (accepted-native accepted)) 0)
+    "foreign_observe"
+    [ArgumentLiteral 7 , ArgumentLiteral 11]
+    [RAX , RCX , RDX , RSI , RDI , R8 , R9]
+    IgnoreReturn
+
+
+data CallCanary :: Set
+  CallSucceeded : Nat → Nat → Nat → Nat → CallCanary
+  CallFailed : Nat → CallVerificationFailure → CallCanary
+
+observe-call : Nat → Nat → SourceCFG → CallCanary
+observe-call identifier fuel source =
+  compile-to-native fuel amd64-word-bank amd64-binding source
+    | Left err = CallFailed identifier (CallNativeCompilationRejected err)
+    | Right accepted =
+        compile-native-with-calls accepted "compiled_with_calls"
+          [call-canary-request accepted]
+          | Left err = CallFailed identifier err
+          | Right object =
+              CallSucceeded identifier
+                (length (accepted-call-object-text object))
+                (length (accepted-call-object-file object))
+                (length (accepted-call-object-relocations object))
+
+call-canary-passed? : CallCanary → Bool
+call-canary-passed? (CallSucceeded _ _ _ 1) = True
+call-canary-passed? _ = False
+
+call-suite : Nat → List CallCanary
+call-suite fuel =
+  [ observe-call 1 fuel diamond
+  , observe-call 2 fuel countdown
+  , observe-call 3 fuel dominated-diamond
+  ]
+
+
+;;; Va. A call-free function must preserve the old machine bytes exactly
+
+call-empty-frame-law : Bool
+call-empty-frame-law =
+  plan-call-frame call-test-frame []
+    | Left _ = False
+    | Right frame = call-empty-frame-facts frame
+
+call-empty-frame-facts : CallFrame → Bool
+call-empty-frame-facts frame =
+  call-frames=? (call-native-frame frame) call-test-frame and
+  nat-equal? (call-save-slots frame) 0 and
+  nat-equal? (call-snapshot-slots frame) 0 and
+  nat-equal? (call-outgoing-slots frame) 0
+
+call-empty-identity : Nat → SourceCFG → Bool
+call-empty-identity fuel source =
+  compile-to-native fuel amd64-word-bank amd64-binding source
+    | Left _ = False
+    | Right original =
+        encode-verified-object original
+          | Left _ = False
+          | Right oldObject =
+              compile-native-with-calls original "call_free_function" []
+                | Left _ = False
+                | Right newObject =
+                    byte-vector=?
+                      (accepted-object-text oldObject)
+                      (accepted-call-object-text newObject)
+
+;;; VI. Numbered, inspectable acceptance facts
+
+data CallLaw :: Set
+  CheckCall : Nat → Bool → CallLaw
+
+call-laws : List CallLaw
+call-laws =
+  [ CheckCall 1 call-frame-laws
+  , CheckCall 2 call-lower-swap-law
+  , CheckCall 3 call-preserve-rax-law
+  , CheckCall 4 call-spill-result-law
+  , CheckCall 5 call-replay-rejects-corruption
+  , CheckCall 6 call-input-rejection-law
+  , CheckCall 7 call-duplicate-site-law
+  , CheckCall 8 call-relocation-law
+  , CheckCall 9 call-relocation-corruption-law
+  , CheckCall 10 call-liveness-required
+  , CheckCall 11 call-unsaved-rejected
+  , CheckCall 12 call-preserved-accepted
+  , CheckCall 13 call-return-defines-value
+  , CheckCall 14 call-stack-pointer-attack
+  , CheckCall 15 call-empty-frame-law
+  ]
+
+all-call-laws? : List CallLaw → Bool
+all-call-laws? [] = True
+all-call-laws? (CheckCall _ result ∷ rest) = result and all-call-laws? rest
+
+call-local-laws? : Bool
+call-local-laws? = all-call-laws? call-laws
+
+tests
+  :call-laws:
+  assert-eq call-frame-laws True "call frame regions are structurally valid"
+  assert-eq call-lower-swap-law True "call lowering handles simultaneous register swaps"
+  assert-eq call-preserve-rax-law True "call lowering preserves a live RAX value"
+  assert-eq call-spill-result-law True "call results can target a checked spill"
+  assert-eq call-replay-rejects-corruption True "call replay rejects altered machine fragments"
+  assert-eq call-input-rejection-law True "invalid call requests are rejected"
+  assert-eq call-duplicate-site-law True "duplicate call insertion sites are rejected"
+  assert-eq call-relocation-law True "external call encoding emits a checked relocation"
+  assert-eq call-relocation-corruption-law True "call relocation corruption is rejected"
+  assert-eq call-liveness-required True "call liveness includes future register reads"
+  assert-eq call-unsaved-rejected True "unsaved live-through registers are rejected"
+  assert-eq call-preserved-accepted True "valid caller-save preservation is accepted"
+  assert-eq call-return-defines-value True "call result register defines the return value"
+  assert-eq call-stack-pointer-attack True "call lowering rejects stack-pointer mutation"
+  assert-eq call-empty-frame-law True "call-free frame layout is unchanged"
+  :call-laws:

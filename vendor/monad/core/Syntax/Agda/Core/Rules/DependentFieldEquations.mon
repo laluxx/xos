@@ -1,0 +1,166 @@
+;;; DependentFieldEquations.mon --- Equality problems for dependent constructors
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core no-confusion injectivity telescope equality without-K
+
+;;; Commentary:
+
+ Given applications of the SAME constructor, the first field equation
+ lives at the original field type. A later field equation is only at a
+ shared type when all earlier dependent arguments have been identified,
+ or a transport has been constructed. In particular there is no generic
+ injection from equality of constructor applications to independent
+ equalities of raw field lists.
+
+ This module builds a total *field equation schedule*. It checks those
+ equations that have a common dependent type, and returns explicit
+ transport obligations at the first non-reflexive dependent argument.
+
+ It makes no use of UIP, equality reflection or K.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Rules.CheckedIndexEquations
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Rules.DependentFieldEquations where
+
+
+;;; I. Structural shape of a pair of constructor applications
+
+| Both spines are checked by their individual constructor applications
+| before a FieldEquationSchedule can be promoted to kernel evidence.
+| The schedule itself is a mathematical worklist, not an equality proof.
+data FieldPair :: Constructor n → List (Term n) → List (Term n) → Set
+  FieldPairEnd  : FieldPair (Returns id name result) [] []
+  FieldPairNext : (x : Term n) →
+                  FieldPair (substitute-constructor (single n x) tail) xs ys →
+                  FieldPair (Takes parameter tail) (x ∷ xs) (x ∷ ys)
+
+| A genuinely dependent right tail is NOT silently substituted by left:
+| constructing a FieldPairNext requires a typing-preserving identification
+| of the two prefixes. This conservative representation is useful when
+| both prefixes are already syntactically identical.
+
+
+;;; II. A typed field equation may be checked at the shared domain
+
+data FieldEquation :: Signature k → Context n → Term n → Set
+  FieldEq : (lhs rhs : Term n) →
+            WellTypedEquation Σ Γ A lhs rhs →
+            FieldEquation Σ Γ A
+
+data FieldEquationSchedule :: Signature k → Context n → Set
+  NoFieldEquations : FieldEquationSchedule Σ Γ
+  AddFieldEquation : (A : Term n) →
+                     FieldEquation Σ Γ A →
+                     FieldEquationSchedule Σ Γ →
+                     FieldEquationSchedule Σ Γ
+
+field-equation-count : FieldEquationSchedule Σ Γ → Nat
+field-equation-count NoFieldEquations = Z
+field-equation-count (AddFieldEquation _ _ remaining) =
+  S (field-equation-count remaining)
+
+field-equation-types : FieldEquationSchedule Σ Γ → List (Term n)
+field-equation-types NoFieldEquations = []
+field-equation-types (AddFieldEquation A _ remaining) =
+  A ∷ field-equation-types remaining
+
+
+;;; III. Pending transport is an explicit result, never an implicit cast
+
+| This obligation retains the two field prefixes and all subsequent
+| binders. Equality between the first fields alone is insufficient to
+| identify the codomain of the subsequent parameter type without J.
+data PendingDependentTransport :: Nat → Set
+  NeedJTransport : (field-type lhs rhs : Term n) →
+                   (remaining : Constructor (S n)) →
+                   (left-tail right-tail : List (Term n)) →
+                   PendingDependentTransport n
+
+| The first difference is not a failed unification: it is an equation
+| and a dependent substitution obligation. Higher-dimensional cases can
+| carry their original binder context forward to the next unifier stage.
+data ConstructorFieldComparison :: Signature k → Context n → Set
+  AllFieldsReflexive     : FieldEquationSchedule Σ Γ →
+                           ConstructorFieldComparison Σ Γ
+  RequiresFieldTransport : FieldEquationSchedule Σ Γ →
+                           PendingDependentTransport n →
+                           ConstructorFieldComparison Σ Γ
+  FieldShapeMismatch     : ConstructorFieldComparison Σ Γ
+
+
+;;; IV. Total, syntax-directed scheduling of constructor equations
+
+| In the supported fragment all earlier fields are definitionally the
+| SAME term, so substituting one prefix into the remainder is sound.
+| A difference is suspended before any later dependent equation is forged.
+compare-dependent-fields : (Γ : Context n) →
+                           (ctor : Constructor n) →
+                           List (Term n) → List (Term n) →
+                           ConstructorFieldComparison Σ Γ
+compare-dependent-fields Γ (Returns _ _ _) [] [] =
+  AllFieldsReflexive NoFieldEquations
+compare-dependent-fields Γ (Returns _ _ _) _ _ = FieldShapeMismatch
+compare-dependent-fields Γ (Takes _ _) [] _ = FieldShapeMismatch
+compare-dependent-fields Γ (Takes _ _) _ [] = FieldShapeMismatch
+compare-dependent-fields Γ (Takes parameter rest) (x ∷ xs) (y ∷ ys) =
+  same-scoped x y
+    | Just refl →
+        compare-dependent-fields Γ
+          (substitute-constructor (single n x) rest) xs ys
+    | Nothing →
+        RequiresFieldTransport NoFieldEquations
+          (NeedJTransport (parameter-type parameter) x y rest xs ys)
+
+
+;;; V. Right-biased inspection of the exact missing premises
+
+data FieldComparisonStatus :: Set
+  ReflexiveFields   : FieldComparisonStatus
+  RequiresTransport : FieldComparisonStatus
+  IllShapedFields   : FieldComparisonStatus
+
+field-status : ConstructorFieldComparison Σ Γ → FieldComparisonStatus
+field-status (AllFieldsReflexive _) = ReflexiveFields
+field-status (RequiresFieldTransport _ _) = RequiresTransport
+field-status FieldShapeMismatch = IllShapedFields
+
+| No function from RequiresTransport to AllFieldsReflexive exists.
+| Producing the required J eliminator requires typing evidence for the
+| equality proof, the motive, and the dependent remaining field telescope.
+
+
+;;; VI. A safe derivation-indexed reflexivity base case
+
+data ReflexiveFieldSpine :: Constructor n → List (Term n) → Set
+  ReflexiveFieldEnd  : ReflexiveFieldSpine (Returns id name A) []
+  ReflexiveFieldNext : (x : Term n) →
+                       ReflexiveFieldSpine
+                         (substitute-constructor (single n x) tail) xs →
+                       ReflexiveFieldSpine (Takes p tail) (x ∷ xs)
+
+check-reflexive-fields : (ctor : Constructor n) →
+                         (xs : List (Term n)) →
+                         Maybe (ReflexiveFieldSpine ctor xs)
+check-reflexive-fields (Returns _ _ _) [] = Just ReflexiveFieldEnd
+check-reflexive-fields (Returns _ _ _) (_ ∷ _) = Nothing
+check-reflexive-fields (Takes _ _) [] = Nothing
+check-reflexive-fields (Takes p tail) (x ∷ xs) =
+  check-reflexive-fields (substitute-constructor (single n x) tail) xs
+    | Nothing → Nothing
+    | Just rest → Just (ReflexiveFieldNext x rest)
+
+| A reflexive spine can be checked structurally; it does not imply
+| uniqueness of all possible identity proofs between constructor values.

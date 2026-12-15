@@ -1,0 +1,398 @@
+;;; ConcreteRefinement.mon --- Adversarial proof and machine-semantics canaries
+
+:author Laluxx
+:version 0.13.0
+:keywords executable proofs AMD64 flags word semantics negative validation
+
+;;; Commentary:
+
+| These are Monad definitions, not external proofs passed off as native
+| execution. The tests force the concrete interpreter and the existing
+| symbolic interpreter to agree *on the same physical state* and the
+| same instructions, including low-byte writes and EFLAGS provenance.
+|
+| The canaries are chosen to distinguish real Intel behavior from familiar
+| but wrong simplifications: SETcc is not MOV of a Boolean; XOR-zero is not
+| flag-preserving; signed less is not an unsigned borrow; and a comparison
+| after overflow cannot be interpreted from just the subtraction sign bit.
+|
+| The file also tests proof-certificate readback, so fabricated declarations
+| cannot be mistaken for independently verified execution evidence.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.Simulation
+import Compiler.Semantics.Word.X64.Proof
+
+module Compiler.Test.X64.ConcreteRefinement where
+
+
+;;; I. Exact boundary words
+
+max-signed : Word64
+max-signed = canonical-word (word-sign-bit - 1)
+
+min-signed : Word64
+min-signed = canonical-word word-sign-bit
+
+max-unsigned : Word64
+max-unsigned = word-all-ones
+
+negative-one : Word64
+negative-one = word-of-int (negsuc 0)
+
+positive-one : Word64
+positive-one = word-one
+
+zero : Word64
+zero = word-zero
+
+
+typical-comparison-laws : Bool
+typical-comparison-laws =
+  cmp-flag-law? word-zero word-zero and
+  cmp-flag-law? word-zero word-one and
+  cmp-flag-law? word-one word-zero and
+  cmp-flag-law? max-signed min-signed and
+  cmp-flag-law? min-signed max-signed and
+  cmp-flag-law? max-unsigned word-zero and
+  cmp-flag-law? max-unsigned max-unsigned
+
+
+;;; II. Signed overflow requires both SF and OF
+
+subtractive-overflow-laws : Bool
+subtractive-overflow-laws =
+  cmp-flags min-signed max-signed
+    | first =
+      cmp-flags max-signed min-signed
+        | second =
+          flag-overflow first and flag-overflow second and
+          cmp-signed-less? min-signed max-signed and
+          not (cmp-signed-less? max-signed min-signed) and
+          bool-xor (flag-sign first) (flag-overflow first) and
+          not (bool-xor (flag-sign second) (flag-overflow second))
+
+same-sign-no-overflow : Bool
+same-sign-no-overflow =
+  not (flag-overflow (cmp-flags (canonical-word 5) (canonical-word 7))) and
+  not (flag-overflow (cmp-flags negative-one min-signed)) and
+  cmp-signed-less? negative-one word-zero
+
+carry-versus-signed-less : Bool
+carry-versus-signed-less =
+  flag-carry (cmp-flags word-zero negative-one) and
+  not (cmp-signed-less? word-zero negative-one) and
+  not (flag-carry (cmp-flags negative-one word-zero)) and
+  cmp-signed-less? negative-one word-zero
+
+
+;;; III. SETcc is a byte write, not an entire-register write
+
+byte-semantics-laws : Bool
+byte-semantics-laws =
+  low-byte-canonical-if-zero? True and
+  low-byte-canonical-if-zero? False and
+  low-byte-preserves-upper? (canonical-word 256) True and
+  low-byte-preserves-upper? word-all-ones False and
+  low-byte-does-not-zero-upper? (canonical-word 256) False and
+  word-equal? (set-low-byte-value (canonical-word 256) True)
+              (canonical-word 257) and
+  word-equal? (set-low-byte-value word-all-ones False)
+              (canonical-word (word-max - 255))
+
+
+;;; IV. Flag provenance cannot be guessed
+
+accepts-comparison-conditions : Bool
+accepts-comparison-conditions =
+  decode-condition IfEqual
+    (comparison-flags word-one word-one)
+      | Right True =
+        decode-condition IfSignedLess
+          (comparison-flags min-signed word-zero)
+            | Right True = True
+            | _ = False
+      | _ = False
+
+rejects-flag-forgery : Bool
+rejects-flag-forgery =
+  decode-condition IfSignedLess UntrackedFlags
+    | Left _ =
+      decode-condition IfEqual (test-register-flags word-zero)
+        | Left _ =
+          decode-condition IfNonzero (comparison-flags word-one word-zero)
+            | Left _ = True
+            | _ = False
+        | _ = False
+    | _ = False
+
+correct-test-conditions : Bool
+correct-test-conditions =
+  test-flag-law? word-zero and
+  test-flag-law? negative-one and
+  test-flag-law? min-signed and
+  branch-test-nonzero? (canonical-word 77) and
+  not (branch-test-nonzero? word-zero)
+
+
+;;; V. Closed symbolic machine and valuation
+
+closed-symbolic : MachineState
+closed-symbolic =
+  NativeState
+    [ (RAX , ConstantWord (negsuc (word-sign-bit - 1)))
+    , (RDX , ConstantWord (pos (word-sign-bit - 1)))
+    , (R10 , ConstantWord 0)
+    , (R11 , ConstantWord 3)
+    ]
+    [(LocalWord 0 , ConstantWord 19)] FlagsUnavailable
+
+closed-rho : Valuation
+closed-rho = InterpretAtoms [] [] [] []
+
+closed-concrete : Either DenotationError ConcreteState
+closed-concrete = denote-state closed-rho closed-symbolic
+
+positive-compare-code : List Instruction
+positive-compare-code =
+  [ Compare64 RAX (FromGPR RDX)
+  , MoveImmediate64 R10 0
+  , SetLowByte IfSignedLess R10
+  ]
+
+negative-compare-code : List Instruction
+negative-compare-code =
+  [ Compare64 RDX (FromGPR RAX)
+  , MoveImmediate64 R10 0
+  , SetLowByte IfSignedLess R10
+  ]
+
+accepted-signed-comparison : Bool
+accepted-signed-comparison =
+  trace-accepted? closed-rho positive-compare-code closed-symbolic and
+  trace-accepted? closed-rho negative-compare-code closed-symbolic
+
+comparison-value : List Instruction → Maybe Word64
+comparison-value code =
+  closed-concrete
+    | Left _ = Nothing
+    | Right initial =
+        concrete-run code initial
+          | Left _ = Nothing
+          | Right after =
+              read-concrete-register R10 after
+                | Left _ = Nothing
+                | Right word = Just word
+
+comparison-result-is-canonical : Bool
+comparison-result-is-canonical =
+  comparison-value positive-compare-code
+    | Just first =
+        comparison-value negative-compare-code
+          | Just second =
+              word-equal? first word-one and word-equal? second word-zero
+          | _ = False
+    | _ = False
+
+
+;;; VI. A forged flag-destroying XOR zero is not a MOV zero
+
+xor-zero-destroys-cmp : List Instruction
+xor-zero-destroys-cmp =
+  [ Compare64 RAX (FromGPR RDX)
+  , Xor64 R10 (FromGPR R10)
+  , SetLowByte IfSignedLess R10
+  ]
+
+arithmetic-between-compare-and-set : List Instruction
+arithmetic-between-compare-and-set =
+  [ Compare64 RAX (FromGPR RDX)
+  , Add64 R11 (FromSigned32 1)
+  , SetLowByte IfSignedLess R10
+  ]
+
+rejects-destroyed-comparison-flags : Bool
+rejects-destroyed-comparison-flags =
+  trace-rejected? closed-rho xor-zero-destroys-cmp closed-symbolic and
+  trace-rejected? closed-rho arithmetic-between-compare-and-set closed-symbolic
+
+
+;;; VII. Well-formed SETcc can intentionally retain nonzero upper bits
+
+nonzero-byte-state : MachineState
+nonzero-byte-state =
+  NativeState
+    [(RAX , ConstantWord 1),
+     (RDX , ConstantWord 1),
+     (R10 , ConstantWord 256)] [] FlagsUnavailable
+
+not-a-full-register-boolean : List Instruction
+not-a-full-register-boolean =
+  [Compare64 RAX (FromGPR RDX), SetLowByte IfEqual R10]
+
+accepts-partial-byte-semantics : Bool
+accepts-partial-byte-semantics =
+  trace-accepted? closed-rho not-a-full-register-boolean nonzero-byte-state
+
+partial-byte-value : Maybe Word64
+partial-byte-value =
+  denote-state closed-rho nonzero-byte-state
+    | Left _ = Nothing
+    | Right initial =
+        concrete-run not-a-full-register-boolean initial
+          | Left _ = Nothing
+          | Right after =
+              read-concrete-register R10 after
+                | Left _ = Nothing
+                | Right word = Just word
+
+partial-byte-not-canonical : Bool
+partial-byte-not-canonical =
+  partial-byte-value
+    | Nothing = False
+    | Just word =
+        word-unsigned word == 257 and
+        not (word-is-canonical-boolean? word)
+
+
+;;; VIII. Arithmetic, stack memory and a proper TEST transfer
+
+arithmetic-native-code : List Instruction
+arithmetic-native-code =
+  [ Move64 R10 (FromGPR RAX)
+  , Add64 R10 (FromGPR RDX)
+  , Neg64 R10
+  , Multiply64 R10 (FromGPR R11)
+  , And64 R10 (FromSigned32 255)
+  , Or64 R10 (FromSigned32 13)
+  , Xor64 R10 (FromGPR R11)
+  , Move64ToMemory (LocalWord 0) R10
+  , Move64 R11 (FromMemory (LocalWord 0))
+  , Test64 R11 R11
+  ]
+
+accepts-arithmetic-and-memory : Bool
+accepts-arithmetic-and-memory =
+  trace-accepted? closed-rho arithmetic-native-code closed-symbolic and
+  trace-composition? closed-rho
+    [Move64 R10 (FromGPR RAX), Add64 R10 (FromGPR RDX)]
+    [Neg64 R10, Test64 R10 R10]
+    closed-symbolic
+
+
+;;; IX. Invalid physical instructions must not acquire semantics
+
+bad-immediate : List Instruction
+bad-immediate = [Add64 R10 (FromSigned32 2147483648)]
+
+bad-multiply-form : List Instruction
+bad-multiply-form = [Multiply64 R10 (FromSigned32 2)]
+
+bad-test-registers : List Instruction
+bad-test-registers = [Test64 RAX RDX]
+
+bad-frame-inside-block : List Instruction
+bad-frame-inside-block = [ReserveFrame 16]
+
+bad-memory-read : List Instruction
+bad-memory-read = [Move64 R10 (FromMemory (LocalWord 5))]
+
+bad-memory-write : List Instruction
+bad-memory-write = [Move64ToMemory (LocalWord 5) R10]
+
+rejects-illegal-forms : Bool
+rejects-illegal-forms =
+  trace-rejected? closed-rho bad-immediate closed-symbolic and
+  trace-rejected? closed-rho bad-multiply-form closed-symbolic and
+  trace-rejected? closed-rho bad-test-registers closed-symbolic and
+  trace-rejected? closed-rho bad-frame-inside-block closed-symbolic and
+  trace-rejected? closed-rho bad-memory-read closed-symbolic and
+  trace-rejected? closed-rho bad-memory-write closed-symbolic
+
+
+;;; X. Noncanonical states and missing atom assignments fail closed
+
+missing-atom-state : MachineState
+missing-atom-state =
+  NativeState [(RAX , PreviousPhysical 999)] [] FlagsUnavailable
+
+noncanonical-environment : Valuation
+noncanonical-environment =
+  InterpretAtoms [(999 , Word word-modulus)] [] [] []
+
+rejects-missing-source-atom : Bool
+rejects-missing-source-atom =
+  trace-rejected? closed-rho [] missing-atom-state and
+  trace-rejected? noncanonical-environment [] missing-atom-state
+
+malformed-boolean-source : MachineState
+malformed-boolean-source =
+  NativeState [(R10 , IncompleteByteWrite (ConstantWord 0)
+                   (ConstantWord 9))] [] FlagsUnavailable
+
+rejects-illegal-byte-truth : Bool
+rejects-illegal-byte-truth =
+  trace-rejected? closed-rho [] malformed-boolean-source
+
+
+;;; XI. The untrusted claim is not accepted merely because it exists
+
+forged-claim : TraceClaim
+forged-claim =
+  ClaimTrace closed-rho positive-compare-code closed-symbolic
+    [] (MachineWords [] [] UntrackedFlags)
+
+rejects-forged-certificate : Bool
+rejects-forged-certificate =
+  verify-trace-claim forged-claim
+    | Left _ = True
+    | Right _ = False
+
+
+;;; XII. A compact native test inventory, for the future Monad runner
+
+cycle13-canaries : List (String, Bool)
+cycle13-canaries =
+  [ ("word64-cmp", typical-comparison-laws)
+  , ("overflow-sf-xor-of", subtractive-overflow-laws)
+  , ("same-sign-order", same-sign-no-overflow)
+  , ("signed-vs-unsigned", carry-versus-signed-less)
+  , ("setcc-low-byte", byte-semantics-laws)
+  , ("condition-provenance", accepts-comparison-conditions)
+  , ("no-forged-condition", rejects-flag-forgery)
+  , ("test-nonzero", correct-test-conditions)
+  , ("cmp-trace", accepted-signed-comparison)
+  , ("cmp-result", comparison-result-is-canonical)
+  , ("xor-flags", rejects-destroyed-comparison-flags)
+  , ("partial-setcc", accepts-partial-byte-semantics)
+  , ("partial-setcc-result", partial-byte-not-canonical)
+  , ("arithmetic-memory", accepts-arithmetic-and-memory)
+  , ("illegal-native-forms", rejects-illegal-forms)
+  , ("missing-symbols", rejects-missing-source-atom)
+  , ("invalid-setcc-boolean", rejects-illegal-byte-truth)
+  , ("forged-derivation", rejects-forged-certificate)
+  ]
+
+all-canaries-pass? : List (String, Bool) → Bool
+all-canaries-pass? [] = True
+all-canaries-pass? ((_ , accepted) ∷ rest) =
+  accepted and all-canaries-pass? rest
+
+cycle13-accepted? : Bool
+cycle13-accepted? = all-canaries-pass? cycle13-canaries

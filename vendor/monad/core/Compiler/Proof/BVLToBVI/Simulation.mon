@@ -1,0 +1,256 @@
+;;; Simulation.mon --- Direct-call observational semantics for BVI
+
+:author Laluxx
+:version 0.6.0
+:keywords CakeML bvl_to_bviProof state_rel forward simulation FFI traces
+
+;;; Commentary:
+
+| This independently interprets the BVI code table. Unlike the existing
+| RuntimeHIR fallback, it does not inline code or alpha-rename callees into
+| the caller. Each direct call allocates its own formal/local SYMBOLIC
+| execution frame, executes the shared code table entry and returns one
+| result to the caller, preserving the global FFI event stream.
+|
+| Closure environments are sampled at BStore and never re-read from their
+| original local identifiers. This preserves lexical capture semantics.
+| Callee locals may reuse caller local IDs without aliasing them.
+|
+| The source observation comes from Compiler.Proof.FirstOrder.Simulation,
+| whose evaluator is independently written and uses FirstOrderCode rather
+| than BVICode. Equality includes result trees and ordered foreign events.
+|
+| This is executable forward-simulation testing for a finite fragment,
+| NOT a universally quantified derivation checked by Monad's kernel.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.FirstOrder
+import Compiler.IR.BVI
+import Compiler.Proof.FirstOrder.Symbolic
+import Compiler.Proof.FirstOrder.Simulation
+import Compiler.Proof.BVLToBVI.Translation
+import Compiler.Proof.BVLToBVI.Names
+
+module Compiler.Proof.BVLToBVI.Simulation where
+
+
+;;; I. BVI environments are owned separately from caller word registers
+
+data BVICaptured :: Set
+  BVISaved : ClosureId → Nat → List SymbolicWord → BVICaptured
+
+
+bvi-capture-id : BVICaptured → ClosureId
+bvi-capture-id (BVISaved id _ _) = id
+
+
+bvi-capture-code : BVICaptured → Nat
+bvi-capture-code (BVISaved _ code _) = code
+
+
+bvi-capture-values : BVICaptured → List SymbolicWord
+bvi-capture-values (BVISaved _ _ words) = words
+
+
+bvi-find-capture : ClosureId → List BVICaptured → Maybe BVICaptured
+bvi-find-capture _ [] = Nothing
+bvi-find-capture wanted (captured ∷ rest)
+  | nat-equal? wanted (bvi-capture-id captured) = Just captured
+  | otherwise = bvi-find-capture wanted rest
+
+
+;;; II. A call frame isolates locals while sharing the ordered effect state
+
+data BVIMachine :: Set
+  BVIAt : SymbolicMachine → List BVICaptured → BVIMachine
+
+
+bvi-current-words : BVIMachine → SymbolicMachine
+bvi-current-words (BVIAt machine _) = machine
+
+
+bvi-current-captures : BVIMachine → List BVICaptured
+bvi-current-captures (BVIAt _ captures) = captures
+
+
+bvi-start : BVIProgram → BVIMachine
+bvi-start program =
+  BVIAt (initial-symbolic-machine (bvi-parameters program)) []
+
+
+bvi-execute-code : BVICode → List SymbolicWord → SymbolicMachine →
+                   Either SymbolicError SymbolicCalleeResult
+bvi-execute-code code arguments caller =
+  execute-symbolic-callee (bvi-code-formals code)
+    (bvi-code-body code) (bvi-code-return code) arguments caller
+
+
+;;; III. Environment snapshots and direct return frames
+
+bvi-execute-store : ClosureId → Nat → List RuntimeAtom → BVIMachine →
+                    Either SymbolicError BVIMachine
+bvi-execute-store owner label atoms (BVIAt machine captures) =
+  machine-atoms machine atoms
+    | Left error = Left error
+    | Right values =
+        Right (BVIAt machine (BVISaved owner label values ∷ captures))
+
+
+bvi-execute-word : RuntimeInstruction → BVIMachine →
+                   Either SymbolicError BVIMachine
+bvi-execute-word instruction (BVIAt machine captures) =
+  execute-symbolic-instruction instruction machine
+    | Left failure = Left failure
+    | Right updated = Right (BVIAt updated captures)
+
+
+bvi-execute-direct : BVIProgram → RuntimeBinder → Nat → ClosureId →
+                     List RuntimeAtom → BVIMachine →
+                     Either SymbolicError BVIMachine
+bvi-execute-direct program binder label owner arguments
+                   (BVIAt caller captures) =
+  bvi-find-capture owner captures
+    | Nothing = Left (SymbolicMissingEnvironment owner)
+    | Just captured
+      | not (nat-equal? label (bvi-capture-code captured)) =
+          Left SymbolicCodeMismatch
+      | otherwise =
+          find-bvi-code label (bvi-codes program)
+            | Nothing = Left (SymbolicMissingCode label)
+            | Just code =
+                machine-atoms caller arguments
+                  | Left failure = Left failure
+                  | Right actuals =
+                      bvi-execute-code code
+                        (_++_ (bvi-capture-values captured) actuals) caller
+                        | Left failure = Left failure
+                        | Right (CalleeResult result callee) =
+                            Right (BVIAt
+                              (return-symbolic-callee binder result caller callee)
+                              captures)
+
+
+bvi-execute-instruction : BVIProgram → BVIMachine → BVIInstruction →
+                          Either SymbolicError BVIMachine
+bvi-execute-instruction _ machine (BStore owner code atoms) =
+  bvi-execute-store owner code atoms machine
+bvi-execute-instruction _ machine (BWord instruction) =
+  bvi-execute-word instruction machine
+bvi-execute-instruction program machine
+                        (BDirect binder code owner args) =
+  bvi-execute-direct program binder code owner args machine
+
+
+bvi-execute-main : BVIProgram → BVIMachine → List BVIInstruction →
+                   Either SymbolicError BVIMachine
+bvi-execute-main _ machine [] = Right machine
+bvi-execute-main program machine (instruction ∷ rest) =
+  bvi-execute-instruction program machine instruction
+    | Left failure = Left failure
+    | Right updated = bvi-execute-main program updated rest
+
+
+bvi-symbolic-observation : BVIProgram →
+                           Either SymbolicError SymbolicObservation
+bvi-symbolic-observation program =
+  bvi-execute-main program (bvi-start program) (bvi-main program)
+    | Left failure = Left failure
+    | Right completed =
+        observe-machine (bvi-return program) (bvi-current-words completed)
+
+
+;;; IV. A simulation compares two independently interpreted call structures
+
+data BVISimulationError :: Set
+  BVICandidateNotAudited : BVITranslationFailure → BVISimulationError
+  BVIOriginalEvaluationFailed : SymbolicError → BVISimulationError
+  BVITargetEvaluationFailed : SymbolicError → BVISimulationError
+  BVIObservationsDisagree : BVISimulationError
+
+
+data BVISimulationObservation :: Set
+  BVICompared : SymbolicObservation → SymbolicObservation → Nat →
+                BVISimulationObservation
+
+
+bvi-simulation-source : BVISimulationObservation → SymbolicObservation
+bvi-simulation-source (BVICompared source _ _) = source
+
+
+bvi-simulation-target : BVISimulationObservation → SymbolicObservation
+bvi-simulation-target (BVICompared _ target _) = target
+
+
+bvi-simulation-effect-count : BVISimulationObservation → Nat
+bvi-simulation-effect-count (BVICompared _ _ count) = count
+
+
+verify-bvi-simulation : FirstOrderProgram → BVIProgram →
+                        Either BVISimulationError BVISimulationObservation
+verify-bvi-simulation original candidate =
+  verify-bvl-to-bvi original candidate
+    | Left failure = Left (BVICandidateNotAudited failure)
+    | Right _ =
+        first-symbolic-observation original
+          | Left failure = Left (BVIOriginalEvaluationFailed failure)
+          | Right source =
+              bvi-symbolic-observation candidate
+                | Left failure = Left (BVITargetEvaluationFailed failure)
+                | Right target
+                  | symbolic-observation-equal? source target =
+                      Right (BVICompared source target
+                        (symbolic-effect-count target))
+                  | otherwise = Left BVIObservationsDisagree
+
+
+bvi-simulation-accepts? : FirstOrderProgram → BVIProgram → Bool
+bvi-simulation-accepts? source target =
+  verify-bvi-simulation source target
+    | Left _ = False
+    | Right _ = True
+
+
+bvi-simulation-rejects? : FirstOrderProgram → BVIProgram → Bool
+bvi-simulation-rejects? source target =
+  not (bvi-simulation-accepts? source target)
+
+
+
+;;; V. Code-table reuse is measured independently of inlining
+
+bvi-calls-to : Nat → List BVIInstruction → Nat
+bvi-calls-to _ [] = 0
+bvi-calls-to label (BDirect _ target _ _ ∷ rest)
+  | nat-equal? label target = S (bvi-calls-to label rest)
+  | otherwise = bvi-calls-to label rest
+bvi-calls-to label (_ ∷ rest) = bvi-calls-to label rest
+
+
+bvi-code-reused? : BVICode → List BVIInstruction → Bool
+bvi-code-reused? code instructions =
+  1 < bvi-calls-to (bvi-code-label code) instructions
+
+
+bvi-count-reused-code : List BVICode → List BVIInstruction → Nat
+bvi-count-reused-code [] _ = 0
+bvi-count-reused-code (code ∷ rest) instructions =
+  if bvi-code-reused? code instructions
+  then S (bvi-count-reused-code rest instructions)
+  else bvi-count-reused-code rest instructions
+
+
+bvi-program-reused-bodies : BVIProgram → Nat
+bvi-program-reused-bodies program =
+  bvi-count-reused-code (bvi-codes program) (bvi-main program)
+
+
+bvi-code-label-collision? : BVIProgram → Bool
+bvi-code-label-collision? program =
+  not (bvi-unique-targets? (bvi-codes program))

@@ -1,0 +1,282 @@
+;;; OptimizeCycle23.mon --- Conditional propagation across joins and backedges
+
+:author   Laluxx
+:version  0.23.0
+:keywords compiler tests SCCP typed constant evaluation edge provenance
+
+;;; Commentary:
+
+ These examples distinguish conditional propagation from ordinary constant
+ folding. In the diamond, the dead arm has an observable call; only the
+ proof of non-executability permits its removal. In the loop, an initially
+ exact condition becomes varying after the backedge arrives. Both edges
+ must survive. A separate unknown diamond merges incompatible constants.
+
+ The native-source tests check the exact final HIR and the concrete word
+ interpreter. The object canary is separate: none is claimed executed
+ without the complete native toolchain.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Constant.Domain
+import Compiler.Analysis.Constant.Flow
+import Compiler.Analysis.Constant.Sparse
+import Compiler.Pass.Optimize.ConstantRewrite
+import Compiler.Pass.Optimize.ConstantAudit
+import Compiler.Pass.Erasure.Construct
+import Compiler.Driver.RuntimeHIR
+import Compiler.Driver.OptimizedRuntime
+import Compiler.Pass.Optimize.Audit
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Execute
+
+module Compiler.Test.OptimizeCycle23 where
+
+
+;;; I. An infeasible edge cannot pollute a merge or execute a call
+
+constant-diamond : RuntimeFunction
+constant-diamond = HFunction "constant_diamond" 10 []
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 40 [RuntimeBind 100 Signed64]
+      [HPrimitive (RuntimeBind 101 Signed64) Add [LocalAtom 100, LiteralAtom 2]]
+      (HReturn (LocalAtom 101))
+  , HBlock 30 []
+      [HCall (RuntimeBind 200 Signed64) "observe_word" [LiteralAtom 99]]
+      (HJump (HTarget 40 [LocalAtom 200]))
+  , HBlock 20 [] [] (HJump (HTarget 40 [LiteralAtom 40]))
+  , HBlock 10 []
+      [HPrimitive (RuntimeBind 9 Boolean64) Equal [LiteralAtom 7, LiteralAtom 7]]
+      (HBranch (LocalAtom 9) (HTarget 20 []) (HTarget 30 [])) ]
+
+
+constant-diamond-final : RuntimeFunction
+constant-diamond-final = HFunction "constant_diamond" 10 []
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 40 [] [] (HReturn (LiteralAtom 42))
+  , HBlock 20 [] [] (HJump (HTarget 40 []))
+  , HBlock 10 [] [] (HJump (HTarget 20 [])) ]
+
+
+pipeline-agrees? : RuntimeFunction → RuntimeFunction → Bool
+pipeline-agrees? source expected =
+  optimize-runtime-pipeline 256 source
+    | Left _ = False
+    | Right stages = runtime-source-identical? expected (dce-function (stage-demand stages))
+
+
+diamond-law : Bool
+diamond-law = pipeline-agrees? constant-diamond constant-diamond-final
+
+
+;;; II. Loop information grows; an earlier exact branch must be revisited
+
+changing-loop : RuntimeFunction
+changing-loop = HFunction "changing_loop" 0 [] [] Signed64
+  [ HBlock 2 [RuntimeBind 13 Signed64] [] (HReturn (LocalAtom 13))
+  , HBlock 1 [RuntimeBind 10 Signed64]
+      [ HPrimitive (RuntimeBind 11 Signed64) Sub [LocalAtom 10, LiteralAtom 1]
+      , HPrimitive (RuntimeBind 12 Boolean64) Equal [LocalAtom 10, LiteralAtom 0] ]
+      (HBranch (LocalAtom 12) (HTarget 2 [LocalAtom 10]) (HTarget 1 [LocalAtom 11]))
+  , HBlock 0 [] [] (HJump (HTarget 1 [LiteralAtom 3])) ]
+
+
+loop-flow-law : Bool
+loop-flow-law =
+  optimize-constants 256 changing-loop
+    | Left _ = False
+    | Right checked =
+        constant-flow checked
+          | state = fact-equal? (lookup-fact 10 (flow-facts state)) Varying and
+                    fact-equal? (lookup-fact 12 (flow-facts state)) Varying and
+                    edge-present? (FlowEdge 1 1) (flow-edges state) and
+                    edge-present? (FlowEdge 1 2) (flow-edges state) and
+                    runtime-source-identical? changing-loop (constant-function checked)
+
+
+;;; III. Unknown input joins both incoming arguments
+
+unknown-diamond : RuntimeFunction
+unknown-diamond = HFunction "unknown_diamond" 0 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 0 [] [] (HBranch (ParamAtom 0) (HTarget 1 []) (HTarget 2 []))
+  , HBlock 1 [] [] (HJump (HTarget 3 [LiteralAtom 5]))
+  , HBlock 2 [] [] (HJump (HTarget 3 [LiteralAtom 8]))
+  , HBlock 3 [RuntimeBind 4 Signed64] [] (HReturn (LocalAtom 4)) ]
+
+
+unknown-law : Bool
+unknown-law =
+  optimize-constants 256 unknown-diamond
+    | Left _ = False
+    | Right checked =
+        fact-equal? (lookup-fact 4 (flow-facts (constant-flow checked))) Varying and
+        runtime-source-identical? unknown-diamond (constant-function checked)
+
+
+;;; IV. Calls remain opaque; only their proved operands may be substituted
+
+call-source : RuntimeFunction
+call-source = HFunction "constant_call" 0 []
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 0 []
+      [ HPrimitive (RuntimeBind 1 Signed64) Add [LiteralAtom 3, LiteralAtom 4]
+      , HCall (RuntimeBind 2 Signed64) "observe_word" [LocalAtom 1]
+      , HCall (RuntimeBind 3 Signed64) "observe_word" [LocalAtom 2] ]
+      (HReturn (LocalAtom 3)) ]
+
+
+call-final : RuntimeFunction
+call-final = HFunction "constant_call" 0 []
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 0 []
+      [ HCall (RuntimeBind 2 Signed64) "observe_word" [LiteralAtom 7]
+      , HCall (RuntimeBind 3 Signed64) "observe_word" [LocalAtom 2] ]
+      (HReturn (LocalAtom 3)) ]
+
+
+call-law : Bool
+call-law = pipeline-agrees? call-source call-final
+
+
+;;; V. Challenge the validator rather than just the producer
+
+rejects-forged-state? : Bool
+rejects-forged-state? =
+  propose-runtime-lowering constant-diamond
+    | Left _ = False
+    | Right erased =
+        verify-constant 256 constant-diamond erased (initial-flow constant-diamond)
+          constant-diamond
+          | Left ConstantIncorrectFacts = True
+          | _ = False
+
+
+rejects-forged-candidate? : Bool
+rejects-forged-candidate? =
+  propose-runtime-lowering constant-diamond
+    | Left _ = False
+    | Right erased =
+        solve-constant constant-diamond
+          | Left _ = False
+          | Right solved =
+              verify-constant 256 constant-diamond erased (solved-flow solved) constant-diamond
+                | Left ConstantChangedProgram = True
+                | _ = False
+
+
+;;; VI. Trap reachability and wrong-arm rejection are different obligations
+
+trap-diamond : RuntimeFunction
+trap-diamond = HFunction "trap_diamond" 0 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 0 [] [] (HBranch (ParamAtom 0) (HTarget 1 []) (HTarget 2 []))
+  , HBlock 1 [] [] (HReturn (LiteralAtom 7))
+  , HBlock 2 [] [] (HTrap 19) ]
+
+
+false-trap : RuntimeFunction
+false-trap = HFunction "false_trap" 0 [] [] Signed64
+  [ HBlock 0 [] [] (HBranch (LiteralAtom 0) (HTarget 1 []) (HTarget 2 []))
+  , HBlock 1 [] [] (HReturn (LiteralAtom 7))
+  , HBlock 2 [] [] (HTrap 19) ]
+
+
+false-trap-final : RuntimeFunction
+false-trap-final = HFunction "false_trap" 0 [] [] Signed64
+  [ HBlock 0 [] [] (HJump (HTarget 2 []))
+  , HBlock 2 [] [] (HTrap 19) ]
+
+
+wrong-arm : RuntimeFunction
+wrong-arm = HFunction "false_trap" 0 [] [] Signed64
+  [ HBlock 0 [] [] (HJump (HTarget 1 []))
+  , HBlock 1 [] [] (HReturn (LiteralAtom 7)) ]
+
+
+rejects-wrong-arm? : Bool
+rejects-wrong-arm? =
+  propose-runtime-lowering false-trap
+    | Left _ = False
+    | Right erased =
+        solve-constant false-trap
+          | Left _ = False
+          | Right solved =
+              verify-constant 256 false-trap erased (solved-flow solved) wrong-arm
+                | Left ConstantChangedProgram = True
+                | _ = False
+
+
+trap-law : Bool
+trap-law = pipeline-agrees? false-trap false-trap-final and
+           pipeline-agrees? trap-diamond trap-diamond
+
+
+;;; VII. Test observational behavior against the existing typed interpreter
+
+compare-execution? : RuntimeFunction → List TypedWord → List ExternalReply → Bool
+compare-execution? source args replies =
+  optimize-runtime-pipeline 256 source
+    | Left _ = False
+    | Right stages =
+        execute-runtime-words 64 source args replies
+          | Left _ = False
+          | Right before =
+              execute-runtime-words 64 (stage-function stages) args replies
+                | Left _ = False
+                | Right after = same-outcome? before after
+
+
+observational-law : Bool
+observational-law =
+  compare-execution? constant-diamond [] [] and
+  compare-execution? changing-loop [] [] and
+  compare-execution? false-trap [] [] and
+  compare-execution? trap-diamond [Scalar Boolean64 word-zero] [] and
+  compare-execution? trap-diamond [Scalar Boolean64 word-one] [] and
+  compare-execution? unknown-diamond [Scalar Boolean64 word-zero] [] and
+  compare-execution? unknown-diamond [Scalar Boolean64 word-one] [] and
+  compare-execution? call-source []
+    [ Reply "observe_word" [Scalar Signed64 (word-of-int 7)] (Scalar Signed64 (word-of-int 11))
+    , Reply "observe_word" [Scalar Signed64 (word-of-int 11)] (Scalar Signed64 (word-of-int 13)) ]
+
+
+native-constant-probe? : Bool
+native-constant-probe? =
+  compile-optimized-runtime 256 constant-diamond
+    | Left _ = False
+    | Right object =
+        runtime-source-identical? constant-diamond (optimized-source object) and
+        runtime-source-identical? constant-diamond-final (optimized-demand-function object) and
+        (length (optimized-object-bytes object) > 0)
+
+
+;;; VIII. Small algebraic canaries for the finite-height domain
+
+lattice-law : Bool
+lattice-law =
+  fact-equal? (join-fact Absent (Exact 7)) (Exact 7) and
+  fact-equal? (join-fact (Exact 7) (Exact 7)) (Exact 7) and
+  fact-equal? (join-fact (Exact 7) (Exact 8)) Varying and
+  fact-equal? (join-fact Varying (Exact 7)) Varying
+
+
+tests
+  :cycle23-optimization:
+  assert-eq lattice-law True "flat lattice has the intended join"
+  assert-eq diamond-law True "dead edge cannot pollute a phi or execute a call"
+  assert-eq loop-flow-law True "backedge raises a constant branch to varying"
+  assert-eq unknown-law True "varying input retains both arms and conflicting phi"
+  assert-eq call-law True "constant call arguments preserve call ordering"
+  assert-eq rejects-forged-state? True "forged incomplete executable set rejected"
+  assert-eq rejects-forged-candidate? True "unrewritten source rejected by exact audit"
+  assert-eq trap-law True "reachable traps survive and unknown branches retain both arms"
+  assert-eq rejects-wrong-arm? True "type-correct wrong branch selection rejected"
+  assert-eq observational-law True "typed interpreter preserves results and events"
+  assert-eq native-constant-probe? True "checked pipeline reaches ELF emission"

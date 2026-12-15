@@ -1,0 +1,186 @@
+;;; ObjectLink.mon --- Source-to-ELF relocation multiplicity audit
+
+:author Laluxx
+:version 0.14.0
+:keywords compiler bootstrap ELF64 source-to-object call provenance
+
+;;; Commentary:
+
+| A linker can silently accept a similarly named symbol with a different
+| calling convention or a missing relocation. Merely checking that a
+| referenced symbol appears in a manifest is too weak. This validator
+| enumerates HCall instructions from the ORIGINAL typed source and checks
+| their multiset against decoded, accepted ELF64 relocation records.
+|
+| Each relocation must be a SysV-compatible PLT32 reference with addend -4
+| and the exact symbol of one source HCall. Repeated references are counted:
+| a duplicated symbol cannot hide a missing call to a different symbol.
+| Object-call ordering may follow block layout rather than source order,
+| so the relevant invariant is a bag equality, not list equality.
+|
+| This complements the earlier EffectSSA byte readback; it does NOT prove
+| dynamic linking, ELF program loading, or equivalence of machine execution.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Pass.Effects.Object
+import Compiler.Format.ELF64.Write
+import Compiler.Support.Bytes
+import Compiler.Bootstrap.Interface
+
+module Compiler.Bootstrap.ObjectLink where
+
+
+;;; I. Source-directed direct-call inventory, with duplicate occurrences
+
+source-instruction-calls : List RuntimeInstruction → List String
+source-instruction-calls [] = []
+source-instruction-calls (HPrimitive _ _ _ ∷ rest) =
+  source-instruction-calls rest
+source-instruction-calls (HCall _ symbol _ ∷ rest) =
+  symbol ∷ source-instruction-calls rest
+
+
+source-block-calls : List RuntimeBlock → List String
+source-block-calls [] = []
+source-block-calls (block ∷ rest) =
+  _++_ (source-instruction-calls (runtime-block-instructions block))
+       (source-block-calls rest)
+
+
+source-function-calls : RuntimeFunction → List String
+source-function-calls source =
+  source-block-calls (runtime-blocks source)
+
+
+;;; II. Exact unlinkable relocation format of the existing backend
+
+relocation-name : ExternalRelocation → String
+relocation-name (ReferenceAt _ symbol _ _) = symbol
+
+
+relocation-is-plt32? : ExternalRelocation → Bool
+relocation-is-plt32? (ReferenceAt _ _ PLTRelative32 addend) =
+  addend == (negsuc 3)
+relocation-is-plt32? _ = False
+
+
+relocation-symbols : List ExternalRelocation → List String
+relocation-symbols [] = []
+relocation-symbols (entry ∷ rest) =
+  relocation-name entry ∷ relocation-symbols rest
+
+
+relocation-forms-correct? : List ExternalRelocation → Bool
+relocation-forms-correct? [] = True
+relocation-forms-correct? (entry ∷ rest) =
+  relocation-is-plt32? entry and relocation-forms-correct? rest
+
+
+;;; III. A multiset is checked by removing *one* occurrence each time
+
+remove-one-name : String → List String → Maybe (List String)
+remove-one-name _ [] = Nothing
+remove-one-name sought (candidate ∷ rest) =
+  if primStringEquality sought candidate
+  then Just rest
+  else remove-one-name sought rest
+         | Nothing = Nothing
+         | Just remaining = Just (candidate ∷ remaining)
+
+
+consume-call-bag : List String → List String → Bool
+consume-call-bag [] [] = True
+consume-call-bag [] _ = False
+consume-call-bag (call ∷ rest) available =
+  remove-one-name call available
+    | Nothing = False
+    | Just remaining = consume-call-bag rest remaining
+
+
+same-call-multiset? : List String → List String → Bool
+same-call-multiset? source encoded =
+  length source == length encoded and
+  consume-call-bag source encoded
+
+
+;;; IV. Compare accepted object symbols and HIR code independently
+
+data BootstrapObjectError :: Set
+  IncorrectObjectOwner : String → BootstrapObjectError
+  ObjectOriginalSourceChanged : String → BootstrapObjectError
+  ObjectCallCountChanged : String → Nat → Nat → BootstrapObjectError
+  ObjectRelocationABIChanged : String → BootstrapObjectError
+  ObjectCallTargetsChanged : String → BootstrapObjectError
+  ObjectBytesDoNotMatchELF : String → BootstrapObjectError
+
+
+object-elf : VerifiedRuntimeObject → ELFObject
+object-elf verified =
+  effect-object-elf (accepted-effect-object (runtime-object-native verified))
+
+
+object-relocations : VerifiedRuntimeObject → List ExternalRelocation
+object-relocations verified =
+  elf-relocations (object-elf verified)
+
+
+check-bootstrap-object : RuntimeFunction → VerifiedRuntimeObject →
+                         Either BootstrapObjectError ()
+check-bootstrap-object original verified =
+  if not (runtime-source-identical? original (runtime-object-source verified))
+  then Left (ObjectOriginalSourceChanged (runtime-owner original))
+  else if not (primStringEquality
+                 (runtime-owner original) (elf-function-symbol (object-elf verified)))
+       then Left (IncorrectObjectOwner (runtime-owner original))
+       else if not (byte-vector=? (runtime-object-bytes verified)
+                        (elf-file-bytes (object-elf verified)))
+            then Left (ObjectBytesDoNotMatchELF (runtime-owner original))
+            else if not (length (source-function-calls original) ==
+                         length (object-relocations verified))
+                 then Left (ObjectCallCountChanged
+                            (runtime-owner original)
+                            (length (source-function-calls original))
+                            (length (object-relocations verified)))
+                 else if not (relocation-forms-correct? (object-relocations verified))
+                      then Left (ObjectRelocationABIChanged
+                                 (runtime-owner original))
+                      else if same-call-multiset?
+                              (source-function-calls original)
+                              (relocation-symbols (object-relocations verified))
+                           then Right ()
+                           else Left (ObjectCallTargetsChanged
+                                      (runtime-owner original))
+
+
+;;; V. Relocations do not intrinsically imply kernel provenance
+
+data LinkObligation :: Set
+  OriginalForeignCallPreserved : LinkObligation
+  RelocationMultisetPreserved : LinkObligation
+  ImportedABIEqualsExportedABI : LinkObligation
+  LoaderResolvesToAdmittedOwner : LinkObligation
+  LoaderPreservesSymbolIdentity : LinkObligation
+
+
+link-obligations : List LinkObligation
+link-obligations =
+  [ OriginalForeignCallPreserved
+  , RelocationMultisetPreserved
+  , ImportedABIEqualsExportedABI
+  , LoaderResolvesToAdmittedOwner
+  , LoaderPreservesSymbolIdentity
+  ]
+
+
+loader-verified-in-this-cycle? : Bool
+loader-verified-in-this-cycle? = False

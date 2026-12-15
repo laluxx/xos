@@ -1,0 +1,202 @@
+;;; Reflection.mon --- Construct actual Euclidean proofs from decisions
+
+:author Laluxx
+:version 0.21.0
+:keywords compiler reflective division proof Nat finite remainder admission
+
+;;; Commentary:
+
+| This module is the proof-producing complement of the numeric inspector.
+| The algorithm `divide-positive` remains in Compiler.Support.Bytes.
+| Equality reflection is the EXISTING Compiler.Support.ReflectedNat.
+| Strict inequality is decided transparently by induction on both Nats.
+| Two successful decisions therefore construct an indexed Euclidean n d
+| rather than just labelling a Boolean trace as proven.
+|
+| This is the central improvement over the previous cycle: arbitrary q,r
+| cannot inhabit a successful branch unless they satisfy the equation and
+| the remainder bound. No axiom, unsafe cast or Boolean-to-equality magic.
+| Native Monad typechecking is needed to establish these are accepted
+| proofs in the production kernel.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Builtin.Empty
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Support.ReflectedNat
+import Compiler.Semantics.Word.Representation.Euclidean
+
+module Compiler.Semantics.Word.Representation.Reflection where
+
+
+;;; I. Decidable positive less-than over the ONE Nat representation
+
+data ReflectedLess (a b : Nat) :: Set
+  IsStrictlyLess : LessThan a b → ReflectedLess a b
+  IsNotLess : (LessThan a b → ⊥) → ReflectedLess a b
+
+not-less-00 : LessThan 0 0 → ⊥
+not-less-00 ()
+
+not-less-suc-zero : {n : Nat} → LessThan (S n) 0 → ⊥
+not-less-suc-zero ()
+
+not-less-from-suc : {a b : Nat} →
+  (LessThan a b → ⊥) → LessThan (S a) (S b) → ⊥
+not-less-from-suc exclude (SucLess witness) = exclude witness
+
+reflect-less : (a b : Nat) → ReflectedLess a b
+reflect-less Z Z = IsNotLess not-less-00
+reflect-less Z (S b) = IsStrictlyLess ZeroLess
+reflect-less (S a) Z = IsNotLess not-less-suc-zero
+reflect-less (S a) (S b) =
+  reflect-less a b
+    | IsStrictlyLess proof = IsStrictlyLess (SucLess proof)
+    | IsNotLess refutation = IsNotLess (not-less-from-suc refutation)
+
+||| An accepted strict comparison is a genuine indexed witness.
+less-witness : (a b : Nat) → Maybe (LessThan a b)
+less-witness a b =
+  reflect-less a b
+    | IsStrictlyLess proof = Just proof
+    | IsNotLess _ = Nothing
+
+||| This Boolean is a *projection* of the proof-producing decision.
+less-decision-bool : (a b : Nat) → Bool
+less-decision-bool a b =
+  reflect-less a b
+    | IsStrictlyLess _ = True
+    | IsNotLess _ = False
+
+less-decision-reflexive-failure : (n : Nat) →
+  ReflectedLess n n
+less-decision-reflexive-failure n = reflect-less n n
+
+
+;;; II. Constructing a proof, not merely inspecting a division
+
+data ReflectedDivision (n d : Nat) :: Set
+  ProvenDivision : Euclidean n d → ReflectedDivision n d
+  RejectedDivision : DivisionFault → ReflectedDivision n d
+
+||| Compare the equation with the canonical reflected Nat comparator,
+||| then decide the strict remainder proposition by structural recursion.
+||| The `SameNat` case carries a real n ≡ r + q*d proof.
+reflect-division : (n d : Nat) → Division → ReflectedDivision n d
+reflect-division n Z _ = RejectedDivision ZeroDivisor
+reflect-division n d (Divided q r) =
+  reflect-nat n (r + q * d)
+    | OtherNat _ _ =
+        RejectedDivision (ReconstructedNumberMismatch n (r + q * d))
+    | SameNat equation _ =
+        reflect-less r d
+          | IsNotLess _ = RejectedDivision (RemainderOutsideDivisor r d)
+          | IsStrictlyLess bound =
+              ProvenDivision (EuclideanResult q r equation bound)
+
+||| Even when the producer is buggy, the proof constructor can reject it.
+reflect-original-division : (n d : Nat) → ReflectedDivision n d
+reflect-original-division n Z = RejectedDivision ZeroDivisor
+reflect-original-division n d =
+  reflect-division n d (divide-positive n d)
+
+||| This projection discards failure details while retaining the full
+||| indexed equality and bound in its success case.
+construct-division : (n d : Nat) → Maybe (Euclidean n d)
+construct-division n d =
+  reflect-original-division n d
+    | ProvenDivision proof = Just proof
+    | RejectedDivision _ = Nothing
+
+
+;;; III. Dependent projection: certificates can be used algebraically
+
+proven-quotient : {n d : Nat} → Euclidean n d → Nat
+proven-quotient = quotient-proof
+
+proven-remainder : {n d : Nat} → Euclidean n d → Nat
+proven-remainder = remainder-proof
+
+proven-decomposition : {n d : Nat} → (p : Euclidean n d) →
+  n ≡ proven-remainder p + proven-quotient p * d
+proven-decomposition (EuclideanResult _ _ proof _) = proof
+
+proven-remainder-bounded : {n d : Nat} → (p : Euclidean n d) →
+  LessThan (proven-remainder p) d
+proven-remainder-bounded (EuclideanResult _ _ _ bound) = bound
+
+||| The zero divisor is impossible for any Euclidean witness: the bound
+||| would inhabit LessThan r 0, whose constructors prohibit that.
+no-less-than-zero : (r : Nat) → LessThan r 0 → ⊥
+no-less-than-zero Z ()
+no-less-than-zero (S r) ()
+
+no-zero-divisor : (n : Nat) → Euclidean n 0 → ⊥
+no-zero-divisor n (EuclideanResult _ r _ bound) =
+  no-less-than-zero r bound
+
+||| Example: a successfully constructed witness is never a proof of
+||| 5 / 2 = 17; it fixes the unique q and bounded r through n = q*d+r.
+example-seven-div-two : Euclidean 7 2
+example-seven-div-two =
+  EuclideanResult 3 1 refl (SucLess ZeroLess)
+
+example-eight-div-two : Euclidean 8 2
+example-eight-div-two =
+  EuclideanResult 4 0 refl ZeroLess
+
+example-zero-div-three : Euclidean 0 3
+example-zero-div-three =
+  EuclideanResult 0 0 refl ZeroLess
+
+||| Useful proof-construction smoke test, not a universal theorem about
+||| the executable divider's termination.
+example-quotient-seven : quotient-proof example-seven-div-two ≡ 3
+example-quotient-seven = refl
+
+example-remainder-seven : remainder-proof example-seven-div-two ≡ 1
+example-remainder-seven = refl
+
+
+;;; IV. Original versus proposed results: never trust uninspected output
+
+data OriginalAgreement :: Set
+  AgreedDivision : Nat → Nat → Nat → Nat → OriginalAgreement
+
+check-division-agreement : Nat → Nat → Division →
+  Either DivisionFault OriginalAgreement
+check-division-agreement n Z _ = Left ZeroDivisor
+check-division-agreement n d proposal =
+  check-division-result n d proposal
+    | Left fault = Left fault
+    | Right (DivisionEvidenceOf _ _ proposedQ proposedR) =
+        check-original-division n d
+          | Left fault = Left fault
+          | Right (DivisionEvidenceOf _ _ actualQ actualR)
+            | proposedQ /= actualQ -> Left (AlteredQuotient proposedQ actualQ)
+            | proposedR /= actualR -> Left (AlteredRemainder proposedR actualR)
+            | otherwise -> Right (AgreedDivision n d actualQ actualR)
+
+||| Recompute, and verify the full equation on readback.
+agreement-readback : OriginalAgreement → Bool
+agreement-readback (AgreedDivision n d q r) =
+  check-division-agreement n d (Divided q r)
+    | Right (AgreedDivision _ _ agreedQ agreedR) =
+        agreedQ == q and agreedR == r
+    | Left _ = False
+
+
+;;; V. The surviving universal mathematical obligation
+
+| Success of `construct-division n d` proves the Euclidean contract for
+| THAT input, because equality reflection and less-than induction build
+| its constructors. A theorem stating that construct-division succeeds
+| for every n and positive d still requires termination and correctness
+| of divide-positive's doubling/subtraction recursion. Do not identify
+| this statement with the weaker fact that the checker is sound.

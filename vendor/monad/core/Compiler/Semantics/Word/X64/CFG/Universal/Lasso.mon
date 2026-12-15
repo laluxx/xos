@@ -1,0 +1,388 @@
+;;; Lasso.mon --- Concrete repeatable control-flow cycles and productivity
+
+:author   Laluxx
+:version  0.16.0
+:keywords lassos orbit repetition nontermination deterministic programs
+
+;;; Commentary:
+
+| A repeated LABEL is not a lasso. The complete source configuration and
+| complete native configuration must recur, with the same valuation and
+| a nonempty path of real machine transitions. The path is checked on
+| both original transition systems, never on a synthetic graph.
+|
+| A lasso is a sufficient (not necessary) witness of divergence. Programs
+| with ever-increasing counters can diverge without visiting the same
+| complete state. The executable checker establishes one concrete orbit.
+|
+| LassoProof below additionally demands identity-typed equality of the
+| endpoints and exact operational premises. A successful Bool check does
+| not construct such a theorem in a total dependent type theory.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Proof
+import Compiler.Semantics.Word.X64.CFG.Progress
+import Compiler.Semantics.Word.X64.CFG.Universal.Microstep
+import Compiler.Semantics.Word.X64.CFG.Universal.Prefix
+
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.X64.Denotation
+module Compiler.Semantics.Word.X64.CFG.Universal.Lasso where
+
+
+;;; I. The stem may be empty, but the cycle may not
+
+data LassoFault :: Set
+  LassoPrefixFault : PrefixFault → LassoFault
+  LassoEmptyCycle : LassoFault
+  LassoSourceMismatch : LassoFault
+  LassoTargetMismatch : LassoFault
+  LassoNotRelated : LassoFault
+  LassoNotRunning : LassoFault
+  LassoNoProgress : LassoFault
+  LassoWrongStem : LassoFault
+  LassoWrongPeriod : LassoFault
+  LassoWrongValuation : LassoFault
+  LassoChangedInitialState : LassoFault
+  LassoCorruptedClaim : LassoFault
+  LassoForgedSourceCost : LassoFault
+  LassoForgedTargetCost : LassoFault
+  LassoWrongVisibleEvents : LassoFault
+  LassoIllFormedShape : LassoFault
+  LassoAlreadyReturned : LassoFault
+  LassoAlreadyTrapped : LassoFault
+
+
+data CheckedLasso :: Set
+  ConcreteLasso : MicroCFGPrefix → MicroCFGPrefix → CheckedLasso
+
+lasso-stem : CheckedLasso → MicroCFGPrefix
+lasso-stem (ConcreteLasso stem _) = stem
+
+lasso-cycle : CheckedLasso → MicroCFGPrefix
+lasso-cycle (ConcreteLasso _ cycle) = cycle
+
+lasso-source-period : CheckedLasso → Nat
+lasso-source-period lasso = prefix-source-steps (lasso-cycle lasso)
+
+lasso-target-period : CheckedLasso → Nat
+lasso-target-period lasso = prefix-target-steps (lasso-cycle lasso)
+
+lasso-block-period : CheckedLasso → Nat
+lasso-block-period lasso = prefix-blocks (lasso-cycle lasso)
+
+lasso-observable-period : CheckedLasso → List ControlAction
+lasso-observable-period lasso = prefix-visible (lasso-cycle lasso)
+
+lasso-entry-source : CheckedLasso → AbstractConfiguration
+lasso-entry-source lasso = prefix-initial-source (lasso-stem lasso)
+
+lasso-entry-target : CheckedLasso → NativeConfiguration
+lasso-entry-target lasso = prefix-initial-target (lasso-stem lasso)
+
+lasso-loop-source : CheckedLasso → AbstractConfiguration
+lasso-loop-source lasso = prefix-final-source (lasso-stem lasso)
+
+lasso-loop-target : CheckedLasso → NativeConfiguration
+lasso-loop-target lasso = prefix-final-target (lasso-stem lasso)
+
+
+;;; II. State identity, not merely equality of program counters
+
+cycle-source-closes? : MicroCFGPrefix → Bool
+cycle-source-closes? prefix =
+  abstract-configuration-equal?
+    (prefix-initial-source prefix) (prefix-final-source prefix)
+
+cycle-target-closes? : MicroCFGPrefix → Bool
+cycle-target-closes? prefix =
+  native-configuration-equal?
+    (prefix-initial-target prefix) (prefix-final-target prefix)
+
+cycle-is-live? : MicroCFGPrefix → Bool
+cycle-is-live? prefix =
+  abstract-running? (prefix-final-source prefix) and
+  native-running? (prefix-final-target prefix) and
+  not (prefix-complete? prefix)
+
+cycle-makes-progress? : MicroCFGPrefix → Bool
+cycle-makes-progress? prefix =
+  0 < prefix-blocks prefix and
+  0 < prefix-source-steps prefix and
+  0 < prefix-target-steps prefix and
+  prefix-productivity? prefix
+
+cycle-valid? : MicroCFGPrefix → Bool
+cycle-valid? prefix =
+  cycle-is-live? prefix and
+  cycle-source-closes? prefix and
+  cycle-target-closes? prefix and
+  cycle-makes-progress? prefix
+
+stem-joins-cycle? : MicroCFGPrefix → MicroCFGPrefix → Bool
+stem-joins-cycle? stem cycle =
+  same-valuation? (prefix-rho stem) (prefix-rho cycle) and
+  abstract-configuration-equal?
+    (prefix-final-source stem) (prefix-initial-source cycle) and
+  native-configuration-equal?
+    (prefix-final-target stem) (prefix-initial-target cycle)
+
+
+;;; III. Construct lasso by fresh replay, not claim acceptance
+
+check-lasso : Nat → Nat → Valuation → List RegisterBinding →
+              MachineCFG → NativeProgram →
+              AbstractConfiguration → NativeConfiguration →
+              Either LassoFault CheckedLasso
+check-lasso stemFuel loopFuel rho bindings machine native source target
+  | loopFuel == 0 = Left LassoEmptyCycle
+  | otherwise =
+      check-micro-prefix stemFuel rho bindings machine native source target
+        | Left fault = Left (LassoPrefixFault fault)
+        | Right stem
+          | not (abstract-running? (prefix-final-source stem)) =
+              Left LassoAlreadyReturned
+          | not (native-running? (prefix-final-target stem)) =
+              Left LassoAlreadyTrapped
+          | otherwise =
+              check-micro-prefix loopFuel rho bindings machine native
+                (prefix-final-source stem) (prefix-final-target stem)
+                | Left fault = Left (LassoPrefixFault fault)
+                | Right cycle =
+                    accept-lasso stem cycle
+
+accept-lasso : MicroCFGPrefix → MicroCFGPrefix →
+               Either LassoFault CheckedLasso
+accept-lasso stem cycle
+  | not (stem-joins-cycle? stem cycle) = Left LassoWrongStem
+  | not (cycle-is-live? cycle) = Left LassoNotRunning
+  | not (cycle-source-closes? cycle) = Left LassoSourceMismatch
+  | not (cycle-target-closes? cycle) = Left LassoTargetMismatch
+  | not (cycle-makes-progress? cycle) = Left LassoNoProgress
+  | otherwise = Right (ConcreteLasso stem cycle)
+
+
+;;; IV. Independent readback when a lasso is provided by a compiler pass
+
+verify-lasso : List RegisterBinding → MachineCFG → NativeProgram →
+               CheckedLasso → Either LassoFault CheckedLasso
+verify-lasso bindings machine native (ConcreteLasso stem cycle) =
+  verify-micro-prefix bindings machine native stem
+    | Left fault = Left (LassoPrefixFault fault)
+    | Right actualStem =
+        verify-micro-prefix bindings machine native cycle
+          | Left fault = Left (LassoPrefixFault fault)
+          | Right actualCycle
+            | not (same-micro-prefix? stem actualStem) =
+                Left LassoCorruptedClaim
+            | not (same-micro-prefix? cycle actualCycle) =
+                Left LassoCorruptedClaim
+            | otherwise = accept-lasso actualStem actualCycle
+
+
+;;; V. Periodic observations and clock arithmetic
+
+repeat-events : Nat → List ControlAction → List ControlAction
+repeat-events Z _ = []
+repeat-events (S n) period = period ++ repeat-events n period
+
+repeat-source-cost : Nat → CheckedLasso → Nat
+repeat-source-cost Z _ = 0
+repeat-source-cost (S n) lasso =
+  lasso-source-period lasso + repeat-source-cost n lasso
+
+repeat-target-cost : Nat → CheckedLasso → Nat
+repeat-target-cost Z _ = 0
+repeat-target-cost (S n) lasso =
+  lasso-target-period lasso + repeat-target-cost n lasso
+
+repeat-block-count : Nat → CheckedLasso → Nat
+repeat-block-count Z _ = 0
+repeat-block-count (S n) lasso =
+  lasso-block-period lasso + repeat-block-count n lasso
+
+period-observations : Nat → CheckedLasso → List ControlAction
+period-observations iterations lasso =
+  repeat-events iterations (lasso-observable-period lasso)
+
+lasso-observation-prefix : Nat → CheckedLasso → List ControlAction
+lasso-observation-prefix iterations lasso =
+  prefix-visible (lasso-stem lasso) ++ period-observations iterations lasso
+
+
+;;; VI. Reproduce each period on the ORIGINAL CFGs
+
+replay-periods : Nat → List RegisterBinding →
+                 MachineCFG → NativeProgram → CheckedLasso →
+                 Either LassoFault (List MicroCFGPrefix)
+replay-periods Z _ _ _ _ = Right []
+replay-periods (S n) bindings machine native lasso =
+  verify-lasso bindings machine native lasso
+    | Left fault = Left fault
+    | Right verified =
+        check-micro-prefix (lasso-block-period verified)
+          (prefix-rho (lasso-cycle verified)) bindings machine native
+          (prefix-initial-source (lasso-cycle verified))
+          (prefix-initial-target (lasso-cycle verified))
+            | Left fault = Left (LassoPrefixFault fault)
+            | Right reexecuted
+              | not (cycle-valid? reexecuted) = Left LassoWrongPeriod
+              | otherwise =
+                  replay-periods n bindings machine native verified
+                    | Left fault = Left fault
+                    | Right rest = Right (reexecuted ∷ rest)
+
+replay-period-count : List MicroCFGPrefix → Nat
+replay-period-count [] = 0
+replay-period-count (_ ∷ rest) = S (replay-period-count rest)
+
+sum-period-source : List MicroCFGPrefix → Nat
+sum-period-source [] = 0
+sum-period-source (period ∷ rest) =
+  prefix-source-steps period + sum-period-source rest
+
+sum-period-target : List MicroCFGPrefix → Nat
+sum-period-target [] = 0
+sum-period-target (period ∷ rest) =
+  prefix-target-steps period + sum-period-target rest
+
+sum-period-blocks : List MicroCFGPrefix → Nat
+sum-period-blocks [] = 0
+sum-period-blocks (period ∷ rest) =
+  prefix-blocks period + sum-period-blocks rest
+
+
+;;; VII. A repetition certificate carries all observable equality checks
+
+data RepeatCertificate :: Set
+  Repeated : CheckedLasso → Nat → List MicroCFGPrefix →
+             Nat → Nat → List ControlAction → RepeatCertificate
+
+repeat-certificate-count : RepeatCertificate → Nat
+repeat-certificate-count (Repeated _ n _ _ _ _) = n
+
+repeat-certificate-source : RepeatCertificate → Nat
+repeat-certificate-source (Repeated _ _ _ source _ _) = source
+
+repeat-certificate-target : RepeatCertificate → Nat
+repeat-certificate-target (Repeated _ _ _ _ target _) = target
+
+repeat-certificate-actions : RepeatCertificate → List ControlAction
+repeat-certificate-actions (Repeated _ _ _ _ _ actions) = actions
+
+check-repetitions : Nat → List RegisterBinding → MachineCFG →
+                    NativeProgram → CheckedLasso →
+                    Either LassoFault RepeatCertificate
+check-repetitions n bindings machine native lasso =
+  verify-lasso bindings machine native lasso
+    | Left fault = Left fault
+    | Right checked =
+        replay-periods n bindings machine native checked
+          | Left fault = Left fault
+          | Right periods
+            | replay-period-count periods /= n = Left LassoWrongPeriod
+            | sum-period-source periods /= repeat-source-cost n checked =
+                Left LassoForgedSourceCost
+            | sum-period-target periods /= repeat-target-cost n checked =
+                Left LassoForgedTargetCost
+            | not (same-actions? (concat-visible periods)
+                                 (period-observations n checked)) =
+                Left LassoWrongVisibleEvents
+            | otherwise =
+                Right (Repeated checked n periods
+                  (sum-period-source periods) (sum-period-target periods)
+                  (concat-visible periods))
+
+concat-visible : List MicroCFGPrefix → List ControlAction
+concat-visible [] = []
+concat-visible (p ∷ rest) = prefix-visible p ++ concat-visible rest
+
+
+;;; VIII. Proof-relevant periodicity: an actual constructive cycle theorem
+
+| A positive finite cycle closes on the VERY SAME indexed source and
+| target configurations. The first square and the tail are actual
+| BlockCommutes/CoupledCFG derivations, not Boolean checking claims.
+| Repetition is a structurally recursive proof on the requested number
+| of iterations. This establishes every finite cycle prefix, conditional
+| on a truly inhabited one-lap proof. It has no unproved coinduction axiom.
+
+
+data LassoProof (rho : Valuation) (bindings : List RegisterBinding)
+                (machine : MachineCFG) (native : NativeProgram)
+                (startS : AbstractConfiguration)
+                (startT : NativeConfiguration)
+                (event : ControlAction) (events : List ControlAction) :: Set
+  ExactOrbit :
+    (middleS : AbstractConfiguration) →
+    (middleT : NativeConfiguration) →
+    (sourceBlock : MachineBlock) →
+    (targetBlock : NativeBlock) →
+    (body : List Instruction) →
+    BlockCommutes rho bindings machine native sourceBlock targetBlock
+                  startS middleS startT middleT event →
+    CoupledCFG rho bindings machine native
+               middleS middleT events startS startT →
+    body-without-epilogue targetBlock ≡ Just body →
+    LassoProof rho bindings machine native startS startT event events
+
+
+;;; IX. The single-cycle theorem is just the constructor's premises
+
+one-lap :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {startS : AbstractConfiguration} {startT : NativeConfiguration}
+  {event : ControlAction} {events : List ControlAction} →
+  LassoProof rho bindings machine native startS startT event events →
+  CoupledCFG rho bindings machine native startS startT
+             (event ∷ events) startS startT
+one-lap (ExactOrbit middleS middleT sourceBlock targetBlock body first tail _) =
+  CoupledCFGNext sourceBlock targetBlock _ first tail
+
+
+;;; X. A closed cycle has arbitrary finite repetitions, constructively
+
+repeat-lap :
+  {rho : Valuation} {bindings : List RegisterBinding}
+  {machine : MachineCFG} {native : NativeProgram}
+  {startS : AbstractConfiguration} {startT : NativeConfiguration}
+  {event : ControlAction} {events : List ControlAction} →
+  (n : Nat) →
+  LassoProof rho bindings machine native startS startT event events →
+  CoupledCFG rho bindings machine native startS startT
+             (repeat-events n (event ∷ events)) startS startT
+repeat-lap Z (ExactOrbit _ _ _ _ _ first _ _) =
+  CoupledCFGDone (square-before-related first)
+repeat-lap (S n) orbit =
+  compose-cfg (one-lap orbit) (repeat-lap n orbit)
+
+
+;;; XI. Stronger than bounded simulation, weaker than compiler-wide proof
+
+| repeat-lap n proves a path with n complete source block cycles and n
+| equally labelled target cycles for arbitrary n. The first step of each
+| cycle contains a real native block and nonempty target work.
+|
+| It does NOT establish that *every* compiled program has such a cycle:
+| some programs terminate; others diverge through nonperiodic states.
+| Nor does it imply bit-accurate native microstep execution without the
+| local progress/big-step correspondence premises. The generalized
+| all-prefix theorem lives in Universal.Theorem and quantifies over every
+| admitted source step via an explicit universal simulation rule.
+
+;;; End of Lasso.mon

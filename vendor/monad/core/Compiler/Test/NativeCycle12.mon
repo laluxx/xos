@@ -1,0 +1,122 @@
+;;; NativeCycle12.mon --- Direct-call and tail-call machine-byte canaries
+
+:author Laluxx
+:version 0.12.0
+:keywords CakeML lab_to_target pure-word x86-64 ELF64
+
+;;; Commentary:
+
+| This canary constructs an accepted first-order closure with no captures
+| and one integral argument. The LabLang-to-x64 path preserves its code
+| table as a real callable machine function and installs an ELF64 object.
+| Forged owner IDs, foreign effects and oversized/unsupported ABI requests
+| are rejected by the independent admission relation. These source tests
+| have not been natively compiled by monadc in the current environment.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.WordRecursive
+import Compiler.IR.StackRecursive
+import Compiler.IR.LabRecursive
+import Compiler.IR.NativeLab
+import Compiler.Pass.StackToLab.Flatten
+import Compiler.Pass.LabToX64.Layout
+import Compiler.Proof.LabToX64.Admission
+import Compiler.Proof.LabToX64.Audit
+import Compiler.X64.Object.ELF
+
+module Compiler.Test.NativeCycle12 where
+
+
+;;; I. Main calls one separately installed scalar code section
+
+native-cycle-code : StackCode
+native-cycle-code =
+  SCode 20 112 [] [WordFormalAt 10 42 Unsigned64] Unsigned64
+    [SExecute (SPrimitive (WordBoundAt 3 16 Unsigned64) Copy
+      [WParameter 10 42])]
+    (SReturn (WLocal 3 16))
+
+
+native-cycle-source : StackProgram
+native-cycle-source =
+  SProgram "cycle12-native-direct" [] [] Unsigned64 [native-cycle-code]
+    [ SSave 7 112 []
+    , SCall (WordBoundAt 5 24 Unsigned64) 112 7
+        [WConstant (pos 13)] (StackSlots 0 [])
+    ] (SReturn (WLocal 5 24))
+
+
+native-cycle-lab : LabProgram
+native-cycle-lab = lab-flatten-program native-cycle-source
+
+
+native-cycle-admissible? : Bool
+native-cycle-admissible? = native-admission-accepts? native-cycle-lab
+
+
+native-cycle-native : Either NativeLayoutFailure NativeProgram
+native-cycle-native = native-select-program native-cycle-lab
+
+
+native-cycle-image-audited? : Bool
+native-cycle-image-audited? =
+  native-cycle-native
+    | Left _ = False
+    | Right target =
+        native-install-program target
+          | Left _ = False
+          | Right image = native-image-audit? native-cycle-lab target image
+
+
+native-cycle-has-direct-call? : Bool
+native-cycle-has-direct-call? =
+  native-cycle-native
+    | Left _ = False
+    | Right target =
+        native-install-program target
+          | Left _ = False
+          | Right image = length (native-image-patches image) >= 3
+
+
+;;; II. A dynamic or captured closure is deliberately outside this ABI
+
+native-cycle-captured-code : StackCode
+native-cycle-captured-code =
+  SCode 20 112 [WordFormalAt 9 38 Unsigned64]
+    [WordFormalAt 10 42 Unsigned64] Unsigned64 []
+    (SReturn (WParameter 10 42))
+
+
+native-cycle-captured-source : StackProgram
+native-cycle-captured-source =
+  SProgram "cycle12-rejected-capture" [] [] Unsigned64
+    [native-cycle-captured-code]
+    [SSave 7 112 [WConstant (pos 9)]]
+    (SReturn (WConstant (pos 0)))
+
+
+native-cycle-capture-rejected? : Bool
+native-cycle-capture-rejected? =
+  not (native-admission-accepts?
+    (lab-flatten-program native-cycle-captured-source))
+
+
+native-cycle-ffi-source : StackProgram
+native-cycle-ffi-source =
+  SProgram "cycle12-rejected-ffi" []
+    [ForeignWord "external" [] Unsigned64] Unsigned64 []
+    [SExecute (SForeign (WordBoundAt 3 16 Unsigned64) "external" [])]
+    (SReturn (WLocal 3 16))
+
+
+native-cycle-ffi-rejected? : Bool
+native-cycle-ffi-rejected? =
+  not (native-admission-accepts?
+    (lab-flatten-program native-cycle-ffi-source))

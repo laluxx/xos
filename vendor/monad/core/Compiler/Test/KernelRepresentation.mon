@@ -1,0 +1,446 @@
+;;; KernelRepresentation.mon --- Hostile Cycle 11 representation canaries
+
+:author Laluxx
+:version 0.11.0
+:keywords compiler kernel proof-erasure representation backend host-axioms
+
+;;; Commentary:
+
+ These programs exercise the new conditional Core-to-word gate without
+ fabricating a kernel typing derivation. Synthetic nominal globals 10/11/12
+ are used to test deterministic representation checks. They are NOT assumed
+ to exist in SigNil. The last canaries assert that an actual kernel replay
+ must refuse this invented signature, even if all structural checks pass.
+
+ A positive structural canary is intentionally weaker than an end-to-end
+ native compilation test. It checks only that the conditional representation
+ relation, erasure audit and runtime type checker all agree. A future real
+ core-primitive signature can replace these synthetic ids; the trusted host
+ semantics will still be an explicit obligation to be discharged separately.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Frontend.Kernel.Source
+import Compiler.Frontend.Kernel.Driver
+import Compiler.Frontend.Kernel.Representation.World
+import Compiler.Frontend.Kernel.Representation.Registry
+import Compiler.Frontend.Kernel.Representation.Types
+import Compiler.Frontend.Kernel.Representation.Correspondence
+import Compiler.Frontend.Kernel.Representation.Witness
+
+module Compiler.Test.KernelRepresentation where
+
+
+;;; I. Exact nominal word anchors and source operations
+
+word-type : Term 0
+word-type = Global 10
+
+other-word-type : Term 0
+other-word-type = Global 11
+
+bool-type : Term 0
+bool-type = Global 12
+
+word-param-zero : KernelAnchor 0
+word-param-zero = KernelOriginal (Global 100) word-type
+
+word-param-one : KernelAnchor 0
+word-param-one = KernelOriginal (Global 101) word-type
+
+boolean-param : KernelAnchor 0
+boolean-param = KernelOriginal (Global 102) bool-type
+
+word-add-term : Term 0
+word-add-term = App (App (Global 50) (Global 100)) (Global 101)
+
+word-add-anchor : KernelAnchor 0
+word-add-anchor = KernelOriginal word-add-term word-type
+
+word-other-anchor : KernelAnchor 0
+word-other-anchor = KernelOriginal word-add-term other-word-type
+
+word-root-anchor : KernelAnchor 0
+word-root-anchor = KernelOriginal (Global 80) word-type
+
+word-literal-zero : KernelAnchor 0
+word-literal-zero = KernelOriginal (Global 110) word-type
+
+word-literal-one : KernelAnchor 0
+word-literal-one = KernelOriginal (Global 111) word-type
+
+bool-root : KernelAnchor 0
+bool-root = KernelOriginal (Global 81) bool-type
+
+basic-word-world : RepresentationWorld 0
+basic-word-world =
+  World [Bridge 10 SignedWrap64]
+        [PrimitiveBridge 50 Add]
+        [] [] word-type
+
+word-literal-world : RepresentationWorld 0
+word-literal-world =
+  World [Bridge 10 SignedWrap64]
+        [PrimitiveBridge 50 Add]
+        []
+        [LiteralBridgeEntry 0 Signed64 word-literal-zero,
+         LiteralBridgeEntry 1 Signed64 word-literal-one]
+        word-type
+
+
+;;; II. Positive correspondence: exact application and return type
+
+source-represented-add : SourceFunction 0
+source-represented-add =
+  SourceFunctionBody "represented_add" 1 word-root-anchor
+    [ SourceWordParameter (RuntimeParam 0 Signed64) word-param-zero
+    , SourceWordParameter (RuntimeParam 1 Signed64) word-param-one ]
+    [] Signed64
+    [ SourceBasicBlock 1 []
+        [SourcePrimitive (RuntimeBind 3 Signed64) word-add-anchor Add
+          [WordArgument (ParamAtom 0), WordArgument (ParamAtom 1)]]
+        (SourceReturn (WordArgument (LocalAtom 3))) ]
+
+represented-add-hir : RuntimeFunction
+represented-add-hir =
+  HFunction "represented_add" 1
+    [RuntimeParam 0 Signed64, RuntimeParam 1 Signed64] [] Signed64
+    [HBlock 1 []
+      [HPrimitive (RuntimeBind 3 Signed64) Add
+         [ParamAtom 0, ParamAtom 1]]
+      (HReturn (LocalAtom 3))]
+
+represented-add-registry? : Bool
+represented-add-registry? = world-registers? basic-word-world
+
+represented-add-types? : Bool
+represented-add-types? =
+  check-representation-types basic-word-world source-represented-add
+    | Left _ = False
+    | Right _ = True
+
+represented-add-correspondence? : Bool
+represented-add-correspondence? =
+  source-corresponds? basic-word-world source-represented-add
+
+represented-add-projection? : Bool
+represented-add-projection? =
+  source-is-representable? basic-word-world source-represented-add
+
+represented-add-accounting? : Bool
+represented-add-accounting? =
+  check-representation basic-word-world source-represented-add
+    | Left _ = False
+    | Right checked =
+        representation-goals-complete? checked and
+        representation-preserves-source-ledger? checked and
+        representation-new-goals checked == 2 and
+        represented-host-assumptions checked == 2 and
+        represented-parameter-count checked == 2
+
+
+;;; III. Syntactic forgery: different primitive head or operand order
+
+source-forged-operation : SourceFunction 0
+source-forged-operation =
+  SourceFunctionBody "forged_add" 1 word-root-anchor
+    [ SourceWordParameter (RuntimeParam 0 Signed64) word-param-zero
+    , SourceWordParameter (RuntimeParam 1 Signed64) word-param-one ]
+    [] Signed64
+    [ SourceBasicBlock 1 []
+        [SourcePrimitive (RuntimeBind 3 Signed64)
+          (KernelOriginal (App (App (Global 99) (Global 100)) (Global 101))
+                          word-type)
+          Add [WordArgument (ParamAtom 0), WordArgument (ParamAtom 1)]]
+        (SourceReturn (WordArgument (LocalAtom 3))) ]
+
+source-forged-operand-order : SourceFunction 0
+source-forged-operand-order =
+  SourceFunctionBody "reversed_core_application" 1 word-root-anchor
+    [ SourceWordParameter (RuntimeParam 0 Signed64) word-param-zero
+    , SourceWordParameter (RuntimeParam 1 Signed64) word-param-one ]
+    [] Signed64
+    [ SourceBasicBlock 1 []
+        [SourcePrimitive (RuntimeBind 3 Signed64) word-add-anchor Add
+          [WordArgument (ParamAtom 1), WordArgument (ParamAtom 0)]]
+        (SourceReturn (WordArgument (LocalAtom 3))) ]
+
+forged-primitive-global-rejected? : Bool
+forged-primitive-global-rejected? =
+  source-correspondence-rejects? basic-word-world source-forged-operation
+
+forged-primitive-argument-rejected? : Bool
+forged-primitive-argument-rejected? =
+  source-correspondence-rejects? basic-word-world
+                                source-forged-operand-order
+
+
+;;; IV. Wrong Core representation despite the same eight-byte ABI
+
+source-unit-as-signed : SourceFunction 0
+source-unit-as-signed =
+  SourceFunctionBody "unit_as_signed" 1 word-root-anchor
+    [SourceWordParameter (RuntimeParam 0 Signed64)
+      (KernelOriginal Trivial Unit)]
+    [] Signed64
+    [SourceBasicBlock 1 [] []
+      (SourceReturn (WordArgument (ParamAtom 0)))]
+
+unit-as-signed-rejected? : Bool
+unit-as-signed-rejected? =
+  source-is-unrepresentable? basic-word-world source-unit-as-signed
+
+source-foreign-type-cast : SourceFunction 0
+source-foreign-type-cast =
+  SourceFunctionBody "nominal_cast" 1 word-root-anchor
+    [SourceWordParameter (RuntimeParam 0 Signed64)
+      (KernelOriginal (Global 100) other-word-type)]
+    [] Signed64
+    [SourceBasicBlock 1 [] [] (SourceReturn (WordArgument (ParamAtom 0)))]
+
+both-signed-world : RepresentationWorld 0
+both-signed-world =
+  World [Bridge 10 SignedWrap64, Bridge 11 SignedWrap64]
+        [] [] [] word-type
+
+nominal-cast-rejected? : Bool
+nominal-cast-rejected? =
+  source-is-unrepresentable? both-signed-world source-foreign-type-cast
+
+
+;;; V. Foreign calls carry exact Core formals and remain ordered effects
+
+proof-anchor : KernelAnchor 0
+proof-anchor = KernelOriginal (Global 201) Unit
+
+foreign-result : KernelAnchor 0
+foreign-result =
+  KernelOriginal (App (App (Global 60) (Global 201)) (Global 100)) word-type
+
+foreign-source : SourceFunction 0
+foreign-source =
+  SourceFunctionBody "foreign_with_proof" 1 word-root-anchor
+    [SourceErasedParameter 9 proof-anchor,
+     SourceWordParameter (RuntimeParam 0 Signed64) word-param-zero]
+    [SourceExternal "foreign_word"
+      [ProofFormal proof-anchor, WordFormal Signed64] Signed64]
+    Signed64
+    [SourceBasicBlock 1 []
+      [SourceCall (RuntimeBind 3 Signed64) foreign-result "foreign_word"
+        [ProofArgument (ProofParameter 9), WordArgument (ParamAtom 0)]]
+      (SourceReturn (WordArgument (LocalAtom 3)))]
+
+foreign-world : RepresentationWorld 0
+foreign-world =
+  World [Bridge 10 SignedWrap64] []
+        [ForeignBridgeEntry "foreign_word" 60 [Nothing, Just word-type] word-type]
+        [] word-type
+
+foreign-corresponds? : Bool
+foreign-corresponds? = source-corresponds? foreign-world foreign-source
+
+foreign-is-represented? : Bool
+foreign-is-represented? = source-is-representable? foreign-world foreign-source
+
+foreign-proof-order-bad : SourceFunction 0
+foreign-proof-order-bad =
+  SourceFunctionBody "foreign_with_proof" 1 word-root-anchor
+    [SourceErasedParameter 9 proof-anchor,
+     SourceWordParameter (RuntimeParam 0 Signed64) word-param-zero]
+    [SourceExternal "foreign_word"
+      [ProofFormal proof-anchor, WordFormal Signed64] Signed64]
+    Signed64
+    [SourceBasicBlock 1 []
+      [SourceCall (RuntimeBind 3 Signed64) foreign-result "foreign_word"
+        [WordArgument (ParamAtom 0), ProofArgument (ProofParameter 9)]]
+      (SourceReturn (WordArgument (LocalAtom 3)))]
+
+foreign-erasure-mask-rejected? : Bool
+foreign-erasure-mask-rejected? =
+  source-is-unrepresentable? foreign-world foreign-proof-order-bad
+
+foreign-incorrect-identity : RepresentationWorld 0
+foreign-incorrect-identity =
+  World [Bridge 10 SignedWrap64] []
+        [ForeignBridgeEntry "foreign_word" 61 [Nothing, Just word-type] word-type]
+        [] word-type
+
+foreign-global-identity-rejected? : Bool
+foreign-global-identity-rejected? =
+  source-correspondence-rejects? foreign-incorrect-identity foreign-source
+
+foreign-bad-formal-mask : RepresentationWorld 0
+foreign-bad-formal-mask =
+  World [Bridge 10 SignedWrap64] []
+        [ForeignBridgeEntry "foreign_word" 60 [Just word-type, Nothing] word-type]
+        [] word-type
+
+foreign-formal-mask-rejected? : Bool
+foreign-formal-mask-rejected? =
+  source-is-unrepresentable? foreign-bad-formal-mask foreign-source
+
+
+;;; VI. Every word literal requires a typed, exact registration
+
+source-with-literal : SourceFunction 0
+source-with-literal =
+  SourceFunctionBody "constant_return" 1 word-root-anchor [] [] Signed64
+    [SourceBasicBlock 1 [] []
+      (SourceReturn (WordArgument (LiteralAtom 1)))]
+
+unregistered-literal-rejected? : Bool
+unregistered-literal-rejected? =
+  source-is-unrepresentable? basic-word-world source-with-literal
+
+registered-literal-accepted-structurally? : Bool
+registered-literal-accepted-structurally? =
+  source-is-representable? word-literal-world source-with-literal
+
+wrong-literal-core-type : RepresentationWorld 0
+wrong-literal-core-type =
+  World [Bridge 10 SignedWrap64] [] []
+        [LiteralBridgeEntry 1 Signed64
+          (KernelOriginal (Global 111) Unit)] word-type
+
+wrong-literal-type-rejected? : Bool
+wrong-literal-type-rejected? =
+  world-rejects? wrong-literal-core-type
+
+pointer-literal-world : RepresentationWorld 0
+pointer-literal-world =
+  World [Bridge 10 SignedWrap64, Bridge 20 OpaqueAddress64] [] []
+        [LiteralBridgeEntry 27 Pointer64
+          (KernelOriginal (Global 210) (Global 20))] word-type
+
+nonzero-address-literal-rejected? : Bool
+nonzero-address-literal-rejected? =
+  world-rejects? pointer-literal-world
+
+
+;;; VII. Distinct source types cannot be merged through a phi edge
+
+source-invalid-phi-cast : SourceFunction 0
+source-invalid-phi-cast =
+  SourceFunctionBody "phi_cast" 1 word-root-anchor
+    [SourceWordParameter (RuntimeParam 0 Signed64) word-param-zero]
+    [] Signed64
+    [SourceBasicBlock 1 [] []
+       (SourceJump (TargetWithEvidence 2 [WordArgument (ParamAtom 0)])),
+     SourceBasicBlock 2
+       [SourceWordBinder (RuntimeBind 3 Signed64)
+         (KernelOriginal (Global 103) other-word-type)]
+       [] (SourceReturn (WordArgument (LocalAtom 3)))]
+
+phi-nominal-cast-rejected? : Bool
+phi-nominal-cast-rejected? =
+  source-correspondence-rejects? both-signed-world source-invalid-phi-cast
+
+
+;;; VIII. Ambiguous registry entries are always rejected
+
+duplicate-word-world : RepresentationWorld 0
+duplicate-word-world =
+  World [Bridge 10 SignedWrap64, Bridge 10 UnsignedWrap64] [] [] [] word-type
+
+duplicate-word-rejected? : Bool
+duplicate-word-rejected? = world-rejects? duplicate-word-world
+
+duplicate-primitive-world : RepresentationWorld 0
+duplicate-primitive-world =
+  World [Bridge 10 SignedWrap64]
+        [PrimitiveBridge 50 Add, PrimitiveBridge 51 Add] [] [] word-type
+
+duplicate-operation-rejected? : Bool
+duplicate-operation-rejected? =
+  world-rejects? duplicate-primitive-world
+
+colliding-primitive-world : RepresentationWorld 0
+colliding-primitive-world =
+  World [Bridge 10 SignedWrap64] [PrimitiveBridge 10 Add] [] [] word-type
+
+primitive-type-identity-collision-rejected? : Bool
+primitive-type-identity-collision-rejected? =
+  world-rejects? colliding-primitive-world
+
+unsupported-primitive-world : RepresentationWorld 0
+unsupported-primitive-world =
+  World [Bridge 10 SignedWrap64] [PrimitiveBridge 50 Quot] [] [] word-type
+
+unsupported-primitive-rejected? : Bool
+unsupported-primitive-rejected? =
+  world-rejects? unsupported-primitive-world
+
+
+;;; IX. Structural acceptance is NOT kernel acceptance
+
+| Neither SigNil nor Empty declares Global 10/50/80/100/101. A compiler
+| must NOT emit an object solely because source-is-representable? is True.
+synthetic-globals-rejected-by-kernel? : Bool
+synthetic-globals-rejected-by-kernel? =
+  kernel-source-rejects? 150 SigNil Empty []
+    basic-word-world source-represented-add
+
+synthetic-globals-rejected-by-driver? : Bool
+synthetic-globals-rejected-by-driver? =
+  kernel-source-rejects? 150 SigNil Empty []
+    basic-word-world source-represented-add
+
+| A checked world never grants a proof of signed overflow semantics. This
+| canary verifies only the presence of explicit unresolved host assumptions.
+semantic-assumptions-recorded? : Bool
+semantic-assumptions-recorded? =
+  check-representation basic-word-world source-represented-add
+    | Left _ = False
+    | Right checked = represented-host-assumptions checked == 2
+
+
+;;; X. Canary suite: each observation should evaluate to True
+
+representation-canaries : List Bool
+representation-canaries =
+  [ represented-add-registry?
+  , represented-add-types?
+  , represented-add-correspondence?
+  , represented-add-projection?
+  , represented-add-accounting?
+  , forged-primitive-global-rejected?
+  , forged-primitive-argument-rejected?
+  , unit-as-signed-rejected?
+  , nominal-cast-rejected?
+  , foreign-corresponds?
+  , foreign-is-represented?
+  , foreign-erasure-mask-rejected?
+  , foreign-global-identity-rejected?
+  , foreign-formal-mask-rejected?
+  , unregistered-literal-rejected?
+  , registered-literal-accepted-structurally?
+  , wrong-literal-type-rejected?
+  , nonzero-address-literal-rejected?
+  , phi-nominal-cast-rejected?
+  , duplicate-word-rejected?
+  , duplicate-operation-rejected?
+  , primitive-type-identity-collision-rejected?
+  , unsupported-primitive-rejected?
+  , synthetic-globals-rejected-by-kernel?
+  , synthetic-globals-rejected-by-driver?
+  , semantic-assumptions-recorded? ]
+
+all-representation-canaries? : Bool
+all-representation-canaries? = every-true representation-canaries
+
+every-true : List Bool → Bool
+every-true [] = True
+every-true (head ∷ rest) = head and every-true rest

@@ -1,0 +1,392 @@
+;;; OptimizedRuntime.mon --- Source-anchored optimizing runtime object pipeline
+
+:author   Laluxx
+:version  0.27.0
+:keywords compiler driver typed HIR SSA SCCP GVN DCE CFG translation validation ELF64
+
+;;; Commentary:
+
+ The public optimized route serves Pipeline, Closure and FirstOrder.
+ Cycle 26 repeats the checked round until exact stability, recurrence or
+ an explicit resource limit. The original one-round API remains available.
+ Original HIR is admitted and erased before any dead code can disappear.
+ This prevents an optimizer from laundering an invalid, unused definition.
+
+                  original typed HIR
+                           |
+                admitted erased SSA
+                           |
+           checked conditional propagation
+                           |
+          checked scoped value numbering
+                           |
+             sparse demand + typed projection
+                           |
+               independent least-set audit
+                           |
+            audited tunneling and block fusion
+                           |
+                repeat checked round
+                           |
+              fresh typed HIR object driver
+                           |
+                checked ELF64 object
+
+ The final driver revalidates the optimized HIR and its erasure, dominance,
+ liveness, native lowering and byte readback. We retain the original,
+ intermediate and final typed sources to support phase diagnostics and
+ existing closure-driver readback. The optimization has no authority over the kernel typing/representation gate.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.EffectSSA
+import Compiler.Support.Bytes
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Analysis.Demand.Graph
+import Compiler.Analysis.Demand.Worklist
+import Compiler.Pass.Optimize.DeadCode
+import Compiler.Pass.Optimize.Audit
+import Compiler.Analysis.Constant.Sparse
+import Compiler.Pass.Optimize.ConstantRewrite
+import Compiler.Pass.Optimize.ConstantAudit
+import Compiler.Analysis.Value.Availability
+import Compiler.Pass.Optimize.ValueNumber
+import Compiler.Pass.Optimize.ValueAudit
+import Compiler.Pass.Optimize.ControlAudit
+import Compiler.Pass.Optimize.ControlPipeline
+import Compiler.Pass.Optimize.Schedule
+import Compiler.Pass.Erasure.Construct
+import Compiler.Pass.Erasure.Verify
+import Compiler.Driver.RuntimeHIR
+
+module Compiler.Driver.OptimizedRuntime where
+
+
+;;; I. Every rejection identifies the phase responsible
+
+data OptimizedRuntimeError :: Set
+  OptimizedOriginalConstruction : ConstructError → OptimizedRuntimeError
+  OptimizedOriginalAdmission : RuntimeAuditError → OptimizedRuntimeError
+  OptimizedConstantFailure : SparseConstantError → OptimizedRuntimeError
+  OptimizedConstantAuditFailure : ConstantAuditError → OptimizedRuntimeError
+  OptimizedValueFailure : ValueAuditError → OptimizedRuntimeError
+  OptimizedDemandFailure : DemandFailure → OptimizedRuntimeError
+  OptimizedProjectionFailure : ProjectionFailure → OptimizedRuntimeError
+  OptimizedAuditFailure : DCEAuditFailure → OptimizedRuntimeError
+  OptimizedControlFailure : ControlAuditError → OptimizedRuntimeError
+  OptimizedZeroRoundBudget : OptimizedRuntimeError
+  OptimizedDisconnectedRound : OptimizedRuntimeError
+  OptimizedGrowingRound : OptimizedRuntimeError
+  OptimizedScheduleFailure : OptimizedRuntimeError
+  OptimizedBackendFailure : RuntimeObjectError → OptimizedRuntimeError
+
+
+data OptimizedRuntimeObject :: Set
+  OptimizedObjectAccepted : CheckedSchedule → VerifiedRuntimeObject → OptimizedRuntimeObject
+
+
+optimized-schedule : OptimizedRuntimeObject → CheckedSchedule
+optimized-schedule (OptimizedObjectAccepted schedule _) = schedule
+
+
+optimized-source : OptimizedRuntimeObject → RuntimeFunction
+optimized-source object = schedule-source (optimized-schedule object)
+
+
+| These three historical projections intentionally expose the FIRST
+| round, preserving the stage-specific diagnostic APIs of Cycles 22–25.
+optimized-constant-function : OptimizedRuntimeObject → RuntimeFunction
+optimized-constant-function object =
+  constant-function (round-constant (schedule-first (optimized-schedule object)))
+
+
+optimized-value-function : OptimizedRuntimeObject → RuntimeFunction
+optimized-value-function object =
+  value-function (round-value (schedule-first (optimized-schedule object)))
+
+
+optimized-demand-function : OptimizedRuntimeObject → RuntimeFunction
+optimized-demand-function object =
+  dce-function (round-demand (schedule-first (optimized-schedule object)))
+
+
+optimized-function : OptimizedRuntimeObject → RuntimeFunction
+optimized-function object = schedule-target (optimized-schedule object)
+
+
+optimized-native : OptimizedRuntimeObject → VerifiedRuntimeObject
+optimized-native (OptimizedObjectAccepted _ native) = native
+
+
+optimized-object-bytes : OptimizedRuntimeObject → ByteVector
+optimized-object-bytes object = runtime-object-bytes (optimized-native object)
+
+
+| Preserve the original first-round diagnostic; expose the final one separately.
+optimized-live-count : OptimizedRuntimeObject → Nat
+optimized-live-count object =
+  length (dce-live (round-demand (schedule-first (optimized-schedule object))))
+
+
+optimized-final-live-count : OptimizedRuntimeObject → Nat
+optimized-final-live-count object =
+  length (dce-live (round-demand (schedule-last (optimized-schedule object))))
+
+
+;;; II. Standalone checked optimization, usable without the native backend
+
+optimize-runtime : Nat → RuntimeFunction → Either OptimizedRuntimeError CheckedDCE
+optimize-runtime fuel source =
+  propose-runtime-lowering source
+    | Left failure = Left (OptimizedOriginalConstruction failure)
+    | Right erased =
+        verify-runtime-lowering fuel source erased
+          | Left failure = Left (OptimizedOriginalAdmission failure)
+          | Right _ = optimize-admitted fuel source erased
+
+
+optimize-admitted : Nat → RuntimeFunction → EffectCFG →
+                    Either OptimizedRuntimeError CheckedDCE
+optimize-admitted fuel source erased =
+  solve-demand (extract-demand erased)
+    | Left failure = Left (OptimizedDemandFailure failure)
+    | Right demand =
+        project-runtime source (marked-values demand)
+          | Left failure = Left (OptimizedProjectionFailure failure)
+          | Right candidate =
+              verify-dce fuel source erased (marked-values demand) candidate
+                | Left failure = Left (OptimizedAuditFailure failure)
+                | Right checked = Right checked
+
+
+;;; III. Compose checked stages without losing the original source anchor
+
+| The old optimize-runtime entry point deliberately remains a DCE-only
+| API. Its clients may test that particular transformation in isolation.
+| Object compilation always uses the new complete optimizing pipeline.
+data OptimizedStages :: Set
+  StagesAccepted : CheckedConstant → CheckedValueNumber → CheckedDCE → CheckedControl → OptimizedStages
+
+
+stage-constant : OptimizedStages → CheckedConstant
+stage-constant (StagesAccepted constant _ _ _) = constant
+
+
+stage-value : OptimizedStages → CheckedValueNumber
+stage-value (StagesAccepted _ value _ _) = value
+
+
+stage-demand : OptimizedStages → CheckedDCE
+stage-demand (StagesAccepted _ _ demand _) = demand
+
+
+stage-control : OptimizedStages → CheckedControl
+stage-control (StagesAccepted _ _ _ checked) = checked
+
+
+stage-function : OptimizedStages → RuntimeFunction
+stage-function stages = control-function (stage-control stages)
+
+
+optimize-constants : Nat → RuntimeFunction → Either OptimizedRuntimeError CheckedConstant
+optimize-constants fuel source =
+  propose-runtime-lowering source
+    | Left failure = Left (OptimizedOriginalConstruction failure)
+    | Right erased =
+        verify-runtime-lowering fuel source erased
+          | Left failure = Left (OptimizedOriginalAdmission failure)
+          | Right _ =
+              solve-constant source
+                | Left failure = Left (OptimizedConstantFailure failure)
+                | Right result =
+                    verify-constant fuel source erased (solved-flow result)
+                      (rewrite-constant (solved-flow result) source)
+                      | Left failure = Left (OptimizedConstantAuditFailure failure)
+                      | Right checked = Right checked
+
+
+optimize-values : Nat → RuntimeFunction → Either OptimizedRuntimeError CheckedValueNumber
+optimize-values fuel source =
+  propose-runtime-lowering source
+    | Left failure = Left (OptimizedOriginalConstruction failure)
+    | Right erased =
+        verify-runtime-lowering fuel source erased
+          | Left failure = Left (OptimizedOriginalAdmission failure)
+          | Right _ =
+              solve-availability source
+                | state =
+                    verify-value-number fuel source erased state (number-runtime state source)
+                      | Left failure = Left (OptimizedValueFailure failure)
+                      | Right checked = Right checked
+
+
+optimize-runtime-pipeline : Nat → RuntimeFunction → Either OptimizedRuntimeError OptimizedStages
+optimize-runtime-pipeline fuel source =
+  optimize-constants fuel source
+    | Left failure = Left failure
+    | Right constant =
+        optimize-values fuel (constant-function constant)
+          | Left failure = Left failure
+          | Right value =
+              optimize-runtime fuel (value-function value)
+                | Left failure = Left failure
+                | Right demand =
+                    optimize-control fuel (dce-function demand)
+                      | Left failure = Left (OptimizedControlFailure failure)
+                      | Right control = Right (StagesAccepted constant value demand control)
+
+
+;;; IV. Repeat only fully checked rounds, with fresh analysis lifetimes
+
+| The round budget controls optimization effort independently of the
+| semantic admission fuel. No analysis result crosses a round boundary.
+default-round-budget : Nat
+default-round-budget = 8
+
+
+stages-evidence : OptimizedStages → RoundEvidence
+stages-evidence (StagesAccepted constant value demand control) =
+  RoundAccepted constant value demand control
+
+
+run-rounds : Nat → Nat → List RuntimeFunction → RuntimeFunction →
+             Either OptimizedRuntimeError CheckedSchedule
+run-rounds _ Z _ _ = Left OptimizedZeroRoundBudget
+run-rounds fuel (S remaining) history source =
+  optimize-runtime-pipeline fuel source
+    | Left failure = Left failure
+    | Right stages =
+        stages-evidence stages
+          | round = extend-schedule fuel remaining history source round
+
+
+extend-schedule : Nat → Nat → List RuntimeFunction → RuntimeFunction → RoundEvidence →
+                  Either OptimizedRuntimeError CheckedSchedule
+extend-schedule fuel remaining history source round =
+  round-connected? source round
+    | False = Left OptimizedDisconnectedRound
+    | True =
+        size-admitted? (program-size source) (program-size (round-target round))
+          | False = Left OptimizedGrowingRound
+          | True = continue-schedule fuel remaining history source round (round-target round)
+
+
+continue-schedule : Nat → Nat → List RuntimeFunction → RuntimeFunction → RoundEvidence →
+                    RuntimeFunction → Either OptimizedRuntimeError CheckedSchedule
+continue-schedule fuel remaining history source round target =
+  decide-round remaining history source target
+    | FinishRounds stop = Right (ScheduleAccepted round [] stop)
+    | ContinueRounds =
+        run-rounds fuel remaining (source ∷ history) target
+          | Left failure = Left failure
+          | Right (ScheduleAccepted next rest stop) =
+              Right (ScheduleAccepted round (next ∷ rest) stop)
+
+
+optimize-runtime-schedule : Nat → Nat → RuntimeFunction →
+                            Either OptimizedRuntimeError CheckedSchedule
+optimize-runtime-schedule fuel budget source =
+  run-rounds fuel budget [] source
+    | Left failure = Left failure
+    | Right schedule =
+        schedule-agrees? budget source schedule
+          | False = Left OptimizedScheduleFailure
+          | True = Right schedule
+
+
+;;; V. Publication is conditional on fresh checked object compilation
+
+| RoundLimit and RepeatedRevision do not imply a failed semantic check.
+| They indicate that saturation was not established. Every retained
+| round was checked, so its last admitted target may still be compiled.
+compile-optimized-runtime : Nat → RuntimeFunction →
+                            Either OptimizedRuntimeError OptimizedRuntimeObject
+compile-optimized-runtime fuel source =
+  optimize-runtime-schedule fuel default-round-budget source
+    | Left failure = Left failure
+    | Right schedule =
+        compile-runtime-object fuel (schedule-target schedule)
+          | Left failure = Left (OptimizedBackendFailure failure)
+          | Right native = Right (OptimizedObjectAccepted schedule native)
+
+
+;;; VI. Public constructors are not authority across a trust boundary
+
+data OptimizedReadbackError :: Set
+  OptimizedRecompileFailed : OptimizedRuntimeError → OptimizedReadbackError
+  OptimizedSourceMismatch : OptimizedReadbackError
+  OptimizedConstantMismatch : OptimizedReadbackError
+  OptimizedValueMismatch : OptimizedReadbackError
+  OptimizedDemandMismatch : OptimizedReadbackError
+  OptimizedFunctionMismatch : OptimizedReadbackError
+  OptimizedScheduleMismatch : OptimizedReadbackError
+  OptimizedNativeSourceMismatch : OptimizedReadbackError
+  OptimizedBytesMismatch : OptimizedReadbackError
+
+
+readback-optimized-runtime : Nat → RuntimeFunction → OptimizedRuntimeObject →
+                             Either OptimizedReadbackError OptimizedRuntimeObject
+readback-optimized-runtime fuel original claimed =
+  compile-optimized-runtime fuel original
+    | Left failure = Left (OptimizedRecompileFailed failure)
+    | Right rebuilt
+      | not (runtime-source-identical? original (optimized-source claimed)) =
+          Left OptimizedSourceMismatch
+      | not (runtime-source-identical? (optimized-constant-function rebuilt)
+                                        (optimized-constant-function claimed)) =
+          Left OptimizedConstantMismatch
+      | not (runtime-source-identical? (optimized-value-function rebuilt)
+                                        (optimized-value-function claimed)) =
+          Left OptimizedValueMismatch
+      | not (runtime-source-identical? (optimized-demand-function rebuilt)
+                                        (optimized-demand-function claimed)) =
+          Left OptimizedDemandMismatch
+      | not (runtime-source-identical? (optimized-function rebuilt)
+                                        (optimized-function claimed)) =
+          Left OptimizedFunctionMismatch
+      | not (schedule-agrees? default-round-budget original (optimized-schedule claimed)) =
+          Left OptimizedScheduleMismatch
+      | not (same-schedule? (optimized-schedule rebuilt) (optimized-schedule claimed)) =
+          Left OptimizedScheduleMismatch
+      | not (runtime-source-identical? (optimized-function rebuilt)
+                                        (runtime-object-source (optimized-native claimed))) =
+          Left OptimizedNativeSourceMismatch
+      | not (bytes-same? (optimized-object-bytes rebuilt) (optimized-object-bytes claimed)) =
+          Left OptimizedBytesMismatch
+      | otherwise = Right rebuilt
+
+
+;;; VII. On-demand loop analysis for the final optimized revision
+
+| Loop discovery is intentionally not on the hot object-emission path.
+| Its exact reference audit is expensive. A client preparing loop
+| transformations can request it after a schedule, or for any admitted
+| RuntimeHIR function, without changing the native artifact format.
+data OptimizedLoopError :: Set
+  LoopRuntimeConstruction : ConstructError → OptimizedLoopError
+  LoopRuntimeAdmission : RuntimeAuditError → OptimizedLoopError
+  LoopAnalysisFailed : LoopAnalysisError → OptimizedLoopError
+
+
+analyze-runtime-loops : Nat → RuntimeFunction → Either OptimizedLoopError LoopSnapshot
+analyze-runtime-loops fuel source =
+  propose-runtime-lowering source
+    | Left failure = Left (LoopRuntimeConstruction failure)
+    | Right erased =
+        verify-runtime-lowering fuel source erased
+          | Left failure = Left (LoopRuntimeAdmission failure)
+          | Right _ =
+              capture-loops source
+                | Left failure = Left (LoopAnalysisFailed failure)
+                | Right snapshot = Right snapshot
+
+
+| This admits the final source again; it does not authenticate an
+| externally supplied schedule or object. Use readback for that purpose.
+analyze-optimized-loops : Nat → OptimizedRuntimeObject → Either OptimizedLoopError LoopSnapshot
+analyze-optimized-loops fuel object = analyze-runtime-loops fuel (optimized-function object)

@@ -1,0 +1,773 @@
+;;; Verify.mon --- Independent SSA dominance, edge and semantic-use verifier
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler SSA verifier dominance use-before-def nominal-provenance
+
+;;; Commentary:
+
+ An SSA producer is not its own verifier.  The verifier reads the ORIGINAL
+ source CFG and the proposed SSA independently.  It does not accept a
+ register merely because the register exists: it must be the most recent
+ dominating definition of the original local at that exact program point.
+
+ For a φ operand, that program point is the END OF THE PREDECESSOR BLOCK.
+ For an instruction operand, it is immediately BEFORE the instruction.
+ For the terminator, it is the end of the containing block.  Distinguishing
+ these positions is indispensable for loops and for multiple source-level
+ assignments to one mutable local.
+
+ This is a compiler correctness condition, not an object-language typing
+ derivation.  The trust boundary to KernelHasType remains with the kernel.
+ The verified SSA is suitable as an IR input to later optimizers and codegen,
+ subject to their own machine-type and calling-convention checks.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Data.Maybe
+import Data.Tuple
+import Compiler.IR.CFG
+import Compiler.Analysis.Dataflow.Source
+import Compiler.Pass.SSA.Rename
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+import Compiler.Analysis.Validate.Source
+
+module Compiler.Pass.SSA.Verify
+  [ VerifiedSSA verified-source verified-graph
+    VerificationError SSACompilationError check-ssa compile-to-ssa ]
+
+same-natural? : Nat → Nat → Bool
+same-natural? Z Z = True
+same-natural? (S left) (S right) = same-natural? left right
+same-natural? _ _ = False
+
+same-value? : ValueId → ValueId → Bool
+same-value? Z Z = True
+same-value? (S left) (S right) = same-value? left right
+same-value? _ _ = False
+
+
+;;; I. Every output register has one and only one definition
+
+data Position :: Set
+  AtEntry : Position
+  AtIndex : Nat → Position
+
+
+data Definition :: Set
+  Def : ValueId → LocalId → BlockId → Position → Definition
+
+def-version : Definition → ValueId
+def-version (Def version _ _ _) = version
+
+def-local : Definition → LocalId
+def-local (Def _ local _ _) = local
+
+def-block : Definition → BlockId
+def-block (Def _ _ block _) = block
+
+def-position : Definition → Position
+def-position (Def _ _ _ pos) = pos
+
+phi-definitions : BlockId → List Phi → List Definition
+phi-definitions _ [] = []
+phi-definitions block (phi ∷ rest) =
+  (phi-definition block phi) ∷ (phi-definitions block rest)
+
+phi-definition : BlockId → Phi → Definition
+phi-definition block (Merge local version _) =
+  (Def version local block AtEntry)
+
+instruction-definitions : BlockId → Nat → List SSAInstruction →
+                          List Definition
+instruction-definitions _ _ [] = []
+instruction-definitions block ordinal (instruction ∷ rest) =
+  (instruction-definition block ordinal instruction) ∷
+    (instruction-definitions block (S ordinal) rest)
+
+instruction-definition : BlockId → Nat → SSAInstruction → Definition
+instruction-definition block ordinal (Bind version local _ _) =
+  (Def version local block (AtIndex ordinal))
+
+append-definitions : List Definition → List Definition → List Definition
+append-definitions [] rest = rest
+append-definitions (definition ∷ rest) suffix =
+  definition ∷ (append-definitions rest suffix)
+
+all-definitions : List SSABlock → List Definition
+all-definitions [] = []
+all-definitions (block ∷ rest) =
+  append-definitions (block-definitions block) (all-definitions rest)
+
+block-definitions : SSABlock → List Definition
+block-definitions (BasicBlock id phis instructions _) =
+  append-definitions (phi-definitions id phis)
+    (instruction-definitions id Z instructions)
+
+find-definition : ValueId → List Definition → Maybe Definition
+find-definition _ [] = Nothing
+find-definition version (definition ∷ rest) =
+  find-definition-result version definition rest
+      (same-value? (def-version definition) version)
+find-definition version (_ ∷ rest) = find-definition version rest
+
+find-definition-result : ValueId → Definition → List Definition → Bool →
+                         Maybe Definition
+find-definition-result _ definition _ True = Just definition
+find-definition-result version _ rest False = find-definition version rest
+
+unique-definitions? : List Definition → Bool
+unique-definitions? [] = True
+unique-definitions? (definition ∷ rest) =
+  not (definition-version-present? (def-version definition) rest) and
+  unique-definitions? rest
+
+definition-version-present? : ValueId → List Definition → Bool
+definition-version-present? _ [] = False
+definition-version-present? version (definition ∷ rest) =
+  same-value? version (def-version definition) or
+  definition-version-present? version rest
+
+
+;;; II. Dominance is interpreted at precise instruction/edge positions
+
+data UsePosition :: Set
+  Before : Nat → UsePosition
+  OnExit : UsePosition
+
+in-block-before? : Position → UsePosition → Bool
+in-block-before? AtEntry _ = True
+in-block-before? (AtIndex definition) (Before use) = definition < use
+in-block-before? (AtIndex _) OnExit = True
+
+visible-definition? : List Dominators → BlockId → UsePosition →
+                      Definition → Bool
+visible-definition? dominators useBlock usePosition definition =
+  visible-definition-at dominators useBlock usePosition definition
+      (same-natural? (def-block definition) useBlock)
+
+visible-definition-at : List Dominators → BlockId → UsePosition →
+                        Definition → Bool → Bool
+visible-definition-at _ _ usePosition definition True =
+  in-block-before? (def-position definition) usePosition
+visible-definition-at dominators useBlock _ definition False =
+  dominates? (def-block definition) useBlock dominators
+
+position-rank : Position → Nat
+position-rank AtEntry = Z
+position-rank (AtIndex n) = S n
+
+| At a fixed use site all visible definitions of one original local
+| necessarily form a dominance chain.  Rank by lexical dominator depth,
+| breaking same-block ties by instruction position.  The final candidate
+| must be unique and be the one actually referenced by the SSA operand.
+more-recent? : List Dominators → Definition → Definition → Bool
+more-recent? dom left right =
+  more-recent-at dom left right
+      (same-natural? (def-block left) (def-block right))
+
+more-recent-at : List Dominators → Definition → Definition → Bool → Bool
+more-recent-at _ left right True =
+  position-rank (def-position left) > position-rank (def-position right)
+more-recent-at dom left right False =
+  dominates? (def-block right) (def-block left) dom
+
+latest-visible : List Dominators → BlockId → UsePosition → LocalId →
+                 List Definition → Maybe Definition
+latest-visible _ _ _ _ [] = Nothing
+latest-visible dom block pos local (definition ∷ rest) =
+  latest-visible-result dom block pos local definition rest
+      (same-natural? (def-local definition) local and
+       visible-definition? dom block pos definition)
+
+latest-visible-result : List Dominators → BlockId → UsePosition → LocalId →
+                        Definition → List Definition → Bool →
+                        Maybe Definition
+latest-visible-result dom block pos local definition rest True =
+  latest-from definition dom block pos local rest
+latest-visible-result dom block pos local _ rest False =
+  latest-visible dom block pos local rest
+
+latest-from : Definition → List Dominators → BlockId → UsePosition →
+              LocalId → List Definition → Maybe Definition
+latest-from best _ _ _ _ [] = Just best
+latest-from best dom block pos local (definition ∷ rest) =
+  latest-from-result best dom block pos local definition rest
+      (same-natural? (def-local definition) local and
+       visible-definition? dom block pos definition and
+       more-recent? dom definition best)
+
+latest-from-result : Definition → List Dominators → BlockId →
+                     UsePosition → LocalId → Definition →
+                     List Definition → Bool → Maybe Definition
+latest-from-result _ dom block pos local definition rest True =
+  latest-from definition dom block pos local rest
+latest-from-result best dom block pos local _ rest False =
+  latest-from best dom block pos local rest
+
+
+;;; III. Independent operand semantics against original mutable locals
+
+data VerificationError :: Set
+  DifferentBlockInventory : VerificationError
+  MissingOutputBlock : BlockId → VerificationError
+  IncorrectPhiInventory : BlockId → VerificationError
+  IncorrectDefinition : BlockId → Nat → VerificationError
+  DuplicatedRegister : ValueId → VerificationError
+  UnsupportedOperand : BlockId → LocalId → VerificationError
+  WrongRegister : BlockId → LocalId → ValueId → ValueId → VerificationError
+  WrongParameter : BlockId → ParamId → VerificationError
+  WrongConstant : BlockId → VerificationError
+  DifferentOpcode : BlockId → Nat → VerificationError
+  DifferentTerminator : BlockId → VerificationError
+  IncorrectPhiPredecessors : BlockId → LocalId → VerificationError
+  WrongPhiInput : BlockId → LocalId → BlockId → VerificationError
+  InvalidRegisterLocation : BlockId → ValueId → VerificationError
+  InvalidVerifiedGraph : GraphError → VerificationError
+  InvalidVerifiedFlow : FlowError → VerificationError
+  InvalidSSAConstruction : RenameError → VerificationError
+  VerificationFuel : VerificationError
+
+first-duplicate-definition : List Definition → Maybe ValueId
+first-duplicate-definition [] = Nothing
+first-duplicate-definition (x ∷ xs) =
+  first-duplicate-result x xs
+      (definition-version-present? (def-version x) xs)
+first-duplicate-definition (_ ∷ xs) = first-duplicate-definition xs
+
+first-duplicate-result : Definition → List Definition → Bool →
+                         Maybe ValueId
+first-duplicate-result definition _ True = Just (def-version definition)
+first-duplicate-result _ rest False = first-duplicate-definition rest
+
+verify-one-operand : BlockId → UsePosition → List Dominators →
+                     List Definition → SourceOperand → SSAOperand →
+                     Either VerificationError ()
+verify-one-operand block pos dom defs raw ssa =
+  verify-source-operand block pos dom defs raw ssa
+
+verify-source-operand : BlockId → UsePosition → List Dominators →
+                        List Definition → SourceOperand → SSAOperand →
+                        Either VerificationError ()
+verify-source-operand block _ _ _ (Immediate expected) actual =
+  verify-immediate-operand block expected actual
+verify-source-operand block _ _ _ (FromParameter expected) actual =
+  verify-parameter-operand block expected actual
+verify-source-operand block pos dom defs (FromLocal local) actual =
+  verify-local-operand block pos dom defs local actual
+
+verify-immediate-operand : BlockId → Int → SSAOperand →
+                           Either VerificationError ()
+verify-immediate-operand block expected (Constant actual) =
+  verify-constant block (same-integer? expected actual)
+verify-immediate-operand block _ _ =
+  Left (WrongConstant block)
+
+same-integer? : Int → Int → Bool
+same-integer? (pos left) (pos right) = same-natural? left right
+same-integer? (negsuc left) (negsuc right) = same-natural? left right
+same-integer? _ _ = False
+
+verify-parameter-operand : BlockId → ParamId → SSAOperand →
+                           Either VerificationError ()
+verify-parameter-operand block expected (Parameter actual) =
+  verify-parameter block expected (same-natural? expected actual)
+verify-parameter-operand block expected _ =
+  Left (WrongParameter block expected)
+
+verify-local-operand : BlockId → UsePosition → List Dominators →
+                       List Definition → LocalId → SSAOperand →
+                       Either VerificationError ()
+verify-local-operand block pos dom defs local (Register version) =
+  latest-visible dom block pos local defs
+    | Nothing = Left (UnsupportedOperand block local)
+    | Just latest =
+        verify-register-version block local version latest
+verify-local-operand block _ _ _ local _ =
+  Left (UnsupportedOperand block local)
+
+verify-constant : BlockId → Bool → Either VerificationError ()
+verify-constant _ True = Right ()
+verify-constant block False = Left (WrongConstant block)
+
+verify-parameter : BlockId → ParamId → Bool → Either VerificationError ()
+verify-parameter _ _ True = Right ()
+verify-parameter block parameter False = Left (WrongParameter block parameter)
+
+verify-register-version : BlockId → LocalId → ValueId → Definition →
+                          Either VerificationError ()
+verify-register-version block local version latest =
+  if (same-value? version (def-version latest))
+    (Right ())
+    (Left (WrongRegister block local (def-version latest) version))
+
+verify-operands : BlockId → UsePosition → List Dominators →
+                  List Definition → List SourceOperand → List SSAOperand →
+                  Either VerificationError ()
+verify-operands block pos dom defs [] ssas =
+  verify-operands-empty block ssas
+verify-operands block pos dom defs (raw ∷ raws) ssas =
+  verify-operands-head block pos dom defs raw raws ssas
+
+verify-operands-empty : BlockId → List SSAOperand →
+                       Either VerificationError ()
+verify-operands-empty _ [] = Right ()
+verify-operands-empty block (_ ∷ _) = Left (DifferentTerminator block)
+
+verify-operands-head : BlockId → UsePosition → List Dominators → List Definition → SourceOperand → List SourceOperand → List SSAOperand → Either VerificationError ()
+verify-operands-head block _ _ _ _ _ [] =
+  Left (DifferentTerminator block)
+verify-operands-head block pos dom defs raw raws (ssa ∷ ssas) =
+  verify-one-operand block pos dom defs raw ssa
+    | Left err = Left err
+    | Right _ = verify-operands block pos dom defs raws ssas
+
+
+;;; IV. Operations are preserved without rewriting semantics
+
+verify-instruction-pair : BlockId → Nat → List Dominators →
+                          List Definition → List DefinitionSite →
+                          SourceInstruction → SSAInstruction →
+                          Either VerificationError ()
+verify-instruction-pair block ordinal dom defs plan source compiled =
+  verify-source-instruction block ordinal dom defs plan source compiled
+
+verify-source-instruction : BlockId → Nat → List Dominators →
+                            List Definition → List DefinitionSite →
+                            SourceInstruction → SSAInstruction →
+                            Either VerificationError ()
+verify-source-instruction block ordinal dom defs plan (Assign local opcode operands) compiled =
+  (verify-ssa-instruction block ordinal dom defs plan local opcode operands compiled)
+
+verify-ssa-instruction : BlockId → Nat → List Dominators →
+                         List Definition → List DefinitionSite →
+                         LocalId → Operation → List SourceOperand →
+                         SSAInstruction → Either VerificationError ()
+verify-ssa-instruction owner ordinal dom defs plan local opcode operands (Bind version target loweredOpcode loweredOperands) =
+  verify-instruction-fields owner ordinal dom defs plan local opcode operands version target loweredOpcode loweredOperands (same-natural? local target) (operation-equal opcode loweredOpcode)
+
+verify-instruction-fields : BlockId → Nat → List Dominators →
+                            List Definition → List DefinitionSite →
+                            LocalId → Operation → List SourceOperand →
+                            ValueId → LocalId → Operation → List SSAOperand →
+                            Bool → Bool → Either VerificationError ()
+verify-instruction-fields block ordinal _ _ _ _ _ _ _ _ _ _ False _ =
+  Left (IncorrectDefinition block ordinal)
+verify-instruction-fields block ordinal _ _ _ _ _ _ _ _ _ _ True False =
+  Left (DifferentOpcode block ordinal)
+verify-instruction-fields block ordinal dom defs plan _ _ operands version _ _ lowered True True =
+    verify-instruction-site block ordinal dom defs plan operands version lowered
+
+verify-instruction-site : BlockId → Nat → List Dominators →
+                          List Definition → List DefinitionSite →
+                          List SourceOperand → ValueId → List SSAOperand →
+                          Either VerificationError ()
+verify-instruction-site block ordinal dom defs plan operands version lowered =
+  (verify-instruction-site-result block ordinal dom defs plan operands version
+    lowered (find-inst-site block ordinal plan))
+
+verify-instruction-site-result : BlockId → Nat → List Dominators →
+                                List Definition → List DefinitionSite →
+                                List SourceOperand → ValueId → List SSAOperand →
+                                Maybe ValueId → Either VerificationError ()
+verify-instruction-site-result block ordinal _ _ _ _ _ _ Nothing =
+  Left (IncorrectDefinition block ordinal)
+verify-instruction-site-result block ordinal dom defs plan operands version lowered (Just expected) =
+  (verify-instruction-version block ordinal dom defs operands version
+    lowered expected (same-value? version expected))
+
+verify-instruction-version : BlockId → Nat → List Dominators →
+                             List Definition → List SourceOperand →
+                             ValueId → List SSAOperand → ValueId → Bool →
+                             Either VerificationError ()
+verify-instruction-version block ordinal _ _ _ _ _ _ False =
+  Left (IncorrectDefinition block ordinal)
+verify-instruction-version block ordinal dom defs operands version lowered _ True =
+    verify-operands block (Before ordinal) dom defs operands lowered
+
+verify-instruction-list : BlockId → Nat → List Dominators →
+                          List Definition → List DefinitionSite →
+                          List SourceInstruction → List SSAInstruction →
+                          Either VerificationError ()
+verify-instruction-list _ _ _ _ _ [] [] = Right ()
+verify-instruction-list block ordinal dom defs sites (raw ∷ raws) (ssa ∷ ssas) =
+    verify-instruction-pair block ordinal dom defs sites raw ssa
+      | Left err = Left err
+      | Right _ = verify-instruction-list block (S ordinal)
+                    dom defs sites raws ssas
+verify-instruction-list block ordinal _ _ _ _ _ =
+  Left (IncorrectDefinition block ordinal)
+
+
+;;; V. Terminators retain exact operational control flow
+
+same-switch? : List (ConId, BlockId) → List (ConId, BlockId) → Bool
+same-switch? [] [] = True
+same-switch? (arm ∷ rest) (otherArm ∷ other) =
+  same-switch-entry arm otherArm rest other
+same-switch? _ _ = False
+
+same-switch-entry : (ConId, BlockId) → (ConId, BlockId) →
+                    List (ConId, BlockId) → List (ConId, BlockId) → Bool
+same-switch-entry (leftId , leftBlock) (rightId , rightBlock) rest other =
+  same-natural? leftId rightId and
+  same-natural? leftBlock rightBlock and
+  same-switch? rest other
+
+verify-terminator : BlockId → List Dominators → List Definition →
+                    SourceTerminator → SSATerminator →
+                    Either VerificationError ()
+verify-terminator block _ _ (JumpTo a) (SSAJump b) =
+  verify-terminator-equality block (same-natural? a b)
+verify-terminator block _ _ (Trap a) (SSATrap b) =
+  verify-terminator-equality block (same-natural? a b)
+verify-terminator block dom defs (Return raw) (SSAReturn operand) =
+  verify-one-operand block OnExit dom defs raw operand
+verify-terminator block dom defs (BranchOn raw a b) (SSABranch operand c d) =
+    verify-branch-terminator block dom defs raw operand
+      (same-natural? a c and same-natural? b d)
+verify-terminator block dom defs (SwitchOn raw arms fallback) (SSASwitch operand converted otherwiseBlock) =
+    verify-switch-terminator block dom defs raw operand
+      (same-natural? fallback otherwiseBlock and same-switch? arms converted)
+verify-terminator block _ _ _ _ = Left (DifferentTerminator block)
+
+verify-terminator-equality : BlockId → Bool → Either VerificationError ()
+verify-terminator-equality _ True = Right ()
+verify-terminator-equality block False = Left (DifferentTerminator block)
+
+verify-branch-terminator : BlockId → List Dominators → List Definition →
+                           SourceOperand → SSAOperand → Bool →
+                           Either VerificationError ()
+verify-branch-terminator block dom defs raw operand True =
+  verify-one-operand block OnExit dom defs raw operand
+verify-branch-terminator block _ _ _ _ False =
+  Left (DifferentTerminator block)
+
+verify-switch-terminator : BlockId → List Dominators → List Definition →
+                           SourceOperand → SSAOperand → Bool →
+                           Either VerificationError ()
+verify-switch-terminator block dom defs raw operand True =
+  verify-one-operand block OnExit dom defs raw operand
+verify-switch-terminator block _ _ _ _ False =
+  Left (DifferentTerminator block)
+
+
+;;; VI. φ incoming edges are checked at predecessor EXIT, not successor entry
+
+phi-local : Phi → LocalId
+phi-local (Merge local _ _) = local
+
+phi-version : Phi → ValueId
+phi-version (Merge _ version _) = version
+
+phi-incoming : Phi → List (BlockId, SSAOperand)
+phi-incoming (Merge _ _ edges) = edges
+
+find-phi : LocalId → List Phi → Maybe Phi
+find-phi _ [] = Nothing
+find-phi local (phi ∷ rest) =
+  find-phi-result local phi rest (same-natural? (phi-local phi) local)
+
+find-phi-result : LocalId → Phi → List Phi → Bool → Maybe Phi
+find-phi-result _ phi _ True = Just phi
+find-phi-result local _ rest False = find-phi local rest
+
+phi-variable-list : List Phi → List LocalId
+phi-variable-list [] = []
+phi-variable-list (phi ∷ rest) = phi-local phi ∷ phi-variable-list rest
+
+incoming-predecessors : List (BlockId, SSAOperand) → List BlockId
+incoming-predecessors [] = []
+incoming-predecessors (incoming ∷ rest) =
+  (incoming-predecessor incoming) ∷ incoming-predecessors rest
+
+incoming-predecessor : (BlockId, SSAOperand) → BlockId
+incoming-predecessor (predecessor , _) = predecessor
+
+find-incoming-operand : BlockId → List (BlockId, SSAOperand) →
+                        Maybe SSAOperand
+find-incoming-operand _ [] = Nothing
+find-incoming-operand wanted (incoming ∷ rest) =
+  find-incoming-result wanted incoming rest
+    (same-natural? (incoming-predecessor incoming) wanted)
+
+find-incoming-result : BlockId → (BlockId, SSAOperand) →
+                       List (BlockId, SSAOperand) → Bool → Maybe SSAOperand
+find-incoming-result _ (_ , operand) _ True = Just operand
+find-incoming-result wanted _ rest False = find-incoming-operand wanted rest
+
+verify-phi-one-input : BlockId → LocalId → BlockId → List Dominators →
+                       List Definition → SSAOperand →
+                       Either VerificationError ()
+verify-phi-one-input join local predecessor dom defs (Register version) =
+  latest-visible dom predecessor OnExit local defs
+    | Nothing = Left (WrongPhiInput join local predecessor)
+    | Just latest =
+        verify-phi-register join local predecessor version latest
+verify-phi-one-input join local predecessor _ _ _ =
+  Left (WrongPhiInput join local predecessor)
+
+verify-phi-register : BlockId → LocalId → BlockId → ValueId → Definition →
+                      Either VerificationError ()
+verify-phi-register join local predecessor version latest =
+  verify-phi-register-result join local predecessor
+    (same-value? (def-version latest) version)
+
+verify-phi-register-result : BlockId → LocalId → BlockId → Bool →
+                             Either VerificationError ()
+verify-phi-register-result _ _ _ True = Right ()
+verify-phi-register-result join local predecessor False =
+  Left (WrongPhiInput join local predecessor)
+
+verify-phi-incoming : BlockId → LocalId → List BlockId →
+                      List (BlockId, SSAOperand) →
+                      List Dominators → List Definition →
+                      Either VerificationError ()
+verify-phi-incoming join local predecessorSet operands dom defs =
+  verify-phi-incoming-set join local predecessorSet operands dom defs
+    (set=? predecessorSet (incoming-predecessors operands))
+
+verify-phi-incoming-set : BlockId → LocalId → List BlockId →
+                          List (BlockId, SSAOperand) →
+                          List Dominators → List Definition → Bool →
+                          Either VerificationError ()
+verify-phi-incoming-set join local predecessorSet operands dom defs False =
+  Left (IncorrectPhiPredecessors join local)
+verify-phi-incoming-set join local predecessorSet operands dom defs True =
+  verify-phi-incoming-length join local predecessorSet operands dom defs
+    (same-natural? (length operands) (length predecessorSet))
+
+verify-phi-incoming-length : BlockId → LocalId → List BlockId →
+                             List (BlockId, SSAOperand) →
+                             List Dominators → List Definition → Bool →
+                             Either VerificationError ()
+verify-phi-incoming-length join local _ _ _ _ False =
+  Left (IncorrectPhiPredecessors join local)
+verify-phi-incoming-length join local predecessorSet operands dom defs True =
+  verify-phi-predecessors join local predecessorSet operands dom defs
+
+verify-phi-predecessors : BlockId → LocalId → List BlockId →
+                          List (BlockId, SSAOperand) →
+                          List Dominators → List Definition →
+                          Either VerificationError ()
+verify-phi-predecessors _ _ [] _ _ _ = Right ()
+verify-phi-predecessors join local (pred ∷ rest) operands dom defs =
+  find-incoming-operand pred operands
+    | Nothing = Left (IncorrectPhiPredecessors join local)
+    | Just value =
+        verify-phi-one-input join local pred dom defs value
+          | Left err = Left err
+          | Right _ =
+              verify-phi-predecessors join local rest operands dom defs
+
+verify-phis : BlockId → List BlockId → List LocalId →
+              List DefinitionSite → List Phi →
+              List Dominators → List Definition →
+              Either VerificationError ()
+verify-phis join preds expected sites actual dom defs =
+  verify-phis-inventory join preds expected sites actual dom defs
+    (set=? expected (phi-variable-list actual))
+
+verify-phis-inventory : BlockId → List BlockId → List LocalId →
+                        List DefinitionSite → List Phi →
+                        List Dominators → List Definition → Bool →
+                        Either VerificationError ()
+verify-phis-inventory join _ _ _ _ _ _ False =
+  Left (IncorrectPhiInventory join)
+verify-phis-inventory join preds expected sites actual dom defs True =
+  verify-phis-length join preds expected sites actual dom defs
+    (same-natural? (length expected) (length actual))
+
+verify-phis-length : BlockId → List BlockId → List LocalId →
+                     List DefinitionSite → List Phi →
+                     List Dominators → List Definition → Bool →
+                     Either VerificationError ()
+verify-phis-length join _ _ _ _ _ _ False =
+  Left (IncorrectPhiInventory join)
+verify-phis-length join preds expected sites actual dom defs True =
+  verify-phi-list join preds expected sites actual dom defs
+
+verify-phi-list : BlockId → List BlockId → List LocalId →
+                  List DefinitionSite → List Phi →
+                  List Dominators → List Definition →
+                  Either VerificationError ()
+verify-phi-list _ _ [] _ _ _ _ = Right ()
+verify-phi-list join preds (local ∷ rest) sites actual dom defs =
+  find-phi local actual
+    | Nothing = Left (IncorrectPhiInventory join)
+    | Just phi =
+        find-phi-site join local sites
+          | Nothing = Left (IncorrectPhiInventory join)
+          | Just id =
+              verify-phi-site-version join preds local rest sites actual dom defs phi id (same-value? id (phi-version phi))
+
+verify-phi-site-version : BlockId → List BlockId → LocalId →
+                          List LocalId → List DefinitionSite → List Phi →
+                          List Dominators → List Definition → Phi → ValueId →
+                          Bool → Either VerificationError ()
+verify-phi-site-version join _ _ _ _ _ _ _ _ _ False =
+  Left (IncorrectPhiInventory join)
+verify-phi-site-version join preds local rest sites actual dom defs phi _ True =
+  verify-phi-incoming join local preds (phi-incoming phi) dom defs
+    | Left err = Left err
+    | Right _ = verify-phi-list join preds rest sites actual dom defs
+
+
+;;; VII. Exact one-to-one source/SSA block correspondence
+
+verify-correspondence : List SourceBlock → List SSABlock →
+                        FlowAnalysis → List DefinitionSite →
+                        List Dominators → List Definition →
+                        Either VerificationError ()
+verify-correspondence [] _ _ _ _ _ = Right ()
+verify-correspondence ((RawBlock id instructions terminal) ∷ rest) ssa analysis sites dom defs =
+  find-ssa-block id ssa
+    | Nothing = Left (MissingOutputBlock id)
+    | Just (BasicBlock _ phis converted end) =
+        find-facts id (analyzed-facts analysis)
+          | Nothing = Left (IncorrectPhiInventory id)
+          | Just facts =
+              verify-phis id (facts-preds facts)
+                (phi-variables-at id (analyzed-phis analysis))
+                sites phis dom defs
+                  | Left err = Left err
+                  | Right _ =
+                      verify-instruction-list id Z dom defs sites
+                        instructions converted
+                          | Left err = Left err
+                          | Right _ =
+                              verify-terminator id dom defs terminal end
+                                | Left err = Left err
+                                | Right _ =
+                                    verify-correspondence rest ssa
+                                      analysis sites dom defs
+
+
+;;; VIII. Independent publication boundary: no authority from a proposer
+
+data VerifiedSSA :: Set
+  SSAReady : SourceCFG → SSACFG → List Dominators → VerifiedSSA
+
+verified-source : VerifiedSSA → SourceCFG
+verified-source (SSAReady raw _ _) = raw
+
+verified-graph : VerifiedSSA → SSACFG
+verified-graph (SSAReady _ ssa _) = ssa
+
+check-ssa : Nat → SourceCFG → SSACFG →
+            Either VerificationError VerifiedSSA
+check-ssa fuel raw candidate =
+  check-graph fuel raw
+    | Left err = Left (InvalidVerifiedGraph err)
+    | Right checked =
+        analyze-graph fuel checked
+          | Left err = Left (InvalidVerifiedFlow err)
+          | Right analysis =
+              verify-complete-ssa raw candidate analysis
+
+verify-complete-ssa : SourceCFG → SSACFG → FlowAnalysis →
+                      Either VerificationError VerifiedSSA
+verify-complete-ssa (RawCFG entry params blocks) (GraphSSA other otherParams converted) analysis =
+  verify-ssa-entry entry params blocks other otherParams converted analysis
+    (same-natural? entry other)
+
+verify-ssa-entry : BlockId → List ParamId → List SourceBlock →
+                   BlockId → List ParamId → List SSABlock → FlowAnalysis →
+                   Bool → Either VerificationError VerifiedSSA
+verify-ssa-entry _ _ _ _ _ _ _ False = Left DifferentBlockInventory
+verify-ssa-entry entry params blocks other otherParams converted analysis True =
+  verify-ssa-block-set entry params blocks other otherParams converted analysis
+    (set=? (all-block-names blocks) (all-ssa-block-names converted))
+
+verify-ssa-block-set : BlockId → List ParamId → List SourceBlock →
+                       BlockId → List ParamId → List SSABlock → FlowAnalysis →
+                       Bool → Either VerificationError VerifiedSSA
+verify-ssa-block-set _ _ _ _ _ _ _ False = Left DifferentBlockInventory
+verify-ssa-block-set entry params blocks other otherParams converted analysis True =
+  verify-ssa-block-count entry params blocks other otherParams converted analysis
+    (same-natural? (length blocks) (length converted))
+
+verify-ssa-block-count : BlockId → List ParamId → List SourceBlock →
+                         BlockId → List ParamId → List SSABlock →
+                         FlowAnalysis → Bool →
+                         Either VerificationError VerifiedSSA
+verify-ssa-block-count _ _ _ _ _ _ _ False = Left DifferentBlockInventory
+verify-ssa-block-count entry params blocks other otherParams converted analysis True =
+  verify-ssa-param-set entry params blocks other otherParams converted analysis
+    (set=? params otherParams)
+
+verify-ssa-param-set : BlockId → List ParamId → List SourceBlock →
+                       BlockId → List ParamId → List SSABlock → FlowAnalysis →
+                       Bool → Either VerificationError VerifiedSSA
+verify-ssa-param-set _ _ _ _ _ _ _ False = Left DifferentBlockInventory
+verify-ssa-param-set entry params blocks other otherParams converted analysis True =
+  verify-ssa-param-count entry params blocks other otherParams converted analysis
+    (same-natural? (length params) (length otherParams))
+
+verify-ssa-param-count : BlockId → List ParamId → List SourceBlock →
+                         BlockId → List ParamId → List SSABlock →
+                         FlowAnalysis → Bool →
+                         Either VerificationError VerifiedSSA
+verify-ssa-param-count _ _ _ _ _ _ _ False = Left DifferentBlockInventory
+verify-ssa-param-count entry params blocks other otherParams converted analysis True =
+  verify-ssa-definitions entry params blocks other otherParams converted analysis
+
+verify-ssa-definitions : BlockId → List ParamId → List SourceBlock →
+                         BlockId → List ParamId → List SSABlock →
+                         FlowAnalysis → Either VerificationError VerifiedSSA
+verify-ssa-definitions entry params blocks other otherParams converted analysis =
+  all-definitions converted
+    | defs =
+        first-duplicate-definition defs
+          | Just version = Left (DuplicatedRegister version)
+          | Nothing =
+              number-all (analyzed-phis analysis) Z blocks
+                | SitePlan _ sites =
+                    verify-correspondence blocks converted analysis sites
+                      (analyzed-dominators analysis) defs
+                        | Left err = Left err
+                        | Right _ =
+                            Right (SSAReady
+                              (RawCFG entry params blocks)
+                              (GraphSSA other otherParams converted)
+                              (analyzed-dominators analysis))
+
+
+;;; IX. The complete self-hostable compiler pass
+
+data SSACompilationError :: Set
+  SourceGraphFailure : GraphError → SSACompilationError
+  SourceFlowFailure  : FlowError → SSACompilationError
+  SourceRenameFailure : RenameError → SSACompilationError
+  SourceVerificationFailure : VerificationError → SSACompilationError
+
+compile-to-ssa : Nat → SourceCFG → Either SSACompilationError VerifiedSSA
+compile-to-ssa fuel source =
+  check-graph fuel source
+    | Left err = Left (SourceGraphFailure err)
+    | Right checked =
+        analyze-graph fuel checked
+          | Left err = Left (SourceFlowFailure err)
+          | Right facts =
+              construct-ssa fuel facts
+                | Left err = Left (SourceRenameFailure err)
+                | Right (ProposedSSA graph _ _) =
+                    check-ssa fuel source graph
+                      | Left err = Left (SourceVerificationFailure err)
+                      | Right verified = Right verified
+
+| The rest of the Monad compiler may consume a VerifiedSSA for codegen,
+| dead-code elimination, sparse conditional constant propagation, or
+| register allocation.  No constructor here claims a proof of source
+| dependent typing; that remains the existing Agda Core kernel's job.

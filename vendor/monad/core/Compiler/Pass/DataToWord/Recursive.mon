@@ -1,0 +1,142 @@
+;;; Recursive.mon --- DataLang-to-WordLang lowering with live call cutsets
+
+:author Laluxx
+:version 0.9.0
+:keywords CakeML data_to_word first-order word calling convention
+
+;;; Commentary:
+
+| The source and target code tables correspond one-to-one. Unlike an
+| inliner, this pass preserves recursion, ordinary calls and tail exits.
+| Logical caller-save sets contain exactly those word slots needed at
+| the continuation, before the return result is bound. Type annotations
+| and the origin of each source name survive until independent checking.
+|
+| This is not a concrete heap layout or physical ABI pass: CakeML's
+| data_to_word also lowers Blocks, bignums, allocation and the GC, all of
+| which require separate representations and correctness arguments.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.List
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.DataRecursive
+import Compiler.IR.WordRecursive
+import Compiler.Pass.DataToWord.Live
+
+module Compiler.Pass.DataToWord.Recursive where
+
+
+;;; I. Origin preserving name translation
+
+lower-word-atom : RuntimeAtom → WordAtom
+lower-word-atom (ParamAtom name) = WParameter name (word-parameter-slot name)
+lower-word-atom (LocalAtom name) = WLocal name (word-local-slot name)
+lower-word-atom (LiteralAtom value) = WConstant value
+
+
+lower-word-atoms : List RuntimeAtom → List WordAtom
+lower-word-atoms [] = []
+lower-word-atoms (atom ∷ rest) =
+  lower-word-atom atom ∷ lower-word-atoms rest
+
+
+lower-word-binder : RuntimeBinder → WordBinder
+lower-word-binder (RuntimeBind name ty) =
+  WordBoundAt name (word-local-slot name) ty
+
+
+lower-word-formal : RuntimeParameter → WordFormal
+lower-word-formal (RuntimeParam name ty) =
+  WordFormalAt name (word-parameter-slot name) ty
+
+
+lower-word-formals : List RuntimeParameter → List WordFormal
+lower-word-formals [] = []
+lower-word-formals (formal ∷ rest) =
+  lower-word-formal formal ∷ lower-word-formals rest
+
+
+lower-word-instruction : RuntimeInstruction → WordInstruction
+lower-word-instruction (HPrimitive binder op operands) =
+  WPrimitive (lower-word-binder binder) op (lower-word-atoms operands)
+lower-word-instruction (HCall binder name operands) =
+  WForeign (lower-word-binder binder) name (lower-word-atoms operands)
+
+
+;;; II. Backwards annotated lowering, independent of control-flow choice
+
+data WordLowered :: Set
+  WordLoweredAt : List WordStep → List WordSlot → WordLowered
+
+
+word-lowered-code : WordLowered → List WordStep
+word-lowered-code (WordLoweredAt steps _) = steps
+
+
+word-lowered-live : WordLowered → List WordSlot
+word-lowered-live (WordLoweredAt _ live) = live
+
+
+lower-word-step : DataRecStep → List WordSlot → WordStep
+lower-word-step (DRSave owner label captures) _ =
+  WSave owner label (lower-word-atoms captures)
+lower-word-step (DRWord word) _ =
+  WExecute (lower-word-instruction word)
+lower-word-step (DRCall binder label owner args) liveAfter =
+  WCall (lower-word-binder binder) label owner
+    (lower-word-atoms args) (live-call-cutset-with binder liveAfter)
+lower-word-step (DRIfZero test yes no) liveAfter =
+  WIfZero (lower-word-atom test)
+    (word-lowered-code (lower-word-steps yes liveAfter))
+    (word-lowered-code (lower-word-steps no liveAfter))
+
+
+lower-word-steps : List DataRecStep → List WordSlot → WordLowered
+lower-word-steps [] later = WordLoweredAt [] later
+lower-word-steps (step ∷ rest) later =
+  lower-word-steps rest later
+    | WordLoweredAt lowered liveAfter =
+        WordLoweredAt
+          (lower-word-step step liveAfter ∷ lowered)
+          (live-before-step step liveAfter)
+
+
+lower-word-exit : DataRecExit result → WordExit result
+lower-word-exit (DRReturn atom) = WReturn (lower-word-atom atom)
+lower-word-exit (DRTail label owner args) =
+  WTail label owner (lower-word-atoms args)
+lower-word-exit (DRExitIfZero test yes no) =
+  WExitIfZero (lower-word-atom test)
+    (lower-word-exit yes) (lower-word-exit no)
+
+
+;;; III. Every code body has an independently calculable entry live set
+
+lower-word-code : DataRecCode → WordCode
+lower-word-code (DRCode source label captures args result steps exit) =
+  WCode source label (lower-word-formals captures)
+    (lower-word-formals args) result
+    (word-lowered-code (lower-word-steps steps (live-exit exit)))
+    (lower-word-exit exit)
+
+
+lower-word-codes : List DataRecCode → List WordCode
+lower-word-codes [] = []
+lower-word-codes (code ∷ rest) =
+  lower-word-code code ∷ lower-word-codes rest
+
+
+lower-word-program : DataRecProgram → WordProgram
+lower-word-program (DRProgram owner formals foreigns result codes main exit) =
+  WProgram owner (lower-word-formals formals) foreigns result
+    (lower-word-codes codes)
+    (word-lowered-code (lower-word-steps main (live-exit exit)))
+    (lower-word-exit exit)
+
+
+word-program-live-entry : DataRecProgram → List WordSlot
+word-program-live-entry (DRProgram _ _ _ _ _ main exit) =
+  word-lowered-live (lower-word-steps main (live-exit exit))

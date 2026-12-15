@@ -1,0 +1,258 @@
+;;; KernelBranchCongruenceChecking.mon --- Independent canonical branch replay
+
+:author Laluxx
+:version 0.1.0
+:keywords Agda dependent eliminator branch conversion original signature
+
+;;; Commentary:
+
+  The trust boundary is narrow: rebuild both complete native cases, obtain
+  the original constructor inventory from the FIRST certified declaration,
+  and prove that each pair of methods inhabits and converts at the
+  constructor-specific dependent branch goal. The SECOND native case must
+  have the same family, motive and scrutinee, and its alternative inventory
+  must be independently admitted. Only then may KCCaseBranches be applied.
+
+  A textually matching branch list, a case reduction that happens to get
+  stuck, or an equality between arbitrary branch names supplies no proof.
+  The checker is total on finite budgets and has explicit failure outcomes.
+
+  Cycle 108's neutral-scrutinee checker can then be composed after branch
+  replacement: first compare branches at the old scrutinee, then compare
+  the old and new scrutinees using the IDENTICAL replacement branches.
+  This yields simultaneous branch and scrutinee congruence without adding
+  another trusted case conversion rule.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelBranchCongruence
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+import Syntax.Agda.Core.Checkers.KernelNeutralCaseConversion
+import Syntax.Agda.Core.Rules.KernelNeutralCaseConversion
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelBranchCongruenceChecking where
+
+
+;;; I. Errors distinguish every indispensable premise
+
+data BranchEqualityError :: Set
+  BEOutOfFuel : BranchEqualityError
+  BEContext : NativeCheckError → BranchEqualityError
+  BESource : NativeCheckError → BranchEqualityError
+  BETarget : NativeCheckError → BranchEqualityError
+  BENotOriginalCase : BranchEqualityError
+  BEWrongMotive : BranchEqualityError
+  BEWrongScrutinee : BranchEqualityError
+  BEWrongFamily : BranchEqualityError
+  BEWrongResultType : BranchEqualityError
+  BEWrongSourceInventory : BranchEqualityError
+  BEWrongTargetInventory : BranchEqualityError
+  BEMissingBranch : BranchEqualityError
+  BEWrongConstructor : BranchEqualityError
+  BEBranchLeft : NativeCheckError → BranchEqualityError
+  BEBranchRight : NativeCheckError → BranchEqualityError
+  BEBranchConversion : DefinitionError → BranchEqualityError
+  BENeutralComposition : NeutralConversionError → BranchEqualityError
+
+
+;;; II. Induction on the *original* certified constructor telescope
+
+| A checked pair of methods for C must inhabit BranchGoal(C,P). Checking
+| at the family's result type instead is unsound for dependent fields.
+check-original-branch-pairs : (fuel depth reductionFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  KernelValidContext kernel Γ →
+  (constructors : List (Constructor n)) → (P : Term (S n)) →
+  (left right : List (Nat, Term n)) →
+  Either BranchEqualityError
+    (KernelBranchPointwise kernel Γ constructors P left right)
+check-original-branch-pairs Z _ _ _ _ _ _ _ _ _ = Left BEOutOfFuel
+check-original-branch-pairs (S fuel) depth reductionFuel kernel Γ valid
+    [] P [] [] = Right KBPDone
+check-original-branch-pairs (S fuel) depth reductionFuel kernel Γ valid
+    (ctor ∷ cs) P ((leftId, b) ∷ bs) ((rightId, c) ∷ ds) =
+  same-identifier leftId (constructor-id ctor)
+    | Nothing → Left BEWrongConstructor
+    | Just refl →
+        same-identifier rightId (constructor-id ctor)
+          | Nothing → Left BEWrongConstructor
+          | Just refl →
+              check-native fuel kernel Γ valid b (branch-goal n ctor P)
+                | Left err → Left (BEBranchLeft err)
+                | Right (NativeDone leftTyped) →
+                    check-native fuel kernel Γ valid c (branch-goal n ctor P)
+                      | Left err → Left (BEBranchRight err)
+                      | Right (NativeDone rightTyped) →
+                          check-kernel-definitional depth reductionFuel fuel
+                            kernel Γ b c (branch-goal n ctor P)
+                            | Left err → Left (BEBranchConversion err)
+                            | Right eq →
+                                check-original-branch-pairs fuel depth
+                                  reductionFuel kernel Γ valid cs P bs ds
+                                  | Left err → Left err
+                                  | Right tail →
+                                      Right (KBPStep b c leftTyped rightTyped
+                                        (checked-definition-conversion eq) tail)
+check-original-branch-pairs (S fuel) _ _ _ _ _ _ _ _ _ = Left BEMissingBranch
+
+
+;;; III. Reconstruct both native cases from the SAME immutable kernel
+
+| We do not accept a caller-provided KernelNativeCase. The ordinary
+| synth checker constructs it from the actual raw SCExpr case expression.
+replay-pointwise-cases : (fuel depth reductionFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (s : Term n) → (P : Term (S n)) →
+  (left right : List (Nat, Term n)) → (A : Term n) →
+  Either BranchEqualityError
+    (CheckedBranchCase kernel Γ (Case s P left) (Case s P right) A)
+replay-pointwise-cases Z _ _ _ _ _ _ _ _ _ = Left BEOutOfFuel
+replay-pointwise-cases (S fuel) depth reductionFuel kernel Γ s P left right A =
+  check-native-context fuel kernel Γ
+    | Left err → Left (BEContext err)
+    | Right valid →
+        public-synth-native fuel kernel Γ (Case s P left)
+          | Left err → Left (BESource err)
+          | Right (NativeInferred srcType (KNativeCase srcCase)) →
+              same-scoped srcType A
+                | Nothing → Left BEWrongResultType
+                | Just refl →
+                    same-scoped (kernel-native-term srcCase) (Case s P left)
+                      | Nothing → Left BEWrongSourceInventory
+                      | Just refl →
+                          public-synth-native fuel kernel Γ (Case s P right)
+                            | Left err → Left (BETarget err)
+                            | Right (NativeInferred dstType (KNativeCase dstCase)) →
+                                same-scoped dstType A
+                                  | Nothing → Left BEWrongResultType
+                                  | Just refl →
+                                      same-scoped (kernel-native-term dstCase)
+                                        (Case s P right)
+                                        | Nothing → Left BEWrongTargetInventory
+                                        | Just refl →
+                                            same-scoped (kernel-native-scrutinee srcCase)
+                                              (kernel-native-scrutinee dstCase)
+                                              | Nothing → Left BEWrongScrutinee
+                                              | Just refl →
+                                                  same-scoped (kernel-native-motive srcCase)
+                                                    (kernel-native-motive dstCase)
+                                                    | Nothing → Left BEWrongMotive
+                                                    | Just refl →
+                                                        same-identifier (kernel-native-family srcCase)
+                                                          (kernel-native-family dstCase)
+                                                          | Nothing → Left BEWrongFamily
+                                                          | Just refl →
+                                                              | The branch-proof index must be the
+                                                              | motive actually carried by this case;
+                                                              | literal source syntax is not a license
+                                                              | to assert equality of indexed motives.
+                                                              same-scoped P
+                                                                (kernel-native-motive srcCase)
+                                                                | Nothing → Left BEWrongMotive
+                                                                | Just refl →
+                                                                    check-original-branch-pairs
+                                                                      fuel depth reductionFuel kernel Γ valid
+                                                                      (kernel-native-constructors srcCase)
+                                                                      (kernel-native-motive srcCase)
+                                                                      (kernel-native-branches srcCase)
+                                                                      (kernel-native-branches dstCase)
+                                                                      | Left err → Left err
+                                                                      | Right proof →
+                                                                          Right (BranchCaseAccepted
+                                                                            (KNativeCase srcCase)
+                                                                            (KNativeCase dstCase)
+                                                                            (KCCaseBranches srcCase dstCase
+                                                                              refl refl refl proof))
+                            | Right _ → Left BENotOriginalCase
+          | Right _ → Left BENotOriginalCase
+
+
+;;; IV. Branch replacement followed by Cycle 108 scrutinee conversion
+
+| The intermediate case is (Case s P right): it has the SAME scrutinee as
+| the source, and the SAME arms as the final target. Thus each edge is
+| independently justified by its own authoritative conversion rule.
+replay-branch-and-neutral : (fuel depth reductionFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (s t : Term n) → (P : Term (S n)) →
+  (left right : List (Nat, Term n)) → (A : Term n) →
+  Either BranchEqualityError
+    (CheckedBranchCase kernel Γ (Case s P left) (Case t P right) A)
+replay-branch-and-neutral fuel depth reductionFuel kernel Γ s t P left right A =
+  replay-pointwise-cases fuel depth reductionFuel kernel Γ s P left right A
+    | Left err → Left err
+    | Right branchStep →
+        check-neutral-case-conversion depth reductionFuel fuel kernel Γ
+          (Case s P right) (Case t P right) A
+          | Left err → Left (BENeutralComposition err)
+          | Right step →
+              Right (combine-branch-conversions branchStep
+                (BranchCaseAccepted (checked-neutral-source step)
+                  (checked-neutral-target step) (checked-neutral-converts step)))
+
+
+;;; V. Public raw endpoints: the caller supplies no typing certificate
+
+data BranchComparisonReport :: Set
+  BranchEquivalent : BranchComparisonReport
+  BranchDifferent : BranchEqualityError → BranchComparisonReport
+
+replay-raw-pointwise : (fuel depth reductionFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (left right A : Term n) →
+  Either BranchEqualityError (CheckedBranchCase kernel Γ left right A)
+replay-raw-pointwise Z _ _ _ _ _ _ _ = Left BEOutOfFuel
+replay-raw-pointwise (S fuel) depth reductionFuel kernel Γ
+    (Case s P left) (Case t Q right) A =
+  same-scoped s t
+    | Nothing → Left BEWrongScrutinee
+    | Just refl →
+        same-scoped P Q
+          | Nothing → Left BEWrongMotive
+          | Just refl →
+              replay-pointwise-cases fuel depth reductionFuel kernel Γ
+                s P left right A
+replay-raw-pointwise _ _ _ _ _ _ _ _ = Left BENotOriginalCase
+
+inspect-pointwise-cases : (fuel depth reductionFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (left right A : Term n) → BranchComparisonReport
+inspect-pointwise-cases fuel depth reductionFuel kernel Γ left right A =
+  replay-raw-pointwise fuel depth reductionFuel kernel Γ left right A
+    | Left err → BranchDifferent err
+    | Right _ → BranchEquivalent
+
+
+;;; VI. Simultaneous branch replacement and neutral scrutinee congruence
+
+replay-raw-branch-and-neutral : (fuel depth reductionFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (left right A : Term n) →
+  Either BranchEqualityError (CheckedBranchCase kernel Γ left right A)
+replay-raw-branch-and-neutral Z _ _ _ _ _ _ _ = Left BEOutOfFuel
+replay-raw-branch-and-neutral (S fuel) depth reductionFuel kernel Γ
+    (Case s P left) (Case t Q right) A =
+  same-scoped P Q
+    | Nothing → Left BEWrongMotive
+    | Just refl →
+        replay-branch-and-neutral fuel depth reductionFuel kernel Γ
+          s t P left right A
+replay-raw-branch-and-neutral _ _ _ _ _ _ _ _ = Left BENotOriginalCase
+
+inspect-branch-and-neutral : (fuel depth reductionFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (left right A : Term n) → BranchComparisonReport
+inspect-branch-and-neutral fuel depth reductionFuel kernel Γ left right A =
+  replay-raw-branch-and-neutral fuel depth reductionFuel kernel Γ left right A
+    | Left err → BranchDifferent err
+    | Right _ → BranchEquivalent

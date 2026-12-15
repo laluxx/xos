@@ -1,0 +1,150 @@
+;;; NativeLab.mon --- Restricted native compiler with independent acceptance
+
+:author Laluxx
+:version 0.12.0
+:keywords CakeML lab_to_target x86-64 ELF64 checked compiler driver
+
+;;; Commentary:
+
+| A restricted native result is constructed only after LabStage admission,
+| static-closure/ABI validation, independent instruction-byte auditing,
+| full relocation coverage and final ELF64 structural verification.
+| This does not authorize heap closures, FFI, floating point, pointer
+| arithmetic, exception unwinding or a universal target-level theorem.
+| The full original LabStage is retained so a caller cannot substitute an
+| independently forged native program and treat its bytes as self-authentic.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Data.Either
+import Compiler.IR.BVIRecursive
+import Compiler.IR.LabRecursive
+import Compiler.IR.NativeLab
+import Compiler.Driver.LabStage
+import Compiler.Pass.LabToX64.Layout
+import Compiler.Proof.StackToLab.Translation
+import Compiler.Proof.LabToX64.Admission
+import Compiler.Proof.LabToX64.Audit
+import Compiler.Proof.LabToX64.MachineAudit
+import Compiler.X64.Object.ELF
+import Compiler.X64.Object.Bytes
+
+module Compiler.Driver.NativeLab where
+
+
+;;; I. Different failure stages are never merged into an opaque Boolean
+
+data NativeLabFailure :: Set
+  NativeEarlierStageFailed : LabStageFailure → NativeLabFailure
+  NativeAdmissionFailed : NativeAdmissionFailure → NativeLabFailure
+  NativeSelectionFailed : NativeLayoutFailure → NativeLabFailure
+  NativeByteAuditFailed : NativeLabFailure
+  NativeMachineAuditFailed : NativeLabFailure
+  NativeObjectFailed : ELFError → NativeLabFailure
+  NativeObjectInvalid : NativeLabFailure
+
+
+data CheckedNativeLab :: Set
+  NativeLabAccepted : LabStage → NativeAdmission → NativeProgram →
+                      NativeImage → ELFObject → CheckedNativeLab
+
+
+native-lab-source : CheckedNativeLab → LabProgram
+native-lab-source (NativeLabAccepted earlier _ _ _ _) =
+  lab-stage-target earlier
+
+
+native-lab-image : CheckedNativeLab → NativeImage
+native-lab-image (NativeLabAccepted _ _ _ image _) = image
+
+
+native-lab-elf : CheckedNativeLab → ELFObject
+native-lab-elf (NativeLabAccepted _ _ _ _ object) = object
+
+
+native-lab-bytes : CheckedNativeLab → ByteVector
+native-lab-bytes accepted =
+  elf-file-bytes (native-lab-elf accepted)
+
+
+native-lab-code-size : CheckedNativeLab → Nat
+native-lab-code-size accepted =
+  native-image-size (native-lab-image accepted)
+
+
+;;; II. Only independently checked source can reach the existing ELF writer
+
+prepare-native-lab : LabStage → Either NativeLabFailure CheckedNativeLab
+prepare-native-lab earlier =
+  let source = lab-stage-target earlier in
+  native-admit source
+    | Left failure = Left (NativeAdmissionFailed failure)
+    | Right admission
+      | not (lab-translation-accepts? (lab-stage-source earlier) source) =
+          Left NativeByteAuditFailed
+      | otherwise =
+        native-select-program source
+          | Left failure = Left (NativeSelectionFailed failure)
+          | Right selected =
+              native-install-program selected
+                | Left failure = Left (NativeSelectionFailed failure)
+                | Right installed
+                  | not (native-image-audit? source selected installed) =
+                      Left NativeByteAuditFailed
+                  | not (x64-machine-image-audit? selected installed) =
+                      Left NativeMachineAuditFailed
+                  | otherwise = native-wrap-elf
+                      earlier admission selected installed
+
+
+native-wrap-elf : LabStage → NativeAdmission → NativeProgram → NativeImage →
+                  Either NativeLabFailure CheckedNativeLab
+native-wrap-elf earlier admission selected installed =
+  write-elf64-relocatable "monad_entry" (native-image-bytes installed) [] []
+    | Left failure = Left (NativeObjectFailed failure)
+    | Right object
+      | not (elf-is-relocatable-x64? (elf-file-bytes object)) =
+          Left NativeObjectInvalid
+      | not (byte-vector=? (elf-text-bytes object)
+               (native-image-bytes installed)) = Left NativeObjectInvalid
+      | otherwise =
+          Right (NativeLabAccepted earlier admission selected installed object)
+
+
+prepare-recursive-native : Nat → BVIRecProgram →
+                           Either NativeLabFailure CheckedNativeLab
+prepare-recursive-native fuel program =
+  prepare-recursive-lab-stage fuel program
+    | Left failure = Left (NativeEarlierStageFailed failure)
+    | Right earlier = prepare-native-lab earlier
+
+
+native-lab-accepts? : Nat → BVIRecProgram → Bool
+native-lab-accepts? fuel program =
+  prepare-recursive-native fuel program
+    | Left _ = False
+    | Right _ = True
+
+
+;;; III. Narrow capabilities are explicit to every downstream caller
+
+native-lab-supports-heap? : Bool
+native-lab-supports-heap? = False
+
+
+native-lab-supports-indirect-calls? : Bool
+native-lab-supports-indirect-calls? = False
+
+
+native-lab-supports-ffi? : Bool
+native-lab-supports-ffi? = False
+
+
+native-lab-supports-direct-calls? : Bool
+native-lab-supports-direct-calls? = True
+
+
+native-lab-has-kernel-machine-theorem? : Bool
+native-lab-has-kernel-machine-theorem? = False

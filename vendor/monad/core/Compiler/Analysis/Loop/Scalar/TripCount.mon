@@ -1,0 +1,96 @@
+;;; TripCount.mon --- First-hit certificates for concrete loop predicates
+
+:author   Laluxx
+:version  0.31.0
+:keywords iteration space first hit backedge count scalar evolution
+
+;;; Commentary:
+
+| The arithmetic certificate describes the earliest matching header
+| predicate, or establishes that the predicate never matches. Unknown
+| is represented by Nothing, not by Never. A loop with a known first
+| hit can still fail to reach it, so this module has no graph policy.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.Maybe
+import Compiler.Semantics.Word.Canonical
+import Compiler.Analysis.Loop.Scalar.Congruence
+import Compiler.Analysis.Loop.Scalar.Range
+import Compiler.Analysis.Loop.Scalar.Exit
+
+module Compiler.Analysis.Loop.Scalar.TripCount where
+
+
+data ExitWitness :: Set
+  EqualRoot       : Congruence → ExitWitness
+  DifferentAt     : Nat → ExitWitness
+  NeverDifferent  : ExitWitness
+  OrderedAt       : Nat → ExitWitness
+  OrderedConstant : ExitWitness
+
+
+| A finite index counts the number of completed recurrences before the
+| exiting header visit. The header itself is visited one extra time.
+data ExitOutcome :: Set
+  ExitAt    : Nat → ExitOutcome
+  ExitNever : ExitOutcome
+
+
+exit-outcome : ExitWitness → ExitOutcome
+exit-outcome (EqualRoot (ResidueClass first _)) = ExitAt first
+exit-outcome (EqualRoot (Obstruction _))        = ExitNever
+exit-outcome (DifferentAt n)                   = ExitAt n
+exit-outcome NeverDifferent                    = ExitNever
+exit-outcome (OrderedAt n)                     = ExitAt n
+exit-outcome OrderedConstant                   = ExitNever
+
+
+| Use Nat rather than Word64: the maximum finite header-visit count
+| may be 2^64, which is not a representable unsigned machine word.
+header-visits : ExitOutcome → Maybe Nat
+header-visits (ExitAt n)  = Just (S n)
+header-visits ExitNever   = Nothing
+
+
+solve-equality : Bool → ConcreteSequence → Maybe ExitWitness
+solve-equality True (Concrete start step) =
+  solve-congruence 64 (word-unsigned step) (word-unsigned (negate-word start))
+    | Nothing      = Nothing
+    | Just witness = Just (EqualRoot witness)
+solve-equality False (Concrete start step) =
+  word-is-zero? start
+    | False = Just (DifferentAt 0)
+    | True  =
+        word-is-zero? step
+          | True  = Just NeverDifferent
+          | False = Just (DifferentAt 1)
+
+
+| An ordering miss with a nonzero stride is unknown unless a monotone
+| lift reaches the desired predicate without wrapping. No wrap claim
+| is published beyond that finite prefix.
+solve-ordered : Bool → ConcreteSequence → Word64 → Maybe ExitWitness
+solve-ordered wanted (Concrete start step) bound =
+  solve-crossing wanted (signed-coordinate start) (signed-coordinate bound)
+    (ordered-step step) (word-is-zero? step)
+
+
+solve-crossing : Bool → Nat → Nat → OrderedStep → Bool → Maybe ExitWitness
+solve-crossing wanted start bound step stationary =
+  ordered-crossing wanted start bound step
+    | Just n  =
+        ordered-first? wanted start bound step n
+          | True  = Just (OrderedAt n)
+          | False = Nothing
+    | Nothing =
+        stationary
+          | True  = Just OrderedConstant
+          | False = Nothing
+
+
+solve-exit : ExitPredicate → Maybe ExitWitness
+solve-exit (EqualityExit wanted sequence) = solve-equality wanted sequence
+solve-exit (SignedLessExit wanted sequence bound) = solve-ordered wanted sequence bound

@@ -1,0 +1,148 @@
+;;; IndexedCaseAdmission.mon --- Fail-closed admission of indexed case plans
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core indexed-case coverage case-tree atomic-elaboration
+
+;;; Commentary:
+
+ Admission uses the SAME constructor inventory as indexed formation.
+ An incomplete or duplicate source branch list never becomes an executable
+ case plan. Dependent branch checking remains a separate proof obligation;
+ a successful finite coverage check cannot manufacture it.
+
+ The general Agda coverage checker solves typed equations and proves
+ rigidity of excluded constructors. Until the family is linked to the
+ checked signature with constructor disjointness, this implementation
+ deliberately requires EVERY branch, even those apparently impossible.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Unit
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.IndexedFamilies
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Syntax.IndexConstraints
+import Syntax.Agda.Core.Rules.IndexedConstructorFormation
+import Syntax.Agda.Core.Checkers.IndexedAdmission
+import Syntax.Agda.Core.Checkers.IndexedCoverage
+import Syntax.Agda.Core.Checkers.DependentBranches
+import Syntax.Agda.Core.Rules.DependentCaseTyping
+
+module Syntax.Agda.Core.Checkers.IndexedCaseAdmission where
+
+
+;;; I. Exact, formed coverage: no observations from arbitrary source names
+
+data VerifiedCaseInventory :: Signature k → Nat → Context n →
+                              IndexTelescope n → List (Constructor n) → Set
+  VerifiedInventory :
+                      IndexedConstructorInventory Σ family Γ Δ cs →
+                      VerifiedCaseInventory Σ family Γ Δ cs
+
+inventory-ids : VerifiedCaseInventory Σ family Γ Δ cs → List Nat
+inventory-ids (VerifiedInventory forms) = formed-ids forms
+
+| A source case is checked against the constructor identities recovered
+| from the ORIGINAL proof-indexed inventory, not a parallel parser table.
+data ExactIndexedCase :: Signature k → Nat → Context n →
+                         IndexTelescope n → List (Constructor n) → Set
+  IndexedCaseExact : VerifiedCaseInventory Σ family Γ Δ cs →
+                     (arms : List (Nat, Term n)) →
+                     CompleteCase n →
+                     ExactIndexedCase Σ family Γ Δ cs
+
+data ExactCaseError :: Set
+  UnformedCase     : ExactCaseError
+  BadCaseInventory : CaseError → ExactCaseError
+  BadIndexedArms   : IndexedCoverageError → ExactCaseError
+
+prepare-formed-case : (forms : IndexedConstructorInventory Σ family Γ Δ cs) →
+                      List (Nat, Term n) →
+                      Either ExactCaseError (ExactIndexedCase Σ family Γ Δ cs)
+prepare-formed-case forms arms =
+  check-formed-arm-identifiers forms arms
+    | Left err → Left (BadIndexedArms err)
+    | Right _ →
+        compile-complete (formed-ids forms) arms
+          | Left err → Left (BadCaseInventory err)
+          | Right compiled →
+              Right (IndexedCaseExact (VerifiedInventory forms) arms compiled)
+
+| Because all constructors are required, evaluation can dispatch on a
+| complete, nominally stable decision tree without guessing index clashes.
+exact-case-decision : ExactIndexedCase Σ family Γ Δ cs → CompleteCase n
+exact-case-decision (IndexedCaseExact _ _ compiled) = compiled
+
+
+;;; II. Separate source coverage from dependent typing authority
+
+| The parent module's constructor formation index is retained throughout.
+| A typed branch can be attached only when its derived dependent Π-type
+| has actually been checked in the canonical Σ and Γ.
+data TypedIndexedCase :: Signature k → Nat → Context n →
+                         IndexTelescope n → List (Constructor n) →
+                         Term (S n) → Set
+  TypedExactCase :
+                   ExactIndexedCase Σ family Γ Δ cs →
+                   CheckedBranchTelescope Σ Γ cs P →
+                   TypedIndexedCase Σ family Γ Δ cs P
+
+data TypedCaseError :: Set
+  InvalidCaseCoverage : ExactCaseError → TypedCaseError
+  InvalidCaseTyping   : BranchError → TypedCaseError
+
+check-typed-indexed-case : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                           (Γ : Context n) →
+                           (forms : IndexedConstructorInventory Σ family Γ Δ cs) →
+                           (P : Term (S n)) →
+                           (arms : List (Nat, Term n)) →
+                           Either TypedCaseError (TypedIndexedCase Σ family Γ Δ cs P)
+check-typed-indexed-case fuel checked Γ forms P arms =
+  prepare-formed-case forms arms
+    | Left err → Left (InvalidCaseCoverage err)
+    | Right complete →
+        check-exact-branches fuel checked Γ cs P arms
+          | Left err → Left (InvalidCaseTyping err)
+          | Right typed → Right (TypedExactCase complete typed)
+
+
+;;; III. Atomic case compilation retains all typed branch witnesses
+
+data CompiledIndexedCase :: Signature k → Nat → Context n →
+                            IndexTelescope n → List (Constructor n) →
+                            Term (S n) → Set
+  IndexedCaseCompiled :
+                        TypedIndexedCase Σ family Γ Δ cs P →
+                        Decision n →
+                        CompiledIndexedCase Σ family Γ Δ cs P
+
+compile-typed-indexed-case : TypedIndexedCase Σ family Γ Δ cs P →
+                             CompiledIndexedCase Σ family Γ Δ cs P
+compile-typed-indexed-case (TypedExactCase exact typed) =
+  IndexedCaseCompiled (TypedExactCase exact typed)
+    (compile-decisions (checked-alternatives typed))
+
+| This is a compiler-ready typed decision, not a certified TyCase proof.
+| The latter must quantify over the family signature and prove ι-preservation.
+compiled-lookup : Nat → CompiledIndexedCase Σ family Γ Δ cs P →
+                  Maybe (Term n)
+compiled-lookup id (IndexedCaseCompiled _ tree) = lookup-decision id tree
+
+
+;;; IV. An indexed source case can never reselect a different family
+
+| Both typing and coverage share the very same immutable constructor list.
+| This is the exact bridge needed for first-class generated GADT syntax.
+data CaseFromFormedFamily :: Signature k → AppliedIndexedFamily 0 → Set
+  FormedCase : FormedIndexed Σ family →
+               CaseFromFormedFamily Σ family
+
+| No general impossible-pattern admission is exported from this module.
+| For a missing branch one needs a typed contradiction under admitted
+| constructor injectivity/disjointness and the equation telescope.

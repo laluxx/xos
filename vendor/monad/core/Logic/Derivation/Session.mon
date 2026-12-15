@@ -1,0 +1,537 @@
+;;; Session.mon --- Persistent proof goals, typed edits, and constraint discharge
+
+:author   Laluxx
+:version  0.1.0
+:keywords proof-state metavariables stable-goals constraints checked-refinement
+
+;;; Commentary:
+
+ Abstract
+
+ A structural path names a hole in one refinement snapshot; it does not
+ identify a goal across edits. A =Session Π Γ e A= pairs the intrinsically
+ indexed refinement with an auditable registry of stable goal identities.
+ A successful local edit consumes exactly its target identity. Every new
+ hole receives a fresh identity; all surviving siblings retain theirs.
+ IDs are local to one session lineage, not globally unique proof terms.
+
+ Constraints are obligations, not evidence. In this first-order fragment,
+ equality of object types is decided by =decide-type=, whose successful
+ result is a constructive =SameTy= witness. An unsolved or inconsistent
+ constraint blocks final certification. The session has no constructor
+ that turns a Boolean or textual diagram into an ambient sealed =Proof=.
+
+ A registry is untrusted editor metadata. =valid-session?= independently
+ checks uniqueness, freshness, and a bijection with actual open holes.
+ Every edit and finalization checks that invariant. The only certificate
+ export remains =certify-refinement= over the underlying =RulePlan=.
+
+ Research motivation
+
+ Lean 4 keeps stable metavariable identifiers, a metavariable assignment
+ map, and delayed constraints separate from kernel checking. Monad's
+ session is intentionally smaller: it introduces no unification variable
+ assignment or new definitional equality. In particular an equality
+ obligation is not an admission that the compared types are equal.
+
+ This is typed Monad reference source. Native =monadc= acceptance of the
+ dependent branches, totality and pattern refinement remains unverified.
+
+;;; Navigation:
+
+  Session · persistent, inspectable proof work
+  ├─ Stable session-local goal identifiers and registry invariants
+  ├─ Conservative, indexed refinement commands
+  ├─ Fresh names for new holes and inert stale-handle failure
+  ├─ Explicit type-equality obligations with proof witnesses
+  └─ Independent checked certification after every obligation closes
+
+;;; Code:
+
+import Data.Bool
+import Data.Eq
+import Data.Tuple
+import Text.Show
+import Logic.Derivation.Indexed
+import Logic.Derivation.Judgment
+import Logic.Derivation.Admissibility
+import Logic.Derivation.ConcreteSearch
+import Logic.Derivation.Refinement
+import Logic.Derivation.Navigation
+
+module Logic.Derivation.Session where
+  :types
+    GoalKey GoalEntry EqualityObligation Session Command Edit
+    SessionUpdate SessionCertificate
+  :constructors
+    Key Registered AwaitEquality ProvedEquality RefutedEquality
+    SessionValue SearchGoal IntroduceGoal ApplyAt
+    Edited Unchanged SessionUpdated StaleGoal InvalidSession NoProgress
+    SessionCertified SessionOpen SessionInvalid SessionConstraintsOpen
+  :registry
+    start-session valid-session? session-goals goal-path-of
+  :editing
+    step-session
+  :constraints
+    require-equality discharge-session pending-constraints inconsistent-constraints
+  :checking
+    certify-session
+  :presentation
+    render-session-goals
+  :examples
+    example-session
+  :unexported
+    number-paths register-fresh valid-entries? has-key? has-path?
+    same-key? same-path? actual-hole? constraints-valid? constraint-id?
+    obligation-id
+    unique-entries? paths-covered? remaining-entries edit-target
+    pending-equalities resolve-equality resolve-equalities count-contradictions
+    render-entries
+
+
+;;; Stable identities remain outside the trusted calculus
+
+| A =GoalKey= is unique only within the lineage of a =Session= value.
+| The constructor is not a proof certificate and has no global authority.
+;;; I. Mathematical declarations and constructors
+
+data GoalKey :: Set
+  Key : Int → GoalKey
+
+
+data GoalEntry :: Set
+  Registered : GoalKey → GoalPath → GoalEntry
+
+
+| Constraints are indexed by actual equality evidence. =ProvedEquality=
+| cannot be fabricated for unequal type indices by supplying a Boolean.
+data EqualityObligation :: Set
+  AwaitEquality   : Int → Ty → Ty → EqualityObligation
+  ProvedEquality  : Int → (left : Ty) → (right : Ty) →
+                    SameTy left right → EqualityObligation
+  RefutedEquality : Int → Ty → Ty → EqualityObligation
+
+
+| The indices of the session never change across proof-state edits. Editor
+| revision, next-goal, and next-constraint counters are not logical axioms.
+data Session :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  SessionValue : Int → Int → Int → [GoalEntry] →
+                 [EqualityObligation] → Refinement tel gamma expression ty →
+                 Session tel gamma expression ty
+
+
+;;; Registry construction from the actual proof tree
+
+| Numbering is deterministic within one immutable source state. Fresh IDs
+| are taken from a monotonically increasing counter, never from path text.
+data NumberedPaths :: Set
+  Numbered : Int → [GoalEntry] → NumberedPaths
+
+
+number-paths : Int → [GoalPath] → NumberedPaths
+number-paths next [] = Numbered next []
+number-paths next [path|rest] =
+    number-paths (next + 1) rest
+      | Numbered after entries -> Numbered after [Registered (Key next) path|entries]
+
+
+start-session : (tel : PremiseTel) → (gamma : Scope) →
+                        (expression : JudgedExpr gamma) → (ty : Ty) →
+                        Refinement tel gamma expression ty →
+                        Session tel gamma expression ty
+start-session state =
+    number-paths 0 (goal-paths state)
+      | Numbered next goals -> SessionValue 0 next 0 goals [] state
+
+
+same-key? : GoalKey → GoalKey → Bool
+same-key? (Key a) (Key b) = a = b
+
+
+has-key? : GoalKey → [GoalEntry] → Bool
+has-key? _ [] = False
+has-key? (Key searched) [Registered (Key seen) _|rest]
+    | searched = seen = True
+    _ = has-key? (Key searched) rest
+
+
+| Structural equality is defined here rather than presumed from an
+| =Eq= instance whose behavior could change outside this module.
+same-path? : GoalPath → GoalPath → Bool
+same-path? ThisGoal ThisGoal = True
+same-path? (LeftOperand a) (LeftOperand b) = same-path? a b
+same-path? (RightOperand a) (RightOperand b) = same-path? a b
+same-path? (LambdaBody a) (LambdaBody b) = same-path? a b
+same-path? (FunctionTerm a) (FunctionTerm b) = same-path? a b
+same-path? (ArgumentTerm a) (ArgumentTerm b) = same-path? a b
+same-path? _ _ = False
+
+
+has-path? : GoalPath → [GoalEntry] → Bool
+has-path? _ [] = False
+has-path? desired [Registered _ path|rest]
+    | same-path? desired path = True
+    _ = has-path? desired rest
+
+
+| No two open holes share either an ID or a structural address.
+unique-entries? : [GoalEntry] → Bool
+unique-entries? [] = True
+unique-entries? [Registered key path|rest] =
+    not (has-key? key rest) and not (has-path? path rest) and
+      unique-entries? rest
+
+
+| Each registered path must locate a real hole, and each ID must be fresh
+| relative to the session's high-water mark. This is checked on every edit.
+actual-hole? : (tel : PremiseTel) → (gamma : Scope) →
+                       (expression : JudgedExpr gamma) → (ty : Ty) →
+                       Refinement tel gamma expression ty → GoalPath → Bool
+actual-hole? state path =
+    select-goal state path
+      | Focused _ _ _ -> True
+      _ -> False
+
+
+valid-entries? : (tel : PremiseTel) → (gamma : Scope) →
+                         (expression : JudgedExpr gamma) → (ty : Ty) →
+                         Refinement tel gamma expression ty → Int →
+                         [GoalEntry] → Bool
+valid-entries? _ _ [] = True
+valid-entries? state next [Registered (Key id) path|rest] =
+    id >= 0 and id < next and actual-hole? state path and
+      valid-entries? state next rest
+
+
+paths-covered? : [GoalPath] → [GoalEntry] → Bool
+paths-covered? [] _ = True
+paths-covered? [path|rest] entries =
+    has-path? path entries and paths-covered? rest entries
+
+
+| Constraint IDs are independent of goal IDs. Distinctness prevents a
+| single editor obligation from being silently overwritten or aliased.
+obligation-id : EqualityObligation → Int
+obligation-id (AwaitEquality id _ _) = id
+obligation-id (ProvedEquality id _ _ _) = id
+obligation-id (RefutedEquality id _ _) = id
+
+
+constraint-id? : Int → [EqualityObligation] → Bool
+constraint-id? _ [] = False
+constraint-id? needle [entry|rest]
+    | needle = obligation-id entry = True
+    _ = constraint-id? needle rest
+
+
+constraints-valid? : Int → [EqualityObligation] → Bool
+constraints-valid? _ [] = True
+constraints-valid? next [entry|rest] =
+    def id (obligation-id entry)
+    id >= 0 and id < next and not (constraint-id? id rest) and
+      constraints-valid? next rest
+
+
+valid-session? : (tel : PremiseTel) → (gamma : Scope) →
+                         (expression : JudgedExpr gamma) → (ty : Ty) →
+                         Session tel gamma expression ty → Bool
+valid-session? SessionValue revision next next-constraint entries obligations state =
+    revision >= 0 and next >= 0 and next-constraint >= 0 and
+      constraints-valid? next-constraint obligations and
+      unique-entries? entries and
+      valid-entries? state next entries and
+      paths-covered? (goal-paths state) entries and
+      length entries = length (goal-paths state)
+
+
+session-goals : (tel : PremiseTel) → (gamma : Scope) →
+                        (expression : JudgedExpr gamma) → (ty : Ty) →
+                        Session tel gamma expression ty → [GoalEntry]
+session-goals (SessionValue _ _ _ goals _ _) = goals
+
+
+goal-path-of : GoalKey → [GoalEntry] → GoalPath?
+goal-path-of _ [] = nil
+goal-path-of key [Registered candidate path|rest]
+    | same-key? key candidate = path
+    _ = goal-path-of key rest
+
+
+;;; Local commands cannot produce proof evidence outside RulePlan
+
+data Command :: Set
+  SearchGoal    : Int → Command
+  IntroduceGoal : Command
+  ApplyAt       : Ty → Command
+
+
+data Edit :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  Edited    : Refinement tel gamma expression ty → Edit tel gamma expression ty
+  Unchanged : Edit tel gamma expression ty
+
+
+| A selected leaf is always =OpenGoal=. Search inserts only a returned
+| indexed =RulePlan=; introduction splits only its type-correct goal.
+edit-target : (tel : PremiseTel) → (gamma : Scope) →
+                      (expression : JudgedExpr gamma) → (ty : Ty) →
+                      Refinement tel gamma expression ty → GoalPath → Command →
+                      Edit tel gamma expression ty
+edit-target OpenGoal ThisGoal (SearchGoal fuel)
+    | fuel <= 0 = Unchanged
+    _ =
+      discover-plan tel gamma expression ty fuel
+        | PlanFound plan -> Edited (ExactGoal plan)
+        _ -> Unchanged
+edit-target OpenGoal ThisGoal IntroduceGoal =
+    introduce tel gamma expression ty
+      | OpenGoal -> Unchanged
+      | refined -> Edited refined
+edit-target OpenGoal ThisGoal (ApplyAt domain) =
+    expression
+      | Call function argument ->
+        Edited (refine-application tel gamma function argument domain ty)
+      _ -> Unchanged
+edit-target (RefinePlus left right lhs rhs) (LeftOperand path) command =
+    edit-target lhs path command
+      | Edited next -> Edited (RefinePlus left right next rhs)
+      _ -> Unchanged
+edit-target (RefinePlus left right lhs rhs) (RightOperand path) command =
+    edit-target rhs path command
+      | Edited next -> Edited (RefinePlus left right lhs next)
+      _ -> Unchanged
+edit-target (RefineLambda domain body codomain premise) (LambdaBody path) command =
+    edit-target premise path command
+      | Edited next -> Edited (RefineLambda domain body codomain next)
+      _ -> Unchanged
+edit-target = (RefineApplication function argument domain codomain f x)
+    (FunctionTerm path) command ->
+      edit-target f path command
+        | Edited next ->
+          Edited (RefineApplication function argument domain codomain next x)
+        _ -> Unchanged
+edit-target = (RefineApplication function argument domain codomain f x)
+    (ArgumentTerm path) command ->
+      edit-target x path command
+        | Edited next ->
+          Edited (RefineApplication function argument domain codomain f next)
+        _ -> Unchanged
+edit-target _ _ _ = Unchanged
+
+
+| Remove exactly the solved or expanded identity. An unrelated sibling
+| preserves both its key and its address, even when fresh holes are added.
+remaining-entries : GoalKey → [GoalEntry] → [GoalEntry]
+remaining-entries _ [] = []
+remaining-entries target [Registered key path|rest]
+    | same-key? target key = remaining-entries target rest
+    _ = [Registered key path|remaining-entries target rest]
+
+
+| New holes are the addresses not already associated with surviving IDs.
+| The replaced goal's old ID is never reissued, even if an editor replays
+| an older structural path in a later revision.
+register-fresh : Int → [GoalPath] → [GoalEntry] → NumberedPaths
+register-fresh next [] _ = Numbered next []
+register-fresh next [path|rest] survivors
+    | has-path? path survivors = register-fresh next rest survivors
+    _ =
+      register-fresh (next + 1) rest survivors
+        | Numbered after newly -> Numbered after [Registered (Key next) path|newly]
+
+
+data SessionUpdate :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  SessionUpdated : Session tel gamma expression ty →
+                   SessionUpdate tel gamma expression ty
+  StaleGoal      : SessionUpdate tel gamma expression ty
+  InvalidSession : SessionUpdate tel gamma expression ty
+  NoProgress     : SessionUpdate tel gamma expression ty
+
+
+| This is the sole goal-edit transition. It checks the old and new registry
+| rather than silently trusting caller-provided IDs or cached paths.
+step-session : (tel : PremiseTel) → (gamma : Scope) →
+                       (expression : JudgedExpr gamma) → (ty : Ty) →
+                       Session tel gamma expression ty → GoalKey → Command →
+                       SessionUpdate tel gamma expression ty
+step-session session key command
+    | not (valid-session? session) = InvalidSession
+    | SessionValue revision next constraint-next entries obligations state ->
+      goal-path-of key entries
+        | nil -> StaleGoal
+        | path ->
+          edit-target state path command
+            | Unchanged -> NoProgress
+            | Edited refined ->
+              def survivors (remaining-entries key entries)
+              register-fresh next (goal-paths refined) survivors
+                | Numbered fresh generated ->
+                  def updated (SessionValue (revision + 1) fresh constraint-next
+                                (survivors ++ generated) obligations refined)
+                  valid-session? updated
+                    | True -> SessionUpdated updated
+                    _ -> InvalidSession
+
+
+;;; First-class constraint trail; only witness-bearing equality closes
+
+resolve-equality : EqualityObligation → EqualityObligation
+resolve-equality (AwaitEquality id left right) =
+    decide-type left right
+      | ReflTy -> ProvedEquality id left right ReflTy
+      _ -> RefutedEquality id left right
+resolve-equality settled = settled
+
+
+resolve-equalities : [EqualityObligation] → [EqualityObligation]
+resolve-equalities [] = []
+resolve-equalities [obligation|rest] =
+    [resolve-equality obligation|resolve-equalities rest]
+
+
+require-equality : (tel : PremiseTel) → (gamma : Scope) →
+                           (expression : JudgedExpr gamma) → (ty : Ty) →
+                           Session tel gamma expression ty → Ty → Ty →
+                           Session tel gamma expression ty
+require-equality (SessionValue revision next constraint-next entries obligations state) left right =
+    SessionValue (revision + 1) next (constraint-next + 1) entries
+      (obligations ++ [AwaitEquality constraint-next left right]) state
+
+
+pending-equalities : [EqualityObligation] → Int
+pending-equalities [] = 0
+pending-equalities [AwaitEquality _ _ _|rest] = 1 + pending-equalities rest
+pending-equalities [_|rest] = pending-equalities rest
+
+
+| Discharge is explicit. A pending constraint does not become satisfied
+| merely because an editor attempts to certify the current proof state.
+discharge-session : (tel : PremiseTel) → (gamma : Scope) →
+                            (expression : JudgedExpr gamma) → (ty : Ty) →
+                            Session tel gamma expression ty →
+                            Session tel gamma expression ty
+discharge-session (SessionValue revision next constraint-next entries obligations state) =
+    SessionValue (revision + 1) next constraint-next entries
+      (resolve-equalities obligations) state
+
+
+pending-constraints : (tel : PremiseTel) → (gamma : Scope) →
+                              (expression : JudgedExpr gamma) → (ty : Ty) →
+                              Session tel gamma expression ty → Int
+pending-constraints (SessionValue _ _ _ _ obligations _) = pending-equalities obligations
+
+
+inconsistent-constraints : (tel : PremiseTel) → (gamma : Scope) →
+                                   (expression : JudgedExpr gamma) → (ty : Ty) →
+                                   Session tel gamma expression ty → Int
+inconsistent-constraints (SessionValue _ _ _ _ obligations _) =
+    count-contradictions obligations
+
+
+count-contradictions : [EqualityObligation] → Int
+count-contradictions [] = 0
+count-contradictions [RefutedEquality _ _ _|rest] = 1 + count-contradictions rest
+count-contradictions [_|rest] = count-contradictions rest
+
+
+;;; Finalization consumes no untrusted session or constraint evidence
+
+data SessionCertificate :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  SessionCertified       : RulePlan tel gamma expression ty →
+                           Derives gamma expression ty → Derivation →
+                           SessionCertificate tel gamma expression ty
+  SessionOpen            : Int → SessionCertificate tel gamma expression ty
+  SessionConstraintsOpen : Int → SessionCertificate tel gamma expression ty
+  SessionInvalid         : SessionCertificate tel gamma expression ty
+
+
+| A pending or failed constraint blocks certification, independently of
+| whether every logical proof hole is already filled. This prevents a
+| stale or contradictory side condition from silently escaping in a proof.
+certify-session : (tel : PremiseTel) → (gamma : Scope) →
+                          (expression : JudgedExpr gamma) → (ty : Ty) →
+                          PremiseEvidence tel → Session tel gamma expression ty →
+                          SessionCertificate tel gamma expression ty
+certify-session values session
+    | not (valid-session? session) = SessionInvalid
+    | SessionValue _ _ _ _ obligations state ->
+      count-contradictions obligations
+        | 0 ->
+          pending-equalities obligations
+            | 0 ->
+              certify-refinement values state
+                | GoalsCertified plan evidence certificate ->
+                  SessionCertified plan evidence certificate
+                | GoalsOpen n -> SessionOpen n
+                | CertificateInvalid -> SessionInvalid
+            | n -> SessionConstraintsOpen n
+        _ -> SessionInvalid
+
+
+;;; A readable agenda is a projection of actual named open holes
+
+render-entries : [GoalEntry] → String
+render-entries [] = ""
+render-entries [Registered (Key id) path|rest] =
+    "  ?m" ++ show id ++ "  " ++ render-goal-path path ++ "\n" ++
+      render-entries rest
+
+
+render-session-goals : (tel : PremiseTel) → (gamma : Scope) →
+                               (expression : JudgedExpr gamma) → (ty : Ty) →
+                               Session tel gamma expression ty → String
+render-session-goals (SessionValue _ _ _ entries _ _) = "Goals\n" ++ render-entries entries
+
+
+;;; Examples and direct, arrow-free laws
+
+example-session : 
+example-session = Session NoPremises Empty
+    (Binder TInt (Sum (At TInt Here) (Constant 3))) (Arrow TInt TInt)
+example-session = start-session example-open-derivation
+
+
+class SessionLaws where
+  law initial-session-has-distinct-goals :: Bool
+    valid-session? example-session
+
+  law initial-session-has-two-goals :: Bool
+    length (session-goals example-session) = 2
+
+  law unknown-goal-does-not-progress :: Bool
+    step-session example-session (Key 700) IntroduceGoal
+      | StaleGoal -> True
+      _ -> False
+
+  law nullary-law-is-not-a-function :: Bool
+    pending-constraints example-session = 0
+
+  law right-goal-retains-identity-after-left-search :: Bool
+    step-session example-session (Key 0) (SearchGoal 16)
+      | SessionUpdated updated ->
+        goal-path-of (Key 1) (session-goals updated)
+          | LambdaBody (RightOperand ThisGoal) -> True
+          _ -> False
+      _ -> False
+
+  law consumed-goal-cannot-be-targeted-twice :: Bool
+    step-session example-session (Key 0) (SearchGoal 16)
+      | SessionUpdated updated ->
+        step-session updated (Key 0) (SearchGoal 16)
+          | StaleGoal -> True
+          _ -> False
+      _ -> False
+
+  law pending-equality-blocks-certification :: Bool
+    certify-session EvidenceNil
+      (require-equality example-session TInt TInt)
+        | SessionConstraintsOpen 1 -> True
+        _ -> False
+
+  law resolved-equality-is-witnessed :: Bool
+    pending-constraints
+      (discharge-session (require-equality example-session TInt TInt)) = 0
+
+  law unequal-types-stay-unusable :: Bool
+    inconsistent-constraints
+      (discharge-session
+        (require-equality example-session TInt (Arrow TInt TInt))) = 1

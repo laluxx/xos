@@ -1,0 +1,224 @@
+;;; X64Execution.mon --- Explicit restricted x86-64 machine state and instructions
+
+:author Laluxx
+:version 0.13.0
+:keywords CakeML asm_to_target machine-semantics ABI physical-state
+
+;;; Commentary:
+
+| This is an operational target-language representation, not a second
+| LabLang syntax tree. Registers, flags, byte-addressed program counters,
+| frame pointers and memory are separate. A virtual return stack does NOT
+| stand in for the physical stack: concrete memory owns saved RBP and RIP.
+| The subset is the exact closed scalar ABI admitted by Cycle 12.
+| The decoder is in Proof.LabToX64.Decode, independent of instruction
+| selection. A decoded instruction is not yet proof of successful execution.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Compiler.IR.Operation
+import Compiler.Semantics.Word.Canonical
+
+module Compiler.IR.X64Execution where
+
+
+;;; I. Registers and physical memory are not source-language identifiers
+
+data X64Register :: Set
+  X64RAX : X64Register
+  X64R10 : X64Register
+  X64RDI : X64Register
+  X64RSI : X64Register
+  X64RDX : X64Register
+  X64RCX : X64Register
+  X64R8 : X64Register
+  X64R9 : X64Register
+  X64RBP : X64Register
+  X64RSP : X64Register
+
+
+register-equal? : X64Register → X64Register → Bool
+register-equal? X64RAX X64RAX = True
+register-equal? X64R10 X64R10 = True
+register-equal? X64RDI X64RDI = True
+register-equal? X64RSI X64RSI = True
+register-equal? X64RDX X64RDX = True
+register-equal? X64RCX X64RCX = True
+register-equal? X64R8 X64R8 = True
+register-equal? X64R9 X64R9 = True
+register-equal? X64RBP X64RBP = True
+register-equal? X64RSP X64RSP = True
+register-equal? _ _ = False
+
+
+abi-argument-register : Nat → Maybe X64Register
+abi-argument-register 0 = Just X64RDI
+abi-argument-register 1 = Just X64RSI
+abi-argument-register 2 = Just X64RDX
+abi-argument-register 3 = Just X64RCX
+abi-argument-register 4 = Just X64R8
+abi-argument-register 5 = Just X64R9
+abi-argument-register _ = Nothing
+
+
+data X64RegisterValue :: Set
+  RegisterValue : X64Register → Word64 → X64RegisterValue
+
+
+register-name : X64RegisterValue → X64Register
+register-name (RegisterValue register _) = register
+
+
+register-word : X64RegisterValue → Word64
+register-word (RegisterValue _ value) = value
+
+
+data X64MemoryCell :: Set
+  MemoryWord : Nat → Word64 → X64MemoryCell
+
+
+memory-address : X64MemoryCell → Nat
+memory-address (MemoryWord address _) = address
+
+
+memory-word : X64MemoryCell → Word64
+memory-word (MemoryWord _ value) = value
+
+
+;;; II. One instruction consumes an exact number of executable bytes
+
+| Physical slot displacement is SIGNED; absolute PC and addresses are Nat.
+| A parser must reject negative jumps outside the installed code segment.
+| No constructor here invents a heap object, an FFI or an indirect jump.
+data X64Op :: Set
+  X64PushRBP : X64Op
+  X64SetRBP : X64Op
+  X64Reserve : Nat → X64Op
+  X64Immediate : X64Register → Word64 → X64Op
+  X64LoadHome : X64Register → Int → X64Op
+  X64StoreHome : Int → X64Op
+  X64MoveRegister : X64Register → X64Register → X64Op
+  X64Binary : Operation → X64Op
+  X64Negate : X64Op
+  X64TestZero : X64Op
+  X64Jump : Int → X64Op
+  X64JumpZero : Int → X64Op
+  X64Call : Int → X64Op
+  X64Leave : X64Op
+  X64Ret : X64Op
+
+
+data X64Instruction :: Set
+  DecodedAt : Nat → Nat → X64Op → X64Instruction
+
+
+instruction-pc : X64Instruction → Nat
+instruction-pc (DecodedAt pc _ _) = pc
+
+
+instruction-size : X64Instruction → Nat
+instruction-size (DecodedAt _ size _) = size
+
+
+instruction-op : X64Instruction → X64Op
+instruction-op (DecodedAt _ _ operation) = operation
+
+
+instruction-next : X64Instruction → Nat
+instruction-next (DecodedAt pc size _) = pc + size
+
+
+;;; III. Explicit physical registers, stack memory, flags, and IP
+
+| Only ZF is needed for JZ in this restricted compiler. This is not a
+| complete x86 EFLAGS model. Arithmetic flags other than ZF are outside
+| the supported observation and cannot influence admitted branches.
+data X64Flags :: Set
+  FlagsUnknown : X64Flags
+  FlagsZero : Bool → X64Flags
+
+
+data X64Status :: Set
+  X64Running : X64Status
+  X64Returned : Word64 → X64Status
+
+
+data X64State :: Set
+  PhysicalState : Nat → List X64RegisterValue → List X64MemoryCell →
+                  X64Flags → X64Status → X64State
+
+
+physical-pc : X64State → Nat
+physical-pc (PhysicalState pc _ _ _ _) = pc
+
+
+physical-registers : X64State → List X64RegisterValue
+physical-registers (PhysicalState _ registers _ _ _) = registers
+
+
+physical-memory : X64State → List X64MemoryCell
+physical-memory (PhysicalState _ _ memory _ _) = memory
+
+
+physical-flags : X64State → X64Flags
+physical-flags (PhysicalState _ _ _ flags _) = flags
+
+
+physical-status : X64State → X64Status
+physical-status (PhysicalState _ _ _ _ status) = status
+
+
+with-physical-pc : Nat → X64State → X64State
+with-physical-pc pc (PhysicalState _ registers memory flags status) =
+  PhysicalState pc registers memory flags status
+
+
+with-physical-flags : X64Flags → X64State → X64State
+with-physical-flags flags (PhysicalState pc registers memory _ status) =
+  PhysicalState pc registers memory flags status
+
+
+with-physical-status : X64Status → X64State → X64State
+with-physical-status status (PhysicalState pc registers memory flags _) =
+  PhysicalState pc registers memory flags status
+
+
+;;; IV. Observation is intentionally narrower than full target state
+
+data X64Observation :: Set
+  FinishedWord : Word64 → X64Observation
+  RunningAt : Nat → X64Observation
+
+
+physical-observation : X64State → X64Observation
+physical-observation (PhysicalState pc _ _ _ (X64Returned result)) =
+  FinishedWord result
+physical-observation (PhysicalState pc _ _ _ X64Running) =
+  RunningAt pc
+
+
+observation-equal? : X64Observation → X64Observation → Bool
+observation-equal? (FinishedWord left) (FinishedWord right) =
+  word-equal? left right
+observation-equal? (RunningAt left) (RunningAt right) =
+  nat-equal? left right
+observation-equal? _ _ = False
+
+
+;;; V. Proof-relevant representation indices (not fabricated theorems)
+
+data X64CodePosition :: Nat → Nat → Set
+  CodeStarts : X64CodePosition pc pc
+  CodeNext : X64CodePosition first last →
+             X64CodePosition first (S last)
+
+
+data X64FrameShape :: Nat → Nat → Set
+  FrameAligned : (words : Nat) →
+                 X64FrameShape (16 * words) (16 * words)

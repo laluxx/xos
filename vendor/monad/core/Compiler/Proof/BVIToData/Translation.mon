@@ -1,0 +1,306 @@
+;;; Translation.mon --- Independent source-directed Data translation checker
+
+:author Laluxx
+:version 0.7.0
+:keywords CakeML bvi_to_dataProof code_rel source directed validation
+
+;;; Commentary:
+
+| The producer is NOT imported. This module compares the submitted Data
+| program against an independently retained BVI source, including complete
+| code tables, word instructions, call labels, environment owner identities,
+| operand lists, source return and declared foreign operations.
+|
+| CakeML's bvi_to_dataProof code_rel preserves installed code domains and
+| matches every destination to the translated source code. Here this
+| principle is a strict finite-map relation with an explicit error type.
+| A candidate cannot certify itself merely by passing shape validation.
+|
+| No runtime trace equivalence follows from successful structural checking
+| alone; Compiler.Proof.BVIToData.Simulation is a separate gate.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.BVI
+import Compiler.IR.Data
+import Compiler.Proof.BVIToData.Equality
+import Compiler.Proof.BVLToBVI.Translation
+
+module Compiler.Proof.BVIToData.Translation where
+
+
+;;; I. Code-table declarations retain the entire source function
+
+word-body-rel? : List RuntimeInstruction → List DataInstruction → Bool
+word-body-rel? [] [] = True
+word-body-rel? (original ∷ remaining) (DWord candidate ∷ rest) =
+  data-word-equal? original candidate and
+  word-body-rel? remaining rest
+word-body-rel? _ _ = False
+
+
+code-rel? : BVICode → DataCode → Bool
+code-rel? source candidate =
+  nat-equal? (bvi-code-source source) (data-code-source candidate) and
+  nat-equal? (bvi-code-label source) (data-code-label candidate) and
+  data-parameter-list-equal?
+    (bvi-code-captures source) (data-code-captures candidate) and
+  data-parameter-list-equal?
+    (bvi-code-arguments source) (data-code-arguments candidate) and
+  runtime-type=? (bvi-code-result source) (data-code-result candidate) and
+  word-body-rel? (bvi-code-body source) (data-code-body candidate) and
+  data-atom-equal? (bvi-code-return source) (data-code-return candidate)
+
+
+| Target lookup is by code label, not declaration position. A permutation
+| is permitted only when it retains the complete one-to-one code relation.
+source-code-installed? : BVICode → List DataCode → Bool
+source-code-installed? original targets =
+  find-data-code (bvi-code-label original) targets
+    | Nothing = False
+    | Just candidate = code-rel? original candidate
+
+
+all-source-codes-installed? : List BVICode → List DataCode → Bool
+all-source-codes-installed? [] _ = True
+all-source-codes-installed? (code ∷ rest) target =
+  source-code-installed? code target and
+  all-source-codes-installed? rest target
+
+
+unique-code-labels? : List DataCode → Bool
+unique-code-labels? [] = True
+unique-code-labels? (code ∷ rest) =
+  not (data-label-present? (data-code-label code) rest) and
+  unique-code-labels? rest
+
+
+source-identifier-used? : CodeId → List DataCode → Bool
+source-identifier-used? source codes =
+  find-data-source source codes
+    | Nothing = False
+    | Just _ = True
+
+
+unique-code-identities? : List DataCode → Bool
+unique-code-identities? [] = True
+unique-code-identities? (code ∷ rest) =
+  not (source-identifier-used? (data-code-source code) rest) and
+  unique-code-identities? rest
+
+
+source-label-appears? : Nat → List BVICode → Bool
+source-label-appears? _ [] = False
+source-label-appears? label (code ∷ rest) =
+  nat-equal? label (bvi-code-label code) or
+  source-label-appears? label rest
+
+
+source-identity-appears? : CodeId → List BVICode → Bool
+source-identity-appears? _ [] = False
+source-identity-appears? identity (code ∷ rest) =
+  nat-equal? identity (bvi-code-source code) or
+  source-identity-appears? identity rest
+
+
+| A duplicated source label cannot justify an unrelated extra Data entry.
+| Both source and target tables must have a one-to-one code identity map.
+unique-source-codes? : List BVICode → Bool
+unique-source-codes? [] = True
+unique-source-codes? (code ∷ rest) =
+  not (source-label-appears? (bvi-code-label code) rest) and
+  not (source-identity-appears? (bvi-code-source code) rest) and
+  unique-source-codes? rest
+
+
+code-table-rel? : List BVICode → List DataCode → Bool
+code-table-rel? source target =
+  length source == length target and
+  unique-source-codes? source and
+  unique-code-labels? target and
+  unique-code-identities? target and
+  all-source-codes-installed? source target
+
+
+;;; II. Individual statements preserve binders, effects and call operands
+
+step-rel? : BVIInstruction → DataInstruction → Bool
+step-rel? (BStore owner code values) (DSave other target captured) =
+  nat-equal? owner other and
+  nat-equal? code target and
+  data-atom-list-equal? values captured
+step-rel? (BWord original) (DWord candidate) =
+  data-word-equal? original candidate
+step-rel? (BDirect binder label owner args)
+          (DInvoke target targetLabel targetOwner values) =
+  data-binder-equal? binder target and
+  nat-equal? label targetLabel and
+  nat-equal? owner targetOwner and
+  data-atom-list-equal? args values
+step-rel? _ _ = False
+
+
+step-sequence-rel? : List BVIInstruction →
+                     List DataInstruction → Bool
+step-sequence-rel? [] [] = True
+step-sequence-rel? (source ∷ earlier) (target ∷ later) =
+  step-rel? source target and step-sequence-rel? earlier later
+step-sequence-rel? _ _ = False
+
+
+entry-rel? : BVIProgram → DataProgram → Bool
+entry-rel? source target =
+  primStringEquality (bvi-owner source) (data-owner target) and
+  data-parameter-list-equal?
+    (bvi-parameters source) (data-parameters target) and
+  data-foreign-list-equal?
+    (bvi-foreigns source) (data-foreigns target) and
+  runtime-type=? (bvi-result source) (data-result-type target) and
+  data-atom-equal? (bvi-return source) (data-return target)
+
+
+;;; III. Data call targets must resolve to correctly installed code
+
+data KnownDataEnvironment :: Set
+  DataEnvironmentAt : ClosureId → Nat → KnownDataEnvironment
+
+
+known-data-owner : KnownDataEnvironment → ClosureId
+known-data-owner (DataEnvironmentAt owner _) = owner
+
+
+known-data-code : KnownDataEnvironment → Nat
+known-data-code (DataEnvironmentAt _ code) = code
+
+
+lookup-data-environment : ClosureId → List KnownDataEnvironment →
+                          Maybe KnownDataEnvironment
+lookup-data-environment _ [] = Nothing
+lookup-data-environment owner (known ∷ rest)
+  | nat-equal? owner (known-data-owner known) = Just known
+  | otherwise = lookup-data-environment owner rest
+
+
+call-target-scoped? : DataProgram → List KnownDataEnvironment →
+                      RuntimeBinder → Nat → ClosureId →
+                      List RuntimeAtom → Bool
+call-target-scoped? program known binder label owner args =
+  lookup-data-environment owner known
+    | Nothing = False
+    | Just captured
+      | not (nat-equal? label (known-data-code captured)) = False
+      | otherwise =
+          find-data-code label (data-code-table program)
+            | Nothing = False
+            | Just code =
+                runtime-type=? (binder-representation binder)
+                  (data-code-result code) and
+                length args == data-code-arity code
+
+
+| A saved closure is immutable and its capture payload has the number of
+| slots declared in the installed code entry. Duplicating an identifier
+| is rejected so all subsequent lookups refer to the original snapshot.
+scoped-data-main? : DataProgram → List KnownDataEnvironment →
+                    List DataInstruction → Bool
+scoped-data-main? _ _ [] = True
+scoped-data-main? program known (DSave owner label atoms ∷ rest) =
+  lookup-data-environment owner known
+    | Just _ = False
+    | Nothing =
+        find-data-code label (data-code-table program)
+          | Nothing = False
+          | Just code =
+              length atoms == length (data-code-captures code) and
+              scoped-data-main? program
+                (DataEnvironmentAt owner label ∷ known) rest
+scoped-data-main? program known
+  (DInvoke binder label owner atoms ∷ rest) =
+  call-target-scoped? program known binder label owner atoms and
+  scoped-data-main? program known rest
+scoped-data-main? program known (DWord _ ∷ rest) =
+  scoped-data-main? program known rest
+
+
+;;; IV. The checker reports the independent condition which failed
+
+data DataTranslationFailure :: Set
+  DataInterfaceChanged : DataTranslationFailure
+  DataCodeDomainChanged : DataTranslationFailure
+  DataCodeDeclarationChanged : DataTranslationFailure
+  DataMainOperationChanged : DataTranslationFailure
+  DataCallTargetsInvalid : DataTranslationFailure
+  DataSourceCallsInvalid : DataTranslationFailure
+
+
+data AuditedData :: Set
+  DataAccepted : BVIProgram → DataProgram → Nat → AuditedData
+
+
+audited-data-source : AuditedData → BVIProgram
+audited-data-source (DataAccepted source _ _) = source
+
+
+audited-data-target : AuditedData → DataProgram
+audited-data-target (DataAccepted _ target _) = target
+
+
+audited-data-functions : AuditedData → Nat
+audited-data-functions (DataAccepted _ _ number) = number
+
+
+verify-bvi-to-data : BVIProgram → DataProgram →
+                     Either DataTranslationFailure AuditedData
+verify-bvi-to-data original target
+  | not (entry-rel? original target) = Left DataInterfaceChanged
+  | not (length (bvi-codes original) == length (data-code-table target)) =
+      Left DataCodeDomainChanged
+  | not (code-table-rel? (bvi-codes original) (data-code-table target)) =
+      Left DataCodeDeclarationChanged
+  | not (step-sequence-rel? (bvi-main original) (data-main target)) =
+      Left DataMainOperationChanged
+  | not (bvi-targets-scoped? original [] (bvi-main original)) =
+      Left DataSourceCallsInvalid
+  | not (scoped-data-main? target [] (data-main target)) =
+      Left DataCallTargetsInvalid
+  | otherwise = Right
+      (DataAccepted original target (length (data-code-table target)))
+
+
+data-translation-accepts? : BVIProgram → DataProgram → Bool
+data-translation-accepts? original target =
+  verify-bvi-to-data original target
+    | Left _ = False
+    | Right _ = True
+
+
+data-translation-rejects? : BVIProgram → DataProgram → Bool
+data-translation-rejects? original target =
+  not (data-translation-accepts? original target)
+
+
+;;; V. Audit diagnostics never replace execution semantics
+
+data-audit-preserves-calls? : AuditedData → Bool
+data-audit-preserves-calls? audit =
+  bvi-program-call-count (audited-data-source audit) ==
+  data-main-call-count (audited-data-target audit)
+
+
+data-audit-preserves-bodies? : AuditedData → Bool
+data-audit-preserves-bodies? audit =
+  bvi-code-table-instructions (bvi-codes (audited-data-source audit)) ==
+  data-program-body-count (audited-data-target audit)
+
+
+data-audit-no-source-recursion? : AuditedData → Bool
+data-audit-no-source-recursion? audit =
+  not (data-codes-contain-calls?
+    (data-code-table (audited-data-target audit)))

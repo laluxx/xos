@@ -1,0 +1,290 @@
+;;; ISA.mon --- Typed Intel-64 instruction forms before encoding
+
+:author   Laluxx
+:version  0.3.0
+:keywords compiler x86-64 instruction-selection instruction-legality relocations
+
+;;; Commentary:
+
+ This representation is neither an assembler string nor a fake executable.
+ Each constructor denotes one legal *class* of x86-64 instruction with
+ explicit operand shapes.  Register sources, signed 32-bit immediates and
+ frame-relative memory operands are different types.  In particular there
+ is no memory-to-memory MOV or generic `imul reg, immediate` constructor.
+
+ All arithmetic below is 64-bit.  An instruction that writes the low byte
+ uses the architectural low-byte register view, including SPL/BPL/SIL/DIL
+ and R8B–R15B encodings.  `SETcc` does not write the upper 56 bits.  The
+ selector must therefore initialize the containing 64-bit register to zero
+ *after CMP* and before SETcc.  MOV does not alter flags.
+
+ The represented word semantics is two's-complement modulo 2^64, with
+ signed comparisons.  That is not the kernel's mathematical Nat/Int
+ semantics.  A later certified erasure step must justify choosing this
+ representation for the particular source program.  We do not claim that
+ preserving the opcode name proves a source-level arithmetic theorem.
+
+ Branch labels stay nominal through instruction selection.  The instruction
+ encoder/linker must later resolve relocations, REX prefixes, disp32 bounds,
+ and executable-object sections; no text rendering is machine-code emission.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Compiler.SSA.Graph
+import Compiler.IR.Machine
+import Compiler.X64.ABI
+import Compiler.IR.Names
+
+module Compiler.X64.ISA where
+
+
+;;; I. Memory locations own their address domain
+
+data Memory :: Set
+  LocalWord : SlotId → Memory
+  ParameterWord : ParamId → Memory
+  IncomingArgument : Nat → Memory
+
+data WordSource :: Set
+  FromGPR : GPR → WordSource
+  FromMemory : Memory → WordSource
+  FromSigned32 : Int → WordSource
+
+| A large immediate can be moved into a register only by MOVABS.
+| Other operations use sign-extended imm32, never a truncated imm64.
+
+data Condition :: Set
+  IfEqual : Condition
+  IfSignedLess : Condition
+  IfNonzero : Condition
+
+
+;;; II. Legal instruction families, with no textual operand ambiguity
+
+data Instruction :: Set
+  PushFramePointer : Instruction
+  SetFramePointer : Instruction
+  ReserveFrame : Nat → Instruction
+  ReleaseFrame : Instruction
+  Move64 : GPR → WordSource → Instruction
+  Move64ToMemory : Memory → GPR → Instruction
+  MoveImmediate64 : GPR → Int → Instruction
+  Add64 : GPR → WordSource → Instruction
+  Sub64 : GPR → WordSource → Instruction
+  Multiply64 : GPR → WordSource → Instruction
+  And64 : GPR → WordSource → Instruction
+  Or64 : GPR → WordSource → Instruction
+  Xor64 : GPR → WordSource → Instruction
+  Neg64 : GPR → Instruction
+  Compare64 : GPR → WordSource → Instruction
+  Test64 : GPR → GPR → Instruction
+  SetLowByte : Condition → GPR → Instruction
+
+| MovAbs is the only form above admitting a full signed 64-bit immediate.
+| Multiply64 models two-operand IMUL: its right operand cannot be imm32.
+
+source-registers : WordSource → List GPR
+source-registers (FromGPR r) = [r]
+source-registers _ = []
+
+memory=? : Memory → Memory → Bool
+memory=? (LocalWord a) (LocalWord b) = _≡ᵇ_ a b
+memory=? (ParameterWord a) (ParameterWord b) = _≡ᵇ_ a b
+memory=? (IncomingArgument a) (IncomingArgument b) = _≡ᵇ_ a b
+memory=? _ _ = False
+
+integer-equal? : Int → Int → Bool
+integer-equal? (pos a) (pos b) = _≡ᵇ_ a b
+integer-equal? (negsuc a) (negsuc b) = _≡ᵇ_ a b
+integer-equal? _ _ = False
+
+word-source=? : WordSource → WordSource → Bool
+word-source=? (FromGPR a) (FromGPR b) = register=? a b
+word-source=? (FromMemory a) (FromMemory b) = memory=? a b
+word-source=? (FromSigned32 a) (FromSigned32 b) = integer-equal? a b
+word-source=? _ _ = False
+
+condition=? : Condition → Condition → Bool
+condition=? IfEqual IfEqual = True
+condition=? IfSignedLess IfSignedLess = True
+condition=? IfNonzero IfNonzero = True
+condition=? _ _ = False
+
+instruction=? : Instruction → Instruction → Bool
+instruction=? PushFramePointer PushFramePointer = True
+instruction=? SetFramePointer SetFramePointer = True
+instruction=? (ReserveFrame a) (ReserveFrame b) = _≡ᵇ_ a b
+instruction=? ReleaseFrame ReleaseFrame = True
+instruction=? (Move64 a x) (Move64 b y) =
+  _∧_ (register=? a b) (word-source=? x y)
+instruction=? (Move64ToMemory a x) (Move64ToMemory b y) =
+  _∧_ (memory=? a b) (register=? x y)
+instruction=? (MoveImmediate64 a x) (MoveImmediate64 b y) =
+  _∧_ (register=? a b) (integer-equal? x y)
+instruction=? (Add64 a x) (Add64 b y) =
+  _∧_ (register=? a b) (word-source=? x y)
+instruction=? (Sub64 a x) (Sub64 b y) =
+  _∧_ (register=? a b) (word-source=? x y)
+instruction=? (Multiply64 a x) (Multiply64 b y) =
+  _∧_ (register=? a b) (word-source=? x y)
+instruction=? (And64 a x) (And64 b y) =
+  _∧_ (register=? a b) (word-source=? x y)
+instruction=? (Or64 a x) (Or64 b y) =
+  _∧_ (register=? a b) (word-source=? x y)
+instruction=? (Xor64 a x) (Xor64 b y) =
+  _∧_ (register=? a b) (word-source=? x y)
+instruction=? (Neg64 a) (Neg64 b) = register=? a b
+instruction=? (Compare64 a x) (Compare64 b y) =
+  _∧_ (register=? a b) (word-source=? x y)
+instruction=? (Test64 a x) (Test64 b y) =
+  _∧_ (register=? a b) (register=? x y)
+instruction=? (SetLowByte c a) (SetLowByte d b) =
+  _∧_ (condition=? c d) (register=? a b)
+instruction=? _ _ = False
+
+instructions=? : List Instruction → List Instruction → Bool
+instructions=? [] [] = True
+instructions=? (a ∷ as) (b ∷ bs) =
+  _∧_ (instruction=? a b) (instructions=? as bs)
+instructions=? _ _ = False
+
+
+;;; III. Terminal branches require explicit control flow
+
+data Terminal :: Set
+  JumpBlock : BlockId → Terminal
+  BranchNonzero : BlockId → BlockId → Terminal
+  ReturnWord : Terminal
+  RaiseTrap : Nat → Terminal
+
+terminal=? : Terminal → Terminal → Bool
+terminal=? (JumpBlock a) (JumpBlock b) = _≡ᵇ_ a b
+terminal=? (BranchNonzero a b) (BranchNonzero c d) =
+  _∧_ (_≡ᵇ_ a c) (_≡ᵇ_ b d)
+terminal=? ReturnWord ReturnWord = True
+terminal=? (RaiseTrap a) (RaiseTrap b) = _≡ᵇ_ a b
+terminal=? _ _ = False
+
+terminal-successors : Terminal → List BlockId
+terminal-successors (JumpBlock dest) = [dest]
+terminal-successors (BranchNonzero yes no) = [yes , no]
+terminal-successors ReturnWord = []
+terminal-successors (RaiseTrap _) = []
+
+
+;;; IV. Fragment-preserving selected blocks
+
+data NativeBlock :: Set
+  NativeBasicBlock : BlockId → List (List Instruction) →
+                     List Instruction → Terminal → NativeBlock
+
+data NativeProgram :: Set
+  NativeCFG : BlockId → List ParamId → FramePlan →
+              List Instruction → List NativeBlock → NativeProgram
+
+native-block-id : NativeBlock → BlockId
+native-block-id (NativeBasicBlock id _ _ _) = id
+
+native-block-fragments : NativeBlock → List (List Instruction)
+native-block-fragments (NativeBasicBlock _ fragments _ _) = fragments
+
+native-block-preparation : NativeBlock → List Instruction
+native-block-preparation (NativeBasicBlock _ _ preparation _) = preparation
+
+native-block-end : NativeBlock → Terminal
+native-block-end (NativeBasicBlock _ _ _ terminal) = terminal
+
+native-block-names : List NativeBlock → List BlockId
+native-block-names [] = []
+native-block-names (block ∷ rest) =
+  native-block-id block ∷ native-block-names rest
+
+native-entry : NativeProgram → BlockId
+native-entry (NativeCFG entry _ _ _ _) = entry
+
+native-parameters : NativeProgram → List ParamId
+native-parameters (NativeCFG _ params _ _ _) = params
+
+native-frame : NativeProgram → FramePlan
+native-frame (NativeCFG _ _ frame _ _) = frame
+
+native-prologue : NativeProgram → List Instruction
+native-prologue (NativeCFG _ _ _ prologue _) = prologue
+
+native-blocks : NativeProgram → List NativeBlock
+native-blocks (NativeCFG _ _ _ _ blocks) = blocks
+
+flatten-native : List (List Instruction) → List Instruction
+flatten-native [] = []
+flatten-native (fragment ∷ rest) =
+  fragment ++ flatten-native rest
+
+native-block-code : NativeBlock → List Instruction
+native-block-code (NativeBasicBlock _ fragments preparation _) =
+  flatten-native fragments ++ preparation
+
+native-program-code : List NativeBlock → List Instruction
+native-program-code blocks =
+  foldr (lambda (block) (lambda (accumulated) (native-block-code block ++ accumulated))) [] blocks
+
+native-instruction-count : List NativeBlock → Nat
+native-instruction-count blocks = foldr native-count-step Z blocks
+
+native-count-step : NativeBlock → Nat → Nat
+native-count-step block count = nat-add (length (native-block-code block)) count
+
+
+
+;;; V. Structural signatures for sound comparisons and canaries
+
+instruction-writes : Instruction → List GPR
+instruction-writes (Move64 dest _) = [dest]
+instruction-writes (MoveImmediate64 dest _) = [dest]
+instruction-writes (Add64 dest _) = [dest]
+instruction-writes (Sub64 dest _) = [dest]
+instruction-writes (Multiply64 dest _) = [dest]
+instruction-writes (And64 dest _) = [dest]
+instruction-writes (Or64 dest _) = [dest]
+instruction-writes (Xor64 dest _) = [dest]
+instruction-writes (Neg64 dest) = [dest]
+instruction-writes (SetLowByte _ dest) = [dest]
+instruction-writes _ = []
+
+instruction-memory-writes : Instruction → List Memory
+instruction-memory-writes (Move64ToMemory dest _) = [dest]
+instruction-memory-writes _ = []
+
+instruction-reads : Instruction → List GPR
+instruction-reads (Move64 _ source) = source-registers source
+instruction-reads (Move64ToMemory _ source) = [source]
+instruction-reads (Add64 dest source) = dest ∷ source-registers source
+instruction-reads (Sub64 dest source) = dest ∷ source-registers source
+instruction-reads (Multiply64 dest source) = dest ∷ source-registers source
+instruction-reads (And64 dest source) = dest ∷ source-registers source
+instruction-reads (Or64 dest source) = dest ∷ source-registers source
+instruction-reads (Xor64 dest source) = dest ∷ source-registers source
+instruction-reads (Neg64 dest) = [dest]
+instruction-reads (Compare64 dest source) = dest ∷ source-registers source
+instruction-reads (Test64 a b) = [a , b]
+instruction-reads _ = []
+
+has-memory? : WordSource → Bool
+has-memory? (FromMemory _) = True
+has-memory? _ = False
+
+is-encodable-operation? : Instruction → Bool
+is-encodable-operation? (Multiply64 _ (FromSigned32 _)) = False
+is-encodable-operation? (Move64 _ (FromSigned32 _)) = True
+is-encodable-operation? (SetLowByte IfNonzero _) = False
+is-encodable-operation? _ = True
+
+all-encodable-forms? : List Instruction → Bool
+all-encodable-forms? [] = True
+all-encodable-forms? (head ∷ rest) =
+  _∧_ (is-encodable-operation? head) (all-encodable-forms? rest)

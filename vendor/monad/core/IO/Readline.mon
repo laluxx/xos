@@ -1,0 +1,943 @@
+;;; Readline.mon --- effectful terminal line acquisition
+
+:author   Laluxx
+:version  0.4.0
+:keywords io readline terminal effects emacs
+
+;;; Commentary:
+
+ IO.Readline owns terminal interaction. Text.LineEditor owns only pure editing
+ transitions. Keeping this seam explicit means editors can replay key streams
+ without IO, while terminal programs expose their world interaction in their
+ arrow types.
+
+ The original =read-line= and =read-line-with-prompt= APIs are preserved for
+ compatibility, including their historical mutable status semantics. The new
+ =read-line-edited-*-result= family instead brackets a local typed termios
+ snapshot, reports all input/redraw/restore failures, and keeps the active
+ edit state local. The canonical =read-line-*-result= family does
+ not mutate terminal mode and remains the path for pipes and redirected stdin.
+ The qualified =io= row exposes byte input and terminal control effects.
+
+
+;;; Code:
+
+import IO
+import IO.Console
+import Data.Either
+import System.Posix.Term
+import Text.LineEditor
+import Text.Unicode
+
+module IO.Readline
+  [readline-status read-key-fd read-line-bytes-fd read-line read-line-with-prompt
+   read-line-result read-line-with-prompt-result
+   read-key-fd-result read-line-edited-fd-result read-line-edited-result read-line-edited]
+
+
+| Linux termios is a byte-level ABI, so keep the saved snapshot opaque. This
+| avoids pretending its control-character array is an ordinary Monad Int.
+
+define readline-saved-termios    :: [64]
+define readline-active-termios   :: [64]
+define readline-history-bytes    :: [16kb]
+define readline-history-lengths  :: [64 Int]
+define readline-history-total    :: Int 0
+define readline-history-position :: Int 0
+define readline-kill-bytes       :: [4kb]
+define readline-kill-lengths     :: [16 Int]
+define readline-kill-total       :: Int 0
+define readline-status           :: Int 0
+
+
+define history-slot-offset :: Int -> Int -> Int
+  slot index -> (slot * 256) + index
+
+
+define readline-prepend :: Int -> [Int] -> [Int]
+  scalar scalars -> prepend scalar scalars
+
+
+define history-write :: Int -> Int -> [Int] -io-> Int
+  _ index [] -> index
+  slot index _ | (>= index 256) -> index
+  slot index [byte|rest] ->
+    def written (set! (readline-history-bytes (history-slot-offset slot index)) byte)
+    history-write slot (index + 1) rest
+
+
+define history-read :: Int -> Int -> Int -> [Int]
+  _ index count | (>= index count) -> []
+  slot index count ->
+    readline-prepend (readline-history-bytes (history-slot-offset slot index)) (history-read slot (index + 1) count)
+
+
+define history-line :: Int -> [Int]
+  position ->
+    def slot (position % 64)
+    history-read slot 0 (readline-history-lengths slot)
+
+
+define history-add :: [Int] -io-> Int
+  [] -> readline-history-total
+  text ->
+    def slot (readline-history-total % 64)
+    def count (history-write slot 0 text)
+    def saved-length (set! (readline-history-lengths slot) count)
+    def next-total (readline-history-total + 1)
+    def saved-total (set! readline-history-total next-total)
+    set! readline-history-position next-total
+
+
+define history-oldest :: Int -> Int
+  total -> (if (> total 64) (- total 64) 0)
+
+
+define previous-history-position :: Int -> Int -> Int
+  total current | (<= current (history-oldest total)) -> history-oldest total
+  total current -> (- current 1)
+
+
+define history-move-previous :: Int -io-> Int
+  total -> (set! readline-history-position
+             (previous-history-position total readline-history-position))
+
+
+define history-previous :: Int -io-> [Int]
+  total -> history-line (history-move-previous total)
+
+
+define history-move-next :: Int -io-> Int
+  total ->
+    def next (readline-history-position + 1)
+    set! readline-history-position next
+
+
+define history-next-at :: Int -> Int -io-> [Int]
+  total next | (>= next total) -> []
+  _ next -> history-line next
+
+
+define history-next :: Int -io-> [Int]
+  total | (>= readline-history-position total) -> []
+  total -> history-next-at total (history-move-next total)
+
+
+define history-reset-position :: Int -io-> Int
+  total -> set! readline-history-position total
+
+
+define kill-write :: Int -> Int -> Int -> [Int] -io-> Int
+  _ _ index [] -> index
+  _ _ index _ | >= 256 -> index
+  slot base index [byte|rest] ->
+    def written (set! (readline-kill-bytes (base + index)) byte)
+    kill-write slot base (index + 1) rest
+
+
+define kill-save :: [Int] -io-> Int
+  [] -> readline-kill-total
+  text ->
+    def slot (readline-kill-total % 16)
+    def base (slot * 256)
+    def count (kill-write slot base 0 text)
+    def saved-length (set! (readline-kill-lengths slot) count)
+    set! readline-kill-total (readline-kill-total + 1)
+
+
+define kill-read :: Int -> Int -> Int -> [Int]
+  _ index count | (>= index count) -> []
+  base index count ->
+    readline-prepend (readline-kill-bytes (base + index)) (kill-read base (index + 1) count)
+
+
+define kill-latest :: Int -> [Int]
+  total | <= 0 -> []
+  total ->
+    def slot ((total - 1) % 16)
+    def base (slot * 256)
+    kill-read base 0 (readline-kill-lengths slot)
+
+
+define kill-key? :: Int -> Bool
+  key | = LineEditor.key-ctrl-k         -> True
+      | = LineEditor.key-ctrl-u         -> True
+      | = LineEditor.key-ctrl-backspace -> True
+      | = LineEditor.key-meta-d         -> True
+      | otherwise                       -> False
+
+
+define killed-text :: Int -> Int -> [Int] -> [Int]
+  key cursor text | (= key LineEditor.key-ctrl-k) -> drop cursor text
+  key cursor text | (= key LineEditor.key-ctrl-u) -> take cursor text
+  key cursor text | (= key LineEditor.key-ctrl-backspace) ->
+    drop (LineEditor.apply-key-cursor key cursor text) (take cursor text)
+  key cursor text | (= key LineEditor.key-meta-d) ->
+    def remaining (- (length text) (length (LineEditor.apply-key-text key cursor text)))
+    (take remaining (drop cursor text))
+  _ _ _ -> []
+
+
+define yank-text :: Int -> [Int] -> [Int] -> [Int]
+  cursor text yank ->
+    concat (take cursor text) (concat yank (drop cursor text))
+
+
+define begins-with-text? :: [Int] -> [Int] -> Bool
+  [] _ -> True
+  _ [] -> False
+  [query|queries] [character|characters] | (= query character) ->
+    begins-with-text? queries characters
+  _ _ -> False
+
+
+define contains-text? :: [Int] -> [Int] -> Bool
+  [] _ -> True
+  _ [] -> False
+  query text | begins-with-text? query text -> True
+  query [_|rest] -> contains-text? query rest
+
+
+define history-search-from :: Int -> Int -> [Int] -> [Int]
+  position oldest _ | (< position oldest) -> []
+  position oldest query | contains-text? query (history-line position) ->
+    history-line position
+  position oldest query -> history-search-from (- position 1) oldest query
+  _ _ _ -> []
+
+
+define history-search :: [Int] -> [Int]
+  _ | (<= readline-history-total 0) -> []
+  query -> history-search-from (- readline-history-total 1)
+             (history-oldest readline-history-total) query
+
+
+define editor-key-kind :: Int -> Int
+  key | (= key LineEditor.key-arrow-up)   -> (Int 1)
+      | (= key LineEditor.key-arrow-down) -> (Int 2)
+      | (= key LineEditor.key-ctrl-y)     -> (Int 3)
+      | otherwise                         -> (Int 4)
+
+
+define editor-next-text :: Int -> Int -> Int -> [Int] -io-> [Int]
+  1 _ _ _ -> history-previous readline-history-total
+  2 _ _ _ -> history-next readline-history-total
+  3 _ cursor text ->
+    yank-text cursor text (kill-latest readline-kill-total)
+  4 key cursor text -> LineEditor.apply-key-text key cursor text
+  _ key cursor text -> LineEditor.apply-key-text key cursor text
+
+
+define editor-next-cursor :: Int -> Int -> Int -> [Int] -> [Int] -> Int
+  kind key cursor text next-text ->
+    (if (or? (= kind 1) (= kind 2))
+        (length next-text)
+        (if (= kind 3)
+            (+ cursor (length (kill-latest readline-kill-total)))
+            (LineEditor.apply-key-cursor key cursor text)))
+
+
+define record-kill-kind :: Int -> Int
+  key | kill-key? -> (Int 1)
+      | otherwise -> (Int 0)
+
+
+define record-kill-from :: Int -> Int -> Int -> [Int] -io-> Int
+  1 key cursor text -> kill-save (killed-text key cursor text)
+  0 _ _ _ -> readline-kill-total
+
+
+define record-kill :: Int -> Int -> [Int] -io-> Int
+  key cursor text -> record-kill-from (record-kill-kind key) key cursor text
+
+
+define begin-line-editing :: Int -io-> Int
+  fd ->
+    def saved (sys-ioctl fd TCGETS &readline-saved-termios)
+    if saved < 0 then saved
+    else
+      def copied (sys-ioctl fd TCGETS &readline-active-termios)
+      if copied < 0 then copied
+      else
+        def local-flags (readline-active-termios 12)
+        def changed (set! (readline-active-termios 12) (local-flags & 0xf5))
+        sys-ioctl fd TCSETS &readline-active-termios
+
+
+define finish-line-editing :: Int -io-> Int
+  fd -> sys-ioctl fd TCSETS &readline-saved-termios
+
+
+define csi-key :: Int -> Int -> Int
+  _ 0x41 -> LineEditor.key-arrow-up
+  _ 0x42 -> LineEditor.key-arrow-down
+  _ 0x43 -> LineEditor.key-arrow-right
+  _ 0x44 -> LineEditor.key-arrow-left
+  _ 0x48 -> LineEditor.key-home
+  _ 0x46 -> LineEditor.key-end
+  3 0x7e -> LineEditor.key-delete
+  _ _ -> LineEditor.key-function
+
+
+define read-csi-fd :: Int -> Int -> Int -io-> Int
+  fd number byte
+    | (< byte 0) -> LineEditor.key-escape
+    | (and (>= byte 0x30) (<= byte 0x39)) ->
+        read-csi-fd fd (+ (* number 10) (- byte 0x30)) (read-byte fd)
+    | otherwise -> csi-key number byte
+
+
+define read-escape-after :: Int -> Int -io-> Int
+  second fd -> (if (< second 0) LineEditor.key-escape
+                   (if (= second 0x5b)
+                       (read-csi-fd fd 0 (read-byte fd))
+                       (LineEditor.decode-escape2 second 0)))
+
+
+define read-escape-fd :: Int -io-> Int
+  fd -> def second (read-byte fd)
+        read-escape-after second fd
+
+
+define read-key-fd :: Int -io-> Int
+  fd -> def byte (read-byte fd)
+        if byte = LineEditor.key-escape then read-escape-fd fd
+        else byte
+
+
+define read-line-loop :: Int -> Int -> [Int] -io-> [Int]
+  fd cursor text -> (with [key (read-key-fd fd)]
+                      (if (LineEditor.line-complete? key)
+                          (with [status (record-line-status key text)] text)
+                          (read-line-loop fd
+                            (LineEditor.apply-key-cursor key cursor text)
+                            (LineEditor.apply-key-text key cursor text))))
+
+
+define read-line-bytes-fd :: Int -io-> [Int]
+  fd -> read-line-loop fd 0 []
+
+
+define write-line-bytes :: Int -> [Int] -io-> Int
+  fd [] -> 0
+  fd [byte|rest] ->
+    (with [written (write-byte fd byte)]
+      (write-line-bytes fd rest))
+
+
+define cursor-left-step :: Int -> Int -> Int -io-> Int
+  fd count _ -> cursor-left fd (count - 1)
+
+
+define cursor-left :: Int -> Int -io-> Int
+  fd count | count <= 0 -> 0
+  fd count -> cursor-left-step fd count (write-text fd "\x1b[D")
+
+
+define refresh-cursor-distance :: Int -> [Int] -> Int
+  cursor text -> (length text) - cursor
+
+
+define refresh-after-clear :: Int -> [Int] -> Int -io-> Int
+  cursor text _ -> cursor-left stdout (refresh-cursor-distance cursor text)
+
+define refresh-after-text :: Int -> [Int] -> Int -io-> Int
+  cursor text _ -> refresh-after-clear cursor text (write-text stdout "\x1b[K")
+
+define refresh-after-prompt :: Int -> [Int] -> Int -io-> Int
+  cursor text _ -> refresh-after-text cursor text (write-line-bytes stdout text)
+
+define refresh-after-carriage :: String -> Int -> [Int] -> Int -io-> Int
+  prompt cursor text _ -> refresh-after-prompt cursor text (write-text stdout prompt)
+
+
+define refresh-line :: String -> Int -> [Int] -io-> Int
+  prompt cursor text -> refresh-after-carriage prompt cursor text (write-byte stdout 0x0d)
+
+
+define search-prompt :: [Int] -> String
+  query -> "(reverse-i-search)'" ++ (scalars->text query) ++ "': "
+
+
+define search-loop :: String -> [Int] -io-> [Int]
+  prompt query ->
+    def shown (refresh-line (search-prompt query) 0 [])
+    def entered (read-line-loop stdin 0 query)
+    history-search entered
+
+
+define submitted-text :: String -> Int -> [Int] -io-> [Int]
+  prompt 18 _ -> search-loop prompt []
+  _ _ text -> text
+
+
+define read-line-prompt-loop :: String -> Int -> [Int] -io-> [Int]
+  prompt cursor text -> (with [key (read-key-fd stdin)]
+                          (if (or (LineEditor.line-complete? key)
+                                  (= key LineEditor.key-ctrl-r)
+                                  (and (= key LineEditor.key-ctrl-d)
+                                       (empty? text)))
+                              (with [status (record-line-status key text)]
+                                (with [submitted (submitted-text prompt key text)]
+                                  (with [added (history-add submitted)]
+                                    (with [ignored (write-byte stdout 0x0a)] submitted))))
+                              (with [saved-kill (record-kill key cursor text)]
+                                (with [kind (editor-key-kind key)]
+                                  (with [next-text (editor-next-text kind key cursor text)]
+                                    (with [next-cursor (editor-next-cursor kind key cursor text next-text)]
+                                  (with [ignored (refresh-line prompt next-cursor next-text)]
+                                    (read-line-prompt-loop prompt next-cursor next-text))))))))
+
+
+define record-line-status :: Int -> [Int] -io-> Int
+  key _ | (< key 0) -> set! readline-status 1
+  key [] | (= key LineEditor.key-ctrl-d) -> set! readline-status 1
+  _ _ -> set! readline-status 0
+
+
+define read-line-result-after-start :: String -> Int -io-> [Int]
+  _ status | (< status 0) -> read-line-loop stdin 0 []
+  prompt _ ->
+    def reset (history-reset-position readline-history-total)
+    def result (read-line-prompt-loop prompt 0 [])
+    def restored (finish-line-editing stdin)
+    result
+
+
+define read-line-result-with-prompt :: String -io-> [Int]
+  prompt ->
+    def ignored (write-text stdout prompt)
+    def started (begin-line-editing stdin)
+    read-line-result-after-start prompt started
+
+
+define read-line-with-prompt :: String -io-> [Int]
+  prompt -> read-line-result-with-prompt prompt
+
+
+define read-line :: () -io-> [Int]
+  _ -> read-line-result-with-prompt ""
+
+
+
+;;; Checked canonical/redirected alternative
+
+| Unlike the legacy cursor/history editor, this structured form does not
+| mutate termios or depend on the shared readline-status cell. It delegates
+| terminal canonical editing to the OS, handles pipes, and returns raw bytes.
+| On a TTY this does not implement history, reverse search or ANSI redraw.
+define read-line-with-prompt-result :: String -io-> Either IOError [Int]
+  prompt -> Console.read-prompted-stdin-result prompt
+
+
+define read-line-result :: () -io-> Either IOError [Int]
+  _ -> read-line-with-prompt-result ""
+
+
+
+;;; Checked rich editor (separate from the compatibility/status API)
+
+| The editor session owns its working line, history draft/cursor and kill text.
+| Only the bounded, shared history ring remains global for cross-session recall.
+| In particular no error or EOF is encoded in an editing-key integer and no
+| terminal restoration depends on readline-saved-termios or readline-status.
+data CheckedEditorState
+  = CheckedEditorStateValue [Int] Int [Int] Int [Int]
+
+
+data CheckedSearch
+  = CheckedSearchAccept [Int]
+  | CheckedSearchCancel
+
+
+define checked-editor-text :: CheckedEditorState -> [Int]
+  [CheckedEditorStateValue text _ _ _ _] -> text
+
+
+define checked-editor-cursor :: CheckedEditorState -> Int
+  [CheckedEditorStateValue _ cursor _ _ _] -> cursor
+
+
+define checked-editor-history-position :: CheckedEditorState -> Int
+  [CheckedEditorStateValue _ _ _ position _] -> position
+
+
+define checked-editor-initial :: () -> CheckedEditorState
+  _ -> CheckedEditorStateValue [] 0 [] readline-history-total []
+
+
+define checked-editor-history-previous :: CheckedEditorState -> CheckedEditorState
+  state | (<= readline-history-total 0) -> state
+  [CheckedEditorStateValue text cursor draft position kill] ->
+    def previous (previous-history-position readline-history-total position)
+    def saved-draft (if (= position readline-history-total) text draft)
+    def next-text (history-line previous)
+    CheckedEditorStateValue next-text (length next-text) saved-draft previous kill
+
+
+define checked-editor-history-next :: CheckedEditorState -> CheckedEditorState
+  [CheckedEditorStateValue text cursor draft position kill]
+    | (>= position readline-history-total) ->
+        CheckedEditorStateValue text cursor draft position kill
+  [CheckedEditorStateValue _ _ draft position kill] ->
+    def next (+ position 1)
+    def next-text (if (= next readline-history-total) draft (history-line next))
+    CheckedEditorStateValue next-text (length next-text) draft next kill
+
+
+define checked-editor-kill :: Int -> Int -> [Int] -> [Int] -> [Int]
+  key cursor text prior ->
+    checked-editor-kill-result (killed-text key cursor text) prior
+
+
+define checked-editor-kill-result :: [Int] -> [Int] -> [Int]
+  removed prior -> (if (null? removed) prior removed)
+
+
+define checked-editor-motion-key? :: Int -> Bool
+  key | (= key LineEditor.key-ctrl-a) -> True
+  key | (= key LineEditor.key-ctrl-b) -> True
+  key | (= key LineEditor.key-ctrl-e) -> True
+  key | (= key LineEditor.key-ctrl-f) -> True
+  key | (= key LineEditor.key-arrow-left) -> True
+  key | (= key LineEditor.key-arrow-right) -> True
+  key | (= key LineEditor.key-home) -> True
+  key | (= key LineEditor.key-end) -> True
+  key | (= key LineEditor.key-meta-b) -> True
+  key | (= key LineEditor.key-meta-f) -> True
+  key | (= key LineEditor.key-function) -> True
+  _ -> False
+
+
+define checked-editor-next-text :: Int -> Int -> [Int] -> [Int] -> [Int]
+  key cursor text kill | (= key LineEditor.key-ctrl-y) ->
+    yank-text cursor text kill
+  key cursor text _ -> LineEditor.apply-key-text key cursor text
+
+
+define checked-editor-next-cursor :: Int -> Int -> [Int] -> [Int] -> Int
+  key cursor _ kill | (= key LineEditor.key-ctrl-y) ->
+    cursor + (length kill)
+  key cursor text _ -> LineEditor.apply-key-cursor key cursor text
+
+
+define checked-editor-regular :: Int -> CheckedEditorState -> CheckedEditorState
+  key [CheckedEditorStateValue text cursor draft position kill] ->
+    def next-kill (if (kill-key? key) (checked-editor-kill key cursor text kill) kill)
+    def next-text (checked-editor-next-text key cursor text kill)
+    def next-cursor (checked-editor-next-cursor key cursor text kill)
+    def motion (checked-editor-motion-key? key)
+    CheckedEditorStateValue next-text
+      (LineEditor.normalize-cursor next-cursor next-text)
+      (if motion draft next-text)
+      (if motion position readline-history-total)
+      next-kill
+
+
+| C-g cancels search only; it is never a text byte.
+define checked-editor-step :: Int -> CheckedEditorState -> CheckedEditorState
+  7 state -> state
+  key state | (= key LineEditor.key-arrow-up) -> checked-editor-history-previous state
+  key state | (= key LineEditor.key-arrow-down) -> checked-editor-history-next state
+  key state -> checked-editor-regular key state
+
+
+| C0 controls which are not editor commands must not become invisible buffer
+| bytes or move the cursor beyond a rendered cell. Printable high bytes are
+| passed through unchanged; grapheme/UTF-8 width is NOT implemented here.
+define checked-editor-control-key? :: Int -> Bool
+  7 -> True
+  10 -> True
+  13 -> True
+  key | (= key LineEditor.key-ctrl-a) -> True
+  key | (= key LineEditor.key-ctrl-b) -> True
+  key | (= key LineEditor.key-ctrl-d) -> True
+  key | (= key LineEditor.key-ctrl-e) -> True
+  key | (= key LineEditor.key-ctrl-f) -> True
+  key | (= key LineEditor.key-ctrl-h) -> True
+  key | (= key LineEditor.key-ctrl-k) -> True
+  key | (= key LineEditor.key-ctrl-r) -> True
+  key | (= key LineEditor.key-ctrl-t) -> True
+  key | (= key LineEditor.key-ctrl-u) -> True
+  key | (= key LineEditor.key-ctrl-y) -> True
+  key | (= key LineEditor.key-ctrl-backspace) -> True
+  _ -> False
+
+
+define checked-editor-key :: Int -> Int
+  key | (= key 9) -> LineEditor.key-function
+  key | (and (>= key 0) (< key 32)) ->
+    if (checked-editor-control-key? key)
+      then key else LineEditor.key-function
+  key | (= key LineEditor.key-escape) -> LineEditor.key-function
+  key -> key
+
+| Decode one bounded CSI. No read error (including EOF during a sequence)
+| becomes a fake ESC key. Unsupported CSI forms consume through the final
+| byte and become key-function, which cannot be inserted into the buffer.
+| A too-long unterminated CSI fails the read; its tail must not be inserted.
+define checked-csi-key :: Int -> Int -> Int
+  1 0x7e -> LineEditor.key-home
+  3 0x7e -> LineEditor.key-delete
+  4 0x7e -> LineEditor.key-end
+  7 0x7e -> LineEditor.key-home
+  8 0x7e -> LineEditor.key-end
+  number final -> csi-key number final
+
+
+define checked-csi-digit? :: Int -> Bool
+  byte -> (and (>= byte 0x30) (<= byte 0x39))
+
+
+define checked-csi-read-step :: Int -> Int -> Int -> Either IOError Int -io-> Either IOError Int
+  _ _ _ [Left error] -> Left error
+  _ _ remaining [Right _] | (<= remaining 0) -> Left IOInputSequenceTooLong
+  fd number remaining [Right byte] | (checked-csi-digit? byte) ->
+    | Bound numeric growth as well as input length before parsing an escape.
+    def next (if (> number 99) 999 (+ (* number 10) (- byte 0x30)))
+    checked-csi-read fd next (- remaining 1)
+  fd number remaining [Right byte] | (= byte 0x3b) ->
+    | Modifiers (e.g. CSI 1;5D) are not modeled as ordinary left/right.
+    checked-csi-discard fd (- remaining 1)
+  fd _ remaining [Right byte] | (or (< byte 0x40) (> byte 0x7e)) ->
+    checked-csi-discard fd (- remaining 1)
+  _ number _ [Right byte] -> Right (checked-csi-key number byte)
+
+
+define checked-csi-discard :: Int -> Int -io-> Either IOError Int
+  _ remaining | (<= remaining 0) -> Left IOInputSequenceTooLong
+  fd remaining -> checked-csi-discard-step fd remaining (read-byte-result fd)
+
+
+define checked-csi-discard-step :: Int -> Int -> Either IOError Int -io-> Either IOError Int
+  _ _ [Left error] -> Left error
+  fd remaining [Right byte] | (and (>= byte 0x40) (<= byte 0x7e)) ->
+    Right LineEditor.key-function
+  fd remaining [Right _] -> checked-csi-discard fd (- remaining 1)
+
+
+define checked-csi-read :: Int -> Int -> Int -io-> Either IOError Int
+  _ _ remaining | (<= remaining 0) -> Left IOInputSequenceTooLong
+  fd number remaining -> checked-csi-read-step fd number remaining (read-byte-result fd)
+
+
+define checked-ss3-key :: Int -> Int
+  byte -> csi-key 0 byte
+
+
+define checked-ss3-step :: Either IOError Int -> Either IOError Int
+  [Left error] -> Left error
+  [Right byte] -> Right (checked-ss3-key byte)
+
+
+define checked-escape-step :: Int -> Either IOError Int -io-> Either IOError Int
+  _ [Left error] -> Left error
+  fd [Right byte] | (= byte 0x5b) -> checked-csi-read fd 0 16
+  fd [Right byte] | (= byte 0x4f) -> checked-ss3-step (read-byte-result fd)
+  _ [Right byte] -> Right (checked-meta-key byte)
+
+
+define checked-meta-key :: Int -> Int
+  byte ->
+    def decoded (LineEditor.decode-escape2 byte 0)
+    if (= decoded LineEditor.key-escape)
+      then LineEditor.key-function else decoded
+
+
+define checked-key-step :: Int -> Either IOError Int -io-> Either IOError Int
+  _ [Left error] -> Left error
+  fd [Right byte] | (= byte LineEditor.key-escape) ->
+    checked-escape-step fd (read-byte-result fd)
+  _ [Right byte] -> Right (checked-editor-key byte)
+
+
+| Return a decoded byte/key, or a real IOError. ESC prefixes are bounded to
+| 16 CSI bytes; a lone ESC on a blocking terminal still awaits another byte.
+| Use a timeout-aware input primitive before promising isolated ESC keypresses.
+define read-key-fd-result :: Int -io-> Either IOError Int
+  fd -> checked-key-step fd (read-byte-result fd)
+
+
+| One-byte output is also subject to a zero-progress return. Do not treat
+| Right 0 as successful drawing, and do not discard partial line output.
+define checked-write-byte :: Int -> Int -io-> Either IOError Int
+  fd byte -> checked-write-byte-step (write-byte-result fd byte)
+
+
+define checked-write-byte-step :: Either IOError Int -> Either IOError Int
+  [Left error] -> Left error
+  [Right count] | (<= count 0) -> Left IOWriteNoProgress
+  [Right count] -> Right count
+
+
+define checked-write-bytes :: Int -> [Int] -io-> Either IOError Int
+  fd bytes -> checked-write-bytes-loop fd bytes 0
+
+
+define checked-write-bytes-loop :: Int -> [Int] -> Int -io-> Either IOError Int
+  _ [] written -> Right written
+  fd [byte|rest] total ->
+    checked-write-bytes-step fd rest total (checked-write-byte fd byte)
+
+
+define checked-write-bytes-step :: Int -> [Int] -> Int -> Either IOError Int -io-> Either IOError Int
+  _ _ _ [Left error] -> Left error
+  fd rest total [Right written] -> checked-write-bytes-loop fd rest (+ total written)
+
+
+define checked-cursor-left :: Int -> Int -io-> Either IOError Int
+  _ count | (<= count 0) -> Right 0
+  fd count -> checked-cursor-left-step fd count (write-text-all-result fd "\x1b[D")
+
+
+define checked-cursor-left-step :: Int -> Int -> Either IOError Int -io-> Either IOError Int
+  _ _ [Left error] -> Left error
+  fd count [Right written] -> checked-cursor-left-after fd (- count 1) written
+
+
+define checked-cursor-left-after :: Int -> Int -> Int -io-> Either IOError Int
+  fd count written ->
+    checked-cursor-left-after-step written (checked-cursor-left fd count)
+
+
+define checked-cursor-left-after-step :: Int -> Either IOError Int -> Either IOError Int
+  _ [Left error] -> Left error
+  written [Right later] -> Right (+ written later)
+
+
+define checked-redraw-after-clear :: Int -> Int -> [Int] -io-> Either IOError Int
+  fd cursor text -> checked-cursor-left fd (- (length text) cursor)
+
+
+define checked-redraw-after-bytes :: Int -> Int -> [Int] -> Either IOError Int -io-> Either IOError Int
+  _ _ _ [Left error] -> Left error
+  fd cursor text [Right _] ->
+    checked-redraw-after-clear-step fd cursor text
+      (write-text-all-result fd "\x1b[K")
+
+
+define checked-redraw-after-clear-step :: Int -> Int -> [Int] -> Either IOError Int -io-> Either IOError Int
+  _ _ _ [Left error] -> Left error
+  fd cursor text [Right _] -> checked-redraw-after-clear fd cursor text
+
+
+define checked-redraw-after-prompt :: Int -> Int -> [Int] -> Either IOError Int -io-> Either IOError Int
+  _ _ _ [Left error] -> Left error
+  fd cursor text [Right _] ->
+    checked-redraw-after-bytes fd cursor text (checked-write-bytes fd text)
+
+
+define checked-redraw-after-return :: Int -> String -> Int -> [Int] -> Either IOError Int -io-> Either IOError Int
+  _ _ _ _ [Left error] -> Left error
+  fd prompt cursor text [Right _] ->
+    checked-redraw-after-prompt fd cursor text (write-text-all-result fd prompt)
+
+
+| Redraw one byte-indexed line; all bytes and CSI writes must finish exactly.
+| The cursor measures bytes, not display columns or Unicode graphemes.
+define checked-refresh-line :: Int -> String -> Int -> [Int] -io-> Either IOError Int
+  fd prompt cursor text ->
+    checked-redraw-after-return fd prompt cursor text (checked-write-byte fd 13)
+
+
+| The actual editor loop has one result channel for both input and output
+| failures. History mutation is deferred until the submission newline succeeds.
+define checked-editor-commit :: Int -> [Int] -io-> Either IOError [Int]
+  output text ->
+    checked-editor-commit-step text (checked-write-byte output 10)
+
+
+define checked-editor-commit-step :: [Int] -> Either IOError Int -io-> Either IOError [Int]
+  _ [Left error] -> Left error
+  text [Right _] -> checked-editor-commit-after-newline text
+
+
+define checked-editor-commit-after-newline :: [Int] -io-> Either IOError [Int]
+  text ->
+    def saved (history-add text)
+    Right text
+
+
+define checked-search-prompt :: [Int] -> String
+  query -> "(reverse-i-search)'" ++ (scalars->text query) ++ "': "
+
+
+define checked-search-loop :: Int -> Int -> [Int] -io-> Either IOError CheckedSearch
+  input output query ->
+    def matched (history-search query)
+    checked-search-loop-after input output query
+      (checked-refresh-line output (checked-search-prompt query) (length matched) matched)
+
+
+define checked-search-loop-after :: Int -> Int -> [Int] -> Either IOError Int -io-> Either IOError CheckedSearch
+  _ _ _ [Left error] -> Left error
+  input output query [Right _] -> checked-search-read input output query
+
+
+define checked-search-read :: Int -> Int -> [Int] -io-> Either IOError CheckedSearch
+  input output query ->
+    checked-search-read-after input output query (read-key-fd-result input)
+
+
+define checked-search-read-after :: Int -> Int -> [Int] -> Either IOError Int -io-> Either IOError CheckedSearch
+  _ _ _ [Left error] -> Left error
+  input output query [Right key] -> checked-search-key input output query key
+
+
+define checked-search-key :: Int -> Int -> [Int] -> Int -io-> Either IOError CheckedSearch
+  _ _ _ key | (= key 7) -> Right CheckedSearchCancel
+  _ _ query key | (or (= key 10) (= key 13)) ->
+    Right (CheckedSearchAccept (history-search query))
+  input output query key | (or (= key LineEditor.key-backspace)
+                             (= key LineEditor.key-ctrl-h)) ->
+    checked-search-loop input output (LineEditor.delete-backward (length query) query)
+  input output query key | (and (>= key 32) (<= key 255)) ->
+    checked-search-loop input output (concat query (list key))
+  input output query _ -> checked-search-loop input output query
+
+
+define checked-editor-search-finish :: Int -> Int -> String -> CheckedEditorState -> Either IOError CheckedSearch -io-> Either IOError [Int]
+  _ _ _ _ [Left error] -> Left error
+  _ output _ _ [Right (CheckedSearchAccept text)] -> checked-editor-commit output text
+  input output prompt state [Right CheckedSearchCancel] ->
+    checked-editor-search-cancel input output prompt state
+      (checked-refresh-line output prompt (checked-editor-cursor state) (checked-editor-text state))
+
+
+define checked-editor-search-cancel :: Int -> Int -> String -> CheckedEditorState -> Either IOError Int -io-> Either IOError [Int]
+  _ _ _ _ [Left error] -> Left error
+  input output prompt state [Right _] -> checked-editor-loop input output prompt state
+
+
+define checked-editor-after-key :: Int -> Int -> String -> CheckedEditorState -> Int -io-> Either IOError [Int]
+  _ output _ state key | (or (= key 10) (= key 13)) ->
+    checked-editor-commit output (checked-editor-text state)
+  _ _ _ state key | (and (= key LineEditor.key-ctrl-d)
+                         (empty? (checked-editor-text state))) -> Left IOEndOfInput
+  input output prompt state key | (= key LineEditor.key-ctrl-r) ->
+    checked-editor-search-finish input output prompt state
+      (checked-search-loop input output [])
+  input output prompt state key ->
+    def next (checked-editor-step key state)
+    checked-editor-after-redraw input output prompt next
+      (checked-refresh-line output prompt (checked-editor-cursor next) (checked-editor-text next))
+
+
+define checked-editor-after-redraw :: Int -> Int -> String -> CheckedEditorState -> Either IOError Int -io-> Either IOError [Int]
+  _ _ _ _ [Left error] -> Left error
+  input output prompt state [Right _] -> checked-editor-loop input output prompt state
+
+
+define checked-editor-loop :: Int -> Int -> String -> CheckedEditorState -io-> Either IOError [Int]
+  input output prompt state ->
+    checked-editor-loop-after input output prompt state (read-key-fd-result input)
+
+
+define checked-editor-loop-after :: Int -> Int -> String -> CheckedEditorState -> Either IOError Int -io-> Either IOError [Int]
+  _ _ _ _ [Left error] -> Left error
+  input output prompt state [Right key] -> checked-editor-after-key input output prompt state key
+
+
+| Every successful TCSETS is balanced by exactly one attempted restore,
+| including EOF, redraw failure and input failure. Keep both error causes.
+define checked-editor-merge-restore :: Either IOError [Int] -> Int -> Either IOError [Int]
+  outcome status | (>= status 0) -> outcome
+  [Left cause] status -> Left (IOCombinedFailure cause (IOStatus status))
+  [Right _] status -> Left (IOStatus status)
+
+
+define checked-editor-has-combined-error? :: Either IOError [Int] -> Bool
+  [Left (IOCombinedFailure _ _)] -> True
+  _ -> False
+
+
+define checked-editor-finish :: Either IOError [Int] -> Int -> Termios -io-> Either IOError [Int]
+  outcome fd original ->
+    checked-editor-merge-restore outcome (tty-set-attr fd original)
+
+
+define checked-editor-after-mode :: Int -> Int -> String -> Either Int Termios -io-> Either IOError [Int]
+  _ _ _ [Left status] -> Left (IOStatus status)
+  input output prompt [Right original] ->
+    checked-editor-finish
+      (checked-editor-loop input output prompt (checked-editor-initial ()))
+      input original
+
+
+define checked-editor-after-prompt :: Int -> Int -> String -> Either IOError Int -io-> Either IOError [Int]
+  _ _ _ [Left error] -> Left error
+  input output prompt [Right _] ->
+    checked-editor-after-mode input output prompt (tty-cbreak-mode-result input)
+
+
+| Edit bytes with cursor keys, Emacs motion, kill/yank, bounded history and
+| reverse search. Requires a terminal on INPUT. INPUT/OUTPUT remain borrowed.
+| Unlike the canonical reader, this actively controls terminal attributes.
+| No prompt failure starts terminal mutation or consumes input. After a
+| successful cbreak setup restoration is always attempted, even on error.
+define read-line-edited-fd-result :: Int -> Int -> String -io-> Either IOError [Int]
+  input output prompt ->
+    checked-editor-after-prompt input output prompt (write-text-all-result output prompt)
+
+
+define read-line-edited-result :: String -io-> Either IOError [Int]
+  prompt -> read-line-edited-fd-result stdin stdout prompt
+
+
+define read-line-edited :: () -io-> Either IOError [Int]
+  _ -> read-line-edited-result ""
+
+
+tests
+  :history-bounds:
+  assert-eq (history-oldest 0) 0 "Readline empty history starts at zero"
+  assert-eq (history-oldest 64) 0 "Readline first ringful retains its origin"
+  assert-eq (history-oldest 70) 6 "Readline ring keeps only the newest 64 entries"
+  assert-eq (previous-history-position 70 6) 6 "Readline previous clamps at oldest retained entry"
+  assert-eq (previous-history-position 70 9) 8 "Readline previous moves one retained entry"
+  :history-bounds:
+
+  :search-pure:
+  assert-eq (begins-with-text? (list 1 2) (list 1 2 3)) True "Readline prefix match"
+  assert-eq (begins-with-text? (list 1 3) (list 1 2 3)) False "Readline prefix mismatch"
+  assert-eq (contains-text? (list 2 3) (list 1 2 3 4)) True "Readline substring match"
+  assert-eq (contains-text? (list 4 5) (list 1 2 3 4)) False "Readline substring requires the whole query"
+  :search-pure:
+
+  :checked-input-policy:
+  assert-eq (checked-editor-control-key? 7) True "C-g remains a search cancellation control"
+  assert-eq (checked-editor-key 10) 10 "Return remains a submission key"
+  assert-eq (checked-editor-key 13) 13 "Carriage return remains a submission key"
+  assert-eq (checked-editor-key 7) 7 "C-g remains a search cancellation key"
+  assert-eq (checked-editor-key 9) LineEditor.key-function "Tab cannot move an invisible byte column"
+  assert-eq (checked-editor-key 3) LineEditor.key-function "C-c is never inserted as text"
+  assert-eq (checked-meta-key 0x78) LineEditor.key-function "Unknown Meta is not inserted as ESC"
+  assert-eq (checked-meta-key 0x64) LineEditor.key-meta-d "Meta-d retains kill-word command"
+  assert-eq (checked-csi-key 3 0x7e) LineEditor.key-delete "CSI 3~ is Delete"
+  assert-eq (checked-csi-key 1 0x7e) LineEditor.key-home "CSI 1~ is Home"
+  assert-eq (checked-csi-key 4 0x7e) LineEditor.key-end "CSI 4~ is End"
+  assert-eq (checked-csi-key 0 0x41) LineEditor.key-arrow-up "CSI A is previous history"
+  assert-eq (checked-ss3-key 0x44) LineEditor.key-arrow-left "SS3 D is cursor left"
+  :checked-input-policy:
+
+  :checked-editor-state:
+  assert-eq (show (checked-editor-text (checked-editor-step 0x63 (CheckedEditorStateValue (list 97 98) 1 [] 0 [])))) "(97 99 98)" "Insert at cursor preserves text order"
+  assert-eq (checked-editor-cursor (checked-editor-step 0x63 (CheckedEditorStateValue (list 97 98) 1 [] 0 []))) 2 "Cursor advances to the inserted byte"
+  assert-eq (show (checked-editor-text (checked-editor-step 7 (CheckedEditorStateValue (list 97) 1 [] 0 [])))) "(97)" "C-g outside search does not insert a control byte"
+  assert-eq (checked-editor-history-position (checked-editor-step LineEditor.key-arrow-left (CheckedEditorStateValue (list 97 98) 2 (list 90) 7 []))) 7 "Cursor motion preserves live history navigation position"
+  assert-eq (show (checked-editor-text (checked-editor-regular LineEditor.key-ctrl-y (CheckedEditorStateValue (list 97 98) 1 [] 0 (list 77))))) "(97 77 98)" "Yank inserts at cursor"
+  assert-eq (checked-editor-cursor (checked-editor-regular LineEditor.key-ctrl-y (CheckedEditorStateValue (list 97 98) 1 [] 0 (list 77)))) 2 "Yank cursor accounts for inserted bytes"
+  assert-eq (show (checked-editor-kill LineEditor.key-ctrl-k 1 (list 97 98 99) [])) "(98 99)" "Kill ring stores the removed suffix"
+  assert-eq (show (checked-editor-kill LineEditor.key-ctrl-k 3 (list 97 98 99) (list 88))) "(88)" "Empty kill preserves previous yank"
+  :checked-editor-state:
+
+  :checked-restore:
+  assert-eq (left? (checked-editor-merge-restore (Right (list 65)) -5)) True "Restore failure invalidates successful input"
+  assert-eq (checked-editor-has-combined-error? (checked-editor-merge-restore (Left IOEndOfInput) -9)) True "Failed input plus failed restore preserves two causes"
+  assert-eq (show (checked-editor-merge-restore (Right (list 65)) 0)) "(Right (65))" "Successful restore retains the result"
+  assert-eq (left? (checked-editor-merge-restore (Left IOEndOfInput) 0)) True "Successful restore retains the primary failure"
+  assert-eq (left? (checked-write-byte-step (Right 0))) True "Zero-byte redraw is a write failure"
+  assert-eq (left? (checked-write-byte-step (Left (IOStatus -5)))) True "Negative write status retains its failure"
+  assert-eq (left? (checked-csi-read 0 0 0)) True "CSI overlength is a structured input failure"
+  assert-eq (left? (checked-csi-discard 0 0)) True "CSI modifier overlength is a structured input failure"
+  :checked-restore:

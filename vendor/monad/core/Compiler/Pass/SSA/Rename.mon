@@ -1,0 +1,659 @@
+;;; Rename.mon --- Dominator-guided conversion from mutable locals into SSA
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler SSA phi-renaming debruijn-like-dom-scopes nominal-blocks
+
+;;; Commentary:
+
+ Conversion to SSA is a binding operation.  Each raw local assignment
+ introduces a fresh version.  A φ defines a version at the HEAD of its
+ block, while every φ operand belongs to its PREDECESSOR EDGE, not to the
+ successor block's ordinary instruction scope.
+
+ We first assign permanent names to all definition sites.  This separates
+ naming from traversal and makes backward edges well-defined.  We next
+ traverse the immediate-dominator tree, threading a finite map of currently
+ visible values.  When leaving a block, the environment on each outgoing
+ edge supplies the values required by the successor's φ parameters.
+
+ No value is invented on a path where a local was never initialized.
+ Such programs fail conversion; they do not gain a magic `undef` value.
+ Because every output φ is checked against the graph's actual predecessor
+ set, a missing, duplicated, or misidentified incoming edge is rejected.
+
+ The inserted phis are intentionally not minimal: liveness-pruned join
+ placement is conservative.  Minimal SSA is an optional optimization and
+ cannot be a prerequisite for semantic correctness or deterministic codegen.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Tuple
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.Analysis.Dataflow.Source
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+import Compiler.Analysis.Validate.Source
+
+module Compiler.Pass.SSA.Rename where
+
+
+;;; I. Permanently numbered definition sites
+
+data DefinitionSite :: Set
+  PhiSite  : BlockId → LocalId → ValueId → DefinitionSite
+  InstSite : BlockId → Nat → LocalId → ValueId → DefinitionSite
+
+site-block : DefinitionSite → BlockId
+site-block (PhiSite block _ _) = block
+site-block (InstSite block _ _ _) = block
+
+site-value : DefinitionSite → ValueId
+site-value (PhiSite _ _ version) = version
+site-value (InstSite _ _ _ version) = version
+
+site-local : DefinitionSite → LocalId
+site-local (PhiSite _ local _) = local
+site-local (InstSite _ _ local _) = local
+
+
+data NumberedSites :: Set
+  SitePlan : Nat → List DefinitionSite → NumberedSites
+
+allocated-size : NumberedSites → Nat
+allocated-size (SitePlan next _) = next
+
+allocated-sites : NumberedSites → List DefinitionSite
+allocated-sites (SitePlan _ sites) = sites
+
+number-phis : BlockId → Nat → List LocalId → NumberedSites
+number-phis _ next [] = SitePlan next []
+number-phis block next (local ∷ rest) =
+  number-phis block (S next) rest
+    | SitePlan after sites = SitePlan after ((PhiSite block local next) ∷ sites)
+
+number-instructions : BlockId → Nat → Nat → List SourceInstruction →
+                      NumberedSites
+number-instructions _ next _ [] = SitePlan next []
+number-instructions block next ordinal (instruction ∷ rest) =
+  number-instruction block next ordinal instruction rest
+
+number-instruction : BlockId → Nat → Nat → SourceInstruction →
+                     List SourceInstruction → NumberedSites
+number-instruction block next ordinal (Assign local _ _) rest =
+  number-instructions block (S next) (S ordinal) rest
+    | SitePlan after sites =
+        SitePlan after ((InstSite block ordinal local next) ∷ sites)
+
+number-block : List PhiPlacement → Nat → SourceBlock → NumberedSites
+number-block placements next (RawBlock id instructions _) =
+  number-phis id next (phi-variables-at id placements)
+    | SitePlan afterPhis phis =
+        number-instructions id afterPhis Z instructions
+          | SitePlan afterInstructions instructionsSites =
+              SitePlan afterInstructions (phis ++ instructionsSites)
+
+number-all : List PhiPlacement → Nat → List SourceBlock → NumberedSites
+number-all _ next [] = SitePlan next []
+number-all placements next (block ∷ rest) =
+  number-block placements next block
+    | SitePlan after current =
+        number-all placements after rest
+          | SitePlan final later = SitePlan final (current ++ later)
+
+find-phi-site : BlockId → LocalId → List DefinitionSite → Maybe ValueId
+find-phi-site _ _ [] = Nothing
+find-phi-site id local (site ∷ rest) =
+  find-phi-site-entry id local site rest
+
+find-phi-site-entry : BlockId → LocalId → DefinitionSite →
+                      List DefinitionSite → Maybe ValueId
+find-phi-site-entry id local (PhiSite block name version) rest =
+  find-phi-site-result id local version rest
+    (_∧_ (_≡ᵇ_ id block) (_≡ᵇ_ local name))
+find-phi-site-entry id local (InstSite _ _ _ _) rest =
+  find-phi-site id local rest
+
+find-phi-site-result : BlockId → LocalId → ValueId →
+                       List DefinitionSite → Bool → Maybe ValueId
+find-phi-site-result _ _ version _ True = Just version
+find-phi-site-result id local _ rest False = find-phi-site id local rest
+
+find-inst-site : BlockId → Nat → List DefinitionSite → Maybe ValueId
+find-inst-site _ _ [] = Nothing
+find-inst-site id ordinal (site ∷ rest) =
+  find-inst-site-entry id ordinal site rest
+
+find-inst-site-entry : BlockId → Nat → DefinitionSite →
+                       List DefinitionSite → Maybe ValueId
+find-inst-site-entry id ordinal (InstSite block index _ version) rest =
+  find-inst-site-result id ordinal version rest
+    (_∧_ (_≡ᵇ_ id block) (_≡ᵇ_ ordinal index))
+find-inst-site-entry id ordinal (PhiSite _ _ _) rest =
+  find-inst-site id ordinal rest
+
+find-inst-site-result : BlockId → Nat → ValueId → List DefinitionSite →
+                        Bool → Maybe ValueId
+find-inst-site-result _ _ version _ True = Just version
+find-inst-site-result id ordinal _ rest False =
+  find-inst-site id ordinal rest
+
+
+;;; II. Explicit environments, with a locally scoped newest definition
+
+data LocalBinding :: Set
+  Binding : LocalId → SSAOperand → LocalBinding
+
+binding-local : LocalBinding → LocalId
+binding-local (Binding local _) = local
+
+binding-operand : LocalBinding → SSAOperand
+binding-operand (Binding _ operand) = operand
+
+data Environment :: Set
+  Scope : List LocalBinding → Environment
+
+binding-as-pair : LocalBinding → (LocalId, SSAOperand)
+binding-as-pair (Binding local operand) = pair local operand
+
+bindings-as-pairs : List LocalBinding → List (LocalId, SSAOperand)
+bindings-as-pairs [] = []
+bindings-as-pairs (binding ∷ rest) =
+  (binding-as-pair binding) ∷ (bindings-as-pairs rest)
+
+environment-values : Environment → List (LocalId, SSAOperand)
+environment-values (Scope values) = bindings-as-pairs values
+
+lookup-local : LocalId → Environment → Maybe SSAOperand
+lookup-local _ (Scope []) = Nothing
+lookup-local wanted (Scope (binding ∷ rest)) =
+  lookup-local-entry wanted binding rest
+
+lookup-local-entry : LocalId → LocalBinding → List LocalBinding →
+                     Maybe SSAOperand
+lookup-local-entry wanted binding rest =
+  lookup-local-result wanted binding rest
+    (_≡ᵇ_ wanted (binding-local binding))
+
+lookup-local-result : LocalId → LocalBinding → List LocalBinding →
+                      Bool → Maybe SSAOperand
+lookup-local-result _ binding _ True = Just (binding-operand binding)
+lookup-local-result wanted _ rest False = lookup-local wanted (Scope rest)
+
+remove-local : LocalId → List LocalBinding → List LocalBinding
+remove-local _ [] = []
+remove-local wanted (binding ∷ rest) =
+  remove-local-entry wanted binding rest
+
+remove-local-entry : LocalId → LocalBinding → List LocalBinding →
+                     List LocalBinding
+remove-local-entry wanted binding rest =
+  remove-local-result wanted binding rest
+    (_≡ᵇ_ wanted (binding-local binding))
+
+remove-local-result : LocalId → LocalBinding → List LocalBinding → Bool →
+                      List LocalBinding
+remove-local-result wanted _ rest True = remove-local wanted rest
+remove-local-result wanted binding rest False =
+  binding ∷ remove-local wanted rest
+
+bind-local : LocalId → SSAOperand → Environment → Environment
+bind-local local value (Scope existing) =
+  Scope ((Binding local value) ∷ remove-local local existing)
+
+
+data RenameError :: Set
+  MissingRawBlock      : BlockId → RenameError
+  MissingDefinition    : BlockId → Nat → RenameError
+  MissingPhiDefinition : BlockId → LocalId → RenameError
+  UninitializedLocal   : BlockId → LocalId → RenameError
+  MissingIncoming      : BlockId → LocalId → BlockId → RenameError
+  RepeatedIncoming     : BlockId → LocalId → BlockId → RenameError
+  RenameTreeCycle      : BlockId → RenameError
+  RenameBudget         : RenameError
+  MissingBuiltBlock    : BlockId → RenameError
+  MissingFlowRow       : BlockId → RenameError
+
+rename-operand : BlockId → Environment → SourceOperand →
+                 Either RenameError SSAOperand
+rename-operand _ _ (Immediate n) = Right (Constant n)
+rename-operand _ _ (FromParameter id) = Right (Parameter id)
+rename-operand block scope (FromLocal id) =
+  lookup-local id scope
+    | Nothing = Left (UninitializedLocal block id)
+    | Just value = Right value
+
+rename-operands : BlockId → Environment → List SourceOperand →
+                  Either RenameError (List SSAOperand)
+rename-operands _ _ [] = Right []
+rename-operands block scope (operand ∷ rest) =
+  rename-operand block scope operand
+    | Left err = Left err
+    | Right head =
+        rename-operands block scope rest
+          | Left err = Left err
+          | Right tail = Right (head ∷ tail)
+
+
+data RenamedInstructions :: Set
+  InstructionsReady : List SSAInstruction → Environment → RenamedInstructions
+
+instructions-ready : RenamedInstructions → List SSAInstruction
+instructions-ready (InstructionsReady instructions _) = instructions
+
+instructions-scope : RenamedInstructions → Environment
+instructions-scope (InstructionsReady _ scope) = scope
+
+rename-instructions : BlockId → Nat → List DefinitionSite →
+                      Environment → List SourceInstruction →
+                      Either RenameError RenamedInstructions
+rename-instructions _ _ _ scope [] = Right (InstructionsReady [] scope)
+rename-instructions block ordinal plan scope (instruction ∷ rest) =
+  rename-instruction block ordinal plan scope instruction rest
+
+rename-instruction : BlockId → Nat → List DefinitionSite → Environment →
+                     SourceInstruction → List SourceInstruction →
+                     Either RenameError RenamedInstructions
+rename-instruction block ordinal plan scope (Assign local op args) rest =
+  rename-operands block scope args
+    | Left err = Left err
+    | Right operands =
+        find-inst-site block ordinal plan
+          | Nothing = Left (MissingDefinition block ordinal)
+          | Just version =
+              rename-instructions block (S ordinal) plan
+                (bind-local local (Register version) scope) rest
+                  | Left err = Left err
+                  | Right (InstructionsReady tail after) =
+                      Right (InstructionsReady
+                        ((Bind version local op operands) ∷ tail) after)
+
+rename-terminator : BlockId → Environment → SourceTerminator →
+                    Either RenameError SSATerminator
+rename-terminator _ _ (JumpTo next) = Right (SSAJump next)
+rename-terminator _ _ (Trap id) = Right (SSATrap id)
+rename-terminator block scope (Return result) =
+  rename-operand block scope result
+    | Left err = Left err
+    | Right value = Right (SSAReturn value)
+rename-terminator block scope (BranchOn test yes no) =
+  rename-operand block scope test
+    | Left err = Left err
+    | Right value = Right (SSABranch value yes no)
+rename-terminator block scope (SwitchOn test arms fallback) =
+  rename-operand block scope test
+    | Left err = Left err
+    | Right value = Right (SSASwitch value arms fallback)
+
+
+;;; III. φ definitions are entered before ordinary instructions
+
+enter-phis : BlockId → List LocalId → List DefinitionSite →
+             Environment → Either RenameError (List Phi, Environment)
+enter-phis _ [] _ scope = Right ([] , scope)
+enter-phis block (local ∷ rest) plan scope =
+  find-phi-site block local plan
+    | Nothing = Left (MissingPhiDefinition block local)
+    | Just version =
+        enter-phis block rest plan (bind-local local (Register version) scope)
+          | Left err = Left err
+          | Right (others , after) =
+              Right (((Merge local version []) ∷ others), after)
+
+
+data PhiEdge :: Set
+  Incoming : BlockId → LocalId → BlockId → SSAOperand → PhiEdge
+
+incoming-destination : PhiEdge → BlockId
+incoming-destination (Incoming id _ _ _) = id
+
+incoming-variable : PhiEdge → LocalId
+incoming-variable (Incoming _ local _ _) = local
+
+incoming-predecessor : PhiEdge → BlockId
+incoming-predecessor (Incoming _ _ block _) = block
+
+incoming-value : PhiEdge → SSAOperand
+incoming-value (Incoming _ _ _ value) = value
+
+emit-phi-edge : BlockId → BlockId → Environment →
+                List LocalId → Either RenameError (List PhiEdge)
+emit-phi-edge _ _ _ [] = Right []
+emit-phi-edge predecessor successor scope (local ∷ rest) =
+  lookup-local local scope
+    | Nothing = Left (UninitializedLocal predecessor local)
+    | Just value =
+        emit-phi-edge predecessor successor scope rest
+          | Left err = Left err
+          | Right edges =
+              Right ((Incoming successor local predecessor value) ∷ edges)
+
+emit-successor-edges : BlockId → Environment → List PhiPlacement →
+                       List BlockId → Either RenameError (List PhiEdge)
+emit-successor-edges _ _ _ [] = Right []
+emit-successor-edges block scope placements (successor ∷ rest) =
+  emit-phi-edge block successor scope (phi-variables-at successor placements)
+    | Left err = Left err
+    | Right current =
+        emit-successor-edges block scope placements rest
+          | Left err = Left err
+          | Right later = Right (current ++ later)
+
+
+;;; IV. Rename a block once, using its original immediate dominator scope
+
+data RenamedBlock :: Set
+  BlockResult : SSABlock → Environment → List PhiEdge → RenamedBlock
+
+rename-block : FlowAnalysis → List DefinitionSite → BlockId →
+               Environment → Either RenameError RenamedBlock
+rename-block analysis plan block scope =
+  analyzed-graph analysis
+    | RawCFG _ _ source =
+        find-block block source
+          | Nothing = Left (MissingRawBlock block)
+          | Just (RawBlock _ instructions terminal) =
+              enter-phis block (phi-variables-at block (analyzed-phis analysis))
+                plan scope
+                | Left err = Left err
+                | Right (phis , scoped) =
+                    rename-instructions block Z plan scoped instructions
+                      | Left err = Left err
+                      | Right (InstructionsReady converted after) =
+                          rename-terminator block after terminal
+                            | Left err = Left err
+                            | Right last =
+                                emit-successor-edges block after
+                                  (analyzed-phis analysis)
+                                  (canonicalⁿ (successors terminal))
+                                    | Left err = Left err
+                                    | Right incoming =
+                                        Right (BlockResult
+                                          (BasicBlock block phis converted last)
+                                          after incoming)
+
+
+data RenamedForest :: Set
+  Forest : List SSABlock → List PhiEdge → List BlockId → RenamedForest
+
+forest-blocks : RenamedForest → List SSABlock
+forest-blocks (Forest blocks _ _) = blocks
+
+forest-edges : RenamedForest → List PhiEdge
+forest-edges (Forest _ edges _) = edges
+
+forest-visited : RenamedForest → List BlockId
+forest-visited (Forest _ _ seen) = seen
+
+| A child inherits the environment of its immediate dominator AFTER that
+| dominator's instructions.  Sibling definitions do not flow into one
+| another; any variable live at their join is represented by a φ there.
+data RenameTask :: Set
+  VisitBlock : Nat → BlockId → Environment → RenameTask
+
+data RenameWorklist :: Set
+  NoRenameWork : RenameWorklist
+  MoreRenameWork : RenameTask → List RenameTask → RenameWorklist
+
+rename-worklist : List RenameTask → List RenameTask → RenameWorklist
+rename-worklist [] [] = NoRenameWork
+rename-worklist [] (task ∷ rest) = MoreRenameWork task rest
+rename-worklist (task ∷ rest) pending =
+  MoreRenameWork task (rest ++ pending)
+
+rename-task-block : RenameTask → BlockId
+rename-task-block (VisitBlock _ block _) = block
+
+rename-tasks-visited : List RenameTask → List BlockId → Bool
+rename-tasks-visited [] _ = False
+rename-tasks-visited (task ∷ _) visited =
+  _∈?_ (rename-task-block task) visited
+
+reverse-ssa-blocks : List SSABlock → List SSABlock
+reverse-ssa-blocks blocks = reverse-ssa-blocks-onto blocks []
+
+reverse-ssa-blocks-onto : List SSABlock → List SSABlock → List SSABlock
+reverse-ssa-blocks-onto [] reversed = reversed
+reverse-ssa-blocks-onto (block ∷ rest) reversed =
+  reverse-ssa-blocks-onto rest (block ∷ reversed)
+
+reverse-phi-edges : List PhiEdge → List PhiEdge
+reverse-phi-edges edges = reverse-phi-edges-onto edges []
+
+reverse-phi-edges-onto : List PhiEdge → List PhiEdge → List PhiEdge
+reverse-phi-edges-onto [] reversed = reversed
+reverse-phi-edges-onto (edge ∷ rest) reversed =
+  reverse-phi-edges-onto rest (edge ∷ reversed)
+
+rename-dominator-subtree : Nat → FlowAnalysis → List DefinitionSite →
+                           BlockId → Environment → List BlockId →
+                           Either RenameError RenamedForest
+rename-dominator-subtree fuel analysis plan block scope visited =
+  rename-work (S (length (analyzed-facts analysis))) analysis plan
+    (MoreRenameWork (VisitBlock fuel block scope) [])
+    [] [] visited (_∈?_ block visited)
+
+rename-work : Nat → FlowAnalysis → List DefinitionSite → RenameWorklist →
+              List SSABlock → List PhiEdge → List BlockId → Bool →
+              Either RenameError RenamedForest
+rename-work _ _ _ NoRenameWork blocks edges visited _ =
+  Right (Forest (reverse-ssa-blocks blocks) (reverse-phi-edges edges) visited)
+rename-work Z _ _ (MoreRenameWork _ _) _ _ _ _ = Left RenameBudget
+rename-work (S workFuel) analysis plan (MoreRenameWork (VisitBlock Z _ _) _) _ _ _ _ =
+  Left RenameBudget
+rename-work (S workFuel) _ _ (MoreRenameWork (VisitBlock (S _) block _) _) _ _ _ True =
+  Left (RenameTreeCycle block)
+rename-work (S workFuel) analysis plan (MoreRenameWork (VisitBlock (S depthFuel) block scope) pending) blocks edges visited False =
+    rename-block analysis plan block scope
+      | Left err = Left err
+      | Right (BlockResult result outgoing blockEdges) =
+          children-of block (analyzed-parents analysis)
+            | [] =
+                rename-work workFuel analysis plan
+                  (rename-worklist [] pending)
+                  (result ∷ blocks)
+                  (reverse-phi-edges blockEdges ++ edges)
+                  (insertⁿ block visited)
+                  (rename-tasks-visited pending (insertⁿ block visited))
+            | child ∷ childRest =
+                rename-work workFuel analysis plan
+                  (MoreRenameWork
+                    (VisitBlock depthFuel child outgoing)
+                    (map
+                      (lambda (next) (VisitBlock depthFuel next outgoing))
+                      childRest ++ pending)
+                  (result ∷ blocks)
+                  (reverse-phi-edges blockEdges ++ edges)
+                  (insertⁿ block visited)
+                  (_∈?_ child (insertⁿ block visited))
+
+
+;;; V. Finalization: every incoming is from an actual predecessor
+
+find-phi-edge : BlockId → LocalId → BlockId → List PhiEdge →
+                Maybe SSAOperand
+find-phi-edge _ _ _ [] = Nothing
+find-phi-edge target local predecessor (edge ∷ rest) =
+  find-phi-edge-result target local predecessor edge rest
+
+find-phi-edge-result : BlockId → LocalId → BlockId → PhiEdge →
+                       List PhiEdge → Maybe SSAOperand
+find-phi-edge-result target local predecessor edge rest =
+  find-phi-edge-match target local predecessor edge rest
+    (_∧_ (_≡ᵇ_ target (incoming-destination edge))
+      (_∧_ (_≡ᵇ_ local (incoming-variable edge))
+        (_≡ᵇ_ predecessor (incoming-predecessor edge))))
+
+find-phi-edge-match : BlockId → LocalId → BlockId → PhiEdge →
+                      List PhiEdge → Bool → Maybe SSAOperand
+find-phi-edge-match _ _ _ edge _ True = Just (incoming-value edge)
+find-phi-edge-match target local predecessor _ rest False =
+  find-phi-edge target local predecessor rest
+
+count-edge : BlockId → LocalId → BlockId → List PhiEdge → Nat
+count-edge _ _ _ [] = Z
+count-edge target local predecessor (edge ∷ rest) =
+  count-edge-result target local predecessor edge rest
+
+count-edge-result : BlockId → LocalId → BlockId → PhiEdge → List PhiEdge →
+                    Nat
+count-edge-result target local predecessor edge rest =
+  count-edge-match target local predecessor rest
+    (_∧_ (_≡ᵇ_ target (incoming-destination edge))
+      (_∧_ (_≡ᵇ_ local (incoming-variable edge))
+        (_≡ᵇ_ predecessor (incoming-predecessor edge))))
+
+count-edge-match : BlockId → LocalId → BlockId → List PhiEdge → Bool → Nat
+count-edge-match target local predecessor rest True =
+  S (count-edge target local predecessor rest)
+count-edge-match target local predecessor rest False =
+  count-edge target local predecessor rest
+
+data PhiInput :: Set
+  PhiInputAt : BlockId → SSAOperand → PhiInput
+
+collect-phi-inputs : BlockId → LocalId → List BlockId → List PhiEdge →
+                     Either RenameError (List PhiInput)
+collect-phi-inputs _ _ [] _ = Right []
+collect-phi-inputs target local (predecessor ∷ rest) edges =
+  collect-phi-inputs-count target local predecessor rest edges
+    (count-edge target local predecessor edges)
+
+collect-phi-inputs-count : BlockId → LocalId → BlockId → List BlockId →
+                           List PhiEdge → Nat → Either RenameError (List PhiInput)
+collect-phi-inputs-count target local predecessor rest edges count =
+  collect-phi-inputs-count-result target local predecessor rest edges
+    (_≡ᵇ_ count Z) (_<ᵇ_ (S Z) count)
+
+collect-phi-inputs-count-result :
+  BlockId → LocalId → BlockId → List BlockId → List PhiEdge → Bool → Bool →
+  Either RenameError (List PhiInput)
+collect-phi-inputs-count-result target local predecessor _ _ True _ =
+  Left (MissingIncoming target local predecessor)
+collect-phi-inputs-count-result target local predecessor _ _ False True =
+  Left (RepeatedIncoming target local predecessor)
+collect-phi-inputs-count-result target local predecessor rest edges False False =
+  collect-phi-inputs-value target local predecessor rest edges
+    (find-phi-edge target local predecessor edges)
+
+collect-phi-inputs-value :
+  BlockId → LocalId → BlockId → List BlockId → List PhiEdge →
+  Maybe SSAOperand → Either RenameError (List PhiInput)
+collect-phi-inputs-value target local predecessor _ _ Nothing =
+  Left (MissingIncoming target local predecessor)
+collect-phi-inputs-value target local predecessor rest edges (Just value) =
+  collect-phi-inputs-next target local predecessor value
+    (collect-phi-inputs target local rest edges)
+
+collect-phi-inputs-next :
+  BlockId → LocalId → BlockId → SSAOperand →
+  Either RenameError (List PhiInput) → Either RenameError (List PhiInput)
+collect-phi-inputs-next _ _ _ _ (Left err) = Left err
+collect-phi-inputs-next _ _ predecessor value (Right more) =
+  Right ((PhiInputAt predecessor value) ∷ more)
+
+phi-inputs-as-pairs : List PhiInput → List (BlockId, SSAOperand)
+phi-inputs-as-pairs [] = []
+phi-inputs-as-pairs (input ∷ rest) =
+  phi-input-as-pair input rest
+
+phi-input-as-pair : PhiInput → List PhiInput → List (BlockId, SSAOperand)
+phi-input-as-pair (PhiInputAt predecessor value) rest =
+  (phi-input-pair predecessor value) ∷ (phi-inputs-as-pairs rest)
+
+phi-input-pair : BlockId → SSAOperand → (BlockId, SSAOperand)
+phi-input-pair predecessor value = pair predecessor value
+
+complete-phis : BlockId → List BlockId → List Phi → List PhiEdge →
+                Either RenameError (List Phi)
+complete-phis _ _ [] _ = Right []
+complete-phis block predecessors (phi ∷ rest) edges =
+  complete-phi block predecessors phi rest edges
+
+complete-phi : BlockId → List BlockId → Phi → List Phi → List PhiEdge →
+               Either RenameError (List Phi)
+complete-phi block predecessors (Merge local id _) rest edges =
+  collect-phi-inputs block local predecessors edges
+    | Left err = Left err
+    | Right inputs =
+        complete-phis block predecessors rest edges
+          | Left err = Left err
+          | Right later =
+              Right ((Merge local id (phi-inputs-as-pairs inputs)) ∷ later)
+
+complete-block : List NodeFacts → List PhiEdge → SSABlock →
+                 Either RenameError SSABlock
+complete-block facts edges (BasicBlock id phis instructions terminal) =
+  find-facts id facts
+    | Nothing = Left (MissingFlowRow id)
+    | Just row =
+        complete-phis id (facts-preds row) phis edges
+          | Left err = Left err
+          | Right complete =
+              Right (BasicBlock id complete instructions terminal)
+
+complete-blocks : List NodeFacts → List PhiEdge → List SSABlock →
+                  Either RenameError (List SSABlock)
+complete-blocks _ _ [] = Right []
+complete-blocks facts edges (block ∷ rest) =
+  complete-block facts edges block
+    | Left err = Left err
+    | Right done =
+        complete-blocks facts edges rest
+          | Left err = Left err
+          | Right later = Right (done ∷ later)
+
+
+;;; VI. A private compiler result still requires independent verification
+
+data UnverifiedSSA :: Set
+  ProposedSSA : SSACFG → FlowAnalysis → List DefinitionSite → UnverifiedSSA
+
+construct-ssa : Nat → FlowAnalysis → Either RenameError UnverifiedSSA
+construct-ssa fuel analysis =
+  analyzed-graph analysis
+    | RawCFG entry parameters blocks =
+        number-all (analyzed-phis analysis) Z blocks
+          | SitePlan _ sites =
+              rename-dominator-subtree fuel analysis sites entry (Scope []) []
+                | Left err = Left err
+                | Right (Forest converted edges seen) =
+                    check-all-renamed (all-block-names blocks) seen
+                      | Left err = Left err
+                      | Right _ =
+                          complete-blocks (analyzed-facts analysis)
+                            edges converted
+                              | Left err = Left err
+                              | Right ready =
+                                  Right (ProposedSSA
+                                    (GraphSSA entry parameters ready)
+                                    analysis sites)
+
+check-all-renamed : List BlockId → List BlockId → Either RenameError ()
+check-all-renamed [] _ = Right ()
+check-all-renamed (id ∷ rest) seen =
+  check-all-renamed-result id rest seen (_∈?_ id seen)
+
+check-all-renamed-result : BlockId → List BlockId → List BlockId → Bool →
+                           Either RenameError ()
+check-all-renamed-result _ rest seen True = check-all-renamed rest seen
+check-all-renamed-result id _ _ False = Left (MissingBuiltBlock id)
+
+;;; VII. Provenance and the next trust boundary
+
+| ProposedSSA deliberately has no constructor named Certified or Typed.
+| A verifier must check every definition, every φ incoming edge, and every
+| operational use against the ORIGINAL control-flow graph and its dominance
+| relation.  Source-level SSA construction is a compiler pass, not a proof
+| of kernel soundness.  Only after independent verification may optimization
+| and machine lowering consume the graph.

@@ -1,0 +1,95 @@
+;;; KernelFibreTransportChecking.mon --- Certified change of dependent fibres
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-fibres proof-relevant-conversion substitution
+
+;;; Commentary:
+
+ Suppose Γ ⊢ x ≡ y : A and Γ,z:A ⊢ B(z) : U ℓ. Then the terms B[x]
+ and B[y] are judgmentally convertible *by congruence of substitution*.
+ A value c checked against B[y] can be checked against B[x] by the kernel
+ conversion rule, provided B[x] itself has a checked universe derivation.
+
+             x ≡ y : A           B : (z:A) → U ℓ
+             -------------------------------------
+                         B[x] ≡ B[y]
+
+              c : B[y]           B[x] : U k
+              --------------------------------
+                         c : B[x]
+
+ Both original typings are preserved in KernelFibreBridge. Neither the
+ caller nor an evaluator may manufacture the last typing by changing an
+ index. This is restricted to definitional equality; an arbitrary path
+ p : Id A x y is NOT treated as x ≡ y. Such transport belongs to J.
+
+ The checker is separate from KernelDefinitionalChecking only to keep a
+ well-founded dependency order. The same KernelHasType/KernelConverts
+ judgments and SCExpr substitution are used throughout.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelDefinitionalEquality
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+
+module Syntax.Agda.Core.Checkers.KernelFibreTransportChecking where
+
+
+;;; I. Errors distinguish formation from impossible fibre coercions
+
+data FibreTransportError :: Set
+  FibreFormationRejected : NativeCheckError → FibreTransportError
+  FibreLeftTypeRejected : NativeCheckError → FibreTransportError
+
+
+;;; II. Proof-producing bridge into the original dependent fibre
+
+| The first conversion is supplied as a checked equality derivation,
+| never as a Boolean or an ordinary Id term. Both second field typings
+| are also supplied by the same native checker before this operation.
+check-fibre-bridge : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  KernelValidContext kernel Γ →
+  (A : Term n) → (B : Term (S n)) →
+  (x y b c : Term n) →
+  KernelHasType kernel Γ A (U level) →
+  KernelHasType kernel Γ x A →
+  KernelHasType kernel Γ y A →
+  KernelDefinitionalEquality kernel Γ x y A →
+  KernelHasType kernel Γ b (instantiate n B x) →
+  KernelHasType kernel Γ c (instantiate n B y) →
+  Either FibreTransportError (KernelFibreBridge kernel Γ A B x y b c)
+check-fibre-bridge fuel kernel Γ valid A B x y b c
+    formed typed-x typed-y equal-first typed-b typed-c =
+  native-sort fuel kernel (Extend Γ A)
+    (KernelContextExtend valid formed) B
+    | Left err → Left (FibreFormationRejected err)
+    | Right (SortInKernel ℓ formed-B) →
+        native-sort fuel kernel Γ valid (instantiate n B x)
+          | Left err → Left (FibreLeftTypeRejected err)
+          | Right (SortInKernel _ formed-left) →
+              let converted = KCFibreInstantiation B formed-B
+                    typed-x typed-y (definitional-converts equal-first)
+                  moved = KKernelConversion typed-c formed-left
+                    (KCSymmetric converted)
+              in Right (KernelFibreCertified ℓ formed-B typed-x typed-y
+                (definitional-converts equal-first) converted
+                typed-b typed-c moved)
+
+
+;;; III. Extraction does not introduce another typing authority
+
+| A bridge stores the rechecked target field in the source fibre.
+| All callers must still independently check BOTH complete Σ-pairs.
+bridge-checked-common-fibre :
+  KernelFibreBridge kernel Γ A B x y b c →
+  KernelHasType kernel Γ c (instantiate n B x)
+bridge-checked-common-fibre bridge = fibre-bridge-right-in-left bridge

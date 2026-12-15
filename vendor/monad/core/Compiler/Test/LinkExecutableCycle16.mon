@@ -1,0 +1,253 @@
+;;; LinkExecutableCycle16.mon --- Machine-image and original-kernel canaries
+
+:author Laluxx
+:version 0.16.0
+:keywords compiler linker x64 ELF Linux native canaries self-hosting
+
+;;; Commentary:
+
+| The hand-authored byte functions below are link-format fixtures ONLY.
+| Their HIR placeholders do not constitute accepted kernel source. They
+| exercise relocation checking, file serialization and byte readback as
+| separate subsystems. A real source-to-executable acceptance test requires
+| an actual original Agda kernel-admitted primitive world.
+|
+| The final test explicitly uses a synthetic SigNil original source and
+| must fail before release. These Monad predicates have not been evaluated
+| by a native Monad binary in the current environment.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Bootstrap.Link.Model
+import Compiler.Bootstrap.Link.Layout
+import Compiler.Bootstrap.Link.Relocate
+import Compiler.Bootstrap.Link.Executable
+import Compiler.Bootstrap.Link.Readback
+import Compiler.Bootstrap.Link.Simulation
+import Compiler.Bootstrap.Kernel.Executable
+import Compiler.Test.KernelBootstrapCycle15
+
+module Compiler.Test.LinkExecutableCycle16 where
+
+
+;;; I. A hand-authored machine fixture: main() calls leaf() and returns 42
+
+cycle16-main-runtime : RuntimeFunction
+cycle16-main-runtime = HFunction "main" 1 []
+  [ForeignWord "leaf" [] Signed64] Signed64 []
+
+
+cycle16-leaf-runtime : RuntimeFunction
+cycle16-leaf-runtime = HFunction "leaf" 1 [] [] Signed64 []
+
+
+cycle16-main-code : ByteVector
+cycle16-main-code = [232, 0, 0, 0, 0, 195]
+
+
+cycle16-leaf-code : ByteVector
+cycle16-leaf-code = [184, 42, 0, 0, 0, 195]
+
+
+cycle16-main-reference : ExternalRelocation
+cycle16-main-reference = ReferenceAt 1 "leaf" PLTRelative32 (negsuc 3)
+
+
+cycle16-main-object : LinkUnit
+cycle16-main-object = PositionedObject "main" cycle16-main-runtime
+  cycle16-main-code [cycle16-main-reference] 16
+
+
+cycle16-leaf-object : LinkUnit
+cycle16-leaf-object = PositionedObject "leaf" cycle16-leaf-runtime
+  cycle16-leaf-code [] 32
+
+
+cycle16-unpatched-text : ByteVector
+cycle16-unpatched-text =
+  linux-entry-trampoline ++ zero-bytes 2 ++ cycle16-main-code ++
+  zero-bytes 10 ++ cycle16-leaf-code
+
+
+cycle16-two-function-layout : LinkLayout
+cycle16-two-function-layout =
+  TextLayout [cycle16-main-object, cycle16-leaf-object]
+             cycle16-unpatched-text
+
+
+;;; II. The actual layout has two non-overlapping 16-byte-aligned entries
+
+cycle16-machine-layout-valid? : Bool
+cycle16-machine-layout-valid? =
+  layout-readback-valid? cycle16-two-function-layout and
+  length cycle16-unpatched-text == 38 and
+  positioned-offset cycle16-main-object == 16 and
+  positioned-offset cycle16-leaf-object == 32
+
+
+cycle16-call-resolves? : Bool
+cycle16-call-resolves? =
+  check-all-relocations (layout-units cycle16-two-function-layout)
+                        (layout-units cycle16-two-function-layout)
+    | Left _ = False
+    | Right _ = True
+
+
+cycle16-relocated-text-correct? : Bool
+cycle16-relocated-text-correct? =
+  relocate-layout "main" cycle16-two-function-layout
+    | Left _ = False
+    | Right relocated =
+        read-at 0 relocated
+          | Just 232 =
+              byte-vector=? (take-octets 5 relocated) [232, 11, 0, 0, 0] and
+              byte-vector=? (take-octets 5 (drop-octets 16 relocated))
+                            [232, 11, 0, 0, 0]
+          | _ = False
+
+
+cycle16-executable-serialized? : Bool
+cycle16-executable-serialized? =
+  emit-kernel-executable cycle16-two-function-layout (ExitWordMain "main")
+    | Left _ = False
+    | Right result =
+        verify-executable-image result
+          | Left _ = False
+          | Right _ =
+              length (executable-bytes result) == 4096 + 38 and
+              elf-linux-header-valid? (executable-bytes result) and
+              elf-linux-program-valid? (executable-bytes result)
+
+
+cycle16-finite-relation? : Bool
+cycle16-finite-relation? =
+  emit-kernel-executable cycle16-two-function-layout (ExitWordMain "main")
+    | Left _ = False
+    | Right result =
+        admit-executable-readback result
+          | Left _ = False
+          | Right accepted =
+              check-finite-link-relation accepted
+                | Nothing = False
+                | Just relation = relation-frame-count relation == 1
+
+
+;;; III. Deliberately bad link inputs must never emit an executable
+
+cycle16-missing-entry-rejected? : Bool
+cycle16-missing-entry-rejected? =
+  emit-kernel-executable cycle16-two-function-layout (ExitWordMain "absent")
+    | Left _ = True
+    | Right _ = False
+
+
+cycle16-wrong-entry-arity-rejected? : Bool
+cycle16-wrong-entry-arity-rejected? =
+  let wrong = PositionedObject "main"
+        (HFunction "main" 1 [RuntimeParam 0 Signed64] [] Signed64 [])
+        cycle16-main-code [cycle16-main-reference] 16 in
+  let layout = TextLayout [wrong, cycle16-leaf-object] cycle16-unpatched-text in
+  emit-kernel-executable layout (ExitWordMain "main")
+    | Left _ = True
+    | Right _ = False
+
+
+cycle16-missing-provider-rejected? : Bool
+cycle16-missing-provider-rejected? =
+  check-unit-relocations cycle16-main-object [cycle16-main-object]
+    | Left _ = True
+    | Right _ = False
+
+
+cycle16-relocation-kind-rejected? : Bool
+cycle16-relocation-kind-rejected? =
+  let wrong = ReferenceAt 1 "leaf" Absolute64 (negsuc 3) in
+  check-one-relocation cycle16-main-object
+    [cycle16-main-object, cycle16-leaf-object] wrong
+    | Left _ = True
+    | Right _ = False
+
+
+cycle16-relocation-addend-rejected? : Bool
+cycle16-relocation-addend-rejected? =
+  let wrong = ReferenceAt 1 "leaf" PLTRelative32 (pos 0) in
+  check-one-relocation cycle16-main-object
+    [cycle16-main-object, cycle16-leaf-object] wrong
+    | Left _ = True
+    | Right _ = False
+
+
+cycle16-non-call-relocation-rejected? : Bool
+cycle16-non-call-relocation-rejected? =
+  let wrong = PositionedObject "main" cycle16-main-runtime
+        [233, 0, 0, 0, 0, 195] [cycle16-main-reference] 16 in
+  check-unit-relocations wrong [wrong, cycle16-leaf-object]
+    | Left _ = True
+    | Right _ = False
+
+
+cycle16-overlapping-relocations-rejected? : Bool
+cycle16-overlapping-relocations-rejected? =
+  let wrong = PositionedObject "main" cycle16-main-runtime
+        cycle16-main-code [cycle16-main-reference, cycle16-main-reference] 16 in
+  check-unit-relocations wrong [wrong, cycle16-leaf-object]
+    | Left _ = True
+    | Right _ = False
+
+
+cycle16-nonzero-relocation-rejected? : Bool
+cycle16-nonzero-relocation-rejected? =
+  let wrong = PositionedObject "main" cycle16-main-runtime
+        [232, 1, 0, 0, 0, 195] [cycle16-main-reference] 16 in
+  check-unit-relocations wrong [wrong, cycle16-leaf-object]
+    | Left _ = True
+    | Right _ = False
+
+
+cycle16-overflow-rejected? : Bool
+cycle16-overflow-rejected? =
+  let far = PositionedObject "main" cycle16-main-runtime
+        cycle16-main-code [cycle16-main-reference] 2147483664 in
+  let near = PositionedObject "leaf" cycle16-leaf-runtime
+        cycle16-leaf-code [] 0 in
+  check-unit-relocations far [far, near]
+    | Left _ = True
+    | Right _ = False
+
+
+;;; IV. The kernel test requires real admitted globals, never fake fixtures
+
+cycle16-original-kernel-still-gates? : Bool
+cycle16-original-kernel-still-gates? =
+  kernel-executable-admitted? 300 SigNil Empty single-kernel-source
+    (ExitWordMain "represented_add") == False
+
+
+cycle16-link-contracts? : Bool
+cycle16-link-contracts? =
+  cycle16-machine-layout-valid? and
+  cycle16-call-resolves? and
+  cycle16-relocated-text-correct? and
+  cycle16-executable-serialized? and
+  cycle16-finite-relation? and
+  cycle16-missing-entry-rejected? and
+  cycle16-wrong-entry-arity-rejected? and
+  cycle16-missing-provider-rejected? and
+  cycle16-relocation-kind-rejected? and
+  cycle16-relocation-addend-rejected? and
+  cycle16-non-call-relocation-rejected? and
+  cycle16-overlapping-relocations-rejected? and
+  cycle16-nonzero-relocation-rejected? and
+  cycle16-overflow-rejected? and
+  cycle16-original-kernel-still-gates?

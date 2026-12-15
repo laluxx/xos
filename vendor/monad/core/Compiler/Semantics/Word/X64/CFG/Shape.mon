@@ -1,0 +1,310 @@
+;;; Shape.mon --- CFG correspondence and the semantic exit frontier
+
+:author   Laluxx
+:version  0.15.0
+:keywords compiler CFG soundness unique labels target edges return epilogue
+
+;;; Commentary:
+
+| A block map is not a display preference. It identifies program counters
+| that are entitled to correspond in the forward-simulation relation.
+| An invalid jump can bypass all individually correct instruction fragments.
+| This gate refuses duplicate labels, missing successors, extra or missing
+| native blocks, altered entry points, and non-corresponding terminators.
+|
+| Branches must explicitly test their operand. A flag left by the previous
+| block, even if it happens to produce the right answer on test inputs, is
+| not an acceptable proof of this block's branch semantics.
+|
+| Return code emitted by the current selector ends in ReleaseFrame. That
+| instruction is a frame obligation in the existing selector verifier, NOT
+| a step accepted by the Cycle 13 concrete body interpreter. We split the
+| executable preparation and the verified epilogue here, once, rather than
+| creating an alternative interpretation of ReleaseFrame.
+|
+| Shape acceptance never makes native bytes correct. It is one additional
+| necessary premise, and is intended to be composed with VerifiedNative.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.CFG
+import Compiler.IR.Machine
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Verify
+import Compiler.Support.NatSet
+
+module Compiler.Semantics.Word.X64.CFG.Shape where
+
+
+;;; I. Nominal label operations, not indices of a layout vector
+
+find-native-cfg-block : BlockId → List NativeBlock → Maybe NativeBlock
+find-native-cfg-block _ [] = Nothing
+find-native-cfg-block wanted (block ∷ rest)
+  | wanted == native-block-id block -> Just block
+find-native-cfg-block wanted (_ ∷ rest) =
+  find-native-cfg-block wanted rest
+
+contains-machine-label? : BlockId → List MachineBlock → Bool
+contains-machine-label? _ [] = False
+contains-machine-label? label (block ∷ blocks) =
+  (label == machine-block-id block) or contains-machine-label? label blocks
+
+contains-native-label? : BlockId → List NativeBlock → Bool
+contains-native-label? _ [] = False
+contains-native-label? label (block ∷ blocks) =
+  (label == native-block-id block) or contains-native-label? label blocks
+
+native-block-id-list : List NativeBlock → List BlockId
+native-block-id-list [] = []
+native-block-id-list (block ∷ blocks) =
+  native-block-id block ∷ native-block-id-list blocks
+
+same-labels? : List BlockId → List BlockId → Bool
+same-labels? [] [] = True
+same-labels? (a ∷ as) (b ∷ bs) = (a == b) and same-labels? as bs
+same-labels? _ _ = False
+
+all-machine-edges-exist? : List BlockId → List MachineBlock → Bool
+all-machine-edges-exist? [] _ = True
+all-machine-edges-exist? (destination ∷ rest) blocks =
+  contains-machine-label? destination blocks and
+    all-machine-edges-exist? rest blocks
+
+all-native-edges-exist? : List BlockId → List NativeBlock → Bool
+all-native-edges-exist? [] _ = True
+all-native-edges-exist? (destination ∷ rest) blocks =
+  contains-native-label? destination blocks and
+    all-native-edges-exist? rest blocks
+
+
+;;; II. Exact successor signatures: preserving order is essential
+
+| In a branch, swapping the yes/no labels is an observable miscompilation.
+| A set equality of successors is NOT a sufficient check.
+
+ordered-successors? : List BlockId → List BlockId → Bool
+ordered-successors? = same-labels?
+
+machine-branch-order : MachineTerminator → List BlockId
+machine-branch-order = machine-successors
+
+native-branch-order : Terminal → List BlockId
+native-branch-order = terminal-successors
+
+terminals-correspond? : MachineTerminator → Terminal → Bool
+terminals-correspond? (MachineJump a) (JumpBlock b) = a == b
+terminals-correspond? (MachineBranch _ a b) (BranchNonzero c d) =
+  (a == c) and (b == d)
+terminals-correspond? (MachineReturn _) ReturnWord = True
+terminals-correspond? (MachineTrap a) (RaiseTrap b) = a == b
+terminals-correspond? _ _ = False
+
+
+;;; III. A return has precisely one separately verified frame operation
+
+| This function is intentionally not a general filter. Removing every
+| ReleaseFrame would accept an illegal frame teardown in the block body.
+
+remove-last-release : List Instruction → Maybe (List Instruction)
+remove-last-release [] = Nothing
+remove-last-release (ReleaseFrame ∷ []) = Just []
+remove-last-release (head ∷ rest) =
+  remove-last-release rest
+    | Nothing = Nothing
+    | Just prefix = Just (head ∷ prefix)
+
+no-release? : List Instruction → Bool
+no-release? [] = True
+no-release? (ReleaseFrame ∷ _) = False
+no-release? (_ ∷ rest) = no-release? rest
+
+no-frame-pseudo? : List Instruction → Bool
+no-frame-pseudo? [] = True
+no-frame-pseudo? (PushFramePointer ∷ _) = False
+no-frame-pseudo? (SetFramePointer ∷ _) = False
+no-frame-pseudo? (ReserveFrame _ ∷ _) = False
+no-frame-pseudo? (ReleaseFrame ∷ _) = False
+no-frame-pseudo? (_ ∷ rest) = no-frame-pseudo? rest
+
+block-body : NativeBlock → List Instruction
+block-body = native-block-code
+
+body-without-epilogue : NativeBlock → Maybe (List Instruction)
+body-without-epilogue block =
+  native-block-end block
+    | ReturnWord =
+        remove-last-release (native-block-preparation block)
+          | Nothing = Nothing
+          | Just prefix =
+              no-frame-pseudo? (flatten-native (native-block-fragments block) ++ prefix)
+                | True = Just (flatten-native (native-block-fragments block) ++ prefix)
+                | False = Nothing
+    | _ =
+        no-frame-pseudo? (native-block-code block)
+          | True = Just (native-block-code block)
+          | False = Nothing
+
+has-canonical-epilogue? : NativeBlock → Bool
+has-canonical-epilogue? block =
+  body-without-epilogue block
+    | Nothing = False
+    | Just _ = True
+
+
+;;; IV. Validation of untrusted block fragments
+
+| The original selector verifier also checks arithmetic correspondence,
+| ABI ownership and the frame; this layer specifically checks CFG shapes.
+
+data ShapeFault :: Set
+  RepeatedMachineBlock : BlockId → ShapeFault
+  RepeatedNativeBlock : BlockId → ShapeFault
+  MissingMachineEntry : BlockId → ShapeFault
+  MissingNativeEntry : BlockId → ShapeFault
+  DifferentEntries : BlockId → BlockId → ShapeFault
+  DifferentParameterLists : ShapeFault
+  DifferentBlockLists : ShapeFault
+  MissingMachineTarget : BlockId → BlockId → ShapeFault
+  MissingNativeTarget : BlockId → BlockId → ShapeFault
+  BlockIdentityChanged : BlockId → BlockId → ShapeFault
+  TerminatorChanged : BlockId → ShapeFault
+  SuccessorOrderChanged : BlockId → ShapeFault
+  ConstructorSwitchStillPresent : BlockId → ShapeFault
+  InvalidEpilogue : BlockId → ShapeFault
+  NativeBodyContainsFrameOperation : BlockId → ShapeFault
+  UnalignedFragmentCount : BlockId → Nat → Nat → ShapeFault
+  BranchUsesStaleFlags : BlockId → ShapeFault
+  ProloguePartOfExecutableBlock : ShapeFault
+
+check-machine-targets : List MachineBlock → List MachineBlock →
+                        Either ShapeFault ()
+check-machine-targets [] _ = Right ()
+check-machine-targets (block ∷ remaining) all =
+  check-machine-target-list (machine-block-id block)
+    (machine-successors (machine-end block)) all
+      | Left fault = Left fault
+      | Right _ = check-machine-targets remaining all
+
+check-machine-target-list : BlockId → List BlockId → List MachineBlock →
+                            Either ShapeFault ()
+check-machine-target-list _ [] _ = Right ()
+check-machine-target-list from (to ∷ rest) blocks
+  | not (contains-machine-label? to blocks) =
+      Left (MissingMachineTarget from to)
+  | otherwise = check-machine-target-list from rest blocks
+
+check-native-targets : List NativeBlock → List NativeBlock →
+                       Either ShapeFault ()
+check-native-targets [] _ = Right ()
+check-native-targets (block ∷ remaining) all =
+  check-native-target-list (native-block-id block)
+    (terminal-successors (native-block-end block)) all
+      | Left fault = Left fault
+      | Right _ = check-native-targets remaining all
+
+check-native-target-list : BlockId → List BlockId → List NativeBlock →
+                           Either ShapeFault ()
+check-native-target-list _ [] _ = Right ()
+check-native-target-list from (to ∷ rest) blocks
+  | not (contains-native-label? to blocks) =
+      Left (MissingNativeTarget from to)
+  | otherwise = check-native-target-list from rest blocks
+
+machine-switch-present? : MachineTerminator → Bool
+machine-switch-present? (MachineSwitch _ _ _) = True
+machine-switch-present? _ = False
+
+last-native-instruction : List Instruction → Maybe Instruction
+last-native-instruction [] = Nothing
+last-native-instruction (x ∷ []) = Just x
+last-native-instruction (_ ∷ xs) = last-native-instruction xs
+
+is-register-test? : Instruction → Bool
+is-register-test? (Test64 a b) = register=? a b
+is-register-test? _ = False
+
+is-branch-fresh? : NativeBlock → Bool
+is-branch-fresh? block =
+  native-block-end block
+    | BranchNonzero _ _ =
+        last-native-instruction (native-block-code block)
+          | Just instruction = is-register-test? instruction
+          | Nothing = False
+    | _ = True
+
+check-block-pair : MachineBlock → NativeBlock → Either ShapeFault ()
+check-block-pair original selected
+  | machine-block-id original /= native-block-id selected =
+      Left (BlockIdentityChanged (machine-block-id original)
+                                 (native-block-id selected))
+  | machine-switch-present? (machine-end original) =
+      Left (ConstructorSwitchStillPresent (machine-block-id original))
+  | not (terminals-correspond? (machine-end original)
+                               (native-block-end selected)) =
+      Left (TerminatorChanged (machine-block-id original))
+  | not (ordered-successors? (machine-successors (machine-end original))
+                             (terminal-successors (native-block-end selected))) =
+      Left (SuccessorOrderChanged (machine-block-id original))
+  | length (machine-fragments original) /=
+      length (native-block-fragments selected) =
+      Left (UnalignedFragmentCount (machine-block-id original)
+           (length (machine-fragments original))
+           (length (native-block-fragments selected)))
+  | not (has-canonical-epilogue? selected) =
+      Left (InvalidEpilogue (machine-block-id original))
+  | not (is-branch-fresh? selected) =
+      Left (BranchUsesStaleFlags (machine-block-id original))
+  | otherwise = Right ()
+
+check-pairs : List MachineBlock → List NativeBlock →
+              Either ShapeFault ()
+check-pairs [] [] = Right ()
+check-pairs (a ∷ as) (b ∷ bs) =
+  check-block-pair a b
+    | Left err = Left err
+    | Right _ = check-pairs as bs
+check-pairs _ _ = Left DifferentBlockLists
+
+check-cfg-shape : MachineCFG → NativeProgram → Either ShapeFault ()
+check-cfg-shape machine target
+  | machine-entry machine /= native-entry target =
+      Left (DifferentEntries (machine-entry machine) (native-entry target))
+  | not (same-labels? (machine-parameters machine)
+                       (native-parameters target)) =
+      Left DifferentParameterLists
+  | not (machine-entry machine ∈? machine-names (machine-blocks machine)) =
+      Left (MissingMachineEntry (machine-entry machine))
+  | not (native-entry target ∈? native-block-names (native-blocks target)) =
+      Left (MissingNativeEntry (native-entry target))
+  | otherwise =
+      first-repeated (machine-names (machine-blocks machine))
+        | Just duplicate = Left (RepeatedMachineBlock duplicate)
+        | Nothing =
+            first-repeated (native-block-names (native-blocks target))
+              | Just duplicate = Left (RepeatedNativeBlock duplicate)
+              | Nothing =
+                  check-machine-targets (machine-blocks machine)
+                                        (machine-blocks machine)
+                    | Left err = Left err
+                    | Right _ =
+                        check-native-targets (native-blocks target)
+                                             (native-blocks target)
+                          | Left err = Left err
+                          | Right _ =
+                              check-pairs (machine-blocks machine)
+                                          (native-blocks target)
+
+well-shaped? : MachineCFG → NativeProgram → Bool
+well-shaped? machine native =
+  check-cfg-shape machine native
+    | Left _ = False
+    | Right _ = True
+
+;;; End of Shape.mon

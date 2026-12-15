@@ -1,0 +1,357 @@
+;;; FiniteMap.mon --- Ownership-preserving read/overwrite obligations
+
+:author Laluxx
+:version 0.18.0
+:keywords finite maps functional update read-over-write frame theorem
+
+;;; Commentary:
+
+| This is a proof-oriented view of the EXISTING concrete-machine finite
+| maps. The executable owners remain Word.X64.Concrete: its read,
+| replace, and update operations are not redefined here.
+|
+| The algebra of a partial finite map M has three principal equations:
+|
+|   read (write M k v) k       = Just v       if k belongs to M;
+|   read (write M k v) j       = read M j     if j differs from k;
+|   domain (write M k v)      = domain M.
+|
+| Repeated keys break the extensional finite-map interpretation. Every
+| accepted ledger must therefore first check key uniqueness and canonical
+| Word64 bounds. A missing key is NOT implicitly allocated by replace:
+| Concrete.update rejects it, so this module also rejects it.
+|
+| The certificate is proof *relevant* but executable: the independent
+| readback redoes the update from the old state and compares every
+| source key, destination key and value. The universal equations are
+| stated separately below as identity-typed premises. Constructing
+| one empirical certificate never constructs an arbitrary-state theorem.
+|
+| This separation is inherited from CompCert's exact load/store lemmas:
+| a local store fact is meaningful only together with ownership, bounds
+| and a precise pre/post memory relation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Local.Footprint
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.FiniteMap where
+
+
+;;; I. Explicit failures at the map-model boundary
+
+data MapLawFault :: Set
+  InvalidInitialMap : MapLawFault
+  InvalidUpdateValue : Nat → MapLawFault
+  MissingRegisterKey : GPR → MapLawFault
+  MissingMemoryKey : Memory → MapLawFault
+  DuplicateRegisterDomain : MapLawFault
+  DuplicateMemoryDomain : MapLawFault
+  RegisterUpdateFailed : ConcreteError → MapLawFault
+  MemoryUpdateFailed : ConcreteError → MapLawFault
+  WrongRegisterDestination : MapLawFault
+  WrongMemoryDestination : MapLawFault
+  WrongRegisterDomain : MapLawFault
+  WrongMemoryDomain : MapLawFault
+  WrongUnmodifiedRegister : GPR → MapLawFault
+  WrongUnmodifiedMemory : Memory → MapLawFault
+  WrongFlagPreservation : MapLawFault
+  InvalidReadback : MapLawFault
+  ForgedRegisterUpdate : MapLawFault
+  ForgedMemoryUpdate : MapLawFault
+
+
+;;; II. Exact domain inventories, using existing key equality
+
+register-keys : List (GPR, Word64) → List GPR
+register-keys [] = []
+register-keys ((key , _) ∷ remaining) = key ∷ register-keys remaining
+
+memory-keys : List (Memory, Word64) → List Memory
+memory-keys [] = []
+memory-keys ((key , _) ∷ remaining) = key ∷ memory-keys remaining
+
+valid-register-domain? : ConcreteState → Bool
+valid-register-domain? state =
+  unique-gprs? (register-keys (concrete-registers state))
+
+valid-memory-domain? : ConcreteState → Bool
+valid-memory-domain? state =
+  unique-memory? (memory-keys (concrete-memory state))
+
+well-owned-state? : ConcreteState → Bool
+well-owned-state? state =
+  valid-concrete-state? state and
+  valid-register-domain? state and
+  valid-memory-domain? state
+
+contains-register-key? : GPR → ConcreteState → Bool
+contains-register-key? key state =
+  lookup-concrete-register key (concrete-registers state)
+    | Nothing = False
+    | Just _ = True
+
+contains-memory-key? : Memory → ConcreteState → Bool
+contains-memory-key? key state =
+  lookup-concrete-memory key (concrete-memory state)
+    | Nothing = False
+    | Just _ = True
+
+
+;;; III. Domain and non-target observations
+
+check-other-registers : GPR → List (GPR, Word64) → ConcreteState → Bool
+check-other-registers _ [] _ = True
+check-other-registers written ((key , before) ∷ rest) after =
+  lookup-concrete-register key (concrete-registers after)
+    | Nothing = False
+    | Just now =
+        (register=? written key or word-equal? before now) and
+        check-other-registers written rest after
+
+check-other-memory : Memory → List (Memory, Word64) → ConcreteState → Bool
+check-other-memory _ [] _ = True
+check-other-memory written ((key , before) ∷ rest) after =
+  lookup-concrete-memory key (concrete-memory after)
+    | Nothing = False
+    | Just now =
+        (memory=? written key or word-equal? before now) and
+        check-other-memory written rest after
+
+check-register-update-domain : ConcreteState → ConcreteState → Bool
+check-register-update-domain before after =
+  same-register-domain? before after and
+  same-memory-domain? before after and
+  valid-register-domain? after and valid-memory-domain? after
+
+check-memory-update-domain : ConcreteState → ConcreteState → Bool
+check-memory-update-domain = check-register-update-domain
+
+register-view-preserved? : ConcreteState → ConcreteState → Bool
+register-view-preserved? before after =
+  register-frame-from [] (concrete-registers before)
+                         (concrete-registers after) and
+  same-register-domain? before after
+
+memory-view-preserved? : ConcreteState → ConcreteState → Bool
+memory-view-preserved? before after =
+  memory-frame-from [] (concrete-memory before)
+                       (concrete-memory after) and
+  same-memory-domain? before after
+
+flags-preserved? : ConcreteState → ConcreteState → Bool
+flags-preserved? before after =
+  flag-knowledge-equal? (concrete-flags before) (concrete-flags after)
+
+
+;;; IV. Evidence for an ACTUAL register update
+
+data RegisterUpdateLaw :: Set
+  RegisterUpdate : GPR → Word64 → ConcreteState → ConcreteState →
+                   RegisterUpdateLaw
+
+register-written : RegisterUpdateLaw → GPR
+register-written (RegisterUpdate key _ _ _) = key
+
+register-write-value : RegisterUpdateLaw → Word64
+register-write-value (RegisterUpdate _ value _ _) = value
+
+register-old-state : RegisterUpdateLaw → ConcreteState
+register-old-state (RegisterUpdate _ _ before _) = before
+
+register-new-state : RegisterUpdateLaw → ConcreteState
+register-new-state (RegisterUpdate _ _ _ after) = after
+
+check-register-law : GPR → Word64 → ConcreteState →
+                     Either MapLawFault RegisterUpdateLaw
+check-register-law key value before
+  | not (well-owned-state? before) = Left InvalidInitialMap
+  | not (word-in-range? value) = Left (InvalidUpdateValue (word-magnitude value))
+  | otherwise =
+      update-concrete-register key value before
+        | Left (UnknownRegister _) = Left (MissingRegisterKey key)
+        | Left err = Left (RegisterUpdateFailed err)
+        | Right after
+          | not (check-register-update-domain before after) =
+              Left WrongRegisterDomain
+          | not (memory-view-preserved? before after) =
+              Left WrongMemoryDomain
+          | not (flags-preserved? before after) =
+              Left WrongFlagPreservation
+          | not (check-other-registers key
+                    (concrete-registers before) after) =
+              Left (WrongUnmodifiedRegister key)
+          | otherwise =
+              lookup-concrete-register key (concrete-registers after)
+                | Nothing = Left (MissingRegisterKey key)
+                | Just observed
+                  | word-equal? value observed ->
+                      Right (RegisterUpdate key value before after)
+                  | otherwise -> Left WrongRegisterDestination
+
+
+;;; V. Evidence for an ACTUAL memory update
+
+data MemoryUpdateLaw :: Set
+  MemoryUpdate : Memory → Word64 → ConcreteState → ConcreteState →
+                 MemoryUpdateLaw
+
+memory-written : MemoryUpdateLaw → Memory
+memory-written (MemoryUpdate key _ _ _) = key
+
+memory-write-value : MemoryUpdateLaw → Word64
+memory-write-value (MemoryUpdate _ value _ _) = value
+
+memory-old-state : MemoryUpdateLaw → ConcreteState
+memory-old-state (MemoryUpdate _ _ before _) = before
+
+memory-new-state : MemoryUpdateLaw → ConcreteState
+memory-new-state (MemoryUpdate _ _ _ after) = after
+
+check-memory-law : Memory → Word64 → ConcreteState →
+                   Either MapLawFault MemoryUpdateLaw
+check-memory-law key value before
+  | not (well-owned-state? before) = Left InvalidInitialMap
+  | not (word-in-range? value) = Left (InvalidUpdateValue (word-magnitude value))
+  | otherwise =
+      update-concrete-memory key value before
+        | Left (UnknownMemory _) = Left (MissingMemoryKey key)
+        | Left err = Left (MemoryUpdateFailed err)
+        | Right after
+          | not (check-memory-update-domain before after) =
+              Left WrongMemoryDomain
+          | not (register-view-preserved? before after) =
+              Left WrongRegisterDomain
+          | not (flags-preserved? before after) =
+              Left WrongFlagPreservation
+          | not (check-other-memory key
+                    (concrete-memory before) after) =
+              Left (WrongUnmodifiedMemory key)
+          | otherwise =
+              lookup-concrete-memory key (concrete-memory after)
+                | Nothing = Left (MissingMemoryKey key)
+                | Just observed
+                  | word-equal? value observed ->
+                      Right (MemoryUpdate key value before after)
+                  | otherwise -> Left WrongMemoryDestination
+
+
+;;; VI. Independent readback of supplied evidence
+
+readback-register-law : RegisterUpdateLaw → Either MapLawFault RegisterUpdateLaw
+readback-register-law (RegisterUpdate key value before claimed) =
+  check-register-law key value before
+    | Left err = Left err
+    | Right actual
+      | concrete-state-equal? (register-new-state actual) claimed ->
+          Right actual
+      | otherwise -> Left ForgedRegisterUpdate
+
+readback-memory-law : MemoryUpdateLaw → Either MapLawFault MemoryUpdateLaw
+readback-memory-law (MemoryUpdate key value before claimed) =
+  check-memory-law key value before
+    | Left err = Left err
+    | Right actual
+      | concrete-state-equal? (memory-new-state actual) claimed ->
+          Right actual
+      | otherwise -> Left ForgedMemoryUpdate
+
+
+;;; VII. Strongest immediately closed projection lemmas
+
+| These are genuine identity-type proofs, independent of samples.
+| They do not claim any property of search/update until its inputs
+| satisfy the separate finite-map domain premises.
+
+register-write-keeps-memory :
+  (state : ConcreteState) → (register : GPR) → (value : Word64) →
+  concrete-memory
+    (MachineWords
+      (replace-concrete-register register value (concrete-registers state))
+      (concrete-memory state) (concrete-flags state))
+  ≡ concrete-memory state
+register-write-keeps-memory _ _ _ = refl
+
+register-write-keeps-flags :
+  (state : ConcreteState) → (register : GPR) → (value : Word64) →
+  concrete-flags
+    (MachineWords
+      (replace-concrete-register register value (concrete-registers state))
+      (concrete-memory state) (concrete-flags state))
+  ≡ concrete-flags state
+register-write-keeps-flags _ _ _ = refl
+
+memory-write-keeps-registers :
+  (state : ConcreteState) → (address : Memory) → (value : Word64) →
+  concrete-registers
+    (MachineWords (concrete-registers state)
+      (replace-concrete-memory address value (concrete-memory state))
+      (concrete-flags state))
+  ≡ concrete-registers state
+memory-write-keeps-registers _ _ _ = refl
+
+memory-write-keeps-flags :
+  (state : ConcreteState) → (address : Memory) → (value : Word64) →
+  concrete-flags
+    (MachineWords (concrete-registers state)
+      (replace-concrete-memory address value (concrete-memory state))
+      (concrete-flags state))
+  ≡ concrete-flags state
+memory-write-keeps-flags _ _ _ = refl
+
+
+;;; VIII. Universal map laws remain explicitly conditional
+
+| This indexed interface cannot be manufactured by check-register-law.
+| A producer must prove its premises for EVERY admissible finite map.
+
+data RegisterMapLaw (key : GPR) (value : Word64)
+     (before after : ConcreteState) :: Set
+  RegMapLaw :
+    concrete-registers after ≡
+      replace-concrete-register key value (concrete-registers before) →
+    concrete-memory after ≡ concrete-memory before →
+    concrete-flags after ≡ concrete-flags before →
+    lookup-concrete-register key (concrete-registers after) ≡ Just value →
+    RegisterMapLaw key value before after
+
+data MemoryMapLaw (key : Memory) (value : Word64)
+     (before after : ConcreteState) :: Set
+  MemMapLaw :
+    concrete-memory after ≡
+      replace-concrete-memory key value (concrete-memory before) →
+    concrete-registers after ≡ concrete-registers before →
+    concrete-flags after ≡ concrete-flags before →
+    lookup-concrete-memory key (concrete-memory after) ≡ Just value →
+    MemoryMapLaw key value before after
+
+map-register-observation :
+  {key : GPR} {value : Word64} {before after : ConcreteState} →
+  RegisterMapLaw key value before after →
+  lookup-concrete-register key (concrete-registers after) ≡ Just value
+map-register-observation (RegMapLaw _ _ _ observation) = observation
+
+map-memory-observation :
+  {key : Memory} {value : Word64} {before after : ConcreteState} →
+  MemoryMapLaw key value before after →
+  lookup-concrete-memory key (concrete-memory after) ≡ Just value
+map-memory-observation (MemMapLaw _ _ _ observation) = observation
+
+;;; IX. Separation discipline: finite validation never creates a universal law
+
+| The proof of read-over-write for arbitrary unique partial maps belongs
+| to a structural recursion over the canonical list implementation.
+| The decidable register equality must be reflected into an identity-type
+| split. That reflection, plus a domain-membership proof, discharges the
+| missing branch equations. No postulated or unchecked constructor is used.

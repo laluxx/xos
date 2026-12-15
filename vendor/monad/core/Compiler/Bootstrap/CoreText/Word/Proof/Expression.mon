@@ -1,0 +1,292 @@
+;;; Expression.mon --- Finite evidence trees for the first-order Unit fragment
+:author Laluxx
+:version 0.21.0
+:keywords compiler logical-relation Agda Core expression induction evidence
+
+;;; Commentary:
+|
+| The refinement proof we ultimately need is by induction on source
+| expressions under a related input environment and a previously related
+| global prefix. This module makes the cases and their finite dependencies
+| explicit rather than calling a successful end-to-end test a theorem.
+|
+| A UnitExpressionEvidence is NOT a kernel HasType derivation. Its tree can
+| be forged, so checking it independently is mandatory. Source typing is
+| still discharged by the original signature certification; the evidence
+| records the proposed relation of syntax to the generated word-level code.
+
+;;; Code:
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Either
+import Data.Nat
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.CoreText.Word.Model
+import Compiler.Bootstrap.CoreText.Word.Lower
+import Compiler.Bootstrap.CoreText.Word.Readback
+
+module Compiler.Bootstrap.CoreText.Word.Proof.Expression where
+
+
+;;; I. Inductive source expression cases, not manual positional records
+
+data UnitExpressionEvidence :: Set
+  CanonicalUnit : UnitExpressionEvidence
+  RelatedParameter : Nat → UnitExpressionEvidence
+  RelatedNullaryGlobal : String → UnitExpressionEvidence
+  RelatedSaturatedCall : String → List UnitExpressionEvidence →
+                         UnitExpressionEvidence
+
+record UnitDefinitionEvidence : Set where
+  constructor DefinitionEvidence
+  field
+    source              : TextDefinition
+    admitted-prior      : List String
+    expression-evidence : UnitExpressionEvidence
+    calls-in-order      : List String
+    parameter-count     : Nat
+
+record UnitPrefixEvidence : Set where
+  constructor PrefixEvidence
+  field
+    source-names        : List String
+    source-definitions  : List UnitDefinitionEvidence
+    calls-in-order      : List String
+    total-definitions   : Nat
+
+
+;;; II. Exact source scope and saturated prior globals are prerequisites
+
+prior-arity : String → List TextDefinition → Maybe Nat
+prior-arity name prior =
+  find-prior-unit name prior
+    | Nothing = Nothing
+    | Just source = Just (length (TextDefinition.parameters source))
+
+source-param-index : String → List String → Maybe Nat
+source-param-index name params = find-unit-binder name params 0
+
+source-arity-is? : String → Nat → List TextDefinition → Bool
+source-arity-is? name required prior =
+  prior-arity name prior
+    | Nothing = False
+    | Just actual = nat-equal? actual required
+
+
+;;; III. Generate a tree by structural induction, never by guessing values
+
+make-expression-evidence : List String → List TextDefinition →
+  TextExpression → Either UnitWordError UnitExpressionEvidence
+make-expression-evidence _ _ (NumberExpression _ _) =
+  Left (WordUnsupported "Unit-number")
+make-expression-evidence _ _ (PrimitiveExpression _ _ _) =
+  Left (WordUnsupported "Unit-primitive")
+make-expression-evidence params prior (VariableExpression name _) =
+  variable-expression-evidence params prior name
+    (primStringEquality name "tt")
+make-expression-evidence params prior (ApplyExpression callee args _) =
+  application-expression-evidence params prior callee args
+
+variable-expression-evidence : List String → List TextDefinition →
+  String → Bool → Either UnitWordError UnitExpressionEvidence
+variable-expression-evidence _ _ _ True = Right CanonicalUnit
+variable-expression-evidence params prior name False =
+  source-param-index name params
+    | Just position = Right (RelatedParameter position)
+    | Nothing =
+        source-nullary-evidence name
+          (source-arity-is? name 0 prior)
+
+source-nullary-evidence : String → Bool →
+                          Either UnitWordError UnitExpressionEvidence
+source-nullary-evidence name True = Right (RelatedNullaryGlobal name)
+source-nullary-evidence name False =
+  Left (WordUnknownVariable "Unit" name)
+
+application-expression-evidence : List String → List TextDefinition →
+  String → List TextExpression →
+  Either UnitWordError UnitExpressionEvidence
+application-expression-evidence params prior callee args =
+  source-param-index callee params
+    | Just _ = Left (WordUnsupported callee)
+    | Nothing =
+        (if (not (source-arity-is? callee (length args) prior))
+            (Left (WordUnknownCallee "Unit" callee))
+            (make-saturated-call-evidence params prior callee args))
+
+make-saturated-call-evidence : List String → List TextDefinition →
+  String → List TextExpression →
+  Either UnitWordError UnitExpressionEvidence
+make-saturated-call-evidence params prior callee args =
+  make-argument-evidence params prior args
+    | Left error = Left error
+    | Right subtrees =
+        Right (RelatedSaturatedCall callee subtrees)
+
+make-argument-evidence : List String → List TextDefinition →
+  List TextExpression → Either UnitWordError (List UnitExpressionEvidence)
+make-argument-evidence _ _ [] = Right []
+make-argument-evidence params prior (first ∷ rest) =
+  make-expression-evidence params prior first
+    | Left error = Left error
+    | Right one =
+        make-argument-evidence params prior rest
+          | Left error = Left error
+          | Right more = Right (one ∷ more)
+
+
+;;; IV. A separately implemented verifier rejects forged evidence trees
+
+check-expression-evidence : List String → List TextDefinition →
+  TextExpression → UnitExpressionEvidence → Bool
+check-expression-evidence _ _ (VariableExpression name _) CanonicalUnit =
+  primStringEquality name "tt"
+check-expression-evidence params _ (VariableExpression name _)
+  (RelatedParameter claimed) =
+  source-param-index name params
+    | Nothing = False
+    | Just real = claimed == real and not (primStringEquality name "tt")
+check-expression-evidence params prior (VariableExpression name _)
+  (RelatedNullaryGlobal claimed) =
+  primStringEquality name claimed and
+  not (primStringEquality name "tt") and
+  not (source-parameter-present? name params) and
+  source-arity-is? name 0 prior
+check-expression-evidence params prior (ApplyExpression callee args _)
+  (RelatedSaturatedCall claimed subtrees) =
+  primStringEquality callee claimed and
+  source-arity-is? callee (length args) prior and
+  not (source-parameter-present? callee params) and
+  check-argument-evidence params prior args subtrees
+check-expression-evidence _ _ _ _ = False
+
+check-argument-evidence : List String → List TextDefinition →
+  List TextExpression → List UnitExpressionEvidence → Bool
+check-argument-evidence _ _ [] [] = True
+check-argument-evidence params prior (expr ∷ rest) (evidence ∷ more) =
+  check-expression-evidence params prior expr evidence and
+  check-argument-evidence params prior rest more
+check-argument-evidence _ _ _ _ = False
+
+
+;;; V. Traversal order is call-by-value left-to-right, with duplicates
+
+expression-evidence-calls : UnitExpressionEvidence → List String
+expression-evidence-calls CanonicalUnit = []
+expression-evidence-calls (RelatedParameter _) = []
+expression-evidence-calls (RelatedNullaryGlobal name) = [name]
+expression-evidence-calls (RelatedSaturatedCall name arguments) =
+  argument-evidence-calls arguments ++ [name]
+
+argument-evidence-calls : List UnitExpressionEvidence → List String
+argument-evidence-calls [] = []
+argument-evidence-calls (first ∷ rest) =
+  expression-evidence-calls first ++ argument-evidence-calls rest
+
+source-parameter-present? : String → List String → Bool
+source-parameter-present? name params =
+  source-param-index name params
+    | Just _ = True
+    | Nothing = False
+
+source-expression-calls : List String → TextExpression → List String
+source-expression-calls params (VariableExpression name _) =
+  (if (primStringEquality name "tt" or
+       source-parameter-present? name params)
+      []
+      [name])
+source-expression-calls params (ApplyExpression name arguments _) =
+  source-argument-calls params arguments ++ [name]
+source-expression-calls _ _ = []
+
+source-argument-calls : List String → List TextExpression → List String
+source-argument-calls _ [] = []
+source-argument-calls params (first ∷ rest) =
+  source-expression-calls params first ++ source-argument-calls params rest
+
+
+;;; VI. Definition summaries retain the ORIGINAL declaration and call trace
+
+make-definition-evidence : List TextDefinition → TextDefinition →
+  Either UnitWordError UnitDefinitionEvidence
+make-definition-evidence prior source =
+  check-word-source source
+    | Left error = Left error
+    | Right arity =
+        make-expression-evidence (TextDefinition.parameters source) prior
+          (TextDefinition.body source)
+          | Left error = Left error
+          | Right tree =
+              Right (DefinitionEvidence source
+                (map-definition-names prior)
+                tree (expression-evidence-calls tree) arity)
+
+map-definition-names : List TextDefinition → List String
+map-definition-names [] = []
+map-definition-names (first ∷ rest) =
+  TextDefinition.name first ∷ map-definition-names rest
+
+same-string-sequence? : List String → List String → Bool
+same-string-sequence? [] [] = True
+same-string-sequence? (a ∷ rest) (b ∷ more) =
+  primStringEquality a b and same-string-sequence? rest more
+same-string-sequence? _ _ = False
+
+check-definition-evidence : List TextDefinition →
+  TextDefinition → UnitDefinitionEvidence → Bool
+check-definition-evidence prior source candidate =
+  same-string-sequence? (map-definition-names prior)
+    (UnitDefinitionEvidence.admitted-prior candidate) and
+  same-text-definition? source
+    (UnitDefinitionEvidence.source candidate) and
+  check-expression-evidence (TextDefinition.parameters source) prior
+    (TextDefinition.body source)
+    (UnitDefinitionEvidence.expression-evidence candidate) and
+  same-string-sequence?
+    (source-expression-calls (TextDefinition.parameters source)
+      (TextDefinition.body source))
+    (UnitDefinitionEvidence.calls-in-order candidate) and
+  UnitDefinitionEvidence.parameter-count candidate ==
+    length (TextDefinition.parameters source)
+
+
+;;; VII. Derive and independently check the entire nonrecursive prefix
+
+make-prefix-evidence : List TextDefinition → List TextDefinition →
+  Either UnitWordError (List UnitDefinitionEvidence)
+make-prefix-evidence _ [] = Right []
+make-prefix-evidence prior (first ∷ rest) =
+  make-definition-evidence prior first
+    | Left error = Left error
+    | Right one =
+        make-prefix-evidence (first ∷ prior) rest
+          | Left error = Left error
+          | Right more = Right (one ∷ more)
+
+prefix-evidence-calls : List UnitDefinitionEvidence → List String
+prefix-evidence-calls [] = []
+prefix-evidence-calls (first ∷ rest) =
+  UnitDefinitionEvidence.calls-in-order first ++ prefix-evidence-calls rest
+
+check-prefix-evidence : List TextDefinition → List TextDefinition →
+  List UnitDefinitionEvidence → Bool
+check-prefix-evidence _ [] [] = True
+check-prefix-evidence prior (first ∷ rest) (certificate ∷ more) =
+  check-definition-evidence prior first certificate and
+  check-prefix-evidence (first ∷ prior) rest more
+check-prefix-evidence _ _ _ = False
+
+
+;;; VIII. The precise logical statement is conditional, not proved by Bool
+|
+| For each expression e : Unit and environments ρs, ρt such that
+| RelatedEnv(ρs,ρt), and each prior global f satisfies its pointwise
+| relation, evaluation of e in the source computes SCStar and evaluation of
+| lower(e) in the target computes word(0), preserving the ordered HCall
+| events. The source evaluation is by induction on this expression tree.
+| The compiled target machine simulation and termination/fuel correspondence
+| are distinct theorems, not constructors of UnitExpressionEvidence.

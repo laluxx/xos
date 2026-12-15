@@ -1,0 +1,319 @@
+;;; Lower.mon --- Total construction of SysV external call sequences
+
+:author   Laluxx
+:version  0.5.0
+:keywords compiler call lowering parallel copies scratch preservation result
+
+;;; Commentary:
+
+ The lowering algorithm is deliberately straightforward: save the values
+ which must survive, snapshot every source argument, place outgoing stack
+ words, install argument registers, perform the call, capture the result,
+ and restore live caller-saved registers.  The parallel-move problem is
+ solved using bounded frame homes, so swaps and arbitrarily long register
+ cycles do not require speculative traversal of a move graph.
+
+ A call is represented by a distinct ExternalJumpAndLink atom.  It cannot
+ be smuggled into an old Cycle 3 Instruction: the cycle 3 verifier checks
+ that each original machine operation is realized by its native fragment.
+ The new call is an explicit added effect that requires its own acceptance.
+
+ Return values are captured *before* restoring RAX if that register was
+ live across the call.  The result location must not be one of the declared
+ live-through registers.  Every save and restore slot is uniquely assigned
+ to an architectural register, not to a virtual-register name.
+
+ All generated memory operations are expressed with the already implemented
+ LocalWord encoding.  The extended frame makes the additional slots valid
+ to the exact same physical-address encoder as the old spill locations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.X64.ABI
+import Compiler.X64.ISA
+import Compiler.X64.Verify
+import Compiler.X64.Calls.IR
+import Compiler.X64.Calls.Frame
+
+module Compiler.X64.Calls.Lower where
+
+
+;;; I. Generate one exact expression-to-slot snapshot
+
+argument-load : CallArgument → List Instruction
+argument-load (ArgumentRegister source) =
+  [Move64 R11 (FromGPR source)]
+argument-load (ArgumentSpill slot) =
+  [Move64 R11 (FromMemory (LocalWord slot))]
+argument-load (ArgumentParameter parameter) =
+  [Move64 R11 (FromMemory (ParameterWord parameter))]
+argument-load (ArgumentLiteral constant) =
+  [MoveImmediate64 R11 constant]
+
+snapshot-one : CallFrame → Nat → CallArgument →
+               Either CallError (List Instruction)
+snapshot-one frame index argument =
+  call-snapshot-slot frame index
+    | Nothing = Left (WrongCallArgumentOrder index)
+    | Just slot =
+        Right (argument-load argument ++
+               [Move64ToMemory (LocalWord slot) R11])
+
+snapshot-all : CallFrame → Nat → List CallArgument →
+               Either CallError (List Instruction)
+snapshot-all _ _ [] = Right []
+snapshot-all frame index (head ∷ rest) =
+  snapshot-one frame index head
+    | Left err = Left err
+    | Right code =
+        snapshot-all frame (S index) rest
+          | Left err = Left err
+          | Right tail = Right (code ++ tail)
+
+
+;;; II. Save only the declared live-through registers
+
+save-one-live : CallFrame → GPR → Either CallError (List Instruction)
+save-one-live frame register =
+  call-saved-slot frame register
+    | Nothing = Left (CallerSaveNotPreserved register)
+    | Just slot = Right [Move64ToMemory (LocalWord slot) register]
+
+save-live : CallFrame → List GPR → Either CallError (List Instruction)
+save-live _ [] = Right []
+save-live frame (head ∷ tail) =
+  save-one-live frame head
+    | Left err = Left err
+    | Right code =
+        save-live frame tail
+          | Left err = Left err
+          | Right rest = Right (code ++ rest)
+
+restore-one-live : CallFrame → GPR → Either CallError (List Instruction)
+restore-one-live frame register =
+  call-saved-slot frame register
+    | Nothing = Left (CallerSaveNotPreserved register)
+    | Just slot = Right [Move64 register (FromMemory (LocalWord slot))]
+
+restore-live : CallFrame → List GPR → Either CallError (List Instruction)
+restore-live _ [] = Right []
+restore-live frame (head ∷ tail) =
+  restore-one-live frame head
+    | Left err = Left err
+    | Right code =
+        restore-live frame tail
+          | Left err = Left err
+          | Right rest = Right (code ++ rest)
+
+
+;;; III. Place stack arguments directly at the future callee's addresses
+
+stack-argument-transfer : CallFrame → Nat →
+                          Either CallError (List Instruction)
+stack-argument-transfer frame stackIndex =
+  call-snapshot-slot frame (stackIndex + 6)
+    | Nothing = Left (WrongCallArgumentOrder (stackIndex + 6))
+    | Just snapshot =
+        call-outgoing-slot frame stackIndex
+          | Nothing = Left (WrongCallArgumentOrder (stackIndex + 6))
+          | Just outgoing =
+              Right [Move64 R11 (FromMemory (LocalWord snapshot)),
+                     Move64ToMemory (LocalWord outgoing) R11]
+
+install-stack-arguments : CallFrame → Nat → Nat →
+                          Either CallError (List Instruction)
+install-stack-arguments _ _ Z = Right []
+install-stack-arguments frame start (S count) =
+  stack-argument-transfer frame start
+    | Left err = Left err
+    | Right code =
+        install-stack-arguments frame (S start) count
+          | Left err = Left err
+          | Right rest = Right (code ++ rest)
+
+
+;;; IV. Register argument shuffles cannot destroy their source values
+
+install-register-argument : CallFrame → Nat →
+                            Either CallError (List Instruction)
+install-register-argument frame index =
+  argument-register index
+    | Nothing = Left (WrongCallArgumentOrder index)
+    | Just register =
+        call-snapshot-slot frame index
+          | Nothing = Left (WrongCallArgumentOrder index)
+          | Just slot =
+              Right [Move64 register (FromMemory (LocalWord slot))]
+
+install-register-arguments : CallFrame → Nat → Nat →
+                             Either CallError (List Instruction)
+install-register-arguments _ _ Z = Right []
+install-register-arguments frame start (S count) =
+  install-register-argument frame start
+    | Left err = Left err
+    | Right code =
+        install-register-arguments frame (S start) count
+          | Left err = Left err
+          | Right rest = Right (code ++ rest)
+
+six-or-fewer : Nat → Nat
+six-or-fewer n
+  | n < 6 -> n
+six-or-fewer _ = 6
+
+
+;;; V. RAX is the only supported integral return register
+
+capture-call-result : CallResult → List Instruction
+capture-call-result IgnoreReturn = []
+capture-call-result (ReturnRegister RAX) = []
+capture-call-result (ReturnRegister register) =
+  [Move64 register (FromGPR RAX)]
+capture-call-result (ReturnSpill slot) =
+  [Move64ToMemory (LocalWord slot) RAX]
+
+call-result-writes : CallResult → List GPR
+call-result-writes IgnoreReturn = []
+call-result-writes (ReturnRegister register) = [register]
+call-result-writes (ReturnSpill _) = []
+
+call-result-memory-writes : CallResult → List SlotId
+call-result-memory-writes (ReturnSpill slot) = [slot]
+call-result-memory-writes _ = []
+
+
+;;; VI. A single call fragment; the linker-facing atom is unique
+
+lower-one-call : CallFrame → CallRequest →
+                 Either CallError (List CallAtom)
+lower-one-call frame (CallExternal site symbol args live result) =
+  save-live frame live
+    | Left err = Left err
+    | Right saved =
+        snapshot-all frame 0 args
+          | Left err = Left err
+          | Right snapshots =
+              install-stack-arguments frame 0 (stack-argument-count (length args))
+                | Left err = Left err
+                | Right stackCode =
+                    install-register-arguments frame 0
+                      (six-or-fewer (length args))
+                      | Left err = Left err
+                      | Right registerCode =
+                          restore-live frame live
+                            | Left err = Left err
+                            | Right restored =
+                                Right
+                                  (call-fragment-instructions
+                                    (saved ++ snapshots ++ stackCode ++ registerCode)
+                                    ++ [ExternalJumpAndLink symbol] ++
+                                   call-fragment-instructions
+                                     (capture-call-result result ++ restored))
+
+lower-call-present : CallFrame → CallSite → List CallRequest →
+                     Either CallError (List (List CallAtom))
+lower-call-present frame site requests =
+  call-request-at site requests
+    | Nothing = Right []
+    | Just request =
+        lower-one-call frame request
+          | Left err = Left err
+          | Right body = Right [body]
+
+
+;;; VII. Insert only between original selected instruction fragments
+
+insert-call-fragments : CallFrame → BlockId → Nat →
+                        List (List Instruction) → List CallRequest →
+                        Either CallError (List (List CallAtom))
+insert-call-fragments frame block index [] requests =
+  lower-call-present frame (Boundary block index) requests
+insert-call-fragments frame block index (head ∷ tail) requests =
+  lower-call-present frame (Boundary block index) requests
+    | Left err = Left err
+    | Right before =
+        insert-call-fragments frame block (S index) tail requests
+          | Left err = Left err
+          | Right after =
+              Right (before ++ [call-fragment-instructions head] ++ after)
+
+insert-call-block : CallFrame → List CallRequest → NativeBlock →
+                    Either CallError CallBlock
+insert-call-block frame requests
+  (NativeBasicBlock id fragments preparation end) =
+  insert-call-fragments frame id 0 fragments requests
+    | Left err = Left err
+    | Right inserted =
+        Right (CallBasicBlock id inserted
+          (call-fragment-instructions preparation) end)
+
+insert-call-blocks : CallFrame → List CallRequest → List NativeBlock →
+                     Either CallError (List CallBlock)
+insert-call-blocks _ _ [] = Right []
+insert-call-blocks frame requests (head ∷ tail) =
+  insert-call-block frame requests head
+    | Left err = Left err
+    | Right block =
+        insert-call-blocks frame requests tail
+          | Left err = Left err
+          | Right rest = Right (block ∷ rest)
+
+
+;;; VIII. Top-level producer consumes the previous cycle's acceptance
+
+propose-calls : VerifiedNative → String → List CallRequest →
+                Either CallError CallProgram
+propose-calls accepted owner requests =
+  prepare-call-frame accepted owner requests
+    | Left err = Left err
+    | Right (PreparedFrame frame prologue) =
+        insert-call-blocks frame requests
+          (native-blocks (accepted-native accepted))
+          | Left err = Left err
+          | Right blocks =
+              Right (CallCFG accepted (call-native-frame frame)
+                       prologue blocks requests)
+
+
+;;; IX. Important structural properties to check after construction
+
+count-call-requests : List CallRequest → Nat
+count-call-requests [] = 0
+count-call-requests (_ ∷ rest) = 1 + count-call-requests rest
+
+calls-appear-once? : CallProgram → Bool
+calls-appear-once? proposed =
+  count-program-calls (call-blocks proposed) ==
+  count-call-requests (call-manifest proposed)
+
+call-prologue-extant? : CallProgram → Bool
+call-prologue-extant? proposed =
+  call-prologue proposed
+    | (PushFramePointer ∷ SetFramePointer ∷ ReserveFrame size ∷ _) =
+        size == frame-bytes (call-frame proposed)
+    | _ = False
+
+call-no-hidden-extra-blocks? : CallProgram → Bool
+call-no-hidden-extra-blocks? proposed =
+  length (call-blocks proposed) ==
+  length (native-blocks (accepted-native (call-original proposed)))
+
+call-register-arguments : List CallArgument → Nat
+call-register-arguments args = six-or-fewer (length args)
+
+call-stack-arguments : List CallArgument → Nat
+call-stack-arguments args = stack-argument-count (length args)
+
+call-one-atom-per-site? : CallFrame → CallRequest → Bool
+call-one-atom-per-site? frame request =
+  lower-one-call frame request
+    | Left _ = False
+    | Right atoms = count-call-atoms atoms == 1

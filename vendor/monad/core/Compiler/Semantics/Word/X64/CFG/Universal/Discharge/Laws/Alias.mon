@@ -1,0 +1,281 @@
+;;; Alias.mon --- Architecture-level alias and separated-location laws
+
+:author Laluxx
+:version 0.18.0
+:keywords x86-64 aliases register classes finite locations nominal identity
+
+;;; Commentary:
+
+| A 64-bit GPR and its low-byte SETcc destination are not disjoint
+| registers. They are two views of the SAME architectural storage unit.
+| Conversely, two distinct canonical GPR constructors designate distinct
+| storage units in this integer-only ISA; floating/vector and high-byte
+| register families are deliberately not represented.
+|
+| Frame-relative Memory identities are nominal: LocalWord i,
+| ParameterWord i and IncomingArgument i are different owners, EVEN
+| when their numeric indices agree. Physical byte-address overlap is a
+| different obligation of the ABI frame planner, not a property that can
+| be inferred from the nominal constructors alone.
+|
+| This module is a non-overlapping *ownership* calculus over the existing
+| target representation. It does not change ABI.register=?, ISA.memory=?
+| or concrete-state lookup. A genuine alias check is still necessary for
+| partial-byte writes: subregisters do not satisfy ordinary whole-register
+| separation. Every checker uses the existing equality functions.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Local.Footprint
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.FiniteMap
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Alias where
+
+
+;;; I. Views are selectors, not a second register bank
+
+data RegisterView :: Set
+  Full64 : GPR → RegisterView
+  Low8 : GPR → RegisterView
+
+view-owner : RegisterView → GPR
+view-owner (Full64 r) = r
+view-owner (Low8 r) = r
+
+view-width : RegisterView → Nat
+view-width (Full64 _) = 64
+view-width (Low8 _) = 8
+
+views-share-storage? : RegisterView → RegisterView → Bool
+views-share-storage? first second =
+  register=? (view-owner first) (view-owner second)
+
+views-disjoint? : RegisterView → RegisterView → Bool
+views-disjoint? first second =
+  not (views-share-storage? first second)
+
+full-low-alias? : GPR → Bool
+full-low-alias? r = views-share-storage? (Full64 r) (Low8 r)
+
+full-other-disjoint? : GPR → GPR → Bool
+full-other-disjoint? a b =
+  views-disjoint? (Full64 a) (Low8 b)
+
+
+;;; II. Distinct nominal memory classes, without invented offsets
+
+data MemoryClass :: Set
+  SpillClass : MemoryClass
+  ParameterClass : MemoryClass
+  IncomingClass : MemoryClass
+
+memory-class : Memory → MemoryClass
+memory-class (LocalWord _) = SpillClass
+memory-class (ParameterWord _) = ParameterClass
+memory-class (IncomingArgument _) = IncomingClass
+
+class-equal? : MemoryClass → MemoryClass → Bool
+class-equal? SpillClass SpillClass = True
+class-equal? ParameterClass ParameterClass = True
+class-equal? IncomingClass IncomingClass = True
+class-equal? _ _ = False
+
+nominal-memory-disjoint? : Memory → Memory → Bool
+nominal-memory-disjoint? a b = not (memory=? a b)
+
+same-nominal-class? : Memory → Memory → Bool
+same-nominal-class? a b =
+  class-equal? (memory-class a) (memory-class b)
+
+memory-overlap-requires-layout? : Memory → Memory → Bool
+memory-overlap-requires-layout? a b =
+  nominal-memory-disjoint? a b
+
+| This query is deliberately conservative: it answers whether frame
+| validation is still required, NOT whether physical offsets overlap.
+| For different nominal addresses the answer is True. A compiler must
+| not infer that the two addresses are physically disjoint.
+
+
+;;; III. Exact owner sets, with duplicate rejection
+
+unique-register-views? : List RegisterView → Bool
+unique-register-views? [] = True
+unique-register-views? (view ∷ rest) =
+  not (view-owner-member? view rest) and unique-register-views? rest
+
+view-owner-member? : RegisterView → List RegisterView → Bool
+view-owner-member? _ [] = False
+view-owner-member? owner (candidate ∷ rest) =
+  views-share-storage? owner candidate or view-owner-member? owner rest
+
+views-pairwise-disjoint? : List RegisterView → List RegisterView → Bool
+views-pairwise-disjoint? = unique-register-views?
+
+memory-member? : Memory → List Memory → Bool
+memory-member? _ [] = False
+memory-member? key (head ∷ rest) =
+  memory=? key head or memory-member? key rest
+
+memory-set-disjoint? : List Memory → List Memory → Bool
+memory-set-disjoint? [] _ = True
+memory-set-disjoint? (key ∷ rest) other =
+  not (memory-member? key other) and memory-set-disjoint? rest other
+
+register-set-disjoint? : List GPR → List GPR → Bool
+register-set-disjoint? [] _ = True
+register-set-disjoint? (key ∷ rest) other =
+  not (register-member? key other) and register-set-disjoint? rest other
+
+
+;;; IV. Classification and alias-checking errors
+
+data AliasFault :: Set
+  OverlappingRegisterViews : GPR → AliasFault
+  OverlappingMemoryOwners : Memory → AliasFault
+  RegisterOwnerMissing : GPR → AliasFault
+  MemoryOwnerMissing : Memory → AliasFault
+  UncheckedPhysicalMemoryOffset : Memory → Memory → AliasFault
+  ChangedUnrelatedRegister : GPR → AliasFault
+  ChangedUnrelatedMemory : Memory → AliasFault
+  InvalidOwnerState : AliasFault
+
+check-view-separation : List RegisterView → Either AliasFault (List RegisterView)
+check-view-separation [] = Right []
+check-view-separation (view ∷ rest)
+  | view-owner-member? view rest =
+      Left (OverlappingRegisterViews (view-owner view))
+  | otherwise =
+      check-view-separation rest
+        | Left err = Left err
+        | Right checked = Right (view ∷ checked)
+
+check-memory-separation : List Memory → Either AliasFault (List Memory)
+check-memory-separation [] = Right []
+check-memory-separation (key ∷ rest)
+  | memory-member? key rest = Left (OverlappingMemoryOwners key)
+  | otherwise =
+      check-memory-separation rest
+        | Left err = Left err
+        | Right checked = Right (key ∷ checked)
+
+
+;;; V. Parametric frame checks for disjoint state components
+
+check-excluded-register : GPR → GPR → ConcreteState → ConcreteState →
+                          Either AliasFault Word64
+check-excluded-register changed observed before after
+  | register=? changed observed =
+      Left (OverlappingRegisterViews observed)
+  | not (well-owned-state? before and well-owned-state? after) =
+      Left InvalidOwnerState
+  | otherwise =
+      read-concrete-register observed before
+        | Left _ = Left (RegisterOwnerMissing observed)
+        | Right original =
+            read-concrete-register observed after
+              | Left _ = Left (RegisterOwnerMissing observed)
+              | Right now
+                | word-equal? original now -> Right now
+                | otherwise -> Left (ChangedUnrelatedRegister observed)
+
+check-excluded-memory : Memory → Memory → ConcreteState → ConcreteState →
+                        Either AliasFault Word64
+check-excluded-memory changed observed before after
+  | memory=? changed observed = Left (OverlappingMemoryOwners observed)
+  | not (well-owned-state? before and well-owned-state? after) =
+      Left InvalidOwnerState
+  | otherwise =
+      read-concrete-memory observed before
+        | Left _ = Left (MemoryOwnerMissing observed)
+        | Right original =
+            read-concrete-memory observed after
+              | Left _ = Left (MemoryOwnerMissing observed)
+              | Right now
+                | word-equal? original now -> Right now
+                | otherwise -> Left (ChangedUnrelatedMemory observed)
+
+
+;;; VI. A register write and memory write cannot alias by kind
+
+register-map-change-keeps-memory : RegisterUpdateLaw → Bool
+register-map-change-keeps-memory law =
+  memory-view-preserved? (register-old-state law) (register-new-state law)
+
+memory-map-change-keeps-registers : MemoryUpdateLaw → Bool
+memory-map-change-keeps-registers law =
+  register-view-preserved? (memory-old-state law) (memory-new-state law)
+
+register-update-observation : RegisterUpdateLaw → GPR → Bool
+register-update-observation law observed
+  | register=? observed (register-written law) -> True
+  | otherwise ->
+      check-excluded-register (register-written law) observed
+        (register-old-state law) (register-new-state law)
+          | Left _ = False
+          | Right _ = True
+
+memory-update-observation : MemoryUpdateLaw → Memory → Bool
+memory-update-observation law observed
+  | memory=? observed (memory-written law) -> True
+  | otherwise ->
+      check-excluded-memory (memory-written law) observed
+        (memory-old-state law) (memory-new-state law)
+          | Left _ = False
+          | Right _ = True
+
+
+;;; VII. Closed kind-disjointness proof terms
+
+| Type-level provenance already separates the register and memory lists.
+| Unlike the statement that two nominal stack slots have different physical
+| addresses, these projection laws need NO ABI assumptions.
+
+reg-only-write-memory-identity :
+  (state : ConcreteState) → (r : GPR) → (w : Word64) →
+  concrete-memory
+    (MachineWords
+      (replace-concrete-register r w (concrete-registers state))
+      (concrete-memory state) (concrete-flags state))
+  ≡ concrete-memory state
+reg-only-write-memory-identity = register-write-keeps-memory
+
+mem-only-write-register-identity :
+  (state : ConcreteState) → (m : Memory) → (w : Word64) →
+  concrete-registers
+    (MachineWords (concrete-registers state)
+      (replace-concrete-memory m w (concrete-memory state))
+      (concrete-flags state))
+  ≡ concrete-registers state
+mem-only-write-register-identity = memory-write-keeps-registers
+
+
+;;; VIII. The subregister noninterference theorem is conditional
+
+data LowViewFrame (destination observer : GPR)
+                  (before after : ConcreteState) :: Set
+  OtherRegisterUnchanged :
+    register=? destination observer ≡ False →
+    read-concrete-register observer before ≡
+      read-concrete-register observer after →
+    LowViewFrame destination observer before after
+
+low-view-observer :
+  {destination observer : GPR} {before after : ConcreteState} →
+  LowViewFrame destination observer before after →
+  read-concrete-register observer before ≡
+    read-concrete-register observer after
+low-view-observer (OtherRegisterUnchanged _ equality) = equality
+
+| No fabricated proof is extracted from views-disjoint?. The exact
+| read-equalities require a lawful finite-map update and domain evidence.

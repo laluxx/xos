@@ -1,0 +1,327 @@
+;;; KernelNeutralCaseConversion.mon --- Independent typed neutral congruence
+
+:author Laluxx
+:version 0.1.0
+:keywords Agda neutral dependent-case conversion replay
+
+;;; Commentary:
+
+  Construct, do not guess, an equality between two open case eliminations.
+  Neither a failed reduction nor matching constructor numbers is equality.
+  Both source terms must have a genuine positive neutral-head witness and
+  independently reconstructed native case typing from the same signature.
+
+  If the scrutinees are convertible, the motive's two fibres are compared
+  by the *existing* KCFibreInstantiation rule. A target case checked at
+  P(t) is converted back to P(s), the exact source-result type. The final
+  KCCaseScrutinee certificate is the kernel's pre-existing congruence rule.
+
+  We additionally descend through application, fst and snd contexts.
+  Every outer frame is independently checked at one demanded type; this
+  checker cannot invent a typing derivation through syntactic wrapping.
+
+  This is a bounded, deterministic, fail-closed comparison of a deliberate
+  fragment. Converting different motives, changing branch inventories,
+  eta, and function extensionality are outside this fragment.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Maybe
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelNeutralCaseConversion
+import Syntax.Agda.Core.Checkers.KernelNeutralCaseChecking
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+import Syntax.Agda.Core.Rules.KernelDefinitionalEquality
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelNeutralCaseConversion where
+
+
+;;; I. Distinct failures, none of which produce conversion authority
+
+data NeutralConversionError :: Set
+  NCFuelExhausted : NeutralConversionError
+  NCContextRejected : NativeCheckError → NeutralConversionError
+  NCSourceRejected : NativeCheckError → NeutralConversionError
+  NCTargetRejected : NativeCheckError → NeutralConversionError
+  NCNotSharedCaseMotive : NeutralConversionError
+  NCNotSharedCaseBranches : NeutralConversionError
+  NCSourceNotNeutral : KernelNeutralError → NeutralConversionError
+  NCTargetNotNeutral : KernelNeutralError → NeutralConversionError
+  NCSourceNotNativeCase : NeutralConversionError
+  NCTargetNotNativeCase : NeutralConversionError
+  NCFamilyMismatch : NeutralConversionError
+  NCExpectedTypeMismatch : NeutralConversionError
+  NCScrutineeRejected : DefinitionError → NeutralConversionError
+  NCMotiveUnformed : NativeCheckError → NeutralConversionError
+  NCFamilyUnformed : KernelSortError → NeutralConversionError
+  NCFrameNotFunction : NeutralConversionError
+  NCFrameNotSigma : NeutralConversionError
+  NCFrameMismatch : NeutralConversionError
+  NCFrameFunction : NeutralConversionError → NeutralConversionError
+  NCFrameArgument : DefinitionError → NeutralConversionError
+  NCFramePair : NeutralConversionError → NeutralConversionError
+  NCNoNeutralCase : NeutralConversionError
+
+
+;;; II. The one checker, with no independent typechecker implementation
+
+mutual
+  compare-neutral-context : (depth whnfFuel checkFuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (left right A : Term n) →
+    Either NeutralConversionError
+      (KernelNeutralCaseEquality kernel Γ left right A)
+
+  compare-neutral-context Z _ _ _ _ _ _ _ _ = Left NCFuelExhausted
+
+  ;;; II.a. Shared motive and canonical constructor inventory
+
+  compare-neutral-context (S depth) whnfFuel checkFuel kernel Γ valid
+      (Case s P arms) (Case t Q alternatives) A =
+    same-scoped P Q
+      | Nothing → Left NCNotSharedCaseMotive
+      | Just refl →
+          same-scoped (Case s P arms) (Case s P alternatives)
+            | Nothing → Left NCNotSharedCaseBranches
+            | Just refl →
+                certify-neutral-case-head checkFuel kernel Γ (Case s P arms)
+                  | Left err → Left (NCSourceNotNeutral err)
+                  | Right (CertifiedNeutralFound sourceNeutral) →
+                      certify-neutral-case-head checkFuel kernel Γ (Case t P arms)
+                        | Left err → Left (NCTargetNotNeutral err)
+                        | Right (CertifiedNeutralFound targetNeutral) →
+                            compare-neutral-root depth whnfFuel checkFuel kernel Γ
+                              valid s t P arms A sourceNeutral targetNeutral
+                        | Right _ → Left NCTargetNotNativeCase
+                  | Right _ → Left NCSourceNotNativeCase
+
+
+  ;;; II.b. Type-directed application congruence
+
+  compare-neutral-context (S depth) whnfFuel checkFuel kernel Γ valid
+      (App f x) (App g y) A =
+    synth-native checkFuel kernel Γ valid f
+      | Left _ → Left NCFrameNotFunction
+      | Right (NativeInferred (Pi D B) _) →
+          synth-native checkFuel kernel Γ valid g
+            | Left _ → Left NCFrameNotFunction
+            | Right (NativeInferred otherType _) →
+                same-scoped otherType (Pi D B)
+                  | Nothing → Left NCFrameNotFunction
+                  | Just refl →
+                      compare-neutral-context depth whnfFuel checkFuel
+                        kernel Γ valid f g (Pi D B)
+                        | Left err → Left (NCFrameFunction err)
+                        | Right equalFunction →
+                            check-kernel-definitional depth whnfFuel checkFuel
+                              kernel Γ x y D
+                              | Left err → Left (NCFrameArgument err)
+                              | Right arguments →
+                                  check-neutral-outer checkFuel kernel Γ valid
+                                    (App f x) (App g y) A
+                                    | Left err → Left err
+                                    | Right (OuterTyped source target) →
+                                        Right (NCApplication D B equalFunction
+                                          (checked-definition-conversion arguments)
+                                          source target)
+            | Right _ → Left NCFrameNotFunction
+      | Right _ → Left NCFrameNotFunction
+
+
+  ;;; II.c. Both dependent projections retain the original pair type
+
+  compare-neutral-context (S depth) whnfFuel checkFuel kernel Γ valid
+      (First p) (First q) A =
+    compare-neutral-projection depth whnfFuel checkFuel kernel Γ valid
+      p q (First p) (First q) A
+        | Left err → Left err
+        | Right (ProjectionCompared pair source target) →
+            Right (NCFirst pair source target)
+
+  compare-neutral-context (S depth) whnfFuel checkFuel kernel Γ valid
+      (Second p) (Second q) A =
+    compare-neutral-projection depth whnfFuel checkFuel kernel Γ valid
+      p q (Second p) (Second q) A
+        | Left err → Left err
+        | Right (ProjectionCompared pair source target) →
+            Right (NCSecond pair source target)
+
+  compare-neutral-context (S depth) _ _ _ _ _ _ _ _ = Left NCNoNeutralCase
+
+
+;;; III. Reconstruct original native case and dependent type transport
+
+  compare-neutral-root : (depth whnfFuel checkFuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (s t : Term n) →
+    (P : Term (S n)) → (arms : List (Nat, Term n)) → (A : Term n) →
+    KernelCertifiedNeutralCase kernel Γ (Case s P arms) →
+    KernelCertifiedNeutralCase kernel Γ (Case t P arms) →
+    Either NeutralConversionError
+      (KernelNeutralCaseEquality kernel Γ (Case s P arms)
+        (Case t P arms) A)
+  compare-neutral-root depth whnfFuel checkFuel kernel Γ valid s t P arms A
+      sourceNeutral targetNeutral =
+    public-synth-native checkFuel kernel Γ (Case s P arms)
+      | Left err → Left (NCSourceRejected err)
+      | Right (NativeInferred sourceType (KNativeCase original)) →
+          same-scoped sourceType (instantiate n P s)
+            | Nothing → Left NCExpectedTypeMismatch
+            | Just refl →
+                same-scoped A (instantiate n P s)
+                  | Nothing → Left NCExpectedTypeMismatch
+                  | Just refl →
+                      public-synth-native checkFuel kernel Γ (Case t P arms)
+                        | Left err → Left (NCTargetRejected err)
+                        | Right (NativeInferred targetType (KNativeCase target)) →
+                            same-scoped targetType (instantiate n P t)
+                              | Nothing → Left NCExpectedTypeMismatch
+                              | Just refl →
+                                  same-identifier (kernel-native-family original)
+                                    (kernel-native-family target)
+                                    | Nothing → Left NCFamilyMismatch
+                                    | Just refl →
+                                        compare-neutral-fibres depth whnfFuel
+                                          checkFuel kernel Γ valid s t P arms
+                                          (kernel-native-family original)
+                                          sourceNeutral targetNeutral
+                                          (KNativeCase original) (KNativeCase target)
+                                    
+                        | Right _ → Left NCTargetNotNativeCase
+      | Right _ → Left NCSourceNotNativeCase
+
+
+  compare-neutral-fibres : (depth whnfFuel checkFuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (s t : Term n) →
+    (P : Term (S n)) → (arms : List (Nat, Term n)) →
+    (family : Nat) →
+    KernelCertifiedNeutralCase kernel Γ (Case s P arms) →
+    KernelCertifiedNeutralCase kernel Γ (Case t P arms) →
+    KernelHasType kernel Γ (Case s P arms) (instantiate n P s) →
+    KernelHasType kernel Γ (Case t P arms) (instantiate n P t) →
+    Either NeutralConversionError
+      (KernelNeutralCaseEquality kernel Γ (Case s P arms)
+        (Case t P arms) (instantiate n P s))
+  compare-neutral-fibres depth whnfFuel checkFuel kernel Γ valid s t P arms
+      family sourceNeutral targetNeutral source target =
+    check-kernel-definitional depth whnfFuel checkFuel kernel Γ
+      s t (Global family)
+      | Left err → Left (NCScrutineeRejected err)
+      | Right witness →
+          check-kernel-global-sort checkFuel kernel Γ family
+            | Left err → Left (NCFamilyUnformed err)
+            | Right (SortInKernel _ typeFamily) →
+                native-sort checkFuel kernel (Extend Γ (Global family))
+                  (KernelContextExtend valid typeFamily) P
+                  | Left err → Left (NCMotiveUnformed err)
+                  | Right (SortInKernel _ motiveProof) →
+                      let fibre = KCFibreInstantiation P motiveProof
+                            (checked-definition-source witness)
+                            (checked-definition-target witness)
+                            (checked-definition-conversion witness)
+                      in native-sort checkFuel kernel Γ valid
+                          (instantiate n P s)
+                        | Left _ → Left NCExpectedTypeMismatch
+                        | Right (SortInKernel _ resultType) →
+                            let targetAtSource = KKernelConversion target
+                                  resultType (KCSymmetric fibre)
+                            in Right (NCElimination s t P arms
+                              sourceNeutral targetNeutral
+                              (checked-definition-conversion witness)
+                              fibre source targetAtSource)
+
+
+;;; IV. Frame certificates do not create new typing rules
+
+  data OuterTyped :: KernelSignature Σ keys → Context n →
+                     Term n → Term n → Term n → Set
+    OuterTyped : KernelHasType kernel Γ left A →
+      KernelHasType kernel Γ right A → OuterTyped kernel Γ left right A
+
+  check-neutral-outer : (fuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (left right A : Term n) →
+    Either NeutralConversionError (OuterTyped kernel Γ left right A)
+  check-neutral-outer fuel kernel Γ valid left right A =
+    check-native fuel kernel Γ valid left A
+      | Left err → Left (NCSourceRejected err)
+      | Right (NativeDone source) →
+          check-native fuel kernel Γ valid right A
+            | Left err → Left (NCTargetRejected err)
+            | Right (NativeDone target) → Right (OuterTyped source target)
+
+
+  data ProjectionCompared :: KernelSignature Σ keys → Context n →
+                             Term n → Term n → Term n → Term n → Term n → Set
+    ProjectionCompared :
+      KernelNeutralCaseEquality kernel Γ p q (Sigma D B) →
+      KernelHasType kernel Γ left A → KernelHasType kernel Γ right A →
+      ProjectionCompared kernel Γ p q left right A
+
+  compare-neutral-projection : (depth whnfFuel checkFuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (p q left right A : Term n) →
+    Either NeutralConversionError
+      (ProjectionCompared kernel Γ p q left right A)
+  compare-neutral-projection depth whnfFuel checkFuel kernel Γ valid
+      p q left right A =
+    synth-native checkFuel kernel Γ valid p
+      | Left _ → Left NCFrameNotSigma
+      | Right (NativeInferred (Sigma D B) _) →
+          synth-native checkFuel kernel Γ valid q
+            | Left _ → Left NCFrameNotSigma
+            | Right (NativeInferred T _) →
+                same-scoped T (Sigma D B)
+                  | Nothing → Left NCFrameMismatch
+                  | Just refl →
+                      compare-neutral-context depth whnfFuel checkFuel kernel Γ
+                        valid p q (Sigma D B)
+                        | Left err → Left (NCFramePair err)
+                        | Right pair →
+                            check-neutral-outer checkFuel kernel Γ valid left right A
+                              | Left err → Left err
+                              | Right (OuterTyped source target) →
+                                  Right (ProjectionCompared pair source target)
+            | Right _ → Left NCFrameNotSigma
+      | Right _ → Left NCFrameNotSigma
+
+
+;;; V. Public API: exact raw endpoints and type, context checked first
+
+check-neutral-case-conversion : (depth whnfFuel checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (left right A : Term n) →
+  Either NeutralConversionError
+    (CheckedNeutralCaseEquality kernel Γ left right A)
+check-neutral-case-conversion Z _ _ _ _ _ _ = Left NCFuelExhausted
+check-neutral-case-conversion (S depth) whnfFuel checkFuel kernel Γ left right A =
+  check-native-context checkFuel kernel Γ
+    | Left err → Left (NCContextRejected err)
+    | Right valid →
+        compare-neutral-context depth whnfFuel checkFuel kernel Γ valid
+          left right A
+          | Left err → Left err
+          | Right certificate → Right (NeutralCaseEqualityAccepted certificate)
+
+
+data NeutralConversionReport :: Set
+  NeutralEquality : NeutralConversionReport
+  NeutralDifference : NeutralConversionError → NeutralConversionReport
+
+inspect-neutral-case-conversion : (depth whnfFuel checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (left right A : Term n) → NeutralConversionReport
+inspect-neutral-case-conversion depth whnfFuel checkFuel kernel Γ left right A =
+  check-neutral-case-conversion depth whnfFuel checkFuel kernel Γ left right A
+    | Left err → NeutralDifference err
+    | Right _ → NeutralEquality

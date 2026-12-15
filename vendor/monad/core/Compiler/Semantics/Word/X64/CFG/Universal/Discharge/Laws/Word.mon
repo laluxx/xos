@@ -1,0 +1,364 @@
+;;; Word.mon --- Existing Word64 instruction algebra as checked local laws
+
+:author Laluxx
+:version 0.18.0
+:keywords bitvectors circuit arithmetic two-address effects local preservation
+
+;;; Commentary:
+
+| No new Operation or Instruction type appears here. The only arithmetic
+| meanings are Canonical's Word64 operations and Circuit's 64-wire
+| implementation. The instruction-level read/modify/write semantics
+| belongs to Concrete and its independent obligation to Local.Arithmetic.
+|
+| Cycle 17 constructs locally replayable steps. This cycle factors the
+| finer mathematical obligations that are needed for a universal lemma:
+|
+| (1) source operands are read from the PRE-state, including dest==src;
+| (2) a write touches exactly the named nominal owner;
+| (3) ALU writes invalidate observed flags, MOV retains them;
+| (4) CMP/TEST write no data, and SETcc touches only the destination byte;
+| (5) arithmetic and circuit interpretations agree on the written word.
+|
+| An independently replayed step provides one instance of the above.
+| `UniversalWordStep` below is *not* constructed by replay; it requires
+| identity-typed premises for every admitted concrete state and exact
+| instruction. The hardware and source-to-IR semantic assumptions are
+| separate, as required by translation validation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Local.Footprint
+import Compiler.Semantics.Word.X64.Local.Arithmetic
+import Compiler.Semantics.Word.X64.Local.BitLaws
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.FiniteMap
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Byte
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Word where
+
+
+;;; I. Instruction semantics are classified by observable state effects
+
+data WordEffectClass :: Set
+  CopiesWord : WordEffectClass
+  ComputesWord : WordEffectClass
+  ComparesWords : WordEffectClass
+  TestsWord : WordEffectClass
+  WritesBooleanByte : WordEffectClass
+  NotBodyWord : WordEffectClass
+
+classify-word-step : Instruction → WordEffectClass
+classify-word-step (Move64 _ _) = CopiesWord
+classify-word-step (Move64ToMemory _ _) = CopiesWord
+classify-word-step (MoveImmediate64 _ _) = CopiesWord
+classify-word-step (Add64 _ _) = ComputesWord
+classify-word-step (Sub64 _ _) = ComputesWord
+classify-word-step (Multiply64 _ _) = ComputesWord
+classify-word-step (And64 _ _) = ComputesWord
+classify-word-step (Or64 _ _) = ComputesWord
+classify-word-step (Xor64 _ _) = ComputesWord
+classify-word-step (Neg64 _) = ComputesWord
+classify-word-step (Compare64 _ _) = ComparesWords
+classify-word-step (Test64 _ _) = TestsWord
+classify-word-step (SetLowByte _ _) = WritesBooleanByte
+classify-word-step _ = NotBodyWord
+
+class-equal? : WordEffectClass → WordEffectClass → Bool
+class-equal? CopiesWord CopiesWord = True
+class-equal? ComputesWord ComputesWord = True
+class-equal? ComparesWords ComparesWords = True
+class-equal? TestsWord TestsWord = True
+class-equal? WritesBooleanByte WritesBooleanByte = True
+class-equal? NotBodyWord NotBodyWord = True
+class-equal? _ _ = False
+
+
+;;; II. Semantic preservation laws of each admitted instruction family
+
+flags-expected? : WordEffectClass → ConcreteState → ConcreteState → Bool
+flags-expected? CopiesWord before after = flags-preserved? before after
+flags-expected? ComputesWord _ after =
+  flag-knowledge-equal? (concrete-flags after) UntrackedFlags
+flags-expected? ComparesWords _ after =
+  concrete-flags after
+    | ComparisonFlags _ = True
+    | _ = False
+flags-expected? TestsWord _ after =
+  concrete-flags after
+    | TestFlags _ = True
+    | _ = False
+flags-expected? WritesBooleanByte before after = flags-preserved? before after
+flags-expected? NotBodyWord _ _ = False
+
+writes-word-register? : DataExpectation → GPR → Bool
+writes-word-register? (ExpectRegister dest _) register = register=? dest register
+writes-word-register? _ _ = False
+
+writes-word-memory? : DataExpectation → Memory → Bool
+writes-word-memory? (ExpectMemory dest _) address = memory=? dest address
+writes-word-memory? _ _ = False
+
+has-no-data-write? : DataExpectation → Bool
+has-no-data-write? ExpectNoDataWrite = True
+has-no-data-write? _ = False
+
+check-nodata-word-family : WordEffectClass → DataExpectation → Bool
+check-nodata-word-family ComparesWords expected = has-no-data-write? expected
+check-nodata-word-family TestsWord expected = has-no-data-write? expected
+check-nodata-word-family NotBodyWord _ = False
+check-nodata-word-family _ _ = True
+
+
+;;; III. Pre-state evaluation is independently witnessed
+
+data CapturedOperand :: Set
+  CapturedUnary : GPR → Word64 → CapturedOperand
+  CapturedBinary : GPR → WordSource → Word64 → Word64 → CapturedOperand
+  CapturedMove : WordSource → Word64 → CapturedOperand
+  CapturedStore : GPR → Word64 → CapturedOperand
+  CapturedNoInput : CapturedOperand
+
+data CaptureFault :: Set
+  CaptureRegisterError : ConcreteError → CaptureFault
+  CaptureSourceError : ConcreteError → CaptureFault
+
+capture-pair : GPR → WordSource → ConcreteState →
+               Either CaptureFault CapturedOperand
+capture-pair register source state =
+  read-concrete-register register state
+    | Left err = Left (CaptureRegisterError err)
+    | Right left =
+        read-concrete-source source state
+          | Left err = Left (CaptureSourceError err)
+          | Right right =
+              Right (CapturedBinary register source left right)
+
+capture-unary : GPR → ConcreteState → Either CaptureFault CapturedOperand
+capture-unary register state =
+  read-concrete-register register state
+    | Left err = Left (CaptureRegisterError err)
+    | Right input = Right (CapturedUnary register input)
+
+capture-source : WordSource → ConcreteState → Either CaptureFault CapturedOperand
+capture-source source state =
+  read-concrete-source source state
+    | Left err = Left (CaptureSourceError err)
+    | Right input = Right (CapturedMove source input)
+
+capture-store : GPR → ConcreteState → Either CaptureFault CapturedOperand
+capture-store register state =
+  read-concrete-register register state
+    | Left err = Left (CaptureRegisterError err)
+    | Right input = Right (CapturedStore register input)
+
+capture-input : Instruction → ConcreteState →
+                Either CaptureFault CapturedOperand
+capture-input (Move64 _ source) state = capture-source source state
+capture-input (Move64ToMemory _ source) state = capture-store source state
+capture-input (MoveImmediate64 _ _) _ = Right CapturedNoInput
+capture-input (Add64 r source) state = capture-pair r source state
+capture-input (Sub64 r source) state = capture-pair r source state
+capture-input (Multiply64 r source) state = capture-pair r source state
+capture-input (And64 r source) state = capture-pair r source state
+capture-input (Or64 r source) state = capture-pair r source state
+capture-input (Xor64 r source) state = capture-pair r source state
+capture-input (Neg64 r) state = capture-unary r state
+capture-input (Compare64 r source) state = capture-pair r source state
+capture-input (Test64 r _) state = capture-unary r state
+capture-input (SetLowByte _ r) state = capture-unary r state
+capture-input _ _ = Right CapturedNoInput
+
+capture-equal? : CapturedOperand → CapturedOperand → Bool
+capture-equal? (CapturedUnary a x) (CapturedUnary b y) =
+  register=? a b and word-equal? x y
+capture-equal? (CapturedBinary a sx x y) (CapturedBinary b sy u v) =
+  register=? a b and word-source=? sx sy and
+  word-equal? x u and word-equal? y v
+capture-equal? (CapturedMove sx x) (CapturedMove sy y) =
+  word-source=? sx sy and word-equal? x y
+capture-equal? (CapturedStore a x) (CapturedStore b y) =
+  register=? a b and word-equal? x y
+capture-equal? CapturedNoInput CapturedNoInput = True
+capture-equal? _ _ = False
+
+
+;;; IV. An admitted concrete step contains independent algebra evidence
+
+data CheckedWordStep :: Set
+  WordStep : Instruction → ConcreteState → ConcreteState →
+             CapturedOperand → DataExpectation → WordEffectClass →
+             CheckedWordStep
+
+word-step-instruction : CheckedWordStep → Instruction
+word-step-instruction (WordStep i _ _ _ _ _) = i
+
+word-step-before : CheckedWordStep → ConcreteState
+word-step-before (WordStep _ before _ _ _ _) = before
+
+word-step-after : CheckedWordStep → ConcreteState
+word-step-after (WordStep _ _ after _ _ _) = after
+
+word-step-capture : CheckedWordStep → CapturedOperand
+word-step-capture (WordStep _ _ _ captured _ _) = captured
+
+word-step-expectation : CheckedWordStep → DataExpectation
+word-step-expectation (WordStep _ _ _ _ expected _) = expected
+
+word-step-class : CheckedWordStep → WordEffectClass
+word-step-class (WordStep _ _ _ _ _ cls) = cls
+
+
+data WordStepFault :: Set
+  InvalidWordEntry : WordStepFault
+  NonBodyInstruction : Instruction → WordStepFault
+  FailedRead : CaptureFault → WordStepFault
+  FailedExecution : ConcreteError → WordStepFault
+  FailedCircuitObligation : AlgebraError → WordStepFault
+  UnexpectedFlagEffect : WordStepFault
+  UnexpectedDataEffect : WordStepFault
+  ChangedDomain : WordStepFault
+  ForgedInstructionWitness : WordStepFault
+  ForgedInputWitness : WordStepFault
+  ForgedResultWitness : WordStepFault
+  ForgedExpectationWitness : WordStepFault
+  ForgedFlagWitness : WordStepFault
+
+check-word-step : Instruction → ConcreteState →
+                  Either WordStepFault CheckedWordStep
+check-word-step instruction before
+  | not (well-owned-state? before) = Left InvalidWordEntry
+  | class-equal? (classify-word-step instruction) NotBodyWord =
+      Left (NonBodyInstruction instruction)
+  | otherwise =
+      capture-input instruction before
+        | Left err = Left (FailedRead err)
+        | Right captured =
+            concrete-step instruction before
+              | Left err = Left (FailedExecution err)
+              | Right after =
+                  check-algebra instruction before after
+                    | Left err = Left (FailedCircuitObligation err)
+                    | Right expected
+                      | not (flags-expected?
+                          (classify-word-step instruction) before after) =
+                          Left UnexpectedFlagEffect
+                      | not (check-nodata-word-family
+                          (classify-word-step instruction) expected) =
+                          Left UnexpectedDataEffect
+                      | not (same-register-domain? before after and
+                          same-memory-domain? before after) =
+                          Left ChangedDomain
+                      | otherwise =
+                          Right (WordStep instruction before after captured
+                                    expected (classify-word-step instruction))
+
+
+;;; V. Exact certificate readback, including the PRE-state operands
+
+readback-word-step : CheckedWordStep → Either WordStepFault CheckedWordStep
+readback-word-step
+  (WordStep instruction before after captured expected cls) =
+    check-word-step instruction before
+      | Left err = Left err
+      | Right replay
+        | not (concrete-state-equal? after (word-step-after replay)) =
+            Left ForgedResultWitness
+        | not (capture-equal? captured (word-step-capture replay)) =
+            Left ForgedInputWitness
+        | not (expected-write-equal? expected
+                (word-step-expectation replay)) =
+            Left ForgedExpectationWitness
+        | not (class-equal? cls (word-step-class replay)) =
+            Left ForgedFlagWitness
+        | otherwise = Right replay
+
+
+;;; VI. Two-address alias checks, including aliasing the old destination
+
+aliasing-source? : Instruction → Bool
+aliasing-source? (Add64 r (FromGPR s)) = register=? r s
+aliasing-source? (Sub64 r (FromGPR s)) = register=? r s
+aliasing-source? (Multiply64 r (FromGPR s)) = register=? r s
+aliasing-source? (And64 r (FromGPR s)) = register=? r s
+aliasing-source? (Or64 r (FromGPR s)) = register=? r s
+aliasing-source? (Xor64 r (FromGPR s)) = register=? r s
+aliasing-source? _ = False
+
+check-aliased-capture : CheckedWordStep → Bool
+check-aliased-capture step =
+  word-step-capture step
+    | CapturedBinary destination (FromGPR source) left right =
+        not (register=? destination source) or word-equal? left right
+    | _ = True
+
+check-old-value-preservation : CheckedWordStep → Bool
+check-old-value-preservation step =
+  capture-input (word-step-instruction step) (word-step-before step)
+    | Left _ = False
+    | Right replay = capture-equal? replay (word-step-capture step)
+
+
+;;; VII. Useful closed expression-level identities
+
+| These are equations of CONCRETE state constructors and do not assume
+| the correctness of any external instruction selector.
+
+flags-write-keeps-registers :
+  (state : ConcreteState) → (flags : FlagKnowledge) →
+  concrete-registers (update-concrete-flags flags state) ≡
+    concrete-registers state
+flags-write-keeps-registers _ _ = refl
+
+flags-write-keeps-memory :
+  (state : ConcreteState) → (flags : FlagKnowledge) →
+  concrete-memory (update-concrete-flags flags state) ≡
+    concrete-memory state
+flags-write-keeps-memory _ _ = refl
+
+flag-replacement-observation :
+  (state : ConcreteState) → (flags : FlagKnowledge) →
+  concrete-flags (update-concrete-flags flags state) ≡ flags
+flag-replacement-observation _ _ = refl
+
+
+;;; VIII. Formal universal obligation: no elevation from tests
+
+data UniversalWordStep (instruction : Instruction) :: Set
+  WordAllStates :
+    ((before after : ConcreteState) →
+      valid-concrete-state? before ≡ True →
+      concrete-step instruction before ≡ Right after →
+      (expected : DataExpectation) →
+      expected-write instruction before ≡ Right expected →
+      check-expected-value expected after ≡ Right ()) →
+    UniversalWordStep instruction
+
+universal-result-conservation :
+  {instruction : Instruction} →
+  UniversalWordStep instruction →
+  (before after : ConcreteState) →
+  valid-concrete-state? before ≡ True →
+  concrete-step instruction before ≡ Right after →
+  (expected : DataExpectation) →
+  expected-write instruction before ≡ Right expected →
+  check-expected-value expected after ≡ Right ()
+universal-result-conservation (WordAllStates proof) before after admissible
+  executed expected calculated =
+    proof before after admissible executed expected calculated
+
+| A WordAllStates constructor is usable ONLY by supplying its universal
+| identity-typed premise. The finite check-word-step cannot fabricate it.

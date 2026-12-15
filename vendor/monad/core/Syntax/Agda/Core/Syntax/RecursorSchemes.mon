@@ -1,0 +1,288 @@
+;;; RecursorSchemes.mon --- Original-syntax induction hypotheses and finite unfoldings
+
+:author Laluxx
+:version 0.1.0
+:keywords dependent-recursor pointwise-hypotheses scoped-telescopes finite-unfolding
+
+;;; Commentary:
+
+  A recursive field =children : Π a : A. D= contributes the hypothesis
+  =Π a : A. P (children a)=. Applying =P= to =children= itself is ill typed.
+  The graph below retains every original binder and application. A whole
+  self-free field contributes no hypothesis; unsupported occurrences reject.
+
+  Method telescopes place ALL original fields before their hypotheses.
+  This preserves dependencies among later fields without pretending that an
+  inserted hypothesis was part of the original constructor context. Pending
+  goals and values are weakened whenever a genuine field binder is crossed.
+
+  This module constructs only the existing =Term n=. Its finite unfolding
+  has an explicit seed; depth zero is that seed, not unbounded induction.
+  KernelRecursorChecking separately checks every generated type and term.
+  No fixed-point term, new recursor AST or typing rule is introduced.
+
+  Research: the generic induction/All construction in The Gentle Art of
+  Levitation motivates pointwise hypotheses. This is a bounded syntax
+  elaboration over Monad's original signatures, not a port of its universe.
+  https://jmchapman.io/papers/levitation.pdf
+  https://agda.readthedocs.io/en/latest/language/data-types.html#strict-positivity
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Data.Fin
+import Data.Maybe
+import Data.Nat
+import Logic.Derivation.ContextMorphisms
+import Logic.Derivation.ScopedKernel
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Rules.SignatureMembership
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Syntax.RecursorSchemes where
+
+
+;;; I. Pointwise goals have a structural graph, not a supplied type annotation
+
+data RecursorHypothesis :: Nat → Term (S n) → Term n → Term n → Term n → Set
+  HypothesisSelf : (value : Term n) →
+    RecursorHypothesis family motive (Global family) value
+      (instantiate n motive value)
+  HypothesisFunction : (A : Term n) → NoSelf family A →
+    RecursorHypothesis family (weaken-motive n motive) B
+      (App (weaken n value) (V FZ)) goal →
+    RecursorHypothesis family motive (SCProduct A B) value (SCProduct A goal)
+
+
+data SomeRecursorHypothesis :: Nat → Term (S n) → Term n → Term n → Set
+  HypothesisAbsent : NoSelf family A → SomeRecursorHypothesis family motive A value
+  HypothesisPresent : (goal : Term n) → RecursorHypothesis family motive A value goal →
+    SomeRecursorHypothesis family motive A value
+
+
+data RecursorSchemeError :: Set
+  RecursorUnsupportedField : RecursorSchemeError
+  RecursorWrongReturn : RecursorSchemeError
+  RecursorSchemeMissingMethod : RecursorSchemeError
+  RecursorSchemeExtraMethod : RecursorSchemeError
+  RecursorSchemeMethodOrder : RecursorSchemeError
+  RecursorUnfoldBudget : RecursorSchemeError
+
+
+mutual
+  recursor-hypothesis : (n : Nat) → (family : Nat) → (motive : Term (S n)) →
+    (domain : Term n) → (value : Term n) →
+    Either RecursorSchemeError
+      (SomeRecursorHypothesis family motive domain value)
+  recursor-hypothesis n family motive domain value =
+    decide-no-self family domain
+      | Just absent → Right (HypothesisAbsent absent)
+      | Nothing → recursive-hypothesis n family motive domain value
+
+  recursive-hypothesis : (n : Nat) → (family : Nat) → (motive : Term (S n)) →
+    (domain : Term n) → (value : Term n) →
+    Either RecursorSchemeError
+      (SomeRecursorHypothesis family motive domain value)
+  recursive-hypothesis n family motive (Global id) value =
+    equal-nat family id
+      | Nothing → Left RecursorUnsupportedField
+      | Just refl → Right (HypothesisPresent (instantiate n motive value)
+          (HypothesisSelf value))
+  recursive-hypothesis n family motive (SCProduct domain codomain) value =
+    decide-no-self family domain
+      | Nothing → Left RecursorUnsupportedField
+      | Just absent →
+          (recursor-hypothesis (S n) family (weaken-motive n motive) codomain
+            (App (weaken n value) (V FZ)))
+            | Left err → Left err
+            | Right (HypothesisAbsent codomain) →
+                Right (HypothesisAbsent (NoPi absent codomain))
+            | Right (HypothesisPresent goal proof) →
+                Right
+                  (HypothesisPresent (SCProduct domain goal)
+                    (HypothesisFunction domain absent proof))
+  recursive-hypothesis _ _ _ _ _ = Left RecursorUnsupportedField
+
+
+| The candidate recursive function is a REAL ordinary term parameter.
+| This constructs its pointwise application; typing is checked later.
+hypothesis-witness : (n : Nat) → RecursorHypothesis family motive domain value goal →
+  Term n → Term n
+hypothesis-witness n (HypothesisSelf value) recursive = App recursive value
+hypothesis-witness n (HypothesisFunction domain _ proof) recursive =
+  Lam domain (hypothesis-witness (S n) proof (weaken n recursive))
+
+
+;;; II. Original field binders precede generated hypothesis binders
+
+weaken-recursor-terms : (n : Nat) → List (Term n) → List (Term (S n))
+weaken-recursor-terms n [] = []
+weaken-recursor-terms n (x ∷ xs) = weaken n x ∷ weaken-recursor-terms n xs
+
+
+close-hypothesis-goals : (n : Nat) → List (Term n) → Term n → Term n
+close-hypothesis-goals n [] result = result
+close-hypothesis-goals n (goal ∷ goals) result =
+  (SCProduct goal (close-hypothesis-goals (S n) (weaken-recursor-terms n goals) (weaken n result)))
+
+
+build-method-goal : (n : Nat) → (family : Nat) → Constructor n → Term (S n) →
+  List (Term n) → List (Term n) → Either RecursorSchemeError (Term n)
+build-method-goal n family (Returns id name result) motive arguments hypotheses =
+  same-scoped result (Global family)
+    | Nothing → Left RecursorWrongReturn
+    | Just refl → Right (close-hypothesis-goals n hypotheses
+        (instantiate n motive (Con id arguments)))
+build-method-goal n family (Takes p rest) motive arguments hypotheses =
+  (recursor-hypothesis (S n) family (weaken-motive n motive) (weaken n (parameter-type p)) (V FZ))
+    | Left err → Left err
+    | Right (HypothesisAbsent _) →
+        (build-method-goal (S n) family rest (weaken-motive n motive)
+          (weaken-recursor-terms n arguments ++ [V FZ])
+          (weaken-recursor-terms n hypotheses))
+          | Left err → Left err
+          | Right tail → Right (SCProduct (parameter-type p) tail)
+    | Right (HypothesisPresent goal _) →
+        (build-method-goal (S n) family rest (weaken-motive n motive)
+          (weaken-recursor-terms n arguments ++ [V FZ])
+          (weaken-recursor-terms n hypotheses ++ [goal]))
+          | Left err → Left err
+          | Right tail → Right (SCProduct (parameter-type p) tail)
+
+
+constructor-method-goal : Nat → Constructor Z → Term (S Z) →
+  Either RecursorSchemeError (Term Z)
+constructor-method-goal family constructor motive =
+  (build-method-goal Z family constructor motive [] [])
+
+
+;;; III. The one-step functional is an ordinary lambda/case expression
+
+build-method-branch : (n : Nat) → (family : Nat) → Constructor n → Term (S n) →
+  (recursive : Term n) → (method-term : Term n) → List (Term n) → List (Term n) →
+  Either RecursorSchemeError (Term n)
+build-method-branch n family (Returns id name result) motive recursive method-term args ihs =
+  same-scoped result (Global family)
+    | Nothing → Left RecursorWrongReturn
+    | Just refl → Right (apply-arguments (apply-arguments method-term args) ihs)
+build-method-branch n family (Takes p rest) motive recursive method-term args ihs =
+  (recursor-hypothesis (S n) family (weaken-motive n motive) (weaken n (parameter-type p)) (V FZ))
+    | Left err → Left err
+    | Right (HypothesisAbsent _) →
+        (build-method-branch (S n) family rest (weaken-motive n motive)
+          (weaken n recursive) (weaken n method-term)
+          (weaken-recursor-terms n args ++ [V FZ])
+          (weaken-recursor-terms n ihs))
+          | Left err → Left err
+          | Right body → Right (Lam (parameter-type p) body)
+    | Right (HypothesisPresent _ proof) →
+        (build-method-branch (S n) family rest (weaken-motive n motive)
+          (weaken n recursive) (weaken n method-term)
+          (weaken-recursor-terms n args ++ [V FZ])
+          (weaken-recursor-terms n ihs ++
+            [hypothesis-witness (S n) proof (weaken n recursive)]))
+          | Left err → Left err
+          | Right body → Right (Lam (parameter-type p) body)
+
+
+open-recursor-motive : (n : Nat) → Term (S Z) → Term (S n)
+open-recursor-motive n motive = rename (lift-renaming (empty-renaming n)) motive
+
+
+data RecursorMethod :: Set
+  RecursorMethodEntry : Nat → Term Z → RecursorMethod
+
+
+recursor-method-list : List (Nat, Term Z) → List RecursorMethod
+recursor-method-list [] = []
+recursor-method-list ((wanted, method-term) ∷ rest) =
+  RecursorMethodEntry wanted method-term ∷ recursor-method-list rest
+
+
+recursor-branches : (n : Nat) → (family : Nat) →
+  List (Constructor Z) → Term (S n) →
+  Term n → List RecursorMethod →
+  Either RecursorSchemeError (List (Nat, Term n))
+recursor-branches n family [] _ _ [] = Right []
+recursor-branches n family [] _ _ (_ ∷ _) = Left RecursorSchemeExtraMethod
+recursor-branches n family (_ ∷ _) _ _ [] = Left RecursorSchemeMissingMethod
+recursor-branches n family (c ∷ cs) motive recursive
+  (RecursorMethodEntry wanted method-term ∷ methods) =
+  nat-equal? wanted (constructor-id c)
+    | False → Left RecursorSchemeMethodOrder
+    | True →
+        (build-method-branch n family (rename-constructor (empty-renaming n) c)
+          motive recursive (embed-closed n method-term) [] [])
+          | Left err → Left err
+          | Right body →
+              (recursor-branches n family cs motive recursive methods)
+                | Left err → Left err
+                | Right rest →
+                    Right ((constructor-id c, body) ∷ rest)
+
+
+recursor-type : Nat → Term (S Z) → Term Z
+recursor-type family motive = SCProduct (Global family) motive
+
+
+recursor-step-type-from : Term Z → Term Z
+recursor-step-type-from recursor =
+  SCProduct recursor (embed-closed (S Z) recursor)
+
+
+recursor-step-type : Nat → Term (S Z) → Term Z
+recursor-step-type family motive =
+  recursor-step-type-from (recursor-type family motive)
+
+
+recursor-step : Nat → List (Constructor Z) → Term (S Z) → List (Nat, Term Z) →
+  Either RecursorSchemeError (Term Z)
+recursor-step family constructors motive methods =
+  (recursor-branches (S (S Z)) family constructors
+    (open-recursor-motive (S (S Z)) motive) (V (FS FZ))
+    (recursor-method-list methods))
+    | Left err → Left err
+    | Right branches →
+        Right
+          (Lam (recursor-type family motive)
+            (Lam (Global family)
+              (Case (V FZ)
+                (open-recursor-motive (S (S Z)) motive)
+                branches)))
+
+
+;;; IV. Finite iteration retains its exact seed and iteration depth
+
+data RecursorUnfold :: Term Z → Term Z → Nat → Term Z → Set
+  UnfoldZero : RecursorUnfold step seed Z seed
+  UnfoldSuccess : RecursorUnfold step seed depth previous →
+    RecursorUnfold step seed (S depth) (App step previous)
+
+
+data SomeRecursorUnfold :: Term Z → Term Z → Nat → Set
+  RecursorUnfolded : (function : Term Z) → RecursorUnfold step seed depth function →
+    SomeRecursorUnfold step seed depth
+
+
+unfold-recursor-next : (step : Term Z) → (seed : Term Z) → (depth : Nat) →
+  Either RecursorSchemeError (SomeRecursorUnfold step seed depth) →
+  Either RecursorSchemeError (SomeRecursorUnfold step seed (S depth))
+unfold-recursor-next _ _ _ (Left err) = Left err
+unfold-recursor-next step _ _ (Right (RecursorUnfolded previous proof)) =
+  Right (RecursorUnfolded (App step previous) (UnfoldSuccess proof))
+
+
+unfold-recursor : (budget : Nat) → (depth : Nat) →
+  (step : Term Z) → (seed : Term Z) →
+  Either RecursorSchemeError (SomeRecursorUnfold step seed depth)
+unfold-recursor _ Z step seed = Right (RecursorUnfolded seed UnfoldZero)
+unfold-recursor Z (S _) _ _ = Left RecursorUnfoldBudget
+unfold-recursor (S budget) (S depth) step seed =
+  (unfold-recursor-next step seed depth (unfold-recursor budget depth step seed))

@@ -1,0 +1,185 @@
+;;; Layout.mon --- Relocatable object placement without forged kernel sources
+:author Laluxx
+:version 0.21.0
+:keywords compiler object code ELF64 layout checked source correspondence
+
+;;; Commentary:
+|
+| The Cycle 16 layout takes KernelCompiledObject, which carries the original
+| dependent-kernel representation contract of Cycle 15. A newly generated
+| Unit program has a different source-to-target relation. This module uses
+| the verified RuntimeHIR object's actual ELF payload and the shared
+| LinkUnit representation, WITHOUT constructing any KernelCompiledObject.
+|
+| Every object is rechecked against the exact function in its source-driven
+| schedule. Alignment and text placement are deterministic. The common
+| relocated-image auditor enforces overlap exclusion and code-frame
+| preservation; this module does not duplicate its arithmetic.
+
+;;; Code:
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.Bytes
+import Compiler.Driver.RuntimeHIR
+import Compiler.Format.ELF64.Write
+import Compiler.Bootstrap.Interface
+import Compiler.Bootstrap.Driver
+import Compiler.Bootstrap.ObjectLink
+import Compiler.Bootstrap.Link.Model
+import Compiler.Bootstrap.Link.Layout
+import Compiler.Bootstrap.CoreText.Word.Model
+import Compiler.Bootstrap.CoreText.Word.Backend
+import Compiler.Bootstrap.CoreText.Word.Executable.Model
+
+module Compiler.Bootstrap.CoreText.Word.Executable.Layout where
+
+
+;;; I. The object retains the source for its complete lifetime
+
+object-source-runtime : BootstrapObject → RuntimeFunction
+object-source-runtime object =
+  unit-source (bootstrap-object-source object)
+
+object-payload : BootstrapObject → ByteVector
+object-payload object =
+  elf-text-bytes (object-elf (bootstrap-object-native object))
+
+object-claims : BootstrapObject → List ExternalRelocation
+object-claims object =
+  elf-relocations (object-elf (bootstrap-object-native object))
+
+
+;;; II. A forged object never becomes a positioned object
+
+check-unit-layout-object : BootstrapObject → Either UnitExecutableError ()
+check-unit-layout-object object =
+  let source = object-source-runtime object in
+  let name = runtime-owner source in
+  if not (primStringEquality name (bootstrap-object-name object))
+  then Left (ExecutableWrongSource name)
+  else check-bootstrap-object source (bootstrap-object-native object)
+    | Left error = Left (ExecutableObjectRejected name error)
+    | Right _ =
+        if length (object-payload object) == 0 or
+           not (valid-octets? (object-payload object))
+        then Left (ExecutableCodeChanged name)
+        else Right ()
+
+
+;;; III. Place an immutable object on a 16-byte x86 function boundary
+
+place-unit-object : BootstrapObject → ByteVector →
+  Either UnitExecutableError (LinkUnit, ByteVector)
+place-unit-object object before =
+  check-unit-layout-object object
+    | Left error = Left error
+    | Right _ =
+        pad-to linux-function-alignment before
+          | Left error = Left (ExecutableLayoutRejected (LinkLayoutFailed error))
+          | Right aligned =
+              let code = object-payload object in
+              let runtime = object-source-runtime object in
+              let unit = PositionedObject (runtime-owner runtime) runtime
+                           code (object-claims object) (length aligned) in
+              Right (unit, aligned ++ code)
+
+
+;;; IV. Construct a layout, preserving each actual bootstrap object
+
+place-unit-objects : List BootstrapObject → ByteVector →
+  Either UnitExecutableError LinkLayout
+place-unit-objects [] current = Right (TextLayout [] current)
+place-unit-objects (object ∷ rest) current =
+  place-unit-object object current
+    | Left error = Left error
+    | Right (one, extended) =
+        place-unit-objects rest extended
+          | Left error = Left error
+          | Right (TextLayout units complete) =
+              Right (TextLayout (one ∷ units) complete)
+
+
+;;; V. An accepted bundle is not trusted merely because of its constructor
+
+check-object-bundle : UnitWordObjects → Either UnitExecutableError ()
+check-object-bundle packaged =
+  let program = UnitWordObjects.original-program packaged in
+  let manifest = UnitWordProgram.runtime-manifest program in
+  let bundle = UnitWordObjects.compiled-bundle packaged in
+  verify-bootstrap-bundle manifest bundle
+    | Left error = Left (ExecutableBundleRejected error)
+    | Right _ =
+        if not (bundle-is-closed? bundle)
+        then Left (ExecutableWrongSource "host-world")
+        else if length (bundle-objects bundle) /=
+                length (UnitWordProgram.source-functions program)
+             then Left (ExecutableWrongObjectCount
+                        (length (UnitWordProgram.source-functions program))
+                        (length (bundle-objects bundle)))
+             else Right ()
+
+
+;;; VI. Independently compare an installed unit to the original source
+
+lookup-original-function : String → List UnitWordFunction →
+                           Maybe UnitWordFunction
+lookup-original-function _ [] = Nothing
+lookup-original-function name (first ∷ rest) =
+  if primStringEquality name
+       (runtime-owner (UnitWordFunction.runtime-function first))
+  then Just first
+  else lookup-original-function name rest
+
+source-positioned-unit? : LinkUnit → List UnitWordFunction → Bool
+source-positioned-unit? installed sources =
+  lookup-original-function (positioned-name installed) sources
+    | Nothing = False
+    | Just original =
+        runtime-source-identical?
+          (positioned-runtime installed)
+          (UnitWordFunction.runtime-function original)
+
+all-positioned-source-units? : List LinkUnit → List UnitWordFunction → Bool
+all-positioned-source-units? [] _ = True
+all-positioned-source-units? (installed ∷ rest) sources =
+  source-positioned-unit? installed sources and
+  all-positioned-source-units? rest sources
+
+
+;;; VII. No shadowing, overlapping code or silent arbitrary padding
+
+layout-unit-word-objects : UnitWordObjects →
+  Either UnitExecutableError LinkLayout
+layout-unit-word-objects packaged =
+  check-object-bundle packaged
+    | Left error = Left error
+    | Right _ =
+        place-unit-objects
+          (bundle-objects (UnitWordObjects.compiled-bundle packaged))
+          linux-entry-trampoline
+          | Left error = Left error
+          | Right layout =
+              first-duplicate-link-unit (layout-units layout)
+                | Just duplicate = Left (ExecutableDuplicateFunction duplicate)
+                | Nothing =
+                    if not (layout-readback-valid? layout)
+                    then Left (ExecutableLayoutRejected (LinkImageInvalid 0))
+                    else if not (all-positioned-source-units?
+                              (layout-units layout)
+                              (UnitWordProgram.source-functions
+                                (UnitWordObjects.original-program packaged)))
+                         then Left (ExecutableWrongSource "source-manifest")
+                         else Right layout
+
+
+;;; VIII. This is an ELF layout verifier, not a source evaluation proof
+|
+| The independent source/Core/RuntimeHIR replay is performed by the public
+| driver; object validation is repeated even on the direct Layout interface.
+| A caller may ask to link object bytes with manually constructed records,
+| but it cannot obtain an accepted public executable from that alone.

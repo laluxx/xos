@@ -1,0 +1,414 @@
+;;; Schema.mon --- First-class admissible inference-rule schemas and their instances
+
+:author   Laluxx
+:version  0.4.0
+:keywords rule-schema inference proof-instance GADT typed-premises dependent-indices reflection derivation checker proof-search
+
+;;; Commentary:
+
+ Abstract
+
+ A rule schema is a *reusable inference principle*. An instance identifies
+ its concrete conclusion Γ ⊢ e : A and carries one certified derivation for
+ each premise. Those are two different objects. A pretty inference bar is a
+ presentation of this structure, not a source of new ambient axioms.
+
+ The existing =Rule= enumerates exactly the admissible introduction/elimination
+ rules of the five-rule object language. =RuleInstance Γ e A= holds a SINGLE
+ application, whose premises are =Derives= witnesses. The type of each
+ constructor forces both the conclusion and the premises to agree; an
+ unchecked instance of =RuleSchema= can never become =RuleInstance=.
+
+ We do not replicate the kernel or fabricate a value of the sealed ambient
+ =Proof= type. =instantiate= rebuilds an existing =Derives= constructor;
+ =checked-instance= additionally checks the independently reconstructed
+ independent certificate before exposing it for inspection and display.
+
+ The rule-instance discipline
+
+                             i : Member Γ A
+                  ──────────────────────────────────  Variable
+                        Γ ⊢ At A i : A
+
+                                  n : Int
+                  ──────────────────────────────────  IntegerLiteral
+                        Γ ⊢ Constant n : Int
+
+               Γ ⊢ left : Int          Γ ⊢ right : Int
+             ───────────────────────────────────────────  Plus
+                     Γ ⊢ Sum left right : Int
+
+                    Γ ▷ A ⊢ body : B
+             ───────────────────────────────────────────  Lambda
+                    Γ ⊢ Binder A body : A → B
+
+              Γ ⊢ function : A → B      Γ ⊢ argument : A
+             ───────────────────────────────────────────  Application
+                       Γ ⊢ Call function argument : B
+
+ For a rule with premises, the instance constructor takes precisely those
+ premises as already indexed =Derives= values. For a rule without premises,
+ the constructor carries only the data required by its conclusion. No
+ rule is admitted through an arbitrary =String= name or =Bool= predicate.
+
+ The *premises of an instance* are first-class =Judgment= descriptions,
+ reconstructed through quote-context and quote-expression. The certified
+ children themselves remain within its indexed constructor fields. This
+ makes inspection safe, while preventing pretty-printing or reflection from
+ increasing the set of derivable judgments.
+
+ Search constrained by a selected rule
+
+ =SchemaRequest= packages a first-class goal, an expected root schema and a
+ finite search budget. =solve-schema= runs the judgment-indexed checked search, then
+ tests the actual root constructor against the requested schema. Failure to
+ match the root is =WrongRoot=; a failed proof search retains its original
+ reason, including =OutOfFuel=. A root filter changes neither the typing
+ judgment nor the admissible rules; it is a query on a checked certificate.
+
+ The rule name is NOT used to build the certificate: it is classified from
+ the successfully constructed derivation. Such inspection is sound only if
+ the native compiler enforces the dependent GADT result indices.
+
+ Bidirectional synthesis boundary
+
+ This module operates on the small, fully typed =JudgedExpr Γ= language. It
+ does not add arbitrary mathematical axioms. Extensible schema declarations
+ for other theories will require a checked admissibility derivation relative
+ to a fixed trusted calculus. In particular, the inference bar itself may
+ eventually be reader syntax for building *this* structured data, but raw
+ Unicode diagram text is not presently recognized by monadc.
+
+ The intended reader pipeline is:
+
+   schema text → captures with scopes/spans → typed premise/conclusion AST
+               → admissibility evidence → RuleInstance Γ e A → Derives Γ e A
+
+ The arrows describe future elaboration obligations, not current parser
+ behavior. A user-defined declaration may name and combine admitted rules;
+ it may not extend the trusted set of primitive conclusions merely by
+ writing a bar. First-class proof search is a value-level computation, not
+ a permission to turn unsuccessful search into logical negation.
+
+ Source quality and conformance
+
+ This executable-paper layer uses minimal named constructor equations; no
+ ornamental = is introduced before pattern branches. Public comments use
+ Org =...= emphasis, and inference trees are centered with Unicode ─── bars.
+ Pure Monad code supplies all constructors, checks, search and formatting.
+ Native monadc compilation is a separate release gate and has not been run.
+
+;;; Navigation:
+
+  Schema · first-class admissible inference
+  ├─ Admissible rule codes and schema descriptions
+  ├─ Indexed one-step applications and premise objects
+  ├─ Canonical derivation reconstruction
+  ├─ Independent certificate inspection
+  ├─ First-class root-constrained proof search
+  ├─ Unicode rule presentation
+  └─ Equational acceptance
+
+;;; Code:
+
+import Data.Bool
+import Data.Eq
+import Data.Tuple
+import Text.Format
+import Text.Show
+import Logic.Derivation
+import Logic.Derivation.Indexed
+import Logic.Derivation.Judgment
+
+module Logic.Derivation.Schema where
+  :types
+    RuleInstance SchemaRequest SchemaOutcome SchemaFailure
+  :constructors
+    ByVariable ByInteger ByPlus ByLambda ByApplication
+    AskSchema SchemaSolved SchemaRejected WrongRoot SearchFailed
+  :schemas
+    schema-equal? schema-arity schema-description render-schema-diagram
+  :instances
+    instantiate instance-schema instance-premises instance-conclusion
+    checked-instance render-instance
+  :search
+    ask-schema solve-schema render-schema-outcome
+  :examples
+    example-plus-instance example-schema-request example-schema-tree
+  :unexported
+    root-schema
+
+
+;;; Admissible schemas reuse the existing Rule and RuleSchema objects
+
+| =Rule= and =RuleSchema= are defined by =Logic.Derivation=. There is one
+| finite vocabulary and one source-of-truth for the mathematical rulebar.
+| We add only typed instance construction and simple structural observers.
+schema-arity : Rule → Int
+schema-arity VariableRule = 0
+schema-arity IntegerRule = 0
+schema-arity PlusRule = 2
+schema-arity LambdaRule = 1
+schema-arity ApplicationRule = 2
+
+
+schema-equal? : Rule → Rule → Bool
+schema-equal? VariableRule VariableRule = True
+schema-equal? IntegerRule IntegerRule = True
+schema-equal? PlusRule PlusRule = True
+schema-equal? LambdaRule LambdaRule = True
+schema-equal? ApplicationRule ApplicationRule = True
+schema-equal? _ _ = False
+
+
+schema-description : Rule → String
+schema-description code = render-schema (rule-schema code)
+
+
+| The existing =render-schema= centers the premise and conclusion over the
+| Unicode bar using Unicode scalar widths. This module reuses it verbatim.
+render-schema-diagram : Rule → String
+render-schema-diagram code = render-schema (rule-schema code)
+
+
+instance Show Rule
+  render code -> render-schema-diagram code
+
+
+;;; Typed one-step schema instances
+
+| Each constructor has an EXACT conclusion and holds derivations of EXACT
+| premises. The recursive proof tree need not be rebuilt by a macro or an
+| untyped pattern substitution. An instance can be stored or inspected like
+| ordinary data while retaining its dependent type indices.
+;;; I. Mathematical declarations and constructors
+
+data RuleInstance :: (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  ByVariable    : (a : Ty) → (position : Member gamma a) →
+                  RuleInstance gamma (At a position) a
+  ByInteger     : (n : Int) → RuleInstance gamma (Constant n) TInt
+  ByPlus        : (left : JudgedExpr gamma) → (right : JudgedExpr gamma) →
+                  Derives gamma left TInt → Derives gamma right TInt →
+                  RuleInstance gamma (Sum left right) TInt
+  ByLambda      : (domain : Ty) → (body : JudgedExpr (Push domain gamma)) →
+                  (codomain : Ty) → Derives (Push domain gamma) body codomain →
+                  RuleInstance gamma (Binder domain body) (Arrow domain codomain)
+  ByApplication : (function : JudgedExpr gamma) → (argument : JudgedExpr gamma) →
+                  (domain : Ty) → (codomain : Ty) →
+                  Derives gamma function (Arrow domain codomain) →
+                  Derives gamma argument domain →
+                  RuleInstance gamma (Call function argument) codomain
+
+
+| Interpret a one-step instance using ONLY the corresponding constructor
+| of the independently defined indexed calculus. No rule code is trusted.
+instantiate : (gamma : Scope) → (expression : JudgedExpr gamma) →
+                      (ty : Ty) → RuleInstance gamma expression ty →
+                      Derives gamma expression ty
+instantiate _ _ _ (ByVariable a position) = DVariable a position
+instantiate _ _ _ (ByInteger n) = DInteger n
+instantiate _ _ _ (ByPlus left right lhs rhs) = DPlus left right lhs rhs
+instantiate _ _ _ (ByLambda domain body codomain premise) =
+    DLambda domain body codomain premise
+instantiate _ _ _ (ByApplication function argument domain codomain premise-f premise-x) =
+    DApplication function argument domain codomain premise-f premise-x
+
+
+instance-schema : (gamma : Scope) → (expression : JudgedExpr gamma) →
+                          (ty : Ty) → RuleInstance gamma expression ty → Rule
+instance-schema _ _ _ (ByVariable _ _) = VariableRule
+instance-schema _ _ _ (ByInteger _) = IntegerRule
+instance-schema _ _ _ (ByPlus _ _ _ _) = PlusRule
+instance-schema _ _ _ (ByLambda _ _ _ _) = LambdaRule
+instance-schema _ _ _ (ByApplication _ _ _ _ _ _) = ApplicationRule
+
+
+| Inspection reconstructs goals, with the appropriate EXTENDED context for
+| a lambda's premise. The returned list contains descriptions, not proof
+| terms. This separates the readability of the paper from trusted evidence.
+instance-premises : (gamma : Scope) → (expression : JudgedExpr gamma) →
+                            (ty : Ty) → RuleInstance gamma expression ty →
+                            [Judgment]
+instance-premises _ _ _ (ByVariable _ _) = []
+instance-premises _ _ _ (ByInteger _) = []
+instance-premises gamma _ _ (ByPlus left right _ _) =
+    prepend
+      (judgment (quote-context gamma) (quote-expression gamma left) TInt)
+      (prepend
+        (judgment (quote-context gamma) (quote-expression gamma right) TInt)
+        [])
+instance-premises gamma _ _ (ByLambda domain body codomain _) =
+    prepend
+      (judgment (quote-context (Push domain gamma))
+                (quote-expression (Push domain gamma) body) codomain)
+      []
+instance-premises gamma _ _ (ByApplication function argument domain codomain _ _) =
+    prepend
+      (judgment (quote-context gamma) (quote-expression gamma function)
+                (Arrow domain codomain))
+      (prepend
+        (judgment (quote-context gamma) (quote-expression gamma argument) domain)
+        [])
+
+
+define (instance-conclusion [gamma : Scope] [expression : JudgedExpr gamma] [ty : Ty] [step : RuleInstance gamma expression ty] -> Judgment)
+  gamma expression ty step ->
+    judgment (quote-context gamma) (quote-expression gamma expression) ty
+
+
+| Independently checked quotation is the public inspection boundary.
+| The checker does not accept the claimed conclusion of the instance as
+| evidence; it reconstructs a derivation through the existing GADT rules.
+define (checked-instance [gamma : Scope] [expression : JudgedExpr gamma] [ty : Ty] [step : RuleInstance gamma expression ty] -> Derivation?)
+  gamma expression ty step ->
+    checked-evidence gamma expression ty (instantiate gamma expression ty step)
+
+
+define (render-instance [gamma : Scope] [expression : JudgedExpr gamma] [ty : Ty] [step : RuleInstance gamma expression ty] -> String?)
+  gamma expression ty step ->
+    checked-instance gamma expression ty step
+      | nil -> nil
+      | certificate -> render-derivation certificate
+
+
+;;; First-class root-constrained proof search
+
+| The request is merely a proposal: its schema must match the root of an
+| independently checked derivation. Fuel exhaustion remains inconclusive.
+data SchemaRequest :: Set
+  AskSchema : (gamma : Scope) → (expression : JudgedExpr gamma) →
+              (expected : Ty) → Rule → Int → SchemaRequest
+
+
+data SchemaFailure :: Set
+  WrongRoot    : SchemaFailure
+  SearchFailed : SearchFailure → SchemaFailure
+
+
+data SchemaOutcome :: Set
+  SchemaSolved   : (gamma : Scope) → (expression : JudgedExpr gamma) →
+                   (expected : Ty) → Derives gamma expression expected →
+                   SchemaOutcome
+  SchemaRejected : Rule → SchemaFailure → SchemaOutcome
+
+
+| Read the actual checked rule constructor; don't use the requested name to
+| fabricate the result. This is a structural observation over indexed data.
+root-schema : (gamma : Scope) → (expression : JudgedExpr gamma) →
+                      (ty : Ty) → Derives gamma expression ty → Rule
+root-schema _ _ _ (DVariable _ _) = VariableRule
+root-schema _ _ _ (DInteger _) = IntegerRule
+root-schema _ _ _ (DPlus _ _ _ _) = PlusRule
+root-schema _ _ _ (DLambda _ _ _ _) = LambdaRule
+root-schema _ _ _ (DApplication _ _ _ _ _ _) = ApplicationRule
+
+
+define (ask-schema [gamma : Scope] [expression : JudgedExpr gamma] [expected : Ty] [requested : Rule] [fuel : Int] -> SchemaRequest)
+  gamma expression expected requested fuel ->
+    AskSchema gamma expression expected requested fuel
+
+
+solve-schema : SchemaRequest → SchemaOutcome
+solve-schema (AskSchema gamma expression expected requested fuel) =
+    (match (checked-search gamma fuel expression expected) with | (Solved evidence) -> (if (schema-equal? requested (root-schema gamma expression expected evidence)) then SchemaSolved gamma expression expected evidence else SchemaRejected requested WrongRoot) | (Unsolved reason) -> SchemaRejected requested (SearchFailed reason))
+
+
+render-schema-outcome : SchemaOutcome → String
+render-schema-outcome (SchemaSolved gamma expression expected evidence) =
+    (match (render-checked-tree gamma expression expected evidence) with | nil -> "Rejected: InvalidCertificate" | tree -> tree)
+render-schema-outcome (SchemaRejected requested failure) =
+    (match failure with | WrongRoot -> ("Rejected: WrongRoot (" ++ rule-name requested ++ ")") | (SearchFailed OutOfFuel) -> "Unknown: OutOfFuel" | (SearchFailed TypeMismatch) -> "Rejected: TypeMismatch" | (SearchFailed InvalidApplication) -> "Rejected: InvalidApplication" | (SearchFailed InvalidCertificate) -> "Rejected: InvalidCertificate" | (SearchFailed (UnboundVariable _)) -> "Rejected: UnboundVariable")
+
+
+instance Show SchemaOutcome
+  render outcome -> render-schema-outcome outcome
+
+
+;;; Equational acceptance
+
+| One-step schema application with independently provided premises.
+| The conclusion is tied to the actual object-language Sum expression.
+schema-one-evidence : Derives Empty (Constant (Int 1)) TInt
+schema-one-evidence = DInteger (Int 1)
+
+
+schema-three-evidence : Derives Empty (Constant (Int 3)) TInt
+schema-three-evidence = DInteger (Int 3)
+
+
+example-plus-instance = ByPlus (Constant (Int 1)) (Constant (Int 3)) schema-one-evidence schema-three-evidence
+
+
+example-schema-request : SchemaRequest
+example-schema-request = AskSchema Empty (Sum (Constant (Int 1)) (Constant (Int 3))) TInt PlusRule 16
+
+
+example-schema-tree : String
+example-schema-tree = render-schema-outcome (solve-schema example-schema-request)
+
+
+example-schema-solved? : Bool
+example-schema-solved? = (match (solve-schema example-schema-request) with | SchemaSolved _ _ _ _ -> True | _ -> False)
+
+
+wrong-root-request : SchemaRequest
+wrong-root-request = AskSchema Empty (Constant 3) TInt PlusRule 8
+
+
+exhausted-search-request : SchemaRequest
+exhausted-search-request = AskSchema Empty (Constant 3) TInt IntegerRule 0
+
+
+wrong-root-outcome : SchemaOutcome
+wrong-root-outcome = solve-schema wrong-root-request
+
+
+wrong-root-kind? : SchemaOutcome → Bool
+wrong-root-kind? (SchemaRejected PlusRule WrongRoot) = True
+wrong-root-kind? _ = False
+
+
+wrong-root-render : String
+wrong-root-render = render-schema-outcome wrong-root-outcome
+
+
+exhausted-search-render : String
+exhausted-search-render = render-schema-outcome (solve-schema exhausted-search-request)
+
+
+class SchemaLaws where
+  law schema-instance-checks :: Bool
+    checked-instance Empty (Sum (Constant 1) (Constant 3)) TInt example-plus-instance
+       | nil -> False
+       _ -> True
+
+  law requested-root-checked :: Bool
+    solve-schema example-schema-request
+      | SchemaSolved _ _ _ _ -> True
+      _ -> False
+
+  law wrong-root-rejected :: Bool
+    solve-schema (AskSchema Empty (Constant 3) TInt PlusRule 8)
+      | SchemaRejected PlusRule WrongRoot -> True
+      _ -> False
+
+  law fuel-exhaustion-is-unknown :: Bool
+    solve-schema (AskSchema Empty (Constant 3) TInt IntegerRule 0)
+      | SchemaRejected IntegerRule (SearchFailed OutOfFuel) -> True
+      _ -> False
+
+
+tests
+  :schemas:
+  assert-eq (schema-arity VariableRule) 0 "Variable rule has no derivation premises"
+  assert-eq (schema-arity PlusRule) 2 "Plus rule has two independent premises"
+  assert-eq (schema-description PlusRule) (render-schema (rule-schema PlusRule)) "The module uses the existing centered Unicode inference renderer"
+  assert-eq (instance-schema Empty (Sum (Constant 1) (Constant 3)) TInt example-plus-instance) PlusRule "Instance is classified by its constructor"
+  assert-eq (schema-equal? PlusRule IntegerRule) False "Distinct root schemas compare unequal"
+  assert-eq (root-schema Empty (Constant 3) TInt (DInteger 3)) IntegerRule "A literal derivation is classified as Integer"
+  assert-eq (wrong-root-kind? wrong-root-outcome) True "Wrong-root requests are rejected before rendering"
+  assert-eq example-schema-solved? True "A structurally derived Plus passes root-constrained search"
+  assert-eq example-schema-tree "Derivation\n└── Plus\n    ├── IntegerLiteral\n    │   └── 1 : Int\n    └── IntegerLiteral\n        └── 3 : Int\n" example-schema-tree
+  assert-eq wrong-root-render "Rejected: WrongRoot (Plus)" "A request cannot invent its root rule"
+  assert-eq exhausted-search-render "Unknown: OutOfFuel" "Search exhaustion is not refutation"
+  :schemas:

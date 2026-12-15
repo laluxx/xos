@@ -1,0 +1,187 @@
+;;; Dominance.mon --- A reference dominator solver for nominal RuntimeHIR
+
+:author   Laluxx
+:version  0.27.0
+:keywords compiler dominance dataflow immediate dominators finite lattices
+
+;;; Commentary:
+
+ A vertex d dominates v precisely when every finite path from the entry
+ to v contains d. The definition is meaningful here only for reachable
+ vertices. Unreachable syntax is not assigned vacuous dominators.
+
+ For a closed, reachable graph with vertex universe V and entry s, the
+ classical forward must equations are
+
+     D(s) = {s}
+     D(v) = {v} union intersection { D(p) | p -> v },  v != s.
+
+ Initialize non-entry rows to V and iterate downward. The greatest fixed
+ point under inclusion is the path interpretation. Starting at bottom
+ would instead compute an under-approximation on cyclic graphs.
+
+ This is a deliberately simple Allen-Cocke-style reference solver. The
+ Cooper-Harvey-Kennedy immediate-dominator algorithm is a natural future
+ replacement, as is a Lengauer-Tarjan implementation. Neither requires
+ changing the witness vocabulary or the independent path-deletion audit.
+ We prefer a transparent finite lattice implementation until native
+ performance and type checking can establish a reliable baseline.
+
+ Each strict synchronous sweep removes at least one pair from a relation
+ containing at most |V| squared pairs. One extra sweep detects stability.
+ Nominal identifiers are never used as array indices or as fuel bounds.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Control.Index
+
+module Compiler.Analysis.Control.Dominance where
+
+
+;;; I. The finite relation is represented by canonical rows
+
+data DominanceRow :: Set
+  DominatorsOf : BlockId → List BlockId → DominanceRow
+
+
+data ImmediateRow :: Set
+  ImmediateOf : BlockId → BlockId → ImmediateRow
+
+
+data Dominance :: Set
+  DominanceOf : List DominanceRow → List ImmediateRow → Dominance
+
+
+block-labels : List RuntimeBlock → List BlockId
+block-labels [] = []
+block-labels (block ∷ rest) = runtime-block-name block ∷ block-labels rest
+
+
+row-dominators : BlockId → List DominanceRow → List BlockId
+row-dominators _ [] = []
+row-dominators name (DominatorsOf label members ∷ rest) =
+  nat-equal? name label
+    | True = members
+    | False = row-dominators name rest
+
+
+dominance-rows : Dominance → List DominanceRow
+dominance-rows (DominanceOf rows _) = rows
+
+
+immediate-rows : Dominance → List ImmediateRow
+immediate-rows (DominanceOf _ rows) = rows
+
+
+dominates-block? : Dominance → BlockId → BlockId → Bool
+dominates-block? analysis dominator vertex =
+  _∈?_ dominator (row-dominators vertex (dominance-rows analysis))
+
+
+immediate-dominator : BlockId → List ImmediateRow → Maybe BlockId
+immediate-dominator _ [] = Nothing
+immediate-dominator name (ImmediateOf label parent ∷ rest) =
+  nat-equal? name label
+    | True = Just parent
+    | False = immediate-dominator name rest
+
+
+;;; II. A descending iteration over the finite powerset product
+
+initial-dominators : BlockId → List BlockId → List BlockId → List DominanceRow
+initial-dominators _ _ [] = []
+initial-dominators entry universe (name ∷ rest) =
+  nat-equal? entry name
+    | True = DominatorsOf name [entry] ∷ initial-dominators entry universe rest
+    | False = DominatorsOf name universe ∷ initial-dominators entry universe rest
+
+
+meet-predecessors : List DominanceRow → List TransferOccurrence →
+                    List BlockId → List BlockId
+meet-predecessors _ [] current = current
+meet-predecessors rows (edge ∷ rest) current =
+  meet-predecessors rows rest
+    (current ∩ row-dominators (occurrence-source edge) rows)
+
+
+dominance-sweep : BlockId → List BlockId → ControlIndex →
+                  List DominanceRow → List BlockId → List DominanceRow
+dominance-sweep _ _ _ _ [] = []
+dominance-sweep entry universe index old (name ∷ rest) =
+  nat-equal? entry name
+    | True = DominatorsOf name [entry] ∷ dominance-sweep entry universe index old rest
+    | False =
+        insertⁿ name (meet-predecessors old (indexed-incoming name index) universe)
+          | members = DominatorsOf name members ∷ dominance-sweep entry universe index old rest
+
+
+same-dominance-rows? : List DominanceRow → List DominanceRow → Bool
+same-dominance-rows? [] [] = True
+same-dominance-rows? (DominatorsOf a xs ∷ as) (DominatorsOf b ys ∷ bs) =
+  nat-equal? a b and set=? xs ys and same-dominance-rows? as bs
+same-dominance-rows? _ _ = False
+
+
+iterate-dominators : Nat → BlockId → List BlockId → ControlIndex →
+                     List DominanceRow → Maybe (List DominanceRow)
+iterate-dominators Z _ _ _ _ = Nothing
+iterate-dominators (S fuel) entry universe index old =
+  dominance-sweep entry universe index old universe
+    | next =
+        same-dominance-rows? old next
+          | True = Just next
+          | False = iterate-dominators fuel entry universe index next
+
+
+;;; III. Recover the nearest strict dominator without numeric depth guesses
+
+| The strict dominators of a reachable non-entry vertex form a chain.
+| Its maximal element under dominance is the immediate dominator. A
+| candidate must itself be dominated by all the other strict dominators.
+nearest-dominator : List DominanceRow → List BlockId → List BlockId → Maybe BlockId
+nearest-dominator _ _ [] = Nothing
+nearest-dominator rows strict (candidate ∷ rest) =
+  _⊆?_ strict (row-dominators candidate rows)
+    | True = Just candidate
+    | False = nearest-dominator rows strict rest
+
+
+extract-immediates : BlockId → List DominanceRow → List DominanceRow →
+                     Maybe (List ImmediateRow)
+extract-immediates _ _ [] = Just []
+extract-immediates entry all (DominatorsOf vertex members ∷ rest) =
+  nat-equal? entry vertex
+    | True = extract-immediates entry all rest
+    | False =
+        members ∖ [vertex]
+          | strict =
+              nearest-dominator all strict strict
+                | Nothing = Nothing
+                | Just parent =
+                    extract-immediates entry all rest
+                      | Nothing = Nothing
+                      | Just tail = Just (ImmediateOf vertex parent ∷ tail)
+
+
+| This is a proposal, not admission. The independent audit checks graph
+| closure, reachability, exact dominance and immediate parent coverage.
+solve-dominance : RuntimeFunction → Maybe Dominance
+solve-dominance source =
+  canonicalⁿ (block-labels (runtime-blocks source))
+    | universe =
+        iterate-dominators (S (nat-mul (length universe) (length universe)))
+          (runtime-entry source) universe (build-control-index source)
+          (initial-dominators (runtime-entry source) universe universe)
+          | Nothing = Nothing
+          | Just rows =
+              extract-immediates (runtime-entry source) rows rows
+                | Nothing = Nothing
+                | Just parents = Just (DominanceOf rows parents)

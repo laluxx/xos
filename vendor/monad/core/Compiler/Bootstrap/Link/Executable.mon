@@ -1,0 +1,182 @@
+;;; Executable.mon --- Linux x86-64 ELF64 ET_EXEC writer for closed objects
+
+:author Laluxx
+:version 0.16.0
+:keywords compiler ELF64 ET_EXEC checked executable Linux syscall
+
+;;; Commentary:
+
+| A working native compiler needs runnable code, not merely ET_REL objects.
+| This serializer emits a minimal ELF64 executable with one RX PT_LOAD. Its
+| entry points to the 14-byte machine startup trampoline at 0x401000.
+| The file has a 4 KiB header page, then an immutable, relocated text image.
+|
+| All sizes are checked at u64 and the layout is completely deterministic.
+| No dynamic loader, libc, stack arguments, TLS or runtime heap is implied.
+| This is a process for arity-zero word-returning functions only, NOT yet
+| a general Monad compiler executable or a verified program semantics.
+|
+| For PT_LOAD, p_offset=0, p_vaddr=0x400000, p_align=4096; the equality
+| p_vaddr mod p_align = p_offset mod p_align follows definitionally.
+| It maps the ELF header as readable executable memory but starts execution
+| only inside the relocated .text at the next page.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Bootstrap.Link.Model
+import Compiler.Bootstrap.Link.Layout
+import Compiler.Bootstrap.Link.Relocate
+
+module Compiler.Bootstrap.Link.Executable where
+
+
+;;; I. Fixed ELF64 structure and checked field sizes
+
+linux-elf-header-length : Nat
+linux-elf-header-length = 64
+
+
+linux-program-header-length : Nat
+linux-program-header-length = 56
+
+
+linux-program-flags-rx : Nat
+linux-program-flags-rx = 5
+
+
+linux-executable-type : Nat
+linux-executable-type = 2
+
+
+linux-amd64-machine : Nat
+linux-amd64-machine = 62
+
+
+linux-program-file-size : ByteVector → Nat
+linux-program-file-size text = linux-page-size + length text
+
+
+;;; II. e_type=ET_EXEC, e_machine=EM_X86_64, one PHDR, no SHDR
+
+encode-linux-elf-header : ByteVector
+encode-linux-elf-header =
+  elf-ident ++
+  constant-u16 linux-executable-type ++
+  constant-u16 linux-amd64-machine ++
+  constant-u32 1 ++
+  constant-u64 linux-code-address ++
+  constant-u64 linux-elf-header-length ++
+  constant-u64 0 ++
+  constant-u32 0 ++
+  constant-u16 linux-elf-header-length ++
+  constant-u16 linux-program-header-length ++
+  constant-u16 1 ++
+  constant-u16 0 ++
+  constant-u16 0 ++
+  constant-u16 0
+
+
+;;; III. PT_LOAD: p_type, p_flags, p_offset, p_vaddr, p_paddr,
+;;; p_filesz, p_memsz and p_align, exactly 56 bytes
+
+encode-linux-program-header : Nat → Either LinkError ByteVector
+encode-linux-program-header size =
+  u64 size
+    | Left err = Left (LinkExecutableFieldFailed err)
+    | Right boundedSize = Right
+        ( constant-u32 1 ++
+          constant-u32 linux-program-flags-rx ++
+          constant-u64 0 ++
+          constant-u64 linux-image-base ++
+          constant-u64 linux-image-base ++
+          boundedSize ++ boundedSize ++
+          constant-u64 linux-page-size )
+
+
+;;; IV. Serialize the full executable once after all relocations succeed
+
+serialize-linux-elf : ByteVector → Either LinkError ByteVector
+serialize-linux-elf text =
+  if not (valid-octets? text)
+  then Left (LinkImageInvalid 0)
+  else encode-linux-program-header (linux-program-file-size text)
+         | Left err = Left err
+         | Right phdr =
+             let header = encode-linux-elf-header in
+             if length header /= linux-elf-header-length
+             then Left (LinkImageInvalid (length header))
+             else if length phdr /= linux-program-header-length
+                  then Left (LinkImageInvalid (length phdr))
+                  else let prefix = header ++ phdr in
+                       if length prefix > linux-page-size
+                       then Left (LinkImageInvalid (length prefix))
+                       else Right
+                         ( prefix ++ zero-bytes (linux-page-size - length prefix)
+                           ++ text )
+
+
+;;; V. Require a known process entry with the restricted ABI
+
+check-link-entry : String → LinkLayout → Either LinkError ()
+check-link-entry requested layout =
+  lookup-link-unit requested (layout-units layout)
+    | Nothing = Left (LinkMissingEntry requested)
+    | Just unit =
+        if not (length (runtime-parameters (positioned-runtime unit)) == 0)
+        then Left (LinkEntryHasParameters requested)
+        else if not (runtime-type=?
+                       (runtime-result (positioned-runtime unit)) Signed64 or
+                     runtime-type=?
+                       (runtime-result (positioned-runtime unit)) Unsigned64)
+             then Left (LinkEntryHasWrongResult requested)
+             else Right ()
+
+
+;;; VI. Keep layout, patched text, and serialized image together
+
+emit-kernel-executable : LinkLayout → LinkEntryContract →
+                         Either LinkError ExecutableImage
+emit-kernel-executable layout entry =
+  let name = link-entry-name entry in
+  check-link-entry name layout
+    | Left err = Left err
+    | Right _ =
+        relocate-layout name layout
+          | Left err = Left err
+          | Right relocated =
+              serialize-linux-elf relocated
+                | Left err = Left err
+                | Right file =
+                    Right (LinuxExecutable name layout relocated file)
+
+
+;;; VII. ELF file identities do not prove a compiler stage was executed
+
+data ExecutableBoundary :: Set
+  LinuxX64Only : ExecutableBoundary
+  WordReturnEntryOnly : ExecutableBoundary
+  NoExternalRuntimeLibrary : ExecutableBoundary
+  NoDynamicELF : ExecutableBoundary
+  NoTextualMonadFrontend : ExecutableBoundary
+  KernelNativeSourceUnexecuted : ExecutableBoundary
+  NoCompositionalMachineSimulationTheorem : ExecutableBoundary
+
+
+executable-boundaries : List ExecutableBoundary
+executable-boundaries =
+  [ LinuxX64Only
+  , WordReturnEntryOnly
+  , NoExternalRuntimeLibrary
+  , NoDynamicELF
+  , NoTextualMonadFrontend
+  , KernelNativeSourceUnexecuted
+  , NoCompositionalMachineSimulationTheorem
+  ]

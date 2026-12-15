@@ -1,0 +1,312 @@
+;;; Transactions.mon --- Atomic, replayable universe elaboration state
+
+:author   Laluxx
+:version  0.1.0
+:keywords elaboration universe constraints transactions incremental rollback
+
+;;; Commentary:
+
+  Universe assignments affect type elaboration and therefore cannot be
+  updated speculatively in place.  A rejected constraint must not leave
+  behind a half-solved metavariable, a stale closed term, or an accepted
+  declaration whose level was computed against an older ledger.
+
+  The atomic unit is an entire source-level universe elaboration batch.
+  Revision numbers are generation counters, not proof evidence.  A closed
+  source candidate is never promoted into a checked theorem by this module.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Logic.Derivation.DependentCore
+import Logic.Derivation.LevelConstraints
+import Logic.Derivation.Universe.Polynomial
+import Logic.Derivation.Universe.Constraints
+import Logic.Derivation.Universe.Solver
+import Logic.Derivation.Universe.Elaboration
+
+module Logic.Derivation.Universe.Transactions where
+
+
+;;; I. Immutable source ledger and proposal boundaries
+
+data UniverseLedger :: Set
+  Ledger : Nat → LevelPolicy → List SourcedConstraint →
+           List SourceCandidate → UniverseLedger
+
+
+data UniverseCheckpoint :: Set
+  Checkpoint : UniverseLedger → UniverseCheckpoint
+
+
+data Proposal :: Set
+  Proposed : Nat → SourceElaboration → Proposal
+
+
+data TransactionIssue :: Set
+  ValidationFailure : SourceElaborationError → TransactionIssue
+  IncorrectRevision : Nat → Nat → TransactionIssue
+  MissingProposal : TransactionIssue
+  StaleProposal : TransactionIssue
+  SourceChanged : TransactionIssue
+  ConstraintLedgerChanged : TransactionIssue
+  ReplayRejected : TransactionIssue
+  TransactionNoFuel : TransactionIssue
+
+
+data TransactionOutcome :: Set
+  Applied : UniverseLedger → Proposal → TransactionOutcome
+  RolledBack : UniverseLedger → TransactionIssue → TransactionOutcome
+
+
+initial-ledger : LevelPolicy → UniverseLedger
+initial-ledger policy = Ledger Z policy [] []
+
+
+ledger-revision : UniverseLedger → Nat
+ledger-revision (Ledger revision _ _ _) = revision
+
+
+ledger-constraints : UniverseLedger → List SourcedConstraint
+ledger-constraints (Ledger _ _ cs _) = cs
+
+
+ledger-source : UniverseLedger → List SourceCandidate
+ledger-source (Ledger _ _ _ src) = src
+
+
+ledger-policy : UniverseLedger → LevelPolicy
+ledger-policy (Ledger _ policy _ _) = policy
+
+
+checkpoint : UniverseLedger → UniverseCheckpoint
+checkpoint ledger = Checkpoint ledger
+
+
+restore : UniverseCheckpoint → UniverseLedger
+restore (Checkpoint ledger) = ledger
+
+
+;;; II. Source edits are pure transformations
+
+data UniverseEdit :: Set
+  AppendConstraint : SourcedConstraint → UniverseEdit
+  AppendSource : SourceCandidate → UniverseEdit
+  ReplaceConstraints : List SourcedConstraint → UniverseEdit
+  ReplaceSource : List SourceCandidate → UniverseEdit
+  SetDefaultPolicy : LevelPolicy → UniverseEdit
+  EraseConstraints : UniverseEdit
+  EraseSources : UniverseEdit
+
+
+apply-edit : UniverseEdit → UniverseLedger → UniverseLedger
+apply-edit (AppendConstraint c) (Ledger revision policy cs src) =
+  Ledger (S revision) policy (cs ++ [c]) src
+apply-edit (AppendSource x) (Ledger revision policy cs src) =
+  Ledger (S revision) policy cs (src ++ [x])
+apply-edit (ReplaceConstraints cs) (Ledger revision policy _ src) =
+  Ledger (S revision) policy cs src
+apply-edit (ReplaceSource src) (Ledger revision policy cs _) =
+  Ledger (S revision) policy cs src
+apply-edit (SetDefaultPolicy policy) (Ledger revision _ cs src) =
+  Ledger (S revision) policy cs src
+apply-edit EraseConstraints (Ledger revision policy _ src) =
+  Ledger (S revision) policy [] src
+apply-edit EraseSources (Ledger revision policy cs _) =
+  Ledger (S revision) policy cs []
+
+
+apply-edits : List UniverseEdit → UniverseLedger → UniverseLedger
+apply-edits [] ledger = ledger
+apply-edits (edit :: edits) ledger =
+  apply-edits edits (apply-edit edit ledger)
+
+
+;;; III. Recompute proposals from the full immutable ledger
+
+propose : Nat → UniverseLedger → Either TransactionIssue Proposal
+propose Z _ = Left TransactionNoFuel
+propose (S fuel) (Ledger revision policy cs src) =
+  elaborate-source fuel policy cs src
+    | Left err = Left (ValidationFailure err)
+    | Right solved = Right (Proposed revision solved)
+
+
+proposal-revision : Proposal → Nat
+proposal-revision (Proposed revision _) = revision
+
+
+proposal-value : Proposal → SourceElaboration
+proposal-value (Proposed _ value) = value
+
+
+| Publication to the ELABORATOR cache requires an independent replay.
+| Publication to the trusted kernel is a different, still mandatory step.
+| Revision counters are local to a branch. They do not identify its input.
+| Reconstruct C′ = prepare(policy, C, source), require the proposal's exact
+| ledger to be C′, then replay every constraint and rebuild every source.
+| In particular the proposal cannot choose its own defaulting policy.
+accept-proposal : Nat → UniverseLedger → Proposal →
+                  Either TransactionIssue Proposal
+accept-proposal fuel ledger (Proposed revision solved)
+  | not (revision == ledger-revision ledger) =
+      Left (IncorrectRevision revision (ledger-revision ledger))
+  | otherwise =
+      prepare-ledger (ledger-policy ledger)
+        (ledger-constraints ledger) (ledger-source ledger)
+        | Left err = Left (ValidationFailure (ConstraintCompilationFailed err))
+        | Right (expected, missing) =
+            if not (empty? missing)
+              then Left (ValidationFailure (UnknownSourceMetas missing))
+              else if not (same-constraints? expected (elaboration-constraints solved))
+                then Left ConstraintLedgerChanged
+                else if recheck-elaboration fuel (ledger-source ledger) solved
+                  then Right (Proposed revision solved)
+                  else Left ReplayRejected
+
+
+;;; IV. A rejected edit cannot change the persistent snapshot
+
+transact-one : Nat → UniverseLedger → UniverseEdit → TransactionOutcome
+transact-one fuel old edit =
+  let candidate = apply-edit edit old in
+  propose fuel candidate
+    | Left err = RolledBack old err
+    | Right proposal → accept-proposal fuel candidate proposal
+        | Left err = RolledBack old err
+        | Right verified = Applied candidate verified
+
+
+transact-many : Nat → UniverseLedger → List UniverseEdit → TransactionOutcome
+transact-many fuel old edits =
+  let candidate = apply-edits edits old in
+  propose fuel candidate
+    | Left err = RolledBack old err
+    | Right proposal → accept-proposal fuel candidate proposal
+        | Left err = RolledBack old err
+        | Right verified = Applied candidate verified
+
+
+;;; V. Explicit speculative computation, without a global mutable state
+
+| Even an accepted speculative proposal has NO effect on the input ledger.
+| The caller must explicitly adopt the returned snapshot after replay.
+data SpeculativeOutcome :: Set
+  SpeculativeAccepted : Proposal → SpeculativeOutcome
+  SpeculativeBlocked : TransactionIssue → SpeculativeOutcome
+
+
+speculate : Nat → UniverseLedger → List UniverseEdit → SpeculativeOutcome
+speculate fuel ledger edits =
+  transact-many fuel ledger edits
+    | Applied _ result = SpeculativeAccepted result
+    | RolledBack _ err = SpeculativeBlocked err
+
+
+adopt-speculative : Nat → UniverseLedger → List UniverseEdit → Proposal →
+                    Either TransactionIssue UniverseLedger
+adopt-speculative fuel ledger edits proposed =
+  let candidate = apply-edits edits ledger in
+  accept-proposal fuel candidate proposed
+    | Left err = Left err
+    | Right _ = Right candidate
+
+
+;;; VI. Revisions invalidate every derived assignment and closed term
+
+| This is only a cheap revision predicate, not an acceptance decision.
+| accept-proposal also binds replay to the current policy-derived ledger
+| and independently reconstructs the returned closed syntax. The kernel
+| must separately admit the resulting term in its original signature.
+current-proposal? : UniverseLedger → Proposal → Bool
+current-proposal? ledger proposed =
+  ledger-revision ledger == proposal-revision proposed
+
+
+closed-source-count : Proposal → Nat
+closed-source-count (Proposed _ (SourceElaborated _ _ closed)) = length closed
+
+
+proposal-constraint-count : Proposal → Nat
+proposal-constraint-count (Proposed _ (SourceElaborated _ cs _)) = length cs
+
+
+proposal-bindings : Proposal → GroundEnvironment
+proposal-bindings (Proposed _ (SourceElaborated env _ _)) = env
+
+
+;;; VII. Branching and rollback laws, as executable observations
+
+| These observations validate transaction bookkeeping.  They are not
+| equalities in the dependent object language.
+revision-increments? : UniverseLedger → UniverseEdit → Bool
+revision-increments? before edit =
+  ledger-revision (apply-edit edit before) == S (ledger-revision before)
+
+
+revision-of-rollback : TransactionOutcome → Nat
+revision-of-rollback (Applied ledger _) = ledger-revision ledger
+revision-of-rollback (RolledBack ledger _) = ledger-revision ledger
+
+
+rollback-preserves-revision? : UniverseLedger → TransactionOutcome → Bool
+rollback-preserves-revision? original (RolledBack old _) =
+  ledger-revision original == ledger-revision old
+rollback-preserves-revision? _ (Applied _ _) = True
+
+
+same-ledger-content? : UniverseLedger → UniverseLedger → Bool
+same-ledger-content? (Ledger i p cs xs) (Ledger j q ds ys) =
+  i == j and same-policy? p q and
+  same-constraints? cs ds and same-sources? xs ys
+
+
+same-policy? : LevelPolicy → LevelPolicy → Bool
+same-policy? RequireExplicitConstraints RequireExplicitConstraints = True
+same-policy? DefaultUnconstrainedToZero DefaultUnconstrainedToZero = True
+same-policy? _ _ = False
+
+
+same-constraints? : List SourcedConstraint → List SourcedConstraint → Bool
+same-constraints? [] [] = True
+same-constraints? [] (_ :: _) = False
+same-constraints? (_ :: _) [] = False
+same-constraints? (Stated origin c :: cs) (Stated other d :: ds) =
+  same-origin? origin other and same-formula? c d and same-constraints? cs ds
+
+
+same-formula? : LevelConstraint → LevelConstraint → Bool
+same-formula? (SameLevel a b) (SameLevel c d) =
+  same-source-level? a c and same-source-level? b d
+same-formula? (BelowLevel a b) (BelowLevel c d) =
+  same-source-level? a c and same-source-level? b d
+same-formula? _ _ = False
+
+
+same-source-level? : DCLevel → DCLevel → Bool
+same-source-level? a b = same-level-syntax? a b
+
+
+same-sources? : List SourceCandidate → List SourceCandidate → Bool
+same-sources? [] [] = True
+same-sources? [] (_ :: _) = False
+same-sources? (_ :: _) [] = False
+same-sources? (Source i r a :: xs) (Source j s b :: ys) =
+  i == j and same-role? r s and same-dcexpr? a b and
+  same-sources? xs ys
+
+
+;;; VIII. Explicit boundary to native dependent typechecking
+
+| A committed ledger is a collection of closed SOURCE expressions.  There
+| is intentionally no `publishAsTheorem` operation.  The next compiler
+| phase must lower, scope-check, typecheck, and independently verify them.
+closed-sources-for-kernel : Proposal → List ClosedCandidate
+closed-sources-for-kernel (Proposed _ (SourceElaborated _ _ xs)) = xs
+
+
+closed-levels-for-kernel : Proposal → List LevelAssignment
+closed-levels-for-kernel (Proposed _ (SourceElaborated env _ _)) =
+  to-level-assignments env

@@ -1,0 +1,170 @@
+;;; Availability.mon --- Forward transport of available word equations
+
+:author   Laluxx
+:version  0.26.0
+:keywords compiler available expressions must analysis block arguments
+
+;;; Commentary:
+
+ The conventional dominator-scoped expression table cannot be used directly
+ in RuntimeHIR: even a dominating local must be explicitly transported to
+ a later block. We project equations through the simultaneous edge argument
+ map. A local must occur as an argument; parameters and literal words can
+ be re-used directly. The result must be carried by a destination binder.
+
+ At a join, the same destination equation must occur in every incoming
+ projection. This is intersection, not union. Beginning with empty entry
+ tables, the transfer is monotone under set inclusion. We perform at most
+ B synchronous rounds, where B is the block count, stopping earlier if
+ the table is stable. This is a conservative
+ propagation budget, not a claim of greatest fixed point or completeness.
+ The independently checked inductive invariant is the acceptance criterion.
+
+ One incidence index is shared by all synchronous sweeps of the same
+ immutable source. The independent backward audit still traverses the
+ original transfers, so an index error cannot authorize a false fact.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Compiler.Driver.RuntimeHIR
+import Compiler.Analysis.Control.Index
+import Compiler.Analysis.Value.Domain
+
+module Compiler.Analysis.Value.Availability where
+
+
+;;; I. Original instructions generate equations without killing old ones
+
+exit-equations : List ValueEquation → List RuntimeInstruction → List ValueEquation
+exit-equations equations [] = equations
+exit-equations equations (HPrimitive binder operation args ∷ rest) =
+  numberable? operation
+    | False = exit-equations equations rest
+    | True = exit-equations
+        (add-equation (Denotes (binder-identity binder)
+          (WordKey (binder-representation binder) operation args)) equations) rest
+exit-equations equations (_ ∷ rest) = exit-equations equations rest
+
+
+;;; II. Forward renaming is partial and retains the first matching carrier
+
+carried-local : LocalId → List RuntimeBinder → List RuntimeAtom → Maybe LocalId
+carried-local wanted (binder ∷ binders) (LocalAtom name ∷ args) =
+  nat-equal? wanted name
+    | True = Just (binder-identity binder)
+    | False = carried-local wanted binders args
+carried-local wanted (_ ∷ binders) (_ ∷ args) = carried-local wanted binders args
+carried-local _ _ _ = Nothing
+
+
+transport-atom : List RuntimeBinder → List RuntimeAtom → RuntimeAtom → Maybe RuntimeAtom
+transport-atom binders args (LocalAtom name) =
+  carried-local name binders args
+    | Nothing = Nothing
+    | Just carrier = Just (LocalAtom carrier)
+transport-atom _ _ atom = Just atom
+
+
+transport-atoms : List RuntimeBinder → List RuntimeAtom → List RuntimeAtom →
+                  Maybe (List RuntimeAtom)
+transport-atoms _ _ [] = Just []
+transport-atoms binders args (atom ∷ rest) =
+  transport-atom binders args atom
+    | Nothing = Nothing
+    | Just value =
+        transport-atoms binders args rest
+          | Nothing = Nothing
+          | Just values = Just (value ∷ values)
+
+
+transport-equation : List RuntimeBinder → List RuntimeAtom → ValueEquation →
+                      Maybe ValueEquation
+transport-equation binders args (Denotes name (WordKey kind operation operands)) =
+  carried-local name binders args
+    | Nothing = Nothing
+    | Just carrier =
+        transport-atoms binders args operands
+          | Nothing = Nothing
+          | Just values = Just (Denotes carrier (WordKey kind operation values))
+
+
+transport-table : List RuntimeBinder → List RuntimeAtom → List ValueEquation →
+                   List ValueEquation
+transport-table _ _ [] = []
+transport-table binders args (equation ∷ rest) =
+  transport-equation binders args equation
+    | Nothing = transport-table binders args rest
+    | Just moved = add-equation moved (transport-table binders args rest)
+
+
+;;; III. Pull all actual predecessor projections, including backedges
+
+edge-equations : List RuntimeBlock → List EntryEquations → List RuntimeBinder →
+                  TransferOccurrence → List ValueEquation
+edge-equations blocks state binders (Occurrence name _ (HTarget _ args)) =
+  find-runtime-block name blocks
+    | Nothing = []
+    | Just block = transport-table binders args
+        (exit-equations (entry-equations name state) (runtime-block-instructions block))
+
+
+meet-incoming : List RuntimeBlock → List EntryEquations → List RuntimeBinder →
+                 List TransferOccurrence → List ValueEquation → List ValueEquation
+meet-incoming _ _ _ [] accumulated = accumulated
+meet-incoming blocks state binders (edge ∷ rest) accumulated =
+  meet-incoming blocks state binders rest
+    (meet-equations accumulated (edge-equations blocks state binders edge))
+
+
+incoming-equations : List RuntimeBlock → List EntryEquations → List RuntimeBinder →
+                      List TransferOccurrence → List ValueEquation
+incoming-equations _ _ _ [] = []
+incoming-equations blocks state binders (edge ∷ rest) =
+  meet-incoming blocks state binders rest (edge-equations blocks state binders edge)
+
+
+;;; IV. A bounded, inflationary approximation of availability
+
+availability-sweep : BlockId → List RuntimeBlock → ControlIndex →
+                      List EntryEquations → List RuntimeBlock → List EntryEquations
+availability-sweep _ _ _ _ [] = []
+availability-sweep entry blocks edges state (block ∷ rest) =
+  AtEntry (runtime-block-name block)
+    (block-entry-equations entry blocks edges state block) ∷
+  availability-sweep entry blocks edges state rest
+
+
+block-entry-equations : BlockId → List RuntimeBlock → ControlIndex →
+                        List EntryEquations → RuntimeBlock → List ValueEquation
+block-entry-equations entry blocks edges state block =
+  nat-equal? entry (runtime-block-name block)
+    | True = []
+    | False = incoming-equations blocks state (runtime-block-parameters block)
+        (indexed-incoming (runtime-block-name block) edges)
+
+
+availability-rounds : Nat → BlockId → List RuntimeBlock → ControlIndex →
+                       List EntryEquations → List EntryEquations
+availability-rounds Z _ _ _ state = state
+availability-rounds (S fuel) entry blocks edges state =
+  availability-sweep entry blocks edges state blocks
+    | next =
+        entry-tables-equal? state next
+          | True = next
+          | False = availability-rounds fuel entry blocks edges next
+
+
+solve-availability : RuntimeFunction → List EntryEquations
+solve-availability source =
+  runtime-blocks source
+    | blocks = availability-rounds (length blocks) (runtime-entry source)
+        blocks (build-control-index source) []

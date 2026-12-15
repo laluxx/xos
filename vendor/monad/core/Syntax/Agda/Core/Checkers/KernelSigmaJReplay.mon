@@ -1,0 +1,188 @@
+;;; KernelSigmaJReplay.mon --- Typed Σ and J redex reconstruction
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-pairs J reduction subject-preservation
+
+;;; Commentary:
+
+ Abstract. Definitional reductions are admissible to the kernel only after
+ both sides have independently been checked at the same type. For Σ,
+ the type of snd(Pair a b) is B[fst(Pair a b)] and it may differ
+ syntactically from B[a]. A checked first-projection β conversion now
+ induces an independently formed dependent-fibre conversion. The second
+ field is transported ONLY through that proof, never an untyped reduct.
+
+ J computes only when its proof is reflexivity and the endpoint matches
+ the original anchor. The result type is the genuine double instantiation
+ P[x,refl x], with the path variable substituted first.
+
+ The replay entrypoint accepts arbitrary terms from the compiler, but
+ returns proof-indexed certificates computed from the authoritative
+ KernelSignature. A forged source, target, or result type is rejected.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelSigmaJJudgments
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelSigmaFiberReplay
+
+module Syntax.Agda.Core.Checkers.KernelSigmaJReplay where
+
+
+;;; I. Failure algebra - the first rejected obligation wins
+
+data PrimitiveError :: Set
+  PrimitiveNoFuel : PrimitiveError
+  PrimitiveNotRedex : PrimitiveError
+  PrimitiveSourceIllTyped : NativeCheckError → PrimitiveError
+  PrimitiveTargetIllTyped : NativeCheckError → PrimitiveError
+  PrimitiveWrongSource : PrimitiveError
+  PrimitiveWrongTarget : PrimitiveError
+  PrimitiveWrongType : PrimitiveError
+  PrimitiveDependentCoercionMissing : PrimitiveError
+  PrimitiveFibreRejected : SecondFibreError → PrimitiveError
+
+
+;;; II. Typed first projection of a dependent pair
+
+check-first-primitive : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (x y A : Term n) → (B : Term (S n)) →
+  Either PrimitiveError (ReconstructedPrimitive kernel Γ)
+check-first-primitive Z _ _ _ _ _ _ = Left PrimitiveNoFuel
+check-first-primitive (S fuel) kernel Γ x y A B =
+  let source = First (Pair x y (Sigma A B))
+  in check-native-term fuel kernel Γ source A
+    | Left err → Left (PrimitiveSourceIllTyped err)
+    | Right (NativeDone source-proof) →
+        check-native-term fuel kernel Γ x A
+          | Left err → Left (PrimitiveTargetIllTyped err)
+          | Right (NativeDone target-proof) →
+              Right (PrimitiveFound source x A
+                (FirstComputed x y A B source-proof target-proof))
+
+
+;;; III. Dependent second projection: derived fibre conversion
+
+check-second-primitive : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (x y A : Term n) → (B : Term (S n)) →
+  Either PrimitiveError (ReconstructedPrimitive kernel Γ)
+check-second-primitive Z _ _ _ _ _ _ = Left PrimitiveNoFuel
+check-second-primitive (S fuel) kernel Γ x y A B =
+  let pair = Pair x y (Sigma A B)
+      source = Second pair
+      T = instantiate n B (First pair)
+  in check-native-term fuel kernel Γ source T
+    | Left err → Left (PrimitiveSourceIllTyped err)
+    | Right (NativeDone source-proof) →
+        check-native-term fuel kernel Γ y T
+          | Right (NativeDone target-proof) →
+              Right (PrimitiveFound source y T
+                (SecondComputed x y A B source-proof target-proof))
+          | Left _ →
+              | Syntactic type equality is sufficient when available. If
+              | not, replay a typed fst computation, form the dependent
+              | fibre, and transport B[x] through its kernel conversion.
+              recheck-second-fibre fuel kernel Γ x y A B
+                | Left err → Left (PrimitiveFibreRejected err)
+                | Right certificate →
+                    Right (PrimitiveFound source y T
+                      (SecondComputed x y A B source-proof
+                        (second-fibre-result certificate)))
+
+
+;;; IV. J elimination: both endpoints at P[x,refl x]
+
+check-J-primitive : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (A x : Term n) → (P : Term (S (S n))) → (base : Term n) →
+  Either PrimitiveError (ReconstructedPrimitive kernel Γ)
+check-J-primitive Z _ _ _ _ _ _ = Left PrimitiveNoFuel
+check-J-primitive (S fuel) kernel Γ A x P base =
+  let source = ElimJ A x P base x (Refl A x)
+      T = instantiate² n P x (Refl A x)
+  in check-native-term fuel kernel Γ source T
+    | Left err → Left (PrimitiveSourceIllTyped err)
+    | Right (NativeDone source-proof) →
+        check-native-term fuel kernel Γ base T
+          | Left err → Left (PrimitiveTargetIllTyped err)
+          | Right (NativeDone target-proof) →
+              Right (PrimitiveFound source base T
+                (JComputed A x P base source-proof target-proof))
+
+
+;;; V. A single computational interface with exhaustive redex patterns
+
+reconstruct-primitive : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source : Term n) →
+  Either PrimitiveError (ReconstructedPrimitive kernel Γ)
+reconstruct-primitive Z _ _ _ = Left PrimitiveNoFuel
+reconstruct-primitive (S fuel) kernel Γ
+    (First (Pair x y (Sigma A B))) =
+  check-first-primitive fuel kernel Γ x y A B
+reconstruct-primitive (S fuel) kernel Γ
+    (Second (Pair x y (Sigma A B))) =
+  check-second-primitive fuel kernel Γ x y A B
+reconstruct-primitive (S fuel) kernel Γ
+    (ElimJ A x P base y (Refl T z)) =
+  same-scoped A T
+    | Nothing → Left PrimitiveNotRedex
+    | Just refl →
+        same-scoped x z
+          | Nothing → Left PrimitiveNotRedex
+          | Just refl →
+              same-scoped x y
+                | Nothing → Left PrimitiveNotRedex
+                | Just refl → check-J-primitive fuel kernel Γ A x P base
+reconstruct-primitive (S fuel) _ _ _ = Left PrimitiveNotRedex
+
+| A caller has no means of supplying a proof of the target judgment.
+| Exact structural equality refines indices of the reconstructed evidence.
+data ExactPrimitive :: KernelSignature Σ keys → Context n →
+                       Term n → Term n → Term n → Set
+  PrimitiveExact :
+    KernelPrimitiveStep kernel Γ source target A →
+    ExactPrimitive kernel Γ source target A
+
+replay-exact-primitive : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) →
+  Either PrimitiveError (ExactPrimitive kernel Γ source target A)
+replay-exact-primitive fuel kernel Γ source target A =
+  reconstruct-primitive fuel kernel Γ source
+    | Left err → Left err
+    | Right (PrimitiveFound original reduct T proof) →
+        same-scoped original source
+          | Nothing → Left PrimitiveWrongSource
+          | Just refl →
+              same-scoped reduct target
+                | Nothing → Left PrimitiveWrongTarget
+                | Just refl →
+                    same-scoped T A
+                      | Nothing → Left PrimitiveWrongType
+                      | Just refl → Right (PrimitiveExact proof)
+
+
+;;; VI. Auditable observations, never proof constructors
+
+data PrimitiveReport :: Set
+  PrimitiveAccepted : PrimitiveReport
+  PrimitiveRejected : PrimitiveError → PrimitiveReport
+
+inspect-primitive : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) → PrimitiveReport
+inspect-primitive fuel kernel Γ source target A =
+  replay-exact-primitive fuel kernel Γ source target A
+    | Left error → PrimitiveRejected error
+    | Right _ → PrimitiveAccepted

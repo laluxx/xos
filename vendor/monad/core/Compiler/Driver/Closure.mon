@@ -1,0 +1,263 @@
+;;; Closure.mon --- Audited functional source to optimized ELF64 object
+
+:author Laluxx
+:version 0.3.0
+:keywords CakeML closure BVL self-hosting compiler phase ledger
+
+;;; Commentary:
+
+| This is the first closure-capable entry of Monad's REAL existing compiler
+| driver. The source is an ANF functional program with lexical captures,
+| statically known nonescaping closures and word-valued call results.
+|
+| The proposal is treated as entirely untrusted. The first-order representation
+| has its own source-directed environment/layout audit; its subsequent runtime
+| lowering is independently checked against the original ClosureProgram.
+| The auditor independently
+| checks lexical scope and type signatures, reconstructs each call expansion
+| by walking the original input, checks fresh alpha-renaming and compares
+| every instruction and the original result against the candidate. Only the
+| independently audited function may reach the Cycle 02 optimized backend.
+|
+| The existing runtime entry checks SSA and native effects and produces an
+| ELF64 ET_REL byte vector. No downstream pass knows that a closure existed.
+| This does NOT make heap closures or closures in the Agda kernel executable:
+| those still require representation checks and a corresponding runtime.
+| Nor does this file claim the HOL4 end-to-end theorem of CakeML.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.Closure
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Compiler.Pass.Closure.Convert
+import Compiler.Pass.Closure.Represent
+import Compiler.Pass.Closure.RepresentAudit
+import Compiler.Driver.FirstOrder
+import Compiler.Pass.Closure.Audit
+import Compiler.Driver.OptimizedRuntime
+import Compiler.Driver.RuntimeHIR
+import Compiler.Support.Bytes
+
+module Compiler.Driver.Closure where
+
+
+;;; I. Errors preserve the exact failed verification boundary
+
+data ClosureCompilationError :: Set
+  ClosureProposalFailed : ClosureConversionError → ClosureCompilationError
+  ClosureAuditFailed : ClosureAuditError → ClosureCompilationError
+  ClosureBackendFailed : OptimizedRuntimeError → ClosureCompilationError
+  ClosureRepresentationFailed : RepresentationError → ClosureCompilationError
+  ClosureFirstOrderFailed : FirstOrderCompilationError → ClosureCompilationError
+
+
+;;; II. A ledger records every actual compiler phase, never imagined proofs
+
+data VerifiedClosureObject :: Set
+  ClosureObjectAccepted : ClosureProgram → AuditedFirstOrder →
+                          AuditedClosureConversion → OptimizedRuntimeObject →
+                          VerifiedClosureObject
+
+closure-object-source : VerifiedClosureObject → ClosureProgram
+closure-object-source (ClosureObjectAccepted source _ _ _) = source
+
+closure-object-first-order : VerifiedClosureObject → AuditedFirstOrder
+closure-object-first-order (ClosureObjectAccepted _ represented _ _) = represented
+
+closure-object-audit : VerifiedClosureObject → AuditedClosureConversion
+closure-object-audit (ClosureObjectAccepted _ _ audit _) = audit
+
+closure-object-optimized : VerifiedClosureObject → OptimizedRuntimeObject
+closure-object-optimized (ClosureObjectAccepted _ _ _ object) = object
+
+closure-object-runtime : VerifiedClosureObject → RuntimeFunction
+closure-object-runtime object =
+  audited-closure-runtime (closure-object-audit object)
+
+closure-object-bytes : VerifiedClosureObject → ByteVector
+closure-object-bytes object =
+  optimized-object-bytes (closure-object-optimized object)
+
+closure-object-length : VerifiedClosureObject → Nat
+closure-object-length object = length (closure-object-bytes object)
+
+closure-object-function : VerifiedClosureObject → String
+closure-object-function object = closure-owner (closure-object-source object)
+
+closure-object-static-call-count : VerifiedClosureObject → Nat
+closure-object-static-call-count object =
+  closure-all-call-count (closure-object-source object)
+
+closure-object-expanded-instructions : VerifiedClosureObject → Nat
+closure-object-expanded-instructions object =
+  runtime-program-instruction-count
+    (runtime-blocks (closure-object-runtime object))
+
+
+;;; III. Fresh, source-directed readback prevents counterfeit phase ledgers
+
+| Never publish an object using an externally supplied ClosedConversion
+| witness. All public constructors are structurally forgeable in Monad.
+compile-closure-object : Nat → ClosureProgram →
+  Either ClosureCompilationError VerifiedClosureObject
+compile-closure-object fuel source =
+  propose-representation source
+    | Left failure = Left (ClosureRepresentationFailed failure)
+    | Right proposed =
+        compile-first-order-object fuel source (representation-candidate proposed)
+          | Left failure = Left (ClosureFirstOrderFailed failure)
+          | Right object =
+              Right (ClosureObjectAccepted source
+                (first-object-representation object)
+                (first-object-runtime-audit object)
+                (first-object-optimized object))
+
+
+;;; IV. Exact original-source identity: a forged ledger cannot change origin
+
+| Different source programs can compile into byte-identical machine code.
+| Byte identity therefore cannot by itself authenticate the source-owner
+| field of an externally supplied phase ledger. Structural comparison is
+| required before comparing optimized functions and final object bytes.
+same-closure-code? : ClosureCode → ClosureCode → Bool
+same-closure-code? a b =
+  nat-equal? (code-id a) (code-id b) and
+  same-runtime-parameters? (code-captures a) (code-captures b) and
+  same-runtime-parameters? (code-arguments a) (code-arguments b) and
+  runtime-type=? (code-result a) (code-result b) and
+  same-runtime-instructions? (code-instructions a) (code-instructions b) and
+  same-runtime-atom? (code-return a) (code-return b)
+
+same-closure-codes? : List ClosureCode → List ClosureCode → Bool
+same-closure-codes? [] [] = True
+same-closure-codes? (a ∷ rest) (b ∷ remaining) =
+  same-closure-code? a b and same-closure-codes? rest remaining
+same-closure-codes? _ _ = False
+
+same-closure-step? : ClosureStep → ClosureStep → Bool
+same-closure-step? (SClosure id code xs) (SClosure other target ys) =
+  nat-equal? id other and nat-equal? code target and
+  same-runtime-atoms? xs ys
+same-closure-step? (SPrimitive binder op xs)
+                   (SPrimitive other operation ys) =
+  same-runtime-binder? binder other and operation-equal op operation and
+  same-runtime-atoms? xs ys
+same-closure-step? (SForeign binder symbol xs)
+                   (SForeign other name ys) =
+  same-runtime-binder? binder other and primStringEquality symbol name and
+  same-runtime-atoms? xs ys
+same-closure-step? (SInvoke binder code xs)
+                   (SInvoke other target ys) =
+  same-runtime-binder? binder other and nat-equal? code target and
+  same-runtime-atoms? xs ys
+same-closure-step? _ _ = False
+
+same-closure-steps? : List ClosureStep → List ClosureStep → Bool
+same-closure-steps? [] [] = True
+same-closure-steps? (a ∷ rest) (b ∷ remaining) =
+  same-closure-step? a b and same-closure-steps? rest remaining
+same-closure-steps? _ _ = False
+
+same-closure-source? : ClosureProgram → ClosureProgram → Bool
+same-closure-source? a b =
+  primStringEquality (closure-owner a) (closure-owner b) and
+  same-runtime-parameters? (closure-parameters a) (closure-parameters b) and
+  same-runtime-foreigns? (closure-foreigns a) (closure-foreigns b) and
+  runtime-type=? (closure-result a) (closure-result b) and
+  same-closure-codes? (closure-definitions a) (closure-definitions b) and
+  same-closure-steps? (closure-steps a) (closure-steps b) and
+  same-runtime-atom? (closure-return a) (closure-return b)
+
+
+;;; V. Public readback must rebuild every phase and compare byte-for-byte
+
+data ClosureReadbackError :: Set
+  ClosureRecompileFailed : ClosureCompilationError → ClosureReadbackError
+  ClosureSourceMismatch : ClosureReadbackError
+  ClosureRuntimeMismatch : ClosureReadbackError
+  ClosureLedgerMismatch : ClosureReadbackError
+  ClosureOptimizedMismatch : ClosureReadbackError
+  ClosureByteMismatch : ClosureReadbackError
+  ClosureRepresentationMismatch : ClosureReadbackError
+
+readback-closure-object : Nat → ClosureProgram → VerifiedClosureObject →
+  Either ClosureReadbackError VerifiedClosureObject
+readback-closure-object fuel original claimed =
+  compile-closure-object fuel original
+    | Left failure = Left (ClosureRecompileFailed failure)
+    | Right rebuilt
+      | not (same-closure-source? original (closure-object-source claimed)) =
+          Left ClosureSourceMismatch
+      | not (same-closure-source? original
+            (audited-closure-source (closure-object-audit claimed))) =
+          Left ClosureSourceMismatch
+      | not (same-closure-source? original
+          (audited-first-source (closure-object-first-order claimed))) =
+          Left ClosureSourceMismatch
+      | not (representation-audit-accepts? original
+          (audited-first-program (closure-object-first-order claimed))) =
+          Left ClosureRepresentationMismatch
+      | not (runtime-source-identical?
+          (closure-object-runtime rebuilt) (closure-object-runtime claimed)) =
+          Left ClosureRuntimeMismatch
+      | not (runtime-source-identical?
+          (closure-object-runtime claimed)
+          (optimized-source (closure-object-optimized claimed))) =
+          Left ClosureLedgerMismatch
+      | not (runtime-source-identical?
+          (optimized-function (closure-object-optimized rebuilt))
+          (optimized-function (closure-object-optimized claimed))) =
+          Left ClosureOptimizedMismatch
+      | not (bytes-same? (closure-object-bytes rebuilt)
+                         (closure-object-bytes claimed)) =
+          Left ClosureByteMismatch
+      | otherwise = Right rebuilt
+
+
+;;; VI. Diagnostic adapters are non-authoritative clients
+
+closure-compile-accepts? : Nat → ClosureProgram → Bool
+closure-compile-accepts? fuel source =
+  compile-closure-object fuel source
+    | Left _ = False
+    | Right _ = True
+
+closure-compile-rejects? : Nat → ClosureProgram → Bool
+closure-compile-rejects? fuel source =
+  not (closure-compile-accepts? fuel source)
+
+closure-compile-nonempty? : Nat → ClosureProgram → Bool
+closure-compile-nonempty? fuel source =
+  compile-closure-object fuel source
+    | Left _ = False
+    | Right object = closure-object-length object > 0
+
+closure-compile-byte-count : Nat → ClosureProgram → Nat
+closure-compile-byte-count fuel source =
+  compile-closure-object fuel source
+    | Left _ = 0
+    | Right object = closure-object-length object
+
+
+;;; VII. Exact evidence scope
+
+| Established only if each phase is actually executed and accepts:
+|   - the source's local closure construction and captures are well-scoped
+|   - code body instructions have ordinary checked RuntimeHIR word types
+|   - all static closure invocations expand in source evaluation order
+|   - per-invocation fresh binder names agree with an independent ledger
+|   - foreign calls appear exactly at every required invocation point
+|   - optimized runtime code passes the Cycle 02 independent audit
+|   - final machine-code object passes existing effect/ELF checks
+|
+| Not established:
+|   - a compiler-correctness theorem over arbitrary functional source
+|   - correctness of free-variable inference from a higher-order source AST
+|   - escaping or mutually recursive closure heap representation
+|   - arbitrary dependent Agda Core language elaboration and erasure
+|   - native compiler build: that must be executed, not inferred

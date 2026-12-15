@@ -1,0 +1,1120 @@
+;;; Verify.mon --- Independent SSA destruction verifier and publication gate
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler independent-verifier SSA-lowering semantic-preservation
+
+;;; Commentary:
+
+ A correct compiler must distinguish *producing* an artifact from *accepting*
+ it.  In particular, merely examining the emitted virtual graph for well-
+ formed branches cannot establish that the graph implements its input SSA.
+ We replay the original SSA structure and reconstruct obligations from its
+ own edges and φ inventories, without calling the producer's transformation
+ functions.  Symbolic execution independently checks every edge copy body.
+
+ We do not pretend that the verifier proves the source term's dependent
+ type; that authority belongs to the original kernel and its admission
+ derivation.  We do prove a local, executable refinement boundary between
+ a previously VerifiedSSA and an explicit mutable-register CFG.
+
+ This verifier checks graph identity, original instruction identity, edge
+ provenance, switch discrimination, input-specific φ simultaneity, fresh
+ split labels, scratch clobbers, and total branch targets.  Any failure
+ terminates the pipeline before liveness or code generation may run.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.SSA.Verify
+import Compiler.Lower.IR
+import Compiler.IR.Virtual
+import Compiler.Lower.ParallelCopy
+import Compiler.Lower.DestroySSA
+import Compiler.IR.Operation
+import Compiler.IR.Names
+
+module Compiler.Lower.Verify where
+
+
+;;; I. Distinct diagnostics for violated lowering claims
+
+data LowerVerificationError :: Set
+  WrongEntry            : LowerVerificationError
+  WrongParameters       : LowerVerificationError
+  MissingVirtualBlock   : BlockId → LowerVerificationError
+  RepeatedVirtualBlock  : BlockId → LowerVerificationError
+  AdditionalVirtualBlock : BlockId → LowerVerificationError
+  WrongOriginalBody     : BlockId → LowerVerificationError
+  WrongOriginalEnd      : BlockId → LowerVerificationError
+  WrongEdgeSource       : BlockId → BlockId → LowerVerificationError
+  WrongEdgeDestination  : BlockId → BlockId → LowerVerificationError
+  MissingEdgeRoute      : BlockId → BlockId → LowerVerificationError
+  ExtraEdgeRoute        : BlockId → BlockId → LowerVerificationError
+  RepeatedEdgeRoute     : BlockId → BlockId → LowerVerificationError
+  RepeatedSplitBlock    : BlockId → LowerVerificationError
+  NonfreshSplitBlock    : BlockId → LowerVerificationError
+  MissingSplitBlock     : BlockId → LowerVerificationError
+  WrongSplitTerminator  : BlockId → LowerVerificationError
+  WrongSplitAssignment  : BlockId → CopyCheckError → LowerVerificationError
+  InvalidPhiInventory   : BlockId → BlockId → LowerVerificationError
+  InvalidBackendTarget  : BlockId → BlockId → LowerVerificationError
+  InvalidBackendArity   : BlockId → ValueId → LowerVerificationError
+  InvalidBackendParameter : BlockId → ParamId → LowerVerificationError
+  BadBlockInventory     : LowerVerificationError
+  InconsistentScratchLimit : LowerVerificationError
+  ReachabilityBudget    : LowerVerificationError
+  DeadVirtualBlock      : BlockId → LowerVerificationError
+
+
+;;; II. Independent route existence and uniqueness
+
+count-route : BlockId → BlockId → List EdgeRoute → Nat
+count-route _ _ [] = Z
+count-route source target (route ∷ tail) =
+  count-route-head source target tail route
+
+count-route-head : BlockId → BlockId → List EdgeRoute → EdgeRoute → Nat
+count-route-head source target tail (Route from to _) =
+  count-route-match source target tail
+    (and (_≡ᵇ_ source from) (_≡ᵇ_ target to))
+
+count-route-match : BlockId → BlockId → List EdgeRoute → Bool → Nat
+count-route-match source target tail True = S (count-route source target tail)
+count-route-match source target tail False = count-route source target tail
+
+route-keys-unique : List EdgeRoute → Either LowerVerificationError ()
+route-keys-unique [] = Right ()
+route-keys-unique (route ∷ rest) = route-keys-unique-head rest route
+
+route-keys-unique-head : List EdgeRoute → EdgeRoute →
+                         Either LowerVerificationError ()
+route-keys-unique-head rest (Route source target _) =
+  route-keys-unique-count source target rest
+    (count-route source target rest > Z)
+
+route-keys-unique-count : BlockId → BlockId → List EdgeRoute → Bool →
+                          Either LowerVerificationError ()
+route-keys-unique-count source target _ True =
+  Left (RepeatedEdgeRoute source target)
+route-keys-unique-count _ _ rest False = route-keys-unique rest
+
+split-identifiers : List EdgeRoute → List BlockId
+split-identifiers [] = []
+split-identifiers (route ∷ rest) = split-identifier-head rest route
+
+split-identifier-head : List EdgeRoute → EdgeRoute → List BlockId
+split-identifier-head rest (Route _ _ split) = split ∷ split-identifiers rest
+
+block-member? : BlockId → List BlockId → Bool
+block-member? _ [] = False
+block-member? wanted (candidate ∷ rest) =
+  block-member-result wanted rest (_≡ᵇ_ wanted candidate)
+
+block-member-result : BlockId → List BlockId → Bool → Bool
+block-member-result _ _ True = True
+block-member-result wanted rest False = block-member? wanted rest
+
+check-split-names : List BlockId → BlockId → List EdgeRoute → Either LowerVerificationError ()
+check-split-names original floor routes =
+  check-split-names-result original floor routes
+    (first-repeated (split-identifiers routes))
+
+check-split-names-result : List BlockId → BlockId → List EdgeRoute →
+                           Maybe BlockId → Either LowerVerificationError ()
+check-split-names-result _ _ _ (Just duplicate) =
+  Left (RepeatedSplitBlock duplicate)
+check-split-names-result original floor routes Nothing =
+  check-split-fresh original floor routes
+
+check-split-fresh : List BlockId → BlockId → List EdgeRoute → Either LowerVerificationError ()
+check-split-fresh _ _ [] = Right ()
+check-split-fresh original floor (route ∷ rest) =
+  check-split-fresh-route original floor rest route
+
+check-split-fresh-route : List BlockId → BlockId → List EdgeRoute →
+                          EdgeRoute → Either LowerVerificationError ()
+check-split-fresh-route original floor rest (Route _ _ split) =
+  check-split-fresh-floor original floor split rest (split < floor)
+
+check-split-fresh-floor : List BlockId → BlockId → BlockId → List EdgeRoute →
+                          Bool → Either LowerVerificationError ()
+check-split-fresh-floor _ _ split _ True =
+  Left (NonfreshSplitBlock split)
+check-split-fresh-floor original floor split rest False =
+  check-split-fresh-original original floor split rest
+    (block-member? split original)
+
+check-split-fresh-original : List BlockId → BlockId → BlockId →
+                            List EdgeRoute → Bool →
+                            Either LowerVerificationError ()
+check-split-fresh-original _ _ split _ True =
+  Left (NonfreshSplitBlock split)
+check-split-fresh-original original floor _ rest False =
+  check-split-fresh original floor rest
+
+;;; III. Every source edge must agree with the route table
+
+| The verifier infers the need for an edge block by inspecting the SSA
+| successor's φ list.  It intentionally does not call `phi-crossings` or
+| `allocate-routes` from the proposing implementation.
+
+verify-needed-edge : BlockId → BlockId → List SSABlock → List EdgeRoute → Either LowerVerificationError ()
+verify-needed-edge source destination blocks routes =
+  verify-needed-edge-result source destination routes
+    (find-ssa-block destination blocks)
+
+verify-needed-edge-result : BlockId → BlockId → List EdgeRoute → Maybe SSABlock → Either LowerVerificationError ()
+verify-needed-edge-result source destination _ Nothing =
+  Left (WrongEdgeDestination source destination)
+verify-needed-edge-result source destination routes (Just (BasicBlock _ phis _ _)) =
+  check-route-necessity source destination phis routes
+
+check-route-necessity : BlockId → BlockId → List Phi → List EdgeRoute → Either LowerVerificationError ()
+check-route-necessity source target [] routes =
+  (if (_≡ᵇ_ (count-route source target routes) Z)
+    (Right ())
+    (Left (ExtraEdgeRoute source target)))
+check-route-necessity source target (_ ∷ _) routes =
+  (if (_≡ᵇ_ (count-route source target routes) (S Z))
+    (Right ())
+    (Left (MissingEdgeRoute source target)))
+
+verify-source-edges : BlockId → List BlockId → List SSABlock → List EdgeRoute → Either LowerVerificationError ()
+verify-source-edges _ [] _ _ = Right ()
+verify-source-edges source (target ∷ rest) blocks routes =
+  verify-source-edge-result source rest blocks routes
+    (verify-needed-edge source target blocks routes)
+
+verify-source-edge-result : BlockId → List BlockId → List SSABlock → List EdgeRoute → Either LowerVerificationError () → Either LowerVerificationError ()
+verify-source-edge-result _ _ _ _ (Left err) = Left err
+verify-source-edge-result source rest blocks routes (Right _) =
+  verify-source-edges source rest blocks routes
+
+verify-all-source-edges : List SSABlock → List SSABlock → List EdgeRoute → Either LowerVerificationError ()
+verify-all-source-edges [] _ _ = Right ()
+verify-all-source-edges (block ∷ rest) all routes =
+  verify-all-source-head rest all routes block
+
+verify-all-source-head : List SSABlock → List SSABlock → List EdgeRoute →
+                         SSABlock → Either LowerVerificationError ()
+verify-all-source-head rest all routes (BasicBlock id _ _ terminal) =
+  verify-all-source-result rest all routes
+    (verify-source-edges id (canonicalⁿ (ssa-successors terminal)) all routes)
+
+verify-all-source-result : List SSABlock → List SSABlock → List EdgeRoute → Either LowerVerificationError () → Either LowerVerificationError ()
+verify-all-source-result _ _ _ (Left err) = Left err
+verify-all-source-result rest all routes (Right _) =
+  verify-all-source-edges rest all routes
+
+
+;;; IV. Reject routes that do not represent an SSA edge
+
+check-extra-route : List SSABlock → EdgeRoute →
+                    Either LowerVerificationError ()
+check-extra-route blocks (Route source target _) =
+  check-extra-source blocks source target (find-ssa-block source blocks)
+
+check-extra-source : List SSABlock → BlockId → BlockId → Maybe SSABlock → Either LowerVerificationError ()
+check-extra-source blocks source target Nothing =
+  Left (WrongEdgeSource source target)
+check-extra-source blocks source target (Just (BasicBlock _ _ _ terminal)) =
+  check-extra-target blocks source target
+    (block-member? target (ssa-successors terminal))
+
+check-extra-target : List SSABlock → BlockId → BlockId → Bool → Either LowerVerificationError ()
+check-extra-target _ source target False =
+  Left (ExtraEdgeRoute source target)
+check-extra-target blocks source target True =
+  check-extra-destination source target (find-ssa-block target blocks)
+
+check-extra-destination : BlockId → BlockId → Maybe SSABlock → Either LowerVerificationError ()
+check-extra-destination source target Nothing =
+  Left (WrongEdgeDestination source target)
+check-extra-destination source target (Just (BasicBlock _ [] _ _)) =
+  Left (ExtraEdgeRoute source target)
+check-extra-destination _ _ (Just _) = Right ()
+
+check-extra-routes : List SSABlock → List EdgeRoute → Either LowerVerificationError ()
+check-extra-routes _ [] = Right ()
+check-extra-routes blocks (route ∷ rest) =
+  check-extra-routes-result blocks rest (check-extra-route blocks route)
+
+check-extra-routes-result : List SSABlock → List EdgeRoute → Either LowerVerificationError () → Either LowerVerificationError ()
+check-extra-routes-result _ _ (Left err) = Left err
+check-extra-routes-result blocks rest (Right _) =
+  check-extra-routes blocks rest
+
+
+;;; V. Independently inspect every ordinary instruction
+
+verify-original-instruction? : SSAInstruction → VInstruction → Bool
+verify-original-instruction? (Bind destination _ operation operands) (VApply register opcode inputs) =
+  and (_≡ᵇ_ destination register)
+    (and (operation-equal operation opcode)
+      (voperands=? (virtualize-all operands) inputs))
+verify-original-instruction? _ _ = False
+
+verify-original-code? : List SSAInstruction → List VInstruction → Bool
+verify-original-code? [] [] = True
+verify-original-code? [] (_ ∷ _) = False
+verify-original-code? (_ ∷ _) [] = False
+verify-original-code? (source ∷ sources) (machine ∷ machines) =
+  and (verify-original-instruction? source machine)
+    (verify-original-code? sources machines)
+
+verify-original-code-result : BlockId → Bool →
+                              Either LowerVerificationError ()
+verify-original-code-result _ True = Right ()
+verify-original-code-result id False = Left (WrongOriginalBody id)
+
+verify-original-code : BlockId → List SSAInstruction → List VInstruction →
+                       Either LowerVerificationError ()
+verify-original-code id sources machines =
+  verify-original-code-result id (verify-original-code? sources machines)
+
+
+;;; VI. Branch preservation, including constructor discriminants
+
+expected-branch-target : BlockId → BlockId → List EdgeRoute → BlockId
+expected-branch-target from to routes =
+  expected-branch-target-result to (find-route from to routes)
+
+expected-branch-target-result : BlockId → Maybe BlockId → BlockId
+expected-branch-target-result to Nothing = to
+expected-branch-target-result _ (Just split) = split
+
+check-switch-arms : BlockId → List EdgeRoute →
+                    List (ConId, BlockId) → List (ConId, BlockId) → Bool
+check-switch-arms _ _ [] [] = True
+check-switch-arms from routes (expected ∷ expected-rest) (actual ∷ actual-rest) =
+  check-switch-arm-result from routes expected-rest actual-rest expected actual
+    (check-switch-arm from routes expected actual)
+check-switch-arms _ _ _ _ = False
+
+check-switch-arm : BlockId → List EdgeRoute → (ConId, BlockId) →
+                  (ConId, BlockId) → Bool
+check-switch-arm from routes (expected-tag , expected-target) (actual-tag , actual-target) =
+  and (_≡ᵇ_ expected-tag actual-tag)
+    (_≡ᵇ_ (expected-branch-target from expected-target routes) actual-target)
+
+check-switch-arm-result : BlockId → List EdgeRoute →
+                          List (ConId, BlockId) →
+                          List (ConId, BlockId) →
+                          (ConId, BlockId) → (ConId, BlockId) → Bool → Bool
+check-switch-arm-result _ _ _ _ _ _ False = False
+check-switch-arm-result from routes expected-rest actual-rest _ _ True =
+  check-switch-arms from routes expected-rest actual-rest
+
+check-original-terminator : BlockId → List EdgeRoute →
+                            SSATerminator → VTerminator → Bool
+check-original-terminator from routes (SSAJump target) (VJump actual) =
+  _≡ᵇ_ (expected-branch-target from target routes) actual
+check-original-terminator from routes (SSABranch test yes no) (VBranch actual-test actual-yes actual-no) =
+  and (_≡ᵇ_ (virtualize test) actual-test)
+    (and (_≡ᵇ_ (expected-branch-target from yes routes) actual-yes)
+      (_≡ᵇ_ (expected-branch-target from no routes) actual-no))
+check-original-terminator from routes (SSASwitch test arms fallback) (VSwitch actual-test actual-arms actual-fallback) =
+  and (_≡ᵇ_ (virtualize test) actual-test)
+    (and (check-switch-arms from routes arms actual-arms)
+      (_≡ᵇ_ (expected-branch-target from fallback routes) actual-fallback))
+check-original-terminator _ _ (SSAReturn value) (VReturn actual) =
+  _≡ᵇ_ (virtualize value) actual
+check-original-terminator _ _ (SSATrap tag) (VTrap actual) =
+  _≡ᵇ_ tag actual
+check-original-terminator _ _ _ _ = False
+
+verify-original-block : List VBlock → List EdgeRoute → SSABlock → Either LowerVerificationError ()
+verify-original-block virtual routes (BasicBlock id _ source-code source-end) =
+  verify-original-virtual id routes source-code source-end
+    (find-virtual id virtual)
+
+verify-original-virtual : BlockId → List EdgeRoute → List SSAInstruction →
+                         SSATerminator → Maybe VBlock →
+                         Either LowerVerificationError ()
+verify-original-virtual id _ _ _ Nothing = Left (MissingVirtualBlock id)
+verify-original-virtual id routes source-code source-end (Just (VirtualBlock _ code end)) =
+  verify-original-body id routes source-end end
+    (verify-original-code id source-code code)
+
+verify-original-body : BlockId → List EdgeRoute → SSATerminator →
+                      VTerminator → Either LowerVerificationError () →
+                      Either LowerVerificationError ()
+verify-original-body _ _ _ _ (Left err) = Left err
+verify-original-body id routes source-end end (Right _) =
+  verify-original-end id
+    (check-original-terminator id routes source-end end)
+
+verify-original-end : BlockId → Bool → Either LowerVerificationError ()
+verify-original-end _ True = Right ()
+verify-original-end id False = Left (WrongOriginalEnd id)
+
+verify-original-blocks : List VBlock → List EdgeRoute → List SSABlock → Either LowerVerificationError ()
+verify-original-blocks _ _ [] = Right ()
+verify-original-blocks virtual routes (source ∷ rest) =
+  verify-original-blocks-result virtual routes rest
+    (verify-original-block virtual routes source)
+
+verify-original-blocks-result : List VBlock → List EdgeRoute →
+                                List SSABlock →
+                                Either LowerVerificationError () →
+                                Either LowerVerificationError ()
+verify-original-blocks-result _ _ _ (Left err) = Left err
+verify-original-blocks-result virtual routes rest (Right _) =
+  verify-original-blocks virtual routes rest
+
+
+;;; VII. Rebuild the simultaneous substitution without the producer
+
+independent-phi-value : BlockId → BlockId → Phi → Either LowerVerificationError CopySlot
+independent-phi-value predecessor target (Merge _ destination incoming) =
+  independent-phi-count-result predecessor target destination incoming
+    (independent-count predecessor incoming)
+
+independent-phi-count-result : BlockId → BlockId → ValueId → List (BlockId, SSAOperand) → Nat → Either LowerVerificationError CopySlot
+independent-phi-count-result predecessor target destination incoming count =
+  independent-phi-count-result-check predecessor target destination incoming
+    (_≡ᵇ_ count (S Z))
+
+independent-phi-count-result-check : BlockId → BlockId → ValueId →
+                                    List (BlockId, SSAOperand) → Bool →
+                                    Either LowerVerificationError CopySlot
+independent-phi-count-result-check predecessor target _ _ False =
+  Left (InvalidPhiInventory predecessor target)
+independent-phi-count-result-check predecessor target destination incoming True =
+  independent-phi-lookup-result predecessor target destination
+    (independent-lookup predecessor incoming)
+
+independent-phi-lookup-result : BlockId → BlockId → ValueId → Maybe SSAOperand → Either LowerVerificationError CopySlot
+independent-phi-lookup-result _ _ destination (Just operand) =
+  Right (CopySlotOf destination (virtualize operand))
+independent-phi-lookup-result predecessor target _ Nothing =
+  Left (InvalidPhiInventory predecessor target)
+
+independent-count : BlockId → List (BlockId, SSAOperand) → Nat
+independent-count _ [] = Z
+independent-count predecessor (entry ∷ rest) =
+  independent-count-entry predecessor rest entry
+
+independent-count-entry : BlockId → List (BlockId, SSAOperand) →
+                          (BlockId, SSAOperand) → Nat
+independent-count-entry predecessor rest (source , _) =
+  independent-count-result predecessor rest
+    (_≡ᵇ_ predecessor source)
+
+independent-count-result : BlockId → List (BlockId, SSAOperand) → Bool → Nat
+independent-count-result predecessor rest True =
+  S (independent-count predecessor rest)
+independent-count-result predecessor rest False =
+  independent-count predecessor rest
+
+independent-lookup : BlockId → List (BlockId, SSAOperand) → Maybe SSAOperand
+independent-lookup _ [] = Nothing
+independent-lookup predecessor (entry ∷ rest) =
+  independent-lookup-entry predecessor rest entry
+
+independent-lookup-entry : BlockId → List (BlockId, SSAOperand) →
+                           (BlockId, SSAOperand) → Maybe SSAOperand
+independent-lookup-entry predecessor rest (source , operand) =
+  independent-lookup-result predecessor rest operand
+    (_≡ᵇ_ predecessor source)
+
+independent-lookup-result : BlockId → List (BlockId, SSAOperand) →
+                            SSAOperand → Bool → Maybe SSAOperand
+independent-lookup-result _ _ operand True = Just operand
+independent-lookup-result predecessor rest _ False =
+  independent-lookup predecessor rest
+
+independent-copy-list : BlockId → BlockId → List Phi → Either LowerVerificationError (List CopySlot)
+independent-copy-list _ _ [] = Right []
+independent-copy-list predecessor target (phi ∷ rest) =
+  independent-copy-list-head-result predecessor target rest
+    (independent-phi-value predecessor target phi)
+
+independent-copy-list-head-result : BlockId → BlockId → List Phi → Either LowerVerificationError CopySlot → Either LowerVerificationError (List CopySlot)
+independent-copy-list-head-result _ _ _ (Left err) = Left err
+independent-copy-list-head-result predecessor target rest (Right slot) =
+  independent-copy-list-tail-result slot
+    (independent-copy-list predecessor target rest)
+
+independent-copy-list-tail-result : CopySlot → Either LowerVerificationError (List CopySlot) → Either LowerVerificationError (List CopySlot)
+independent-copy-list-tail-result _ (Left err) = Left err
+independent-copy-list-tail-result slot (Right rest) = Right (slot ∷ rest)
+
+
+;;; VIII. Semantics and isolation of inserted edge blocks
+
+verify-split-block : ValueId → List SSABlock → List VBlock →
+                     EdgeRoute → Either LowerVerificationError ()
+verify-split-block floor original virtual (Route source destination split) =
+  verify-split-virtual-result floor original source destination split
+    (find-virtual split virtual)
+
+verify-split-virtual-result : ValueId → List SSABlock → BlockId → BlockId →
+                              BlockId → Maybe VBlock →
+                              Either LowerVerificationError ()
+verify-split-virtual-result _ _ _ _ split Nothing =
+  Left (MissingSplitBlock split)
+verify-split-virtual-result floor original source destination split (Just (VirtualBlock _ code terminal)) =
+  verify-split-terminator floor original source destination split code terminal
+
+verify-split-terminator : ValueId → List SSABlock → BlockId → BlockId →
+                           BlockId → List VInstruction → VTerminator →
+                           Either LowerVerificationError ()
+verify-split-terminator floor original source destination split code (VJump target) =
+  verify-split-target floor original source destination split code
+    (_≡ᵇ_ target destination)
+verify-split-terminator _ _ _ _ split _ _ =
+  Left (WrongSplitTerminator split)
+
+verify-split-target : ValueId → List SSABlock → BlockId → BlockId → BlockId →
+                       List VInstruction → Bool →
+                       Either LowerVerificationError ()
+verify-split-target _ _ _ _ split _ False =
+  Left (WrongSplitTerminator split)
+verify-split-target floor original source destination split code True =
+  verify-split-destination floor original source destination split code
+    (find-ssa-block destination original)
+
+verify-split-destination : ValueId → List SSABlock → BlockId → BlockId →
+                            BlockId → List VInstruction → Maybe SSABlock →
+                            Either LowerVerificationError ()
+verify-split-destination _ _ source destination _ _ Nothing =
+  Left (WrongEdgeDestination source destination)
+verify-split-destination floor _ source destination split code (Just (BasicBlock _ phis _ _)) =
+  verify-split-copies floor split code
+    (independent-copy-list source destination phis)
+
+verify-split-copies : ValueId → BlockId → List VInstruction →
+                       Either LowerVerificationError (List CopySlot) →
+                       Either LowerVerificationError ()
+verify-split-copies _ _ _ (Left err) = Left err
+verify-split-copies floor split code (Right assignments) =
+  verify-split-copy-semantics split
+    (check-parallel-semantics floor assignments code)
+
+verify-split-copy-semantics : BlockId → Either CopyCheckError () →
+                              Either LowerVerificationError ()
+verify-split-copy-semantics _ (Right _) = Right ()
+verify-split-copy-semantics split (Left err) =
+  Left (WrongSplitAssignment split err)
+
+verify-split-blocks : ValueId → List SSABlock → List VBlock →
+                      List EdgeRoute → Either LowerVerificationError ()
+verify-split-blocks _ _ _ [] = Right ()
+verify-split-blocks floor original virtual (route ∷ rest) =
+  verify-split-blocks-result floor original virtual rest
+    (verify-split-block floor original virtual route)
+
+verify-split-blocks-result : ValueId → List SSABlock → List VBlock →
+                             List EdgeRoute →
+                             Either LowerVerificationError () →
+                             Either LowerVerificationError ()
+verify-split-blocks-result _ _ _ _ (Left err) = Left err
+verify-split-blocks-result floor original virtual rest (Right _) =
+  verify-split-blocks floor original virtual rest
+
+
+;;; IX. The entire block inventory is a disjoint union
+
+check-virtual-inventory : List SSABlock → List EdgeRoute → List VBlock →
+                          Either LowerVerificationError ()
+check-virtual-inventory original routes virtual =
+  check-virtual-inventory-unique
+    (_++_ (all-ssa-block-names original) (split-identifiers routes))
+    (virtual-block-names virtual)
+    (first-repeated (virtual-block-names virtual))
+
+check-virtual-inventory-unique : List BlockId → List BlockId →
+                                Maybe BlockId →
+                                Either LowerVerificationError ()
+check-virtual-inventory-unique _ _ (Just duplicate) =
+  Left (RepeatedVirtualBlock duplicate)
+check-virtual-inventory-unique expected actual Nothing =
+  check-virtual-inventory-missing expected actual
+    (first-block-not-in expected actual)
+
+first-block-not-in : List BlockId → List BlockId → Maybe BlockId
+first-block-not-in [] _ = Nothing
+first-block-not-in (candidate ∷ rest) actual =
+  first-block-not-in-result candidate rest actual
+    (block-member? candidate actual)
+
+first-block-not-in-result : BlockId → List BlockId → List BlockId → Bool →
+                            Maybe BlockId
+first-block-not-in-result _ rest actual True =
+  first-block-not-in rest actual
+first-block-not-in-result candidate _ _ False = Just candidate
+
+check-virtual-inventory-missing : List BlockId → List BlockId →
+                                  Maybe BlockId →
+                                  Either LowerVerificationError ()
+check-virtual-inventory-missing _ _ (Just missing) =
+  Left (MissingVirtualBlock missing)
+check-virtual-inventory-missing expected actual Nothing =
+  check-virtual-inventory-extra expected actual
+    (first-block-not-in actual expected)
+
+check-virtual-inventory-extra : List BlockId → List BlockId →
+                               Maybe BlockId →
+                               Either LowerVerificationError ()
+check-virtual-inventory-extra _ _ (Just _) = Left AdditionalVirtualBlock
+check-virtual-inventory-extra expected actual Nothing =
+  check-virtual-inventory-length
+    (_≡ᵇ_ (length expected) (length actual))
+
+check-virtual-inventory-length : Bool → Either LowerVerificationError ()
+check-virtual-inventory-length True = Right ()
+check-virtual-inventory-length False = Left BadBlockInventory
+
+;;; X. Validate every virtual operation and every control-flow target
+
+check-machine-params : BlockId → List ParamId → List VOperand → Either LowerVerificationError ()
+check-machine-params _ _ [] = Right ()
+check-machine-params block params (operand ∷ tail) =
+  check-machine-operand block params operand tail
+
+check-machine-operand : BlockId → List ParamId → VOperand → List VOperand →
+                        Either LowerVerificationError ()
+check-machine-operand block params (VParameter id) tail =
+  check-machine-param-result block params id tail (block-member? id params)
+check-machine-operand block params _ tail =
+  check-machine-params block params tail
+
+check-machine-param-result : BlockId → List ParamId → ParamId →
+                             List VOperand → Bool →
+                             Either LowerVerificationError ()
+check-machine-param-result block _ id _ False =
+  Left (InvalidBackendParameter block id)
+check-machine-param-result block params _ tail True =
+  check-machine-params block params tail
+
+check-machine-instructions : BlockId → List ParamId →
+                             List VInstruction →
+                             Either LowerVerificationError ()
+check-machine-instructions _ _ [] = Right ()
+check-machine-instructions block params (instruction ∷ rest) =
+  check-machine-instruction block params instruction rest
+
+check-machine-instruction : BlockId → List ParamId → VInstruction →
+                            List VInstruction →
+                            Either LowerVerificationError ()
+check-machine-instruction block params (VMove _ source) rest =
+  check-machine-instruction-result block params rest
+    (check-machine-params block params [source])
+check-machine-instruction block params (VApply dest op operands) rest =
+  check-machine-arity-result block params dest op operands rest
+    (_≡ᵇ_ (length operands) (operation-arity op))
+
+check-machine-instruction-result : BlockId → List ParamId → List VInstruction →
+                                   Either LowerVerificationError () →
+                                   Either LowerVerificationError ()
+check-machine-instruction-result _ _ _ (Left err) = Left err
+check-machine-instruction-result block params rest (Right _) =
+  check-machine-instructions block params rest
+
+check-machine-arity-result : BlockId → List ParamId → ValueId → Operation →
+                             List VOperand → List VInstruction → Bool →
+                             Either LowerVerificationError ()
+check-machine-arity-result block _ dest _ _ _ False =
+  Left (InvalidBackendArity block dest)
+check-machine-arity-result block params _ _ operands rest True =
+  check-machine-instruction-result block params rest
+    (check-machine-params block params operands)
+
+machine-terminator-operands : VTerminator → List VOperand
+machine-terminator-operands (VBranch test _ _) = [test]
+machine-terminator-operands (VSwitch test _ _) = [test]
+machine-terminator-operands (VReturn value) = [value]
+machine-terminator-operands _ = []
+
+check-target-list : BlockId → List BlockId → List BlockId →
+                    Either LowerVerificationError ()
+check-target-list _ _ [] = Right ()
+check-target-list block known (destination ∷ tail) =
+  check-target-membership block known destination tail
+
+check-target-membership : BlockId → List BlockId → BlockId → List BlockId →
+                          Either LowerVerificationError ()
+check-target-membership block known destination tail =
+  (if (block-member? destination known)
+    (check-target-list block known tail)
+    (Left (InvalidBackendTarget block destination)))
+
+check-backend-block : List BlockId → List ParamId → VBlock →
+                      Either LowerVerificationError ()
+check-backend-block known params (VirtualBlock id code end) =
+  check-backend-instructions known params id end
+    (check-machine-instructions id params code)
+
+check-backend-instructions : List BlockId → List ParamId → BlockId →
+                             VTerminator → Either LowerVerificationError () →
+                             Either LowerVerificationError ()
+check-backend-instructions _ _ _ _ (Left err) = Left err
+check-backend-instructions known params id end (Right _) =
+  check-backend-terminator known params id end
+    (check-machine-params id params (machine-terminator-operands end))
+
+check-backend-terminator : List BlockId → List ParamId → BlockId →
+                           VTerminator → Either LowerVerificationError () →
+                           Either LowerVerificationError ()
+check-backend-terminator _ _ _ _ (Left err) = Left err
+check-backend-terminator known _ id end (Right _) =
+  check-target-list id known (virtual-successors end)
+
+check-backend-blocks : List BlockId → List ParamId → List VBlock →
+                       Either LowerVerificationError ()
+check-backend-blocks _ _ [] = Right ()
+check-backend-blocks names params (block ∷ rest) =
+  check-backend-blocks-result names params rest
+    (check-backend-block names params block)
+
+check-backend-blocks-result : List BlockId → List ParamId → List VBlock →
+                              Either LowerVerificationError () →
+                              Either LowerVerificationError ()
+check-backend-blocks-result _ _ _ (Left err) = Left err
+check-backend-blocks-result names params rest (Right _) =
+  check-backend-blocks names params rest
+
+
+;;; XI. A bounded and separately recomputed reachability fixed point
+
+visit-virtual-frontier : List VBlock → List BlockId → List BlockId →
+                         List BlockId
+visit-virtual-frontier _ seen [] = seen
+visit-virtual-frontier blocks seen (id ∷ rest) =
+  visit-virtual-frontier-result blocks seen rest (find-virtual id blocks)
+
+visit-virtual-frontier-result : List VBlock → List BlockId → List BlockId →
+                               Maybe VBlock → List BlockId
+visit-virtual-frontier-result blocks seen rest Nothing =
+  visit-virtual-frontier blocks seen rest
+visit-virtual-frontier-result blocks seen rest (Just (VirtualBlock _ _ end)) =
+  visit-virtual-frontier blocks
+    (seen ∪ canonicalⁿ (virtual-successors end)) rest
+
+virtual-reachable : Nat → List VBlock → List BlockId →
+                    Either LowerVerificationError (List BlockId)
+virtual-reachable Z _ _ = Left ReachabilityBudget
+virtual-reachable (S fuel) blocks seen =
+  virtual-reachable-result fuel blocks seen
+    (visit-virtual-frontier blocks seen seen)
+
+virtual-reachable-result : Nat → List VBlock → List BlockId → List BlockId →
+                           Either LowerVerificationError (List BlockId)
+virtual-reachable-result fuel blocks seen next =
+  virtual-reachable-stability fuel blocks seen next (set=? next seen)
+
+virtual-reachable-stability : Nat → List VBlock → List BlockId → List BlockId →
+                              Bool →
+                              Either LowerVerificationError (List BlockId)
+virtual-reachable-stability _ _ seen _ True = Right seen
+virtual-reachable-stability fuel blocks _ next False =
+  virtual-reachable fuel blocks next
+
+verify-reachable-list : List BlockId → List BlockId →
+                        Either LowerVerificationError ()
+verify-reachable-list [] _ = Right ()
+verify-reachable-list (id ∷ tail) seen =
+  verify-reachable-result id tail seen (block-member? id seen)
+
+verify-reachable-result : BlockId → List BlockId → List BlockId → Bool →
+                          Either LowerVerificationError ()
+verify-reachable-result id tail seen True = verify-reachable-list tail seen
+verify-reachable-result id _ _ False = Left (DeadVirtualBlock id)
+
+
+ ;;; XI.b. Scratch inventory and exact handoff counter
+
+| Scratch IDs are a separate namespace above the original register range.
+| In addition to symbolic semantics, we validate the producer's reported
+| next counter.  This prevents accidental reuse of an unallocated scratch
+| when another compiler pass appends instructions later.
+
+scratch-written : ValueId → List VInstruction → List ValueId
+scratch-written _ [] = []
+scratch-written floor (instruction ∷ rest) =
+  scratch-written-instruction floor instruction rest
+
+scratch-written-instruction : ValueId → VInstruction → List VInstruction →
+                              List ValueId
+scratch-written-instruction floor (VMove dest _) rest =
+  scratch-written-result floor dest rest (dest >= floor)
+scratch-written-instruction floor _ rest = scratch-written floor rest
+
+scratch-written-result : ValueId → ValueId → List VInstruction → Bool →
+                         List ValueId
+scratch-written-result floor dest rest True =
+  dest ∷ scratch-written floor rest
+scratch-written-result floor _ rest False = scratch-written floor rest
+
+scratch-on-routes : ValueId → List EdgeRoute → List VBlock →
+                    Either LowerVerificationError (List ValueId)
+scratch-on-routes _ [] _ = Right []
+scratch-on-routes floor (route ∷ rest) blocks =
+  scratch-on-route-head floor rest blocks route
+
+scratch-on-route-head : ValueId → List EdgeRoute → List VBlock → EdgeRoute →
+                        Either LowerVerificationError (List ValueId)
+scratch-on-route-head floor rest blocks (Route _ _ via) =
+  scratch-on-route-result floor via rest blocks (find-virtual via blocks)
+
+scratch-on-route-result : ValueId → BlockId → List EdgeRoute → List VBlock →
+                          Maybe VBlock →
+                          Either LowerVerificationError (List ValueId)
+scratch-on-route-result floor via _ _ Nothing =
+  Left (MissingSplitBlock via)
+scratch-on-route-result floor _ rest blocks (Just (VirtualBlock _ code _)) =
+  scratch-on-route-copy-result floor code
+    (scratch-on-routes floor rest blocks)
+
+scratch-on-route-copy-result : ValueId → List VInstruction →
+                               Either LowerVerificationError (List ValueId) →
+                               Either LowerVerificationError (List ValueId)
+scratch-on-route-copy-result _ _ (Left err) = Left err
+scratch-on-route-copy-result floor code (Right tail) =
+  Right (scratch-written floor code ++ tail)
+
+next-scratch-id : ValueId → ValueId
+next-scratch-id Z = S Z
+next-scratch-id (S current) = S (S current)
+
+scratch-chain-is-contiguous : ValueId → List ValueId → ValueId → Bool
+scratch-chain-is-contiguous current [] declared = _≡ᵇ_ current declared
+scratch-chain-is-contiguous current (head ∷ rest) declared =
+  scratch-chain-is-contiguous-result current rest declared
+    (_≡ᵇ_ current head)
+
+scratch-chain-is-contiguous-result : ValueId → List ValueId → ValueId →
+                                    Bool → Bool
+scratch-chain-is-contiguous-result current rest declared True =
+  scratch-chain-is-contiguous (next-scratch-id current) rest declared
+scratch-chain-is-contiguous-result _ _ _ False = False
+
+verify-scratch-inventory : ValueId → ValueId → List EdgeRoute →
+                           List VBlock → Either LowerVerificationError ()
+verify-scratch-inventory floor declared routes blocks =
+  verify-scratch-routes floor declared
+    (scratch-on-routes floor routes blocks)
+
+verify-scratch-routes : ValueId → ValueId →
+                        Either LowerVerificationError (List ValueId) →
+                        Either LowerVerificationError ()
+verify-scratch-routes _ _ (Left err) = Left err
+verify-scratch-routes floor declared (Right scratch) =
+  verify-scratch-duplicates floor declared scratch (first-repeated scratch)
+
+verify-scratch-duplicates : ValueId → ValueId → List ValueId →
+                            Maybe ValueId →
+                            Either LowerVerificationError ()
+verify-scratch-duplicates _ _ _ (Just _) = Left InconsistentScratchLimit
+verify-scratch-duplicates floor declared scratch Nothing =
+  verify-scratch-contiguity floor declared
+    (scratch-chain-is-contiguous floor (canonicalⁿ scratch) declared)
+
+verify-scratch-contiguity : ValueId → ValueId → Bool →
+                            Either LowerVerificationError ()
+verify-scratch-contiguity _ _ False = Left InconsistentScratchLimit
+verify-scratch-contiguity _ _ True = Right ()
+
+
+;;; XII. Accepted result and full transactional compiler boundary
+
+| A VerifiedLowering packages the original VERIFIED SSA alongside the
+| non-SSA representation.  It is the only value passed to liveness; a
+| syntactically valid but unverified proposal is insufficient.
+
+data VerifiedLowering :: Set
+  VirtualReady : VerifiedSSA → VCFG → List EdgeRoute →
+                 ValueId → VerifiedLowering
+
+accepted-ssa : VerifiedLowering → VerifiedSSA
+accepted-ssa (VirtualReady original _ _ _) = original
+
+accepted-virtual : VerifiedLowering → VCFG
+accepted-virtual (VirtualReady _ graph _ _) = graph
+
+accepted-routes : VerifiedLowering → List EdgeRoute
+accepted-routes (VirtualReady _ _ routes _) = routes
+
+accepted-scratch-floor : VerifiedLowering → ValueId
+accepted-scratch-floor (VirtualReady _ _ _ floor) = floor
+
+check-lowering : Nat → VerifiedSSA → ProposedLowering →
+                 Either LowerVerificationError VerifiedLowering
+check-lowering budget original (LoweringProposal proposed (VirtualCFG entry params virtual) routes next) =
+  check-lowering-graph budget original proposed entry params virtual routes next
+    (verified-graph original)
+
+check-lowering-graph : Nat → VerifiedSSA → SSACFG → BlockId → List ParamId →
+                       List VBlock → List EdgeRoute → ValueId → SSACFG →
+                       Either LowerVerificationError VerifiedLowering
+check-lowering-graph budget original proposed entry params virtual routes next (GraphSSA sourceEntry sourceParams blocks) =
+  check-lowering-entry budget original proposed entry params virtual routes next sourceEntry sourceParams blocks
+    (and (_≡ᵇ_ entry sourceEntry) (set=? params sourceParams))
+
+check-lowering-entry : Nat → VerifiedSSA → SSACFG → BlockId → List ParamId →
+                       List VBlock → List EdgeRoute → ValueId → BlockId →
+                       List ParamId → List SSABlock → Bool →
+                       Either LowerVerificationError VerifiedLowering
+check-lowering-entry _ _ _ _ _ _ _ _ _ _ _ False = Left WrongEntry
+check-lowering-entry budget original proposed entry params virtual routes next sourceEntry sourceParams blocks True =
+  check-lowering-parameter-count budget original proposed entry params virtual routes next sourceEntry sourceParams blocks
+    (_≡ᵇ_ (length params) (length sourceParams))
+
+check-lowering-parameter-count : Nat → VerifiedSSA → SSACFG → BlockId →
+                                 List ParamId → List VBlock → List EdgeRoute →
+                                 ValueId → BlockId → List ParamId →
+                                 List SSABlock → Bool →
+                                 Either LowerVerificationError VerifiedLowering
+check-lowering-parameter-count _ _ _ _ _ _ _ _ _ _ _ False = Left WrongParameters
+check-lowering-parameter-count budget original proposed entry params virtual routes next sourceEntry sourceParams blocks True =
+  check-lowering-source-match budget original proposed entry params virtual routes next sourceEntry sourceParams blocks
+    (check-proposal-source (GraphSSA sourceEntry sourceParams blocks) proposed)
+
+check-lowering-source-match : Nat → VerifiedSSA → SSACFG → BlockId →
+                              List ParamId → List VBlock → List EdgeRoute →
+                              ValueId → BlockId → List ParamId →
+                              List SSABlock → Bool →
+                              Either LowerVerificationError VerifiedLowering
+check-lowering-source-match _ _ _ _ _ _ _ _ _ _ _ False = Left BadBlockInventory
+check-lowering-source-match budget original _ entry params virtual routes next sourceEntry sourceParams blocks True =
+  check-lowering-route-check budget original entry params virtual routes next sourceEntry sourceParams blocks
+    (route-keys-unique routes)
+
+check-lowering-route-check : Nat → VerifiedSSA → BlockId → List ParamId →
+                             List VBlock → List EdgeRoute → ValueId →
+                             BlockId → List ParamId → List SSABlock →
+                             Either LowerVerificationError () →
+                             Either LowerVerificationError VerifiedLowering
+check-lowering-route-check _ _ _ _ _ _ _ _ _ _ (Left err) = Left err
+check-lowering-route-check budget original entry params virtual routes next sourceEntry sourceParams blocks (Right _) =
+  check-lowering-split-check budget original entry params virtual routes next
+    (all-ssa-block-names blocks)
+    (first-fresh-block (GraphSSA sourceEntry sourceParams blocks))
+    (check-split-names (all-ssa-block-names blocks)
+      (first-fresh-block (GraphSSA sourceEntry sourceParams blocks)) routes)
+
+check-lowering-split-check : Nat → VerifiedSSA → BlockId → List ParamId →
+                            List VBlock → List EdgeRoute → ValueId →
+                            List BlockId → ValueId →
+                            Either LowerVerificationError () →
+                            Either LowerVerificationError VerifiedLowering
+check-lowering-split-check _ _ _ _ _ _ _ _ _ (Left err) = Left err
+check-lowering-split-check budget original entry params virtual routes next _ _ (Right _) =
+  check-proposal-contents budget original (VirtualCFG entry params virtual) routes next
+
+| Compare proposed SSA graph identity to accepted SSA without relying
+| merely on the same number of blocks.  The original instruction, φ, and
+| terminator inventories are checked recursively below.
+
+ssa-operand=? : SSAOperand → SSAOperand → Bool
+ssa-operand=? (Register a) (Register b) = _≡ᵇ_ a b
+ssa-operand=? (Parameter a) (Parameter b) = _≡ᵇ_ a b
+ssa-operand=? (Constant a) (Constant b) = _≡ᵇ_ a b
+ssa-operand=? _ _ = False
+
+ssa-operands=? : List SSAOperand → List SSAOperand → Bool
+ssa-operands=? [] [] = True
+ssa-operands=? (a ∷ as) (b ∷ bs) =
+  and (ssa-operand=? a b) (ssa-operands=? as bs)
+ssa-operands=? _ _ = False
+
+ssa-inputs=? : List (BlockId, SSAOperand) →
+               List (BlockId, SSAOperand) → Bool
+ssa-inputs=? [] [] = True
+ssa-inputs=? ((a , x) ∷ xs) ((b , y) ∷ ys) =
+  and (_≡ᵇ_ a b) (and (ssa-operand=? x y) (ssa-inputs=? xs ys))
+ssa-inputs=? _ _ = False
+
+ssa-phi=? : Phi → Phi → Bool
+ssa-phi=? (Merge l x inputs) (Merge m y others) =
+  and (_≡ᵇ_ l m) (and (_≡ᵇ_ x y) (ssa-inputs=? inputs others))
+
+ssa-phis=? : List Phi → List Phi → Bool
+ssa-phis=? [] [] = True
+ssa-phis=? (a ∷ as) (b ∷ bs) =
+  and (ssa-phi=? a b) (ssa-phis=? as bs)
+ssa-phis=? _ _ = False
+
+ssa-instruction=? : SSAInstruction → SSAInstruction → Bool
+ssa-instruction=? (Bind x l source-operation args) (Bind y m target-operation other) =
+  and (_≡ᵇ_ x y)
+    (and (_≡ᵇ_ l m)
+      (and (operation-equal source-operation target-operation)
+           (ssa-operands=? args other)))
+
+ssa-instructions=? : List SSAInstruction → List SSAInstruction → Bool
+ssa-instructions=? [] [] = True
+ssa-instructions=? (a ∷ as) (b ∷ bs) =
+  and (ssa-instruction=? a b) (ssa-instructions=? as bs)
+ssa-instructions=? _ _ = False
+
+ssa-terminator=? : SSATerminator → SSATerminator → Bool
+ssa-terminator=? (SSAJump a) (SSAJump b) = _≡ᵇ_ a b
+ssa-terminator=? (SSABranch x a b) (SSABranch y c d) =
+  and (ssa-operand=? x y) (and (_≡ᵇ_ a c) (_≡ᵇ_ b d))
+ssa-terminator=? (SSASwitch x as a) (SSASwitch y bs b) =
+  and (ssa-operand=? x y) (and (same-switch-cases? as bs) (_≡ᵇ_ a b))
+ssa-terminator=? (SSAReturn a) (SSAReturn b) = ssa-operand=? a b
+ssa-terminator=? (SSATrap a) (SSATrap b) = _≡ᵇ_ a b
+ssa-terminator=? _ _ = False
+
+ssa-block=? : SSABlock → SSABlock → Bool
+ssa-block=? (BasicBlock a phis body end) (BasicBlock b other otherBody otherEnd) =
+  and (_≡ᵇ_ a b)
+    (and (ssa-phis=? phis other)
+      (and (ssa-instructions=? body otherBody)
+           (ssa-terminator=? end otherEnd)))
+
+ssa-blocks=? : List SSABlock → List SSABlock → Bool
+ssa-blocks=? [] [] = True
+ssa-blocks=? (a ∷ as) (b ∷ bs) =
+  and (ssa-block=? a b) (ssa-blocks=? as bs)
+ssa-blocks=? _ _ = False
+
+| The producer's redundant SSA snapshot must be byte-for-byte equivalent
+| at the semantic IR level to the SSA already accepted by the upstream
+| verifier.  A matching shape alone cannot establish that property: a
+| forged φ operand or opcode would otherwise escape review.
+check-proposal-source : SSACFG → SSACFG → Bool
+check-proposal-source (GraphSSA a ps bs) (GraphSSA b qs cs) =
+  and (_≡ᵇ_ a b)
+    (and (set=? ps qs)
+      (and (_≡ᵇ_ (length ps) (length qs)) (ssa-blocks=? bs cs)))
+
+check-proposal-contents : Nat → VerifiedSSA → VCFG → List EdgeRoute → ValueId → Either LowerVerificationError VerifiedLowering
+check-proposal-contents budget original (VirtualCFG entry params virtual) routes declaredNext =
+  check-proposal-graph budget original entry params virtual routes declaredNext
+    (verified-graph original)
+
+check-proposal-graph : Nat → VerifiedSSA → BlockId → List ParamId → List VBlock →
+                       List EdgeRoute → ValueId → SSACFG →
+                       Either LowerVerificationError VerifiedLowering
+check-proposal-graph budget original entry params virtual routes declaredNext (GraphSSA _ _ blocks) =
+  check-proposal-source-edges budget original entry params virtual routes declaredNext blocks
+    (verify-all-source-edges blocks blocks routes)
+
+check-proposal-source-edges : Nat → VerifiedSSA → BlockId → List ParamId →
+                              List VBlock → List EdgeRoute → ValueId →
+                              List SSABlock → Either LowerVerificationError () →
+                              Either LowerVerificationError VerifiedLowering
+check-proposal-source-edges _ _ _ _ _ _ _ _ (Left err) = Left err
+check-proposal-source-edges budget original entry params virtual routes declaredNext blocks (Right _) =
+  check-proposal-extra-routes budget original entry params virtual routes declaredNext blocks
+    (check-extra-routes blocks routes)
+
+check-proposal-extra-routes : Nat → VerifiedSSA → BlockId → List ParamId →
+                              List VBlock → List EdgeRoute → ValueId →
+                              List SSABlock → Either LowerVerificationError () →
+                              Either LowerVerificationError VerifiedLowering
+check-proposal-extra-routes _ _ _ _ _ _ _ _ (Left err) = Left err
+check-proposal-extra-routes budget original entry params virtual routes declaredNext blocks (Right _) =
+  check-proposal-inventory budget original entry params virtual routes declaredNext blocks
+    (check-virtual-inventory blocks routes virtual)
+
+check-proposal-inventory : Nat → VerifiedSSA → BlockId → List ParamId →
+                           List VBlock → List EdgeRoute → ValueId →
+                           List SSABlock → Either LowerVerificationError () →
+                           Either LowerVerificationError VerifiedLowering
+check-proposal-inventory _ _ _ _ _ _ _ _ (Left err) = Left err
+check-proposal-inventory budget original entry params virtual routes declaredNext blocks (Right _) =
+  check-proposal-original-blocks budget original entry params virtual routes declaredNext blocks
+    (verify-original-blocks virtual routes blocks)
+
+check-proposal-original-blocks : Nat → VerifiedSSA → BlockId → List ParamId →
+                                List VBlock → List EdgeRoute → ValueId →
+                                List SSABlock → Either LowerVerificationError () →
+                                Either LowerVerificationError VerifiedLowering
+check-proposal-original-blocks _ _ _ _ _ _ _ _ (Left err) = Left err
+check-proposal-original-blocks budget original entry params virtual routes declaredNext blocks (Right _) =
+  check-proposal-split-blocks budget original entry params virtual routes declaredNext blocks
+    (first-fresh-register (verified-graph original))
+    (verify-split-blocks (first-fresh-register (verified-graph original)) blocks virtual routes)
+
+check-proposal-split-blocks : Nat → VerifiedSSA → BlockId → List ParamId →
+                              List VBlock → List EdgeRoute → ValueId →
+                              List SSABlock → ValueId →
+                              Either LowerVerificationError () →
+                              Either LowerVerificationError VerifiedLowering
+check-proposal-split-blocks _ _ _ _ _ _ _ _ _ (Left err) = Left err
+check-proposal-split-blocks budget original entry params virtual routes declaredNext blocks floor (Right _) =
+  check-proposal-scratch budget original entry params virtual routes declaredNext blocks floor
+    (verify-scratch-inventory floor declaredNext routes virtual)
+
+check-proposal-scratch : Nat → VerifiedSSA → BlockId → List ParamId →
+                         List VBlock → List EdgeRoute → ValueId →
+                         List SSABlock → ValueId →
+                         Either LowerVerificationError () →
+                         Either LowerVerificationError VerifiedLowering
+check-proposal-scratch _ _ _ _ _ _ _ _ _ (Left err) = Left err
+check-proposal-scratch budget original entry params virtual routes declaredNext blocks floor (Right _) =
+  check-proposal-backend budget original entry params virtual routes declaredNext floor
+    (check-backend-blocks (virtual-block-names virtual) params virtual)
+
+check-proposal-backend : Nat → VerifiedSSA → BlockId → List ParamId →
+                         List VBlock → List EdgeRoute → ValueId → ValueId →
+                         Either LowerVerificationError () →
+                         Either LowerVerificationError VerifiedLowering
+check-proposal-backend _ _ _ _ _ _ _ _ (Left err) = Left err
+check-proposal-backend budget original entry params virtual routes declaredNext floor (Right _) =
+  check-proposal-reachability budget original entry params virtual routes declaredNext floor
+    (virtual-reachable budget virtual [entry])
+
+check-proposal-reachability : Nat → VerifiedSSA → BlockId → List ParamId →
+                              List VBlock → List EdgeRoute → ValueId → ValueId →
+                              Either LowerVerificationError (List BlockId) →
+                              Either LowerVerificationError VerifiedLowering
+check-proposal-reachability _ _ _ _ _ _ _ _ (Left err) = Left err
+check-proposal-reachability budget original entry params virtual routes declaredNext floor (Right reached) =
+  check-proposal-reachable-inventory original entry params virtual routes
+    declaredNext floor reached
+    (verify-reachable-list (virtual-block-names virtual) reached)
+
+check-proposal-reachable-inventory : VerifiedSSA → BlockId → List ParamId →
+                                    List VBlock → List EdgeRoute → ValueId →
+                                    ValueId →
+                                    List BlockId → Either LowerVerificationError () →
+                                    Either LowerVerificationError VerifiedLowering
+check-proposal-reachable-inventory _ _ _ _ _ _ _ _ (Left err) = Left err
+check-proposal-reachable-inventory original entry params virtual routes _ floor _ (Right _) =
+  Right (VirtualReady original (VirtualCFG entry params virtual) routes floor)
+
+
+data VirtualCompilationError :: Set
+  SSAStageFailed      : SSACompilationError → VirtualCompilationError
+  LowerProducerFailed : LoweringError → VirtualCompilationError
+  LowerCheckerFailed  : LowerVerificationError → VirtualCompilationError
+
+compile-to-virtual : Nat → SourceCFG →
+                     Either VirtualCompilationError VerifiedLowering
+compile-to-virtual budget source =
+  compile-to-ssa-result budget source (compile-to-ssa budget source)
+
+compile-to-ssa-result : Nat → SourceCFG →
+                        Either SSACompilationError VerifiedSSA →
+                        Either VirtualCompilationError VerifiedLowering
+compile-to-ssa-result _ _ (Left err) = Left (SSAStageFailed err)
+compile-to-ssa-result budget source (Right verified) =
+  compile-to-proposal-result budget verified
+    (propose-lowering budget verified)
+
+compile-to-proposal-result : Nat → VerifiedSSA →
+                             Either LoweringError ProposedLowering →
+                             Either VirtualCompilationError VerifiedLowering
+compile-to-proposal-result _ _ (Left err) = Left (LowerProducerFailed err)
+compile-to-proposal-result budget verified (Right proposal) =
+  compile-to-verification-result
+    (check-lowering budget verified proposal)
+
+compile-to-verification-result :
+    Either LowerVerificationError VerifiedLowering →
+    Either VirtualCompilationError VerifiedLowering
+compile-to-verification-result (Left err) = Left (LowerCheckerFailed err)
+compile-to-verification-result (Right result) = Right result

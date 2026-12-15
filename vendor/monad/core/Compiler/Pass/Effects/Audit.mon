@@ -1,0 +1,388 @@
+;;; Audit.mon --- Independent acceptance of source-to-object call provenance
+
+:author   Laluxx
+:version  0.6.0
+:keywords compiler source-to-object provenance SSA foreign-effect verifier
+
+;;; Commentary:
+
+ An object emitter must not be allowed to certify itself. This verifier
+ starts with the original first-class SSA program and the proposed target
+ trace. It checks correspondence one instruction at a time, preserves the
+ *nominal* block topology through explicit phi bridges, checks immediate
+ return capture from RAX, and verifies the distinction between a user call
+ and an accidental machine CALL.
+
+ The verified liveness facts are produced independently of target emission.
+ They currently justify the conservative all-stack allocation: no virtual
+ value remains in a caller-saved register after an instruction boundary.
+ A later colored allocator must replace this premise with verified save /
+ restore obligations. An effectful function invocation is not classified
+ as a pure computation and cannot be reordered into a neighboring fragment.
+
+ ELF byte readback remains a separate layer. Structural provenance plus
+ parseable object sections does not constitute a complete proof of the
+ original kernel language's erasure, integer-representation or FFI types.
+ The accepted result explicitly retains the checked backend input.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.IR.CallPlan
+import Compiler.IR.EffectSSA
+import Compiler.Pass.Effects.Verify
+import Compiler.Pass.Effects.Frame
+import Compiler.Analysis.Liveness.Effects
+import Compiler.Pass.Effects.Lower
+import Compiler.Pass.Effects.Object
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Pass.Effects.Audit where
+
+
+;;; I. Auditing failures are source-indexed, not opaque booleans
+
+data EffectAuditError :: Set
+  MissingOriginalEffectBlock : BlockId → EffectAuditError
+  IncorrectOriginalBlockOrder : BlockId → EffectAuditError
+  FragmentArityMismatch : BlockId → Nat → Nat → EffectAuditError
+  ForeignEffectMissing : BlockId → Nat → EffectAuditError
+  ForeignEffectReordered : BlockId → Nat → EffectAuditError
+  ForeignEffectDuplicated : BlockId → Nat → EffectAuditError
+  ForeignResultNotCaptured : BlockId → Nat → EffectAuditError
+  ForeignResultWrongHome : BlockId → Nat → EffectAuditError
+  PureFragmentContainsCall : BlockId → Nat → EffectAuditError
+  AlteredEffectInstruction : BlockId → Nat → EffectAuditError
+  IncorrectNativeTerminator : BlockId → EffectAuditError
+  IncorrectNativePreparation : BlockId → EffectAuditError
+  MissingPhiBridge : BlockId → BlockId → EffectAuditError
+  WrongPhiBridgeTarget : BlockId → BlockId → EffectAuditError
+  PhiStageNotSimultaneous : BlockId → BlockId → EffectAuditError
+  PhiDestinationOverwrittenEarly : BlockId → BlockId → EffectAuditError
+  UnexpectedNativeBlocks : Nat → Nat → EffectAuditError
+  NativeFrameNotDisjoint : EffectAuditError
+  NativeCallInventoryMismatch : Nat → Nat → EffectAuditError
+  NativeSourceMetadataChanged : EffectAuditError
+  NativeProposalRejected : EffectLowerError → EffectAuditError
+
+
+;;; II. Find native blocks and check ordinal correspondence
+
+find-effect-native-block : BlockId → List CallBlock → Maybe CallBlock
+find-effect-native-block _ [] = nothing
+find-effect-native-block name (head ∷ rest) =
+  if name == call-block-name head
+  then just head
+  else find-effect-native-block name rest
+
+native-original-names : List EffectBlock → List BlockId
+native-original-names [] = []
+native-original-names (head ∷ rest) =
+  effect-name head ∷ native-original-names rest
+
+native-call-block-names : List CallBlock → List BlockId
+native-call-block-names [] = []
+native-call-block-names (head ∷ rest) =
+  call-block-name head ∷ native-call-block-names rest
+
+native-prefix-names? : List BlockId → List BlockId → Bool
+native-prefix-names? [] _ = True
+native-prefix-names? (a ∷ as) (b ∷ bs) =
+  (a == b) and native-prefix-names? as bs
+native-prefix-names? _ _ = False
+
+
+;;; III. Prove a foreign call is followed by capturing its return
+
+fragment-call-symbols : List CallAtom → List String
+fragment-call-symbols [] = []
+fragment-call-symbols (ExternalJumpAndLink symbol ∷ rest) =
+  symbol ∷ fragment-call-symbols rest
+fragment-call-symbols (_ ∷ rest) = fragment-call-symbols rest
+
+call-atoms-after : List CallAtom → Maybe (String, List CallAtom)
+call-atoms-after [] = nothing
+call-atoms-after (ExternalJumpAndLink symbol ∷ rest) =
+  just (symbol , rest)
+call-atoms-after (_ ∷ rest) = call-atoms-after rest
+
+return-is-captured? : SlotId → List CallAtom → Bool
+return-is-captured? target
+  (ExistingInstruction (Move64ToMemory (LocalWord slot) RAX) ∷ _) =
+    _≡ᵇ_ target slot
+return-is-captured? _ _ = False
+
+check-one-fragment : EffectFrame → BlockId → Nat →
+                     EffectInstruction → List CallAtom →
+                     Either EffectAuditError ()
+check-one-fragment frame block index (Compute _ _ _) atoms
+  | count-foreign-atoms atoms /= 0 ->
+      Left (PureFragmentContainsCall block index)
+  | otherwise -> Right ()
+check-one-fragment frame block index (Invoke result expected _) atoms
+  | count-foreign-atoms atoms == 0 ->
+      Left (ForeignEffectMissing block index)
+  | count-foreign-atoms atoms /= 1 ->
+      Left (ForeignEffectDuplicated block index)
+  | otherwise ->
+      call-atoms-after atoms
+        | nothing = Left (ForeignEffectMissing block index)
+        | just (symbol , after)
+          | not (primStringEquality symbol expected) ->
+              Left (ForeignEffectReordered block index)
+          | otherwise ->
+              value-slot frame result
+                | Left _ = Left (ForeignResultWrongHome block index)
+                | Right home
+                  | not (return-is-captured? home after) ->
+                      Left (ForeignResultNotCaptured block index)
+                  | otherwise -> Right ()
+
+check-fragment-order : EffectFrame → BlockId → Nat →
+                       List EffectInstruction → List (List CallAtom) →
+                       Either EffectAuditError ()
+check-fragment-order _ _ _ [] [] = Right ()
+check-fragment-order frame block index (instruction ∷ rest) (atoms ∷ tail) =
+  check-one-fragment frame block index instruction atoms
+    | Left err = Left err
+    | Right _ =
+        lower-effect-instruction frame instruction
+          | Left _ = Left (AlteredEffectInstruction block index)
+          | Right replay
+            | not (call-atoms=? replay atoms) ->
+                Left (AlteredEffectInstruction block index)
+            | otherwise -> check-fragment-order frame block (S index) rest tail
+check-fragment-order _ block index instructions fragments =
+  Left (FragmentArityMismatch block
+    (index + length instructions) (index + length fragments))
+
+
+;;; IV. Terminator identity with original routed edges
+
+expected-effect-terminator : BlockId → List PhiRoute → SSATerminator → Terminal
+expected-effect-terminator block routes (SSAJump target) =
+  JumpBlock (routed-successor block target routes)
+expected-effect-terminator block routes (SSABranch _ yes no) =
+  BranchNonzero (routed-successor block yes routes)
+                (routed-successor block no routes)
+expected-effect-terminator _ _ (SSAReturn _) = ReturnWord
+expected-effect-terminator _ _ (SSATrap reason) = RaiseTrap reason
+expected-effect-terminator _ _ (SSASwitch _ _ _) = RaiseTrap 0
+
+check-native-original : EffectFrame → List PhiRoute → EffectBlock →
+                        List CallBlock → Either EffectAuditError ()
+check-native-original frame routes original blocks =
+  find-effect-native-block (effect-name original) blocks
+    | nothing = Left (MissingOriginalEffectBlock (effect-name original))
+    | just native =
+        check-fragment-order frame (effect-name original) 0
+          (effect-instructions original) (call-block-fragments native)
+          | Left err = Left err
+          | Right _ =
+              lower-effect-terminator frame routes (effect-name original)
+                (effect-terminal original)
+                | Left _ = Left (IncorrectNativeTerminator (effect-name original))
+                | Right (NativeEnd preparation terminal)
+                  | not (terminal=? (call-block-terminal native) terminal) ->
+                      Left (IncorrectNativeTerminator (effect-name original))
+                  | not (call-atoms=? (call-block-preparation native)
+                        (machine-atoms preparation)) ->
+                      Left (IncorrectNativePreparation (effect-name original))
+                  | otherwise -> Right ()
+
+check-all-native-originals : EffectFrame → List PhiRoute →
+                             List EffectBlock → List CallBlock →
+                             Either EffectAuditError ()
+check-all-native-originals _ _ [] _ = Right ()
+check-all-native-originals frame routes (head ∷ rest) blocks =
+  check-native-original frame routes head blocks
+    | Left err = Left err
+    | Right _ = check-all-native-originals frame routes rest blocks
+
+
+;;; V. Verify φ staging has a write barrier before destination commits
+
+atom-stores-to : List SlotId → CallAtom → Bool
+atom-stores-to destinations
+  (ExistingInstruction (Move64ToMemory (LocalWord slot) _)) =
+  slot ∈? destinations
+atom-stores-to _ _ = False
+
+any-atom-stores-to : List SlotId → List CallAtom → Bool
+any-atom-stores-to _ [] = False
+any-atom-stores-to destinations (head ∷ rest) =
+  atom-stores-to destinations head or
+  any-atom-stores-to destinations rest
+
+phi-destination-words : EffectFrame → List Phi → List SlotId
+phi-destination-words _ [] = []
+phi-destination-words frame (head ∷ rest) =
+  value-slot frame (phi-output head)
+    | Left _ = phi-destination-words frame rest
+    | Right slot = slot ∷ phi-destination-words frame rest
+
+bridge-atom-count : List CallAtom → Nat
+bridge-atom-count [] = 0
+bridge-atom-count (_ ∷ rest) = S (bridge-atom-count rest)
+
+check-phi-bridge : EffectFrame → List EffectBlock → PhiRoute →
+                   List CallBlock → Either EffectAuditError ()
+check-phi-bridge frame sourceBlocks (RoutedPhi from to via) blocks =
+  find-effect-block to sourceBlocks
+    | nothing = Left (MissingPhiBridge from to)
+    | just target =
+        find-effect-native-block via blocks
+          | nothing = Left (MissingPhiBridge from to)
+          | just native
+            | not (terminal=? (call-block-terminal native) (JumpBlock to)) ->
+                Left (WrongPhiBridgeTarget from to)
+            | otherwise ->
+                call-block-fragments native
+                  | [staging , commits]
+                    | bridge-atom-count staging /=
+                        2 * length (effect-phis target) ->
+                        Left (PhiStageNotSimultaneous from to)
+                    | bridge-atom-count commits /=
+                        2 * length (effect-phis target) ->
+                        Left (PhiStageNotSimultaneous from to)
+                    | any-atom-stores-to
+                        (phi-destination-words frame (effect-phis target))
+                        staging -> Left (PhiDestinationOverwrittenEarly from to)
+                    | otherwise ->
+                        stage-all-phis frame from to 0 (effect-phis target)
+                          | Left _ = Left (PhiStageNotSimultaneous from to)
+                          | Right expectedStage =
+                              commit-all-phis frame 0 (effect-phis target)
+                                | Left _ = Left (PhiStageNotSimultaneous from to)
+                                | Right expectedCommit
+                                  | not (call-atoms=? staging
+                                    (machine-atoms expectedStage)) ->
+                                      Left (PhiStageNotSimultaneous from to)
+                                  | not (call-atoms=? commits
+                                    (machine-atoms expectedCommit)) ->
+                                      Left (PhiStageNotSimultaneous from to)
+                                  | call-block-preparation native /= [] ->
+                                      Left (PhiStageNotSimultaneous from to)
+                                  | otherwise -> Right ()
+                  | _ = Left (PhiStageNotSimultaneous from to)
+
+check-phi-bridges : EffectFrame → List EffectBlock → List PhiRoute →
+                    List CallBlock → Either EffectAuditError ()
+check-phi-bridges _ _ [] _ = Right ()
+check-phi-bridges frame graph (head ∷ rest) blocks =
+  check-phi-bridge frame graph head blocks
+    | Left err = Left err
+    | Right _ = check-phi-bridges frame graph rest blocks
+
+
+;;; VI. The source-to-native acceptance gate
+
+check-effect-native : EffectNativeProgram → Either EffectAuditError ()
+check-effect-native program =
+  effect-native-source program
+    | accepted =
+        verified-effects-source accepted
+          | graph =
+              effect-native-frame program
+                | frame
+                  | not (frame-regions-disjoint? frame) ->
+                      Left NativeFrameNotDisjoint
+                  | not (native-preserves-call-count? program) ->
+                      Left (NativeCallInventoryMismatch
+                        (accepted-call-count accepted)
+                        (count-native-calls (effect-native-blocks program)))
+                  | not (native-prefix-names?
+                      (native-original-names (effect-blocks graph))
+                      (native-call-block-names (effect-native-blocks program))) ->
+                      Left (IncorrectOriginalBlockOrder (effect-entry graph))
+                  | not (native-has-correct-bridge-count? program) ->
+                      Left (UnexpectedNativeBlocks
+                        (length (effect-blocks graph) +
+                          length (effect-native-routes program))
+                        (length (effect-native-blocks program)))
+                  | otherwise ->
+                      check-all-native-originals frame
+                        (effect-native-routes program)
+                        (effect-blocks graph)
+                        (effect-native-blocks program)
+                        | Left err = Left err
+                        | Right _ =
+                            check-phi-bridges frame (effect-blocks graph)
+                              (effect-native-routes program)
+                              (effect-native-blocks program)
+
+
+;;; VII. One cohesive source-to-object entry, entirely expressed in Monad
+
+data EffectCompileError :: Set
+  EffectSSARejected : EffectError → EffectCompileError
+  EffectLivenessRejected : EffectLiveError → EffectCompileError
+  EffectLoweringRejected : EffectLowerError → EffectCompileError
+  EffectProvenanceRejected : EffectAuditError → EffectCompileError
+  EffectObjectRejected : EffectObjectError → EffectCompileError
+
+compile-effect-object : Nat → String → EffectCFG →
+                        Either EffectCompileError VerifiedEffectObject
+compile-effect-object fuel owner source =
+  verify-effect-ssa fuel source
+    | Left err = Left (EffectSSARejected err)
+    | Right verified =
+        verify-effect-liveness fuel verified
+          | Left err = Left (EffectLivenessRejected err)
+          | Right _ =
+              propose-effect-native verified
+                | Left err = Left (EffectLoweringRejected err)
+                | Right proposed =
+                    check-effect-native proposed
+                      | Left err = Left (EffectProvenanceRejected err)
+                      | Right _ =
+                          write-effect-object owner proposed
+                            | Left err = Left (EffectObjectRejected err)
+                            | Right object =
+                                Right (EffectObjectAccepted verified object)
+
+
+;;; VIII. Projection of backend decisions for diagnostic and future tuning
+
+data EffectCompileStatistics :: Set
+  CompiledEffects : Nat → Nat → Nat → Nat → Nat → EffectCompileStatistics
+
+compile-effect-statistics : VerifiedEffectObject → EffectCompileStatistics
+compile-effect-statistics verified =
+  accepted-effect-object verified
+    | object =
+        effect-object-source object
+          | native =
+              CompiledEffects
+                (length (effect-frame-homes (effect-native-frame native)))
+                (effect-frame-slots (effect-native-frame native))
+                (length (effect-native-routes native))
+                (object-call-site-count object)
+                (length (effect-object-bytes object))
+
+
+;;; IX. Simple predicates for connected stages and external test runners
+
+source-to-object-accepts? : Nat → String → EffectCFG → Bool
+source-to-object-accepts? fuel owner graph =
+  compile-effect-object fuel owner graph
+    | Left _ = False
+    | Right _ = True
+
+source-to-object-rejects? : Nat → String → EffectCFG → Bool
+source-to-object-rejects? fuel owner graph =
+  not (source-to-object-accepts? fuel owner graph)

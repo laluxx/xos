@@ -1,0 +1,195 @@
+;;; Lower.mon --- First-order environment calls to executable RuntimeHIR
+
+:author Laluxx
+:version 0.4.0
+:keywords BVL first-order closure environment runtime lowering effect order
+
+;;; Commentary:
+
+| The source is now a *first-order* program: every function code has a
+| top-level label and an explicit positional capture environment.
+| Conversion substitutes captured values and call arguments, introducing
+| fresh local names for each body expansion. The current backend still
+| supports only statically known nonescaping code; the representation is
+| deliberately not an unchecked indirect-call ABI.
+|
+| Existing Convert.expand-known-call is a pure, untrusted expander. The
+| independent Closure.Audit reconstructs the flat result directly from the
+| original ClosureProgram. Thus a bug in this lowering cannot authorize
+| its own output. Neither this module nor the producer performs admission.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.Analysis.FirstOrder.Scope
+import Compiler.Pass.Closure.Convert
+import Compiler.Analysis.Validate.RuntimeHIR
+
+module Compiler.Pass.FirstOrder.Lower where
+
+
+;;; I. Error results distinguish missing, forged and rejected representations
+
+data FirstOrderLowerError :: Set
+  FirstOrderNotValid : FirstOrderLowerError
+  FirstOrderMissingEnvironment : FirstOrderLowerError
+  FirstOrderMissingCode : FirstOrderLowerError
+  FirstOrderTargetDisagreement : FirstOrderLowerError
+  FirstOrderBodyFailed : ClosureConversionError → FirstOrderLowerError
+  FirstOrderRuntimeRejected : FirstOrderLowerError
+
+
+;;; II. Local name supply excludes every caller-side binder
+
+first-largest : Nat → Nat → Nat
+first-largest a b = if a < b then b else a
+
+first-largest-binders : Nat → List RuntimeBinder → Nat
+first-largest-binders largest [] = largest
+first-largest-binders largest (binder ∷ rest) =
+  first-largest-binders (first-largest largest (binder-identity binder)) rest
+
+first-fresh-seed : FirstOrderProgram → Nat
+first-fresh-seed program =
+  S (first-largest-binders 0 (first-step-binders (first-steps program)))
+
+
+;;; III. The evaluator uses the code label and positional environment
+
+first-to-closure-code : FirstOrderCode → ClosureCode
+first-to-closure-code (LiftedCode id captures arguments result body returned) =
+  CCode id captures arguments result body returned
+
+first-expand-call : FirstOrderCode → FirstOrderEnvironment →
+                    List RuntimeAtom → RuntimeBinder → Nat →
+                    Either FirstOrderLowerError ExpandedCall
+first-expand-call code environment arguments binder next
+  | not (nat-equal? (first-code-id code) (environment-code environment)) =
+      Left FirstOrderTargetDisagreement
+  | otherwise =
+      expand-known-call (first-to-closure-code code)
+        (environment-values environment) arguments binder next
+        | Left failure = Left (FirstOrderBodyFailed failure)
+        | Right expanded = Right expanded
+
+
+;;; IV. Explicit state and linear-time output reversal
+
+data FirstOrderLowerState :: Set
+  FirstLowerAt : List RuntimeInstruction → List FirstOrderEnvironment →
+                 Nat → FirstOrderLowerState
+
+first-reversed-instructions : FirstOrderLowerState → List RuntimeInstruction
+first-reversed-instructions (FirstLowerAt reversed _ _) = reversed
+
+first-bound-environments : FirstOrderLowerState → List FirstOrderEnvironment
+first-bound-environments (FirstLowerAt _ known _) = known
+
+first-next-fresh : FirstOrderLowerState → Nat
+first-next-fresh (FirstLowerAt _ _ next) = next
+
+first-reverse-onto : List RuntimeInstruction → List RuntimeInstruction →
+                     List RuntimeInstruction
+first-reverse-onto [] suffix = suffix
+first-reverse-onto (instruction ∷ rest) suffix =
+  first-reverse-onto rest (instruction ∷ suffix)
+
+first-lowered-instructions : FirstOrderLowerState → List RuntimeInstruction
+first-lowered-instructions state =
+  first-reverse-onto (first-reversed-instructions state) []
+
+first-lower-step : FirstOrderProgram → FirstOrderLowerState →
+                   FirstOrderStep → Either FirstOrderLowerError FirstOrderLowerState
+first-lower-step program (FirstLowerAt emitted environments next)
+                 (DeclareEnvironment environment) =
+  Right (FirstLowerAt emitted (environment ∷ environments) next)
+first-lower-step program (FirstLowerAt emitted environments next)
+                 (ExecuteWord instruction) =
+  Right (FirstLowerAt (instruction ∷ emitted) environments next)
+first-lower-step program (FirstLowerAt emitted environments next)
+                 (InvokeFirstOrder binder code identity arguments) =
+  find-environment identity environments
+    | Nothing = Left FirstOrderMissingEnvironment
+    | Just environment
+      | not (nat-equal? code (environment-code environment)) =
+          Left FirstOrderTargetDisagreement
+      | otherwise =
+          find-first-code code (first-codes program)
+            | Nothing = Left FirstOrderMissingCode
+            | Just definition =
+                first-expand-call definition environment arguments binder next
+                  | Left failure = Left failure
+                  | Right expanded =
+                      Right (FirstLowerAt
+                        (first-reverse-onto
+                          (expanded-instructions expanded) emitted)
+                        environments (expanded-next-fresh expanded))
+
+first-lower-steps : FirstOrderProgram → FirstOrderLowerState →
+                    List FirstOrderStep →
+                    Either FirstOrderLowerError FirstOrderLowerState
+first-lower-steps _ state [] = Right state
+first-lower-steps program state (step ∷ rest) =
+  first-lower-step program state step
+    | Left failure = Left failure
+    | Right next = first-lower-steps program next rest
+
+
+;;; V. One checked straight-line runtime function
+
+first-order-to-runtime : FirstOrderProgram →
+                         Either FirstOrderLowerError RuntimeFunction
+first-order-to-runtime program
+  | not (first-program-valid? program) = Left FirstOrderNotValid
+  | otherwise =
+      first-lower-steps program
+        (FirstLowerAt [] [] (first-fresh-seed program)) (first-steps program)
+        | Left failure = Left failure
+        | Right lowered =
+            HFunction (first-owner program) 0
+              (first-parameters program) (first-foreigns program)
+              (first-result program)
+              [HBlock 0 [] (first-lowered-instructions lowered)
+                (HReturn (first-return program))]
+              | candidate =
+                check-runtime-hir candidate
+                  | Left _ = Left FirstOrderRuntimeRejected
+                  | Right _ = Right candidate
+
+
+data ProposedFirstOrderRuntime :: Set
+  FirstOrderRuntimeProposal : FirstOrderProgram → RuntimeFunction →
+                              ProposedFirstOrderRuntime
+
+first-runtime-source : ProposedFirstOrderRuntime → FirstOrderProgram
+first-runtime-source (FirstOrderRuntimeProposal source _) = source
+
+first-runtime-candidate : ProposedFirstOrderRuntime → RuntimeFunction
+first-runtime-candidate (FirstOrderRuntimeProposal _ candidate) = candidate
+
+propose-first-order-runtime : FirstOrderProgram →
+                              Either FirstOrderLowerError ProposedFirstOrderRuntime
+propose-first-order-runtime source =
+  first-order-to-runtime source
+    | Left failure = Left failure
+    | Right candidate = Right (FirstOrderRuntimeProposal source candidate)
+
+
+;;; VI. Size accounting for staging and finite-resource planning
+
+first-order-lowered-size : RuntimeFunction → Nat
+first-order-lowered-size candidate =
+  runtime-program-instruction-count (runtime-blocks candidate)
+
+first-order-lowering-accepts? : FirstOrderProgram → Bool
+first-order-lowering-accepts? source =
+  first-order-to-runtime source
+    | Left _ = False
+    | Right _ = True

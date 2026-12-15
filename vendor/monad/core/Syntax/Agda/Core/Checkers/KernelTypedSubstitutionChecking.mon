@@ -1,0 +1,113 @@
+;;; KernelTypedSubstitutionChecking.mon --- Construct typed maps from raw images
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core kernel-substitution typed-context-map replay
+
+;;; Commentary:
+
+ The input is a raw Context and the ORIGINAL CMSubstitution, neither of
+ which carries trusted evidence. The checker certifies the target context,
+ recurses on the source prefix, checks A in that prefix, and checks x in
+ the target against A[σprefix]. An image failure rejects the entire map.
+
+ Unlike matching only lengths or accepting a user-supplied substitution
+ certificate, each recursive step constructs a KernelHasType derivation.
+ A finite fuel exhaustion is always an error; it is never a proof.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelTypedSubstitutions
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+
+module Syntax.Agda.Core.Checkers.KernelTypedSubstitutionChecking where
+
+
+;;; I. Localized errors preserve prefix and failure provenance
+
+data TypedMapError :: Set
+  MapTargetContextRejected : NativeCheckError → TypedMapError
+  MapSourceDomainRejected : Nat → NativeCheckError → TypedMapError
+  MapSourceImageRejected : Nat → NativeCheckError → TypedMapError
+  MapSourcePrefixRejected : TypedMapError → TypedMapError
+  MapFuelExhausted : TypedMapError
+
+
+;;; II. Structural descent over BOTH indexed raw source forms
+
+| Context n and Sub n m have the same source index. The only legal
+| constructors at empty source are Empty and CMEmptySubstitution; at
+| extended source they are Extend and CMConsSubstitution. There is no
+| fallback accepting malformed images.
+check-typed-map-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) →
+  KernelValidContext kernel Δ → (σ : Sub n m) →
+  Either TypedMapError (KernelTypedMap kernel Γ Δ σ)
+check-typed-map-with Z _ _ _ _ _ = Left MapFuelExhausted
+check-typed-map-with (S fuel) kernel Empty Δ valid CMEmptySubstitution =
+  Right (TypedMapEmpty valid)
+check-typed-map-with (S fuel) kernel
+    (Extend Γ A) Δ valid (CMConsSubstitution x σ) =
+  check-typed-map-with fuel kernel Γ Δ valid σ
+    | Left err → Left (MapSourcePrefixRejected err)
+    | Right checked-prefix →
+        native-sort fuel kernel Γ (map-source-context checked-prefix) A
+          | Left err → Left (MapSourceDomainRejected (context-length Γ) err)
+          | Right (SortInKernel ℓ formed) →
+              check-native fuel kernel Δ valid x (reindex σ A)
+                | Left err → Left (MapSourceImageRejected
+                    (context-length Γ) err)
+                | Right (NativeDone image) →
+                    Right (TypedMapExtend checked-prefix formed image)
+
+
+;;; III. Public construction performs target formation once
+
+check-typed-map :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (Δ : Context m) → (σ : Sub n m) →
+  Either TypedMapError (KernelTypedMap kernel Γ Δ σ)
+check-typed-map fuel kernel Γ Δ σ =
+  check-native-context fuel kernel Δ
+    | Left err → Left (MapTargetContextRejected err)
+    | Right valid → check-typed-map-with fuel kernel Γ Δ valid σ
+
+
+;;; IV. Identity maps are NOT accepted by reflexivity alone
+
+| A variable may be returned by KVariable only after its source context
+| has been checked. Construct identity in that SAME context by replaying
+| every variable image, not by inventing a KernelTypedMap constructor.
+check-identity-map :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) →
+  Either TypedMapError (KernelTypedMap kernel Γ Γ (identity n))
+check-identity-map fuel kernel Γ =
+  check-typed-map fuel kernel Γ Γ (identity n)
+
+
+;;; V. Different images must never share unearned proof objects
+
+| The target validates each expression at reindex σ A, not A itself.
+| In particular the following candidate maps can be rejected:
+|   x : Shade, p : Id Shade x x
+|   σ = [dark, refl light]
+| because refl light does not inhabit Id Shade dark dark.
+|
+| The same property holds for deeper dependent image spines and for
+| maps from nonempty contexts into a nonempty target telescope.
+
+
+;;; VI. Provenance for future native compilation
+
+| The acceptance certificate is KernelTypedMap, not a Boolean. A future
+| HIR can erase its proofs only after independent kernel rechecking.
+| No universal weakening, signature reindexing or subject-reduction
+| theorem is assumed by this raw-source entrypoint.

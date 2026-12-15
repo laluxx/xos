@@ -1,0 +1,403 @@
+;;; DestroySSA.mon --- Exact SSA φ elimination through explicit edge blocks
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler ssa-destruction critical-edge-splitting control-flow lowering
+
+;;; Commentary:
+
+ Phi elimination is not a textual rewriting of block headers.  Consider:
+
+        p : if t then j else q
+        q : jump j
+        j : x = φ(p → a, q → b); return x
+
+ Writing x ← a at the END of p would corrupt the p→q execution when p
+ has other successors.  Writing x ← a at the START of j would be unable
+ to distinguish the incoming predecessor.  We therefore materialize a
+ dedicated edge block on EVERY predecessor edge entering a φ block.
+
+ Such blocks are inserted even when the edge is not critical.  This simple
+ canonical invariant eliminates the need for exceptional CFG cases, and
+ makes the independent verifier substantially smaller than the proposer.
+ Branch arms and constructor-switch defaults are rewritten individually,
+ retaining their original constructor tags and their original ordering.
+
+ Edge-local φ writes are scheduled with the parallel-copy algebra.  Original
+ SSA bindings are lowered directly into operational VApply instructions.
+ No dependencies on C++, Python, LLVM, Nytrix, or a host compiler appear.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.SSA.Verify
+import Compiler.IR.Names
+import Compiler.Lower.IR
+import Compiler.IR.Virtual
+import Compiler.Lower.ParallelCopy
+
+module Compiler.Lower.DestroySSA where
+
+
+;;; I. Enumerating the graph's actual φ-bearing incoming edges
+
+
+data Crossing :: Set
+  CrossingOf : BlockId → BlockId → Crossing
+
+crossing-source : Crossing → BlockId
+crossing-source (CrossingOf source _) = source
+
+crossing-target : Crossing → BlockId
+crossing-target (CrossingOf _ target) = target
+
+crossing=? : Crossing → Crossing → Bool
+crossing=? (CrossingOf a b) (CrossingOf c d) =
+  and (_≡ᵇ_ a c) (_≡ᵇ_ b d)
+
+crossing-member? : Crossing → List Crossing → Bool
+crossing-member? _ [] = False
+crossing-member? edge (head ∷ rest) =
+  or (crossing=? edge head) (crossing-member? edge rest)
+
+insert-crossing : Crossing → List Crossing → List Crossing
+insert-crossing edge previous =
+  insert-crossing-result edge previous (crossing-member? edge previous)
+
+insert-crossing-result : Crossing → List Crossing → Bool → List Crossing
+insert-crossing-result edge previous True = previous
+insert-crossing-result edge previous False = previous ++ [edge]
+
+
+data LoweringError :: Set
+  MissingOriginalBlock   : BlockId → LoweringError
+  MissingPhiSuccessor    : BlockId → BlockId → LoweringError
+  MissingPhiIncoming     : BlockId → BlockId → ValueId → LoweringError
+  DuplicatePhiIncoming   : BlockId → BlockId → ValueId → LoweringError
+  CopySchedulingFailure  : BlockId → BlockId → CopyError → LoweringError
+  InconsistentRoute      : BlockId → BlockId → LoweringError
+  ExhaustedEdgeBudget   : LoweringError
+
+| An edge is eligible precisely when its TARGET has at least one φ.  A
+| duplicate target appearing in two switch arms gets one split block,
+| because φ operands are indexed by predecessor BLOCK, not arm ordinal.
+
+has-phis? : SSABlock → Bool
+has-phis? (BasicBlock _ [] _ _) = False
+has-phis? _ = True
+
+data BlockLookup :: Set
+  BlockNotFound : BlockLookup
+  BlockFound : SSABlock → BlockLookup
+
+find-lowering-block : BlockId → List SSABlock → BlockLookup
+find-lowering-block _ [] = BlockNotFound
+find-lowering-block wanted (block ∷ rest) =
+  find-lowering-block-result wanted block rest
+    (_≡ᵇ_ wanted (ssa-block-name block))
+
+find-lowering-block-result : BlockId → SSABlock → List SSABlock →
+                             Bool → BlockLookup
+find-lowering-block-result _ block _ True = BlockFound block
+find-lowering-block-result wanted _ rest False =
+  find-lowering-block wanted rest
+
+needs-edge : BlockId → BlockId → List SSABlock →
+             Either LoweringError Bool
+needs-edge source target blocks =
+  needs-edge-result source target (find-lowering-block target blocks)
+
+needs-edge-result : BlockId → BlockId → BlockLookup →
+                    Either LoweringError Bool
+needs-edge-result source target BlockNotFound =
+  Left (MissingPhiSuccessor source target)
+needs-edge-result _ _ (BlockFound successor) =
+  Right (has-phis? successor)
+
+collect-successor-crossings : BlockId → List BlockId →
+                              List SSABlock → List Crossing →
+                              Either LoweringError (List Crossing)
+collect-successor-crossings _ [] _ edges = Right edges
+collect-successor-crossings source (target ∷ remaining) blocks edges =
+  needs-edge source target blocks
+    | Left err = Left err
+    | Right False =
+        collect-successor-crossings source remaining blocks edges
+    | Right True =
+        collect-successor-crossings source remaining blocks
+          (insert-crossing (CrossingOf source target) edges)
+
+collect-crossings : List SSABlock → List SSABlock → List Crossing →
+                    Either LoweringError (List Crossing)
+collect-crossings [] _ edges = Right edges
+collect-crossings (block ∷ rest) all edges =
+  collect-crossings-block block rest all edges
+
+collect-crossings-block : SSABlock → List SSABlock → List SSABlock →
+                          List Crossing → Either LoweringError (List Crossing)
+collect-crossings-block (BasicBlock source _ _ terminal) rest all edges =
+  collect-successor-crossings source
+    (canonicalⁿ (ssa-successors terminal)) all edges
+      | Left err = Left err
+      | Right more = collect-crossings rest all more
+
+phi-crossings : SSACFG → Either LoweringError (List Crossing)
+phi-crossings (GraphSSA _ _ blocks) = collect-crossings blocks blocks []
+
+
+;;; II. Stable nominal allocation of edge blocks
+
+
+data RoutesAllocated :: Set
+  RoutesReady : List EdgeRoute → BlockId → RoutesAllocated
+
+allocate-route-list : BlockId → List Crossing → List EdgeRoute
+allocate-route-list _ [] = []
+allocate-route-list next (crossing ∷ tail) =
+  (Route (crossing-source crossing) (crossing-target crossing) next ∷
+    allocate-route-list (S next) tail)
+
+next-route-block : BlockId → List Crossing → BlockId
+next-route-block next [] = next
+next-route-block next (_ ∷ tail) = next-route-block (S next) tail
+
+allocate-routes : BlockId → List Crossing → RoutesAllocated
+allocate-routes next crossings =
+  RoutesReady (allocate-route-list next crossings)
+    (next-route-block next crossings)
+
+planned-routes : RoutesAllocated → List EdgeRoute
+planned-routes (RoutesReady routes _) = routes
+
+routes-next-block : RoutesAllocated → BlockId
+routes-next-block (RoutesReady _ next) = next
+
+route-target : BlockId → BlockId → List EdgeRoute → BlockId
+route-target _ target [] = target
+route-target source target (route ∷ rest) =
+  route-target-source-match source target route rest
+    (_≡ᵇ_ source (route-from route))
+
+route-target-source-match : BlockId → BlockId → EdgeRoute → List EdgeRoute →
+                           Bool → BlockId
+route-target-source-match source target route rest False =
+  route-target source target rest
+route-target-source-match source target route rest True =
+  route-target-destination-match source target route rest
+    (_≡ᵇ_ target (route-to route))
+
+route-target-destination-match : BlockId → BlockId → EdgeRoute →
+                                List EdgeRoute → Bool → BlockId
+route-target-destination-match _ _ route _ True = route-via route
+route-target-destination-match source target _ rest False =
+  route-target source target rest
+
+
+;;; III. Every terminator edge is rewritten, not just ordinary jumps
+
+rewrite-branch : BlockId → List EdgeRoute → (ConId, BlockId) →
+                 (ConId, BlockId)
+rewrite-branch source routes (constructor , destination) =
+  (constructor, route-target source destination routes)
+
+rewrite-branches : BlockId → List (ConId, BlockId) →
+                   List EdgeRoute → List (ConId, BlockId)
+rewrite-branches source alternatives routes =
+  map (rewrite-branch source routes) alternatives
+
+rewrite-terminator : BlockId → List EdgeRoute → SSATerminator → VTerminator
+rewrite-terminator source routes (SSAJump target) =
+  VJump (route-target source target routes)
+rewrite-terminator source routes (SSABranch test yes no) =
+  VBranch (virtualize test)
+    (route-target source yes routes)
+    (route-target source no routes)
+rewrite-terminator source routes (SSASwitch test alternatives fallback) =
+  VSwitch (virtualize test)
+    (rewrite-branches source alternatives routes)
+    (route-target source fallback routes)
+rewrite-terminator _ _ (SSAReturn value) = VReturn (virtualize value)
+rewrite-terminator _ _ (SSATrap tag) = VTrap tag
+
+rewrite-block : List EdgeRoute → SSABlock → VBlock
+rewrite-block routes (BasicBlock id _ instructions terminal) =
+  VirtualBlock id (virtualize-instructions instructions)
+    (rewrite-terminator id routes terminal)
+
+rewrite-blocks : List EdgeRoute → List SSABlock → List VBlock
+rewrite-blocks _ [] = []
+rewrite-blocks routes (block ∷ rest) =
+  rewrite-block routes block ∷ rewrite-blocks routes rest
+
+
+;;; IV. Finding the exact value of a φ along an edge
+
+| The SSA verifier already checks complete predecessor inventories; still,
+| a lowering pass must never silently default a missing source operand.
+| Absence and duplication remain explicit failures at this boundary.
+
+count-input : BlockId → List (BlockId, SSAOperand) → Nat
+count-input _ [] = Z
+count-input wanted ((predecessor , _) ∷ rest) =
+  if (_≡ᵇ_ predecessor wanted)
+    (S (count-input wanted rest))
+    (count-input wanted rest)
+
+data InputLookup :: Set
+  InputNotFound : InputLookup
+  InputFound : SSAOperand → InputLookup
+
+lookup-input : BlockId → List (BlockId, SSAOperand) → InputLookup
+lookup-input _ [] = InputNotFound
+lookup-input wanted ((predecessor , operand) ∷ rest) =
+  lookup-input-result wanted predecessor operand rest
+    (_≡ᵇ_ wanted predecessor)
+
+lookup-input-result : BlockId → BlockId → SSAOperand →
+                      List (BlockId, SSAOperand) → Bool → InputLookup
+lookup-input-result _ _ operand _ True = InputFound operand
+lookup-input-result wanted _ _ rest False = lookup-input wanted rest
+
+make-copy-slot : BlockId → BlockId → Phi →
+                 Either LoweringError CopySlot
+make-copy-slot source target (Merge _ destination incoming) =
+  make-copy-slot-count source target destination incoming
+    (count-input source incoming)
+
+make-copy-slot-count : BlockId → BlockId → ValueId → List (BlockId, SSAOperand) →
+                       Nat → Either LoweringError CopySlot
+make-copy-slot-count source target destination _ Z =
+  Left (MissingPhiIncoming source target destination)
+make-copy-slot-count source target destination incoming (S Z) =
+  copy-slot-from-input source target destination
+    (lookup-input source incoming)
+make-copy-slot-count source target destination _ (S (S _)) =
+  Left (DuplicatePhiIncoming source target destination)
+
+copy-slot-from-input : BlockId → BlockId → ValueId → InputLookup →
+                       Either LoweringError CopySlot
+copy-slot-from-input source target destination InputNotFound =
+  Left (MissingPhiIncoming source target destination)
+copy-slot-from-input _ _ destination (InputFound operand) =
+  Right (CopySlotOf destination (virtualize operand))
+
+edge-copy-slots : BlockId → BlockId → List Phi →
+                  Either LoweringError (List CopySlot)
+edge-copy-slots _ _ [] = Right []
+edge-copy-slots source target (phi ∷ rest) =
+  make-copy-slot source target phi
+    | Left err = Left err
+    | Right head =
+        edge-copy-slots source target rest
+          | Left err = Left err
+          | Right tail = Right (head ∷ tail)
+
+get-edge-copies : BlockId → BlockId → List SSABlock →
+                  Either LoweringError (List CopySlot)
+get-edge-copies source target blocks =
+  get-edge-copies-result source target
+    (find-lowering-block target blocks)
+
+get-edge-copies-result : BlockId → BlockId → BlockLookup →
+                         Either LoweringError (List CopySlot)
+get-edge-copies-result source target BlockNotFound =
+  Left (MissingPhiSuccessor source target)
+get-edge-copies-result source target (BlockFound block) =
+  get-edge-copies-block source target block
+
+get-edge-copies-block : BlockId → BlockId → SSABlock →
+                        Either LoweringError (List CopySlot)
+get-edge-copies-block source target (BasicBlock _ phis _ _) =
+  edge-copy-slots source target phis
+
+
+;;; V. Lower one edge, preserving deterministic scratch naming
+
+
+data LoweredEdge :: Set
+  EdgeReady : VBlock → ValueId → LoweredEdge
+
+lower-edge : Nat → ValueId → List SSABlock → EdgeRoute →
+             Either LoweringError LoweredEdge
+lower-edge budget scratch blocks (Route source target via) =
+  get-edge-copies source target blocks
+    | Left err = Left err
+    | Right assignments =
+        schedule-copies budget scratch assignments
+          | Left err = Left (CopySchedulingFailure source target err)
+          | Right (Scheduled body next) =
+              Right (EdgeReady (VirtualBlock via body (VJump target)) next)
+
+
+data EdgeForest :: Set
+  LoweredEdges : List VBlock → ValueId → EdgeForest
+
+lower-edges : Nat → ValueId → List SSABlock → List EdgeRoute →
+              Either LoweringError EdgeForest
+lower-edges _ scratch _ [] = Right (LoweredEdges [] scratch)
+lower-edges budget scratch blocks (route ∷ rest) =
+  lower-edge budget scratch blocks route
+    | Left err = Left err
+    | Right (EdgeReady block next) =
+        lower-edges budget next blocks rest
+          | Left err = Left err
+          | Right (LoweredEdges tail final) =
+              Right (LoweredEdges (block ∷ tail) final)
+
+
+;;; VI. Explicit producer result: never impersonate an accepted artifact
+
+
+data ProposedLowering :: Set
+  LoweringProposal : SSACFG → VCFG → List EdgeRoute →
+                     ValueId → ProposedLowering
+
+proposal-source : ProposedLowering → SSACFG
+proposal-source (LoweringProposal ssa _ _ _) = ssa
+
+proposal-graph : ProposedLowering → VCFG
+proposal-graph (LoweringProposal _ virtual _ _) = virtual
+
+proposal-routes : ProposedLowering → List EdgeRoute
+proposal-routes (LoweringProposal _ _ routes _) = routes
+
+proposal-next-register : ProposedLowering → ValueId
+proposal-next-register (LoweringProposal _ _ _ next) = next
+
+propose-lowering : Nat → VerifiedSSA → Either LoweringError ProposedLowering
+propose-lowering budget verified =
+  verified-graph verified
+    | GraphSSA entry parameters blocks =
+        phi-crossings (GraphSSA entry parameters blocks)
+          | Left err = Left err
+          | Right edges =
+              allocate-routes (first-fresh-block (GraphSSA entry parameters blocks)) edges
+                | RoutesReady routes _ =
+                    lower-edges budget
+                      (first-fresh-register (GraphSSA entry parameters blocks))
+                      blocks routes
+                        | Left err = Left err
+                        | Right (LoweredEdges splitBlocks nextRegister) =
+                            Right (LoweringProposal (GraphSSA entry parameters blocks)
+                              (VirtualCFG entry parameters
+                                (rewrite-blocks routes blocks ++ splitBlocks))
+                              routes nextRegister)
+
+
+;;; VII. Useful source-level invariants of the proposal
+
+| (1) Every ORIGINAL block identifier remains the same.
+| (2) Each φ-bearing incoming edge gets one private, fresh intermediate
+|     block with one successor (the original target).
+| (3) No original branch or constructor tag is discarded, reordered, or
+|     approximated using a different nominal identifier.
+| (4) Virtual operations are copied exactly; original φ nodes are not
+|     represented as executable VApply instructions.
+| (5) Scratch registers are allocated strictly above all original SSA IDs.
+| (6) Source and destination of each φ remain distinct in the edge plan.
+| (7) The caller must independently verify all of the above before any
+|     backend treats the proposal as a usable compiler artifact.

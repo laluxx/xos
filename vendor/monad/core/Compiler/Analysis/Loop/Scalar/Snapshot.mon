@@ -1,0 +1,129 @@
+;;; Snapshot.mon --- Publish and revalidate source-anchored recurrence information
+
+:author   Laluxx
+:version  0.30.0
+:keywords compiler scalar analysis lifetime admission structured diagnostics
+
+;;; Commentary:
+
+| Unlike dominance, scalar evolution depends on the actual argument
+| vectors and instruction bodies. A shape-preserving rewrite may change
+| the recurrence. Consequently, reuse requires exact source identity,
+| not merely the control-shape preservation contract of Cycle 27.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Analysis.Control.Index
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Pass.Optimize.ControlAudit
+import Compiler.Analysis.Loop.Scalar.Certificate
+import Compiler.Analysis.Loop.Scalar.Discover
+import Compiler.Analysis.Loop.Scalar.Audit
+
+module Compiler.Analysis.Loop.Scalar.Snapshot where
+
+
+| These failures distinguish a malformed input, a graph outside the
+| supported domain and an invalid producer witness. Unknown individual
+| recurrences are represented by omission, not an analysis failure.
+data ScalarAnalysisError :: Set
+  ScalarAdmissionFailed      : ControlAuditError → ScalarAnalysisError
+  ScalarGraphFailed          : LoopAnalysisError → ScalarAnalysisError
+  ScalarGraphWitnessRejected : ScalarAnalysisError
+  ScalarIrreducible          : ScalarAnalysisError
+  ScalarWitnessRejected      : ScalarAnalysisError
+  ScalarRevisionChanged      : ScalarAnalysisError
+
+
+record ScalarSnapshot : Set where
+  constructor SnapshotScalars
+  field
+    scalar-loops  : LoopSnapshot
+    scalar-claims : List ScalarCertificate
+
+
+scalar-source : ScalarSnapshot → RuntimeFunction
+scalar-source (SnapshotScalars loops _) = loop-snapshot-source loops
+
+
+| The graph witness is rechecked, rather than trusting a publicly
+| constructible SnapshotLoops record. Typed admission is separate.
+scalar-snapshot-relation? : RuntimeFunction → ScalarSnapshot → Bool
+scalar-snapshot-relation? source (SnapshotScalars loops claims) =
+  runtime-source-identical? source (loop-snapshot-source loops) and
+  loop-snapshot-agrees? loops and reducible-forest? (loop-snapshot-forest loops) and
+  scalar-claims-agree? loops claims
+
+
+| Internal publication helper; typed admission must precede this call.
+publish-scalars : LoopSnapshot → Either ScalarAnalysisError ScalarSnapshot
+publish-scalars loops =
+  loop-snapshot-agrees? loops
+    | False = Left ScalarGraphWitnessRejected
+    | True =
+        reducible-forest? (loop-snapshot-forest loops)
+          | False = Left ScalarIrreducible
+          | True = check-scalar-publication loops
+              (discover-recurrences (loop-snapshot-source loops)
+                (build-control-index (loop-snapshot-source loops))
+                (forest-loops (loop-snapshot-forest loops)))
+
+
+check-scalar-publication : LoopSnapshot → List ScalarCertificate →
+                           Either ScalarAnalysisError ScalarSnapshot
+check-scalar-publication loops claims =
+  scalar-claims-agree? loops claims
+    | True  = Right (SnapshotScalars loops claims)
+    | False = Left ScalarWitnessRejected
+
+
+| A full, typed source boundary. This query has no optimization side
+| effects; it can be applied directly to the output of the LICM tier.
+capture-scalars : Nat → RuntimeFunction → Either ScalarAnalysisError ScalarSnapshot
+capture-scalars fuel source =
+  admit-control fuel source
+    | Left failure = Left (ScalarAdmissionFailed failure)
+    | Right _ =
+        capture-loops source
+          | Left failure = Left (ScalarGraphFailed failure)
+          | Right loops = publish-scalars loops
+
+
+| Accept a caller-supplied sparse snapshot without requiring the
+| producer to rediscover it. All claimed facts must still be justified.
+readback-scalars : Nat → RuntimeFunction → ScalarSnapshot →
+                   Either ScalarAnalysisError ScalarSnapshot
+readback-scalars fuel source snapshot =
+  runtime-source-identical? source (scalar-source snapshot)
+    | False = Left ScalarRevisionChanged
+    | True =
+        admit-control fuel source
+          | Left failure = Left (ScalarAdmissionFailed failure)
+          | Right _ =
+              scalar-snapshot-relation? source snapshot
+                | True  = Right snapshot
+                | False = Left ScalarWitnessRejected
+
+
+| Look up a recurrence by both its loop and its seed; the same local
+| may occur in the facts for different loops in a nested forest.
+find-scalar-claim : BlockId → LocalId → List ScalarCertificate → Maybe ScalarCertificate
+find-scalar-claim _ _ [] = Nothing
+find-scalar-claim header seed (ScalarWitness h p s recurrence facts ∷ rest) =
+  nat-equal? header h and nat-equal? seed s
+    | True  = Just (ScalarWitness h p s recurrence facts)
+    | False = find-scalar-claim header seed rest
+
+
+query-scalar : ScalarSnapshot → BlockId → LocalId → Maybe ScalarCertificate
+query-scalar (SnapshotScalars _ claims) header seed = find-scalar-claim header seed claims

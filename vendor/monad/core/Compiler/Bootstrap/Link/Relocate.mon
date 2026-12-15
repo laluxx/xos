@@ -1,0 +1,250 @@
+;;; Relocate.mon --- Closed-world PLT32 relocation as checked arithmetic
+
+:author Laluxx
+:version 0.16.0
+:keywords compiler static linking relocation signed displacement simulation
+
+;;; Commentary:
+
+| For R_X86_64_PLT32 the ELF formula is L + A - P. Because each generated
+| CALL uses an imm32 immediately following opcode E8 and RELA addend -4,
+| this is exactly targetOffset - (siteOffset + 4). Here L is the unique
+| in-image function entry; P is the address of the first relocation byte.
+| The code segment base cancels, avoiding unchecked absolute arithmetic.
+|
+| Every site must be a complete, zero-filled 4-byte field preceded by E8.
+| The previous object writer has already checked relocation nonoverlap;
+| we reject duplicates again, check their local text extent and validate
+| actual signed32 range BEFORE patching. No truncated unsigned arithmetic.
+|
+| Source call and relocation multiplicity were checked by Cycle 14/15.
+| The independent Cycle 16 readback additionally checks target addresses
+| in the *final* machine bytes, not only this pass's claimed metadata.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Proof.ELFLink.Frame
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+import Compiler.Bootstrap.Link.Model
+import Compiler.Bootstrap.Link.Layout
+
+module Compiler.Bootstrap.Link.Relocate where
+
+
+;;; I. Finite 32-bit signed reference arithmetic
+
+relocation-place : LinkUnit → Nat → Nat
+relocation-place unit at = positioned-offset unit + at
+
+
+call-displacement : Nat → Nat → Int
+call-displacement target place = signed-difference target (place + 4)
+
+
+call-reaches? : Nat → Nat → Int → Bool
+call-reaches? target place displacement =
+  signed-difference target (place + 4) == displacement
+
+
+lookup-target-offset : String → List LinkUnit → Maybe Nat
+lookup-target-offset target units =
+  lookup-link-unit target units
+    | Nothing = Nothing
+    | Just provider = Just (positioned-offset provider)
+
+
+;;; II. No relocation is permitted to forge an instruction boundary
+
+relocation-site-check : LinkUnit → ExternalRelocation →
+                        Either LinkError ()
+relocation-site-check unit (ReferenceAt at _ kind addend) =
+  if not (relocation-kind=? kind PLTRelative32)
+  then Left (LinkInvalidReferenceKind (positioned-name unit) at)
+  else if not (addend == negsuc 3)
+       then Left (LinkInvalidReferenceKind (positioned-name unit) at)
+       else if at == 0
+            then Left (LinkReferenceNotCall (positioned-name unit) at)
+            else if at + 4 > length (positioned-code unit)
+                 then Left (LinkReferenceOutOfBounds (positioned-name unit) at)
+                 else read-at (at - 1) (positioned-code unit)
+                        | Just 232 =
+                            if slice-zero? at 4 (positioned-code unit)
+                            then Right ()
+                            else Left (LinkReferenceNotZero (positioned-name unit) at)
+                        | _ = Left (LinkReferenceNotCall (positioned-name unit) at)
+
+
+;;; III. Reject two patches which claim any common byte
+
+intervals-overlap? : Nat → Nat → Nat → Nat → Bool
+intervals-overlap? first firstSize second secondSize =
+  first < second + secondSize and second < first + firstSize
+
+
+first-relocation-overlap : ExternalRelocation →
+                           List ExternalRelocation → Maybe Nat
+first-relocation-overlap _ [] = Nothing
+first-relocation-overlap (ReferenceAt at _ _ _) (ReferenceAt next _ _ _ ∷ rest) =
+  if intervals-overlap? at 4 next 4
+  then Just at
+  else first-relocation-overlap (ReferenceAt at "" PLTRelative32 (negsuc 3)) rest
+
+
+find-link-relocation-overlap : List ExternalRelocation → Maybe Nat
+find-link-relocation-overlap [] = Nothing
+find-link-relocation-overlap (one ∷ rest) =
+  first-relocation-overlap one rest
+    | Just at = Just at
+    | Nothing = find-link-relocation-overlap rest
+
+
+;;; IV. Validate every symbol's existence and each patch site in advance
+
+check-one-relocation : LinkUnit → List LinkUnit → ExternalRelocation →
+                       Either LinkError ()
+check-one-relocation unit units reference =
+  reference
+    | ReferenceAt at symbol _ _ =
+        relocation-site-check unit reference
+          | Left err = Left err
+          | Right _ =
+              lookup-target-offset symbol units
+                | Nothing = Left (LinkMissingTarget (positioned-name unit) symbol)
+                | Just target =
+                    let place = relocation-place unit at in
+                    if fits-signed-width? 4 (call-displacement target place)
+                    then Right ()
+                    else Left (LinkReferenceOverflow (positioned-name unit) at)
+
+
+check-unit-relocations : LinkUnit → List LinkUnit → Either LinkError ()
+check-unit-relocations unit units =
+  find-link-relocation-overlap (positioned-relocations unit)
+    | Just at = Left (LinkReferenceOverlaps (positioned-name unit) at)
+    | Nothing = check-relocation-list unit units (positioned-relocations unit)
+
+
+check-relocation-list : LinkUnit → List LinkUnit →
+                        List ExternalRelocation → Either LinkError ()
+check-relocation-list _ _ [] = Right ()
+check-relocation-list unit units (ref ∷ rest) =
+  check-one-relocation unit units ref
+    | Left err = Left err
+    | Right _ = check-relocation-list unit units rest
+
+
+check-all-relocations : List LinkUnit → List LinkUnit → Either LinkError ()
+check-all-relocations [] _ = Right ()
+check-all-relocations (unit ∷ rest) all =
+  check-unit-relocations unit all
+    | Left err = Left err
+    | Right _ = check-all-relocations rest all
+
+
+;;; V. Exact replacement uses checked signed bytes, not masking/truncation
+
+patch-one-reference : LinkUnit → List LinkUnit → ExternalRelocation →
+                      ByteVector → Either LinkError ByteVector
+patch-one-reference unit all (ReferenceAt at symbol _ _) bytes =
+  lookup-target-offset symbol all
+    | Nothing = Left (LinkMissingTarget (positioned-name unit) symbol)
+    | Just target =
+        let place = relocation-place unit at in
+        framed-signed32-write place (call-displacement target place) bytes
+          | Left err = Left (LinkObjectDisplacementFailed (positioned-name unit) err)
+          | Right patched = Right patched
+
+
+patch-unit-references : LinkUnit → List LinkUnit →
+                         List ExternalRelocation → ByteVector →
+                         Either LinkError ByteVector
+patch-unit-references _ _ [] bytes = Right bytes
+patch-unit-references unit all (reference ∷ rest) bytes =
+  patch-one-reference unit all reference bytes
+    | Left err = Left err
+    | Right patched = patch-unit-references unit all rest patched
+
+
+patch-all-references : List LinkUnit → List LinkUnit → ByteVector →
+                       Either LinkError ByteVector
+patch-all-references [] _ bytes = Right bytes
+patch-all-references (unit ∷ rest) all bytes =
+  patch-unit-references unit all (positioned-relocations unit) bytes
+    | Left err = Left err
+    | Right patched = patch-all-references rest all patched
+
+
+;;; VI. Entry trampoline has one distinct, verified call at offset one
+
+patch-executable-entry : String → List LinkUnit → ByteVector →
+                         Either LinkError ByteVector
+patch-executable-entry name units bytes =
+  lookup-target-offset name units
+    | Nothing = Left (LinkMissingEntry name)
+    | Just target =
+        let displacement = call-displacement target 1 in
+        if not (fits-signed-width? 4 displacement)
+        then Left (LinkReferenceOverflow name 1)
+        else framed-signed32-write 1 displacement bytes
+               | Left err = Left (LinkObjectDisplacementFailed name err)
+               | Right output = Right output
+
+
+;;; VII. The complete linker relocation transaction is all-or-nothing
+
+relocate-layout : String → LinkLayout → Either LinkError ByteVector
+relocate-layout entry layout =
+  if not (layout-readback-valid? layout)
+  then Left (LinkImageInvalid 0)
+  else check-all-relocations (layout-units layout) (layout-units layout)
+         | Left err = Left err
+         | Right _ =
+             patch-all-references (layout-units layout) (layout-units layout)
+               (layout-unpatched-text layout)
+               | Left err = Left err
+               | Right patched =
+                   patch-executable-entry entry (layout-units layout) patched
+                     | Left err = Left err
+                     | Right final =
+                         if length final == length (layout-unpatched-text layout)
+                         then Right final
+                         else Left (LinkImageInvalid (length final))
+
+
+;;; VIII. Relocation interpretation at the machine code boundary
+
+data RelocationInterpretation :: Set
+  LinkedCall : String → String → Nat → Int → RelocationInterpretation
+
+
+relocation-interpreted : LinkUnit → List LinkUnit → ExternalRelocation →
+                         Maybe RelocationInterpretation
+relocation-interpreted unit all (ReferenceAt at symbol PLTRelative32 addend) =
+  if not (addend == negsuc 3)
+  then Nothing
+  else lookup-target-offset symbol all
+         | Nothing = Nothing
+         | Just target =
+             let place = relocation-place unit at in
+             Just (LinkedCall (positioned-name unit) symbol place
+                              (call-displacement target place))
+relocation-interpreted _ _ _ = Nothing
+
+
+relocation-checks-end-address? : LinkLayout → String → Bool
+relocation-checks-end-address? layout entry =
+  lookup-target-offset entry (layout-units layout)
+    | Nothing = False
+    | Just target =
+        let displacement = call-displacement target 1 in
+        fits-signed-width? 4 displacement and
+        call-reaches? target 1 displacement

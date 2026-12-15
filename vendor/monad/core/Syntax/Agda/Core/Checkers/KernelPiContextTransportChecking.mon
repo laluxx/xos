@@ -1,0 +1,121 @@
+;;; KernelPiContextTransportChecking.mon --- Converter-independent binder replay
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core CPi checked-context-transport
+
+;;; Commentary:
+
+  This is the lower-level replay needed by the mutual general converter.
+  Both typed maps and all three formation judgments are reconstructed.
+  It does not invoke the converter that consumes its result.
+  Research correspondence: upstream convPis's aligned codomain scope:
+  https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/Converter.agda#L258-L267
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelTypedSubstitutions
+import Syntax.Agda.Core.Rules.KernelPiContextTransport
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypedSubstitutionChecking
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelPiContextTransportChecking where
+
+
+;;; I. Transport failures retain the specific operation
+
+data PiContextError :: Set
+  PiContextFuelExhausted : PiContextError
+  PiContextForward : TypedMapError → PiContextError
+  PiContextBackward : TypedMapError → PiContextError
+  PiContextOriginal : NativeCheckError → PiContextError
+  PiContextReindexed : NativeCheckError → PiContextError
+  PiContextCommon : NativeCheckError → PiContextError
+  PiContextIdentity : PiContextError
+
+
+;;; II. Recheck both maps, then formation at one exact universe
+
+check-pi-context-transport : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (A D : Term n) → (C : Term (S n)) → (k : Level) →
+  Either PiContextError (KernelPiContextTransport kernel Γ A D C k)
+check-pi-context-transport Z _ _ _ _ _ _ = Left PiContextFuelExhausted
+check-pi-context-transport (S fuel) kernel Γ A D C k =
+  check-typed-map fuel kernel (Extend Γ A) (Extend Γ D) (identity (S n))
+    | Left err → Left (PiContextForward err)
+    | Right forward →
+        check-typed-map fuel kernel (Extend Γ D) (Extend Γ A) (identity (S n))
+          | Left err → Left (PiContextBackward err)
+          | Right backward →
+              check-native fuel kernel (Extend Γ D)
+                (map-target-context forward) C (U k)
+                | Left err → Left (PiContextOriginal err)
+                | Right (NativeDone original) →
+                    check-native fuel kernel (Extend Γ A)
+                      (map-target-context backward) (reindex (identity (S n)) C) (U k)
+                      | Left err → Left (PiContextReindexed err)
+                      | Right (NativeDone reindexed) →
+                          check-native fuel kernel (Extend Γ A)
+                            (map-target-context backward) C (U k)
+                            | Left err → Left (PiContextCommon err)
+                            | Right (NativeDone common) →
+                                same-scoped (reindex (identity (S n)) C) C
+                                  | Nothing → Left PiContextIdentity
+                                  | Just identityLaw →
+                                      Right (PiContextTransportChecked forward backward
+                                        original reindexed common identityLaw)
+
+
+;;; III. No context is replaced by the other in a returned judgment
+
+| map-target-context forward validates Γ,D; backward validates Γ,A.
+| Each call above uses the matching context evidence explicitly.
+
+
+;;; IV. Independently replay original and transported lambda bodies
+
+data LambdaBodyError :: Set
+  LambdaBodyFuelExhausted : LambdaBodyError
+  LambdaBodyContext : PiContextError → LambdaBodyError
+  LambdaBodyOriginal : NativeCheckError → LambdaBodyError
+  LambdaBodyReindexed : NativeCheckError → LambdaBodyError
+  LambdaBodyCommon : NativeCheckError → LambdaBodyError
+  LambdaBodyIdentity : LambdaBodyError
+  LambdaBodyTypeIdentity : LambdaBodyError
+
+check-lambda-body-transport : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (D A : Term n) → (body B : Term (S n)) → (k : Level) →
+  Either LambdaBodyError (KernelLambdaBodyTransport kernel Γ D A body B k)
+check-lambda-body-transport Z _ _ _ _ _ _ _ = Left LambdaBodyFuelExhausted
+check-lambda-body-transport (S fuel) kernel Γ D A body B k =
+  check-pi-context-transport fuel kernel Γ A D B k
+    | Left err → Left (LambdaBodyContext err)
+    | Right family →
+        let validOriginal = map-source-context (pi-context-backward family)
+        in let validCommon = map-target-context (pi-context-backward family)
+        in check-native fuel kernel (Extend Γ D) validOriginal body B
+          | Left err → Left (LambdaBodyOriginal err)
+          | Right (NativeDone original) →
+              check-native fuel kernel (Extend Γ A) validCommon
+                (reindex (identity (S n)) body) (reindex (identity (S n)) B)
+                | Left err → Left (LambdaBodyReindexed err)
+                | Right (NativeDone moved) →
+                    check-native fuel kernel (Extend Γ A) validCommon body B
+                      | Left err → Left (LambdaBodyCommon err)
+                      | Right (NativeDone common) →
+                          same-scoped (reindex (identity (S n)) body) body
+                            | Nothing → Left LambdaBodyIdentity
+                            | Just termIdentity →
+                                same-scoped (reindex (identity (S n)) B) B
+                                  | Nothing → Left LambdaBodyTypeIdentity
+                                  | Just typeIdentity →
+                                      Right (LambdaBodyTransportChecked family original
+                                        moved common termIdentity typeIdentity)

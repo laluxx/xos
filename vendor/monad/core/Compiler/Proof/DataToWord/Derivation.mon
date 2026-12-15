@@ -1,0 +1,190 @@
+;;; Derivation.mon --- Indexed structural DataLang-to-WordLang judgments
+
+:author Laluxx
+:version 0.9.0
+:keywords CakeML proof-relevant GADT source target relations
+
+;;; Commentary:
+
+| These GADTs index source names and the concrete word-slot choices.
+| They specify canonical constructor-level evidence, not postulated
+| preservation of all executions. A call-frame witness is indexed by
+| its live-out set; a cutset cannot be asserted without the computation.
+| Operational simulation is checked separately and still requires an
+| eventual native-kernel, universally quantified proof.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.List
+import Builtin.String
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.DataRecursive
+import Compiler.IR.Operation
+import Compiler.IR.WordRecursive
+import Compiler.Proof.DataToWord.Liveness
+
+module Compiler.Proof.DataToWord.Derivation where
+
+
+;;; I. Indexed origin relation for each source operand
+
+data WordAtomOf :: RuntimeAtom → WordAtom → Set
+  ParameterOf : (name : ParamId) →
+                WordAtomOf (ParamAtom name)
+                  (WParameter name (4 * name + 2))
+  LocalOf : (name : LocalId) →
+            WordAtomOf (LocalAtom name) (WLocal name (4 * name + 4))
+  ConstantOf : (value : Int) →
+               WordAtomOf (LiteralAtom value) (WConstant value)
+
+
+data WordBinderOf :: RuntimeBinder → WordBinder → Set
+  BinderOf : (name : LocalId) → (ty : RuntimeType) →
+             WordBinderOf (RuntimeBind name ty)
+               (WordBoundAt name (4 * name + 4) ty)
+
+
+data WordFormalOf :: RuntimeParameter → WordFormal → Set
+  FormalOf : (name : ParamId) → (ty : RuntimeType) →
+             WordFormalOf (RuntimeParam name ty)
+               (WordFormalAt name (4 * name + 2) ty)
+
+
+data WordAtomsOf :: List RuntimeAtom → List WordAtom → Set
+  NoWordAtoms : WordAtomsOf [] []
+  NextWordAtom : WordAtomOf atom translated →
+                 WordAtomsOf rest target →
+                 WordAtomsOf (atom ∷ rest) (translated ∷ target)
+
+
+;;; II. A live-out relation records the precise killed call result
+
+data WordCallFrameOf :: RuntimeBinder → List WordSlot →
+                        List WordSlot → Set
+  ExactWordCallFrame : (binder : RuntimeBinder) →
+                       (later : List WordSlot) →
+                       WordCallFrameOf binder later
+                         (proof-call-save binder later)
+
+
+data WordCallOf :: RuntimeBinder → Nat → Nat →
+                   List RuntimeAtom → List WordSlot → WordStep → Set
+  CalledAt : (binder : RuntimeBinder) → (translated : WordBinder) →
+             (label owner : Nat) →
+             (args : List RuntimeAtom) → (values : List WordAtom) →
+             (later : List WordSlot) →
+             WordBinderOf binder translated →
+             WordAtomsOf args values →
+             WordCallOf binder label owner args later
+               (WCall translated label owner values
+                 (proof-call-save binder later))
+
+
+;;; III. Source-instruction and ordered-body structural judgments
+
+data WordInstructionOf :: RuntimeInstruction → WordInstruction → Set
+  PrimitiveWordOf : (binder : RuntimeBinder) →
+                    (target : WordBinder) → (op : Operation) →
+                    (operands : List RuntimeAtom) →
+                    (values : List WordAtom) →
+                    WordBinderOf binder target →
+                    WordAtomsOf operands values →
+                    WordInstructionOf (HPrimitive binder op operands)
+                      (WPrimitive target op values)
+  ForeignWordOf : (binder : RuntimeBinder) →
+                  (target : WordBinder) → (name : String) →
+                  (operands : List RuntimeAtom) →
+                  (values : List WordAtom) →
+                  WordBinderOf binder target →
+                  WordAtomsOf operands values →
+                  WordInstructionOf (HCall binder name operands)
+                    (WForeign target name values)
+
+
+data WordStepOf :: DataRecStep → WordStep → List WordSlot → Set
+  SavedWordOf : (owner code : Nat) →
+                (operands : List RuntimeAtom) →
+                (values : List WordAtom) →
+                (later : List WordSlot) →
+                WordAtomsOf operands values →
+                WordStepOf (DRSave owner code operands)
+                  (WSave owner code values) later
+  ExecutedWordOf : (instruction : RuntimeInstruction) →
+                   (translated : WordInstruction) →
+                   (later : List WordSlot) →
+                   WordInstructionOf instruction translated →
+                   WordStepOf (DRWord instruction)
+                     (WExecute translated) later
+  CalledWordOf : (binder : RuntimeBinder) →
+                 (translated : WordBinder) →
+                 (label owner : Nat) →
+                 (args : List RuntimeAtom) →
+                 (values : List WordAtom) →
+                 (later : List WordSlot) →
+                 WordBinderOf binder translated →
+                 WordAtomsOf args values →
+                 WordStepOf (DRCall binder label owner args)
+                   (WCall translated label owner values
+                     (proof-call-save binder later)) later
+  BranchedWordOf : (test : RuntimeAtom) →
+                   (value : WordAtom) →
+                   (yes no : List DataRecStep) →
+                   (left right : List WordStep) →
+                   (later : List WordSlot) →
+                   WordAtomOf test value →
+                   WordStepsOf yes left later →
+                   WordStepsOf no right later →
+                   WordStepOf (DRIfZero test yes no)
+                     (WIfZero value left right) later
+
+
+data WordStepsOf :: List DataRecStep → List WordStep →
+                    List WordSlot → Set
+  NoWordSteps : (later : List WordSlot) → WordStepsOf [] [] later
+  NextWordStep : (first : DataRecStep) →
+                 (translated : WordStep) →
+                 (rest : List DataRecStep) →
+                 (target : List WordStep) →
+                 (later : List WordSlot) →
+                 WordStepOf first translated (proof-before-steps rest later) →
+                 WordStepsOf rest target later →
+                 WordStepsOf (first ∷ rest) (translated ∷ target) later
+
+
+;;; IV. The type index prevents a tail transfer from changing results
+
+data WordExitOf :: DataRecExit result → WordExit result → Set
+  WordReturned : WordAtomOf source target →
+                 WordExitOf (DRReturn source) (WReturn target)
+  WordTailOf : (label owner : Nat) →
+               WordAtomsOf args values →
+               WordExitOf (DRTail label owner args)
+                 (WTail label owner values)
+  WordExitBranchOf : (test : RuntimeAtom) →
+                     (value : WordAtom) →
+                     WordAtomOf test value →
+                     WordExitOf yes left →
+                     WordExitOf no right →
+                     WordExitOf (DRExitIfZero test yes no)
+                       (WExitIfZero value left right)
+
+
+canonical-parameter-of : (name : ParamId) →
+                         WordAtomOf (ParamAtom name)
+                           (WParameter name (4 * name + 2))
+canonical-parameter-of name = ParameterOf name
+
+
+canonical-local-of : (name : LocalId) →
+                     WordAtomOf (LocalAtom name)
+                       (WLocal name (4 * name + 4))
+canonical-local-of name = LocalOf name
+
+
+canonical-frame-of : (binder : RuntimeBinder) →
+                     (later : List WordSlot) →
+                     WordCallFrameOf binder later
+                       (proof-call-save binder later)
+canonical-frame-of binder later = ExactWordCallFrame binder later

@@ -1,0 +1,159 @@
+;;; PatternEquivalences.mon --- Logical interface to dependent unifier correctness
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core unifier-equivalences context-substitutions higher-dimensional
+
+;;; Commentary:
+
+ Agda's proof-relevant unifier computes an equivalence of equation
+ telescopes, not only a convenient most-general substitution. This
+ module explicitly states the forward and backward requirements using
+ Monad's EXISTING context morphisms and typed equality judgments.
+
+ The only currently implementable transformation with discharged logical
+ obligations is reflexive deletion. Other steps remain first-class,
+ typed *obligations*. A record containing an unchecked substitution is
+ never an inhabitant of the equivalence judgment.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Equality
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.CheckedIndexEquations
+import Syntax.Agda.Core.Rules.EquationRefinement
+import Syntax.Agda.Core.Rules.TypedContextMaps
+import Syntax.Agda.Core.Rules.ContextEquivalences
+
+module Syntax.Agda.Core.Rules.PatternEquivalences where
+
+
+;;; I. Typed equations as a first-class mathematical proposition
+
+data HoldsEquation :: Signature k → Context n → SomeEquation Σ Γ → Set
+  Holds : HasType Σ Γ (Refl A lhs) (Equal A lhs rhs) →
+          HoldsEquation Σ Γ (MakeEquation A lhs rhs premise)
+
+data HoldsTelescope :: Signature k → Context n → EquationTelescope Σ Γ → Set
+  AllHeld   : HoldsTelescope Σ Γ NoEquations
+  HoldsMore : HoldsEquation Σ Γ equation →
+              HoldsTelescope Σ Γ rest →
+              HoldsTelescope Σ Γ (MoreEquations equation rest)
+
+
+;;; II. Scope maps are NOT the same as typed context maps
+
+| A raw substitution is available for evaluation and elaboration.
+| In a dependent signature, each image must inhabit its successive
+| substituted domain; the proof belongs to the checker, not a parser.
+data TypedPatternMap :: Signature k → Context n → Context m → Set
+  IdentityPatternMap : TypedPatternMap Σ Γ Γ
+
+compose-typed-pattern-maps : TypedPatternMap Σ Γ Δ →
+                             TypedPatternMap Σ Δ Θ →
+                             TypedPatternMap Σ Γ Θ
+compose-typed-pattern-maps IdentityPatternMap IdentityPatternMap =
+  IdentityPatternMap
+
+| To transport equation systems one needs BOTH directions, respecting
+| all dependent field and motive types. Without these, the solver returns
+| only a proposal and cannot publish an impossible branch.
+data PatternEquivalence :: (Σ : Signature k) →
+                           Context n → Context m → Set
+  Equivalence : TypedPatternMap Σ source target →
+                TypedPatternMap Σ target source →
+                PatternEquivalence Σ source target
+
+identity-pattern-equivalence : (Γ : Context n) →
+                               PatternEquivalence Σ Γ Γ
+identity-pattern-equivalence _ =
+  Equivalence IdentityPatternMap IdentityPatternMap
+
+compose-pattern-equivalence : PatternEquivalence Σ Γ Δ →
+                              PatternEquivalence Σ Δ Θ →
+                              PatternEquivalence Σ Γ Θ
+compose-pattern-equivalence (Equivalence f g) (Equivalence h i) =
+  Equivalence (compose-typed-pattern-maps f h)
+              (compose-typed-pattern-maps i g)
+
+
+;;; III. Reflexive equation deletion is the executable base case
+
+| In this narrow fragment deleting a syntactically reflexive equation is
+| a constructive operation because its equality witness is reflexivity.
+| The result does NOT change Γ, so later dependent binder types remain
+| literally the same terms. It does not imply equality reflection or K.
+data DeletedReflexiveConstraints :: Signature k → Context n → Set
+  DeletedNone : DeletedReflexiveConstraints Σ Γ
+  DeletedOne  : (A t : Term n) →
+                WellTypedEquation Σ Γ A t t →
+                DeletedReflexiveConstraints Σ Γ →
+                DeletedReflexiveConstraints Σ Γ
+
+all-deleted : (trace : RefinementTrace Σ Γ) →
+              ReflexiveTrace trace → DeletedReflexiveConstraints Σ Γ
+all-deleted TraceDone AllDeleted = DeletedNone
+all-deleted (TraceStep (DeletedReflexive A t premise) rest)
+            (DeletedAnd certified) =
+  DeletedOne A t premise (all-deleted rest certified)
+
+
+;;; IV. Explicit unsolved metatheoretic obligations
+
+data RequiredUnificationTheorem :: Set
+  DependentSubstitutionPreservation : RequiredUnificationTheorem
+  EquationTelescopeEquivalence      : RequiredUnificationTheorem
+  IndexedConstructorNoConfusion     : RequiredUnificationTheorem
+  HigherDimensionalInjectivity      : RequiredUnificationTheorem
+  WithoutKDeletionAdmissibility     : RequiredUnificationTheorem
+
+unification-obligations : List RequiredUnificationTheorem
+unification-obligations =
+  DependentSubstitutionPreservation ∷
+  EquationTelescopeEquivalence ∷
+  IndexedConstructorNoConfusion ∷
+  HigherDimensionalInjectivity ∷
+  WithoutKDeletionAdmissibility ∷ []
+
+| No reflection function converts these obligations into inhabited proofs.
+| Cycle 78 will need a kernel-owned witness of the equations' equivalence.
+
+;;; V. Cycle 78: truly dependent context maps and certified equivalences
+
+| The earlier TypedPatternMap and reflexive deletion constructors remain
+| compatible with Cycle 77 diagnostics, but they are insufficient to
+| certify a change of dependent equality-proof context. In particular,
+| reflexivity of an equation does NOT imply uniqueness of its proofs.
+|
+| CertifiedContextEquivalence requires two typed context morphisms and
+| conversion witnesses for both composites. No raw proposed substitution
+| can inhabit the wrapper below.
+
+data CertifiedPatternTransport :: Signature k →
+                                  Context n → Context m → Set
+  TransportedPattern :
+                       CertifiedContextEquivalence Σ Γ Δ →
+                       CertifiedPatternTransport Σ Γ Δ
+
+identity-certified-pattern-transport :
+  (fuel : Nat) → (valid : CheckedSignature Σ) →
+  (Γ : Context n) → ValidContext Σ Γ →
+  Either PointwiseError (CertifiedPatternTransport Σ Γ Γ)
+identity-certified-pattern-transport fuel valid Γ validΓ =
+  identity-equivalence fuel valid Γ validΓ
+    | Left err → Left err
+    | Right evidence → Right (TransportedPattern evidence)
+
+reverse-certified-pattern-transport :
+  CertifiedPatternTransport Σ Γ Δ → CertifiedPatternTransport Σ Δ Γ
+reverse-certified-pattern-transport (TransportedPattern iso) =
+  TransportedPattern (reverse-equivalence iso)
+
+| Transport to a genuinely distinct context requires explicit inverse
+| laws; it cannot be manufactured from constructor heads or Bool equality.

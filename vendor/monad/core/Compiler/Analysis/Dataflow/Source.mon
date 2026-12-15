@@ -1,0 +1,634 @@
+;;; Source.mon --- Liveness, dominance and deterministic φ placement
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler SSA dataflow dominators liveness fixed-points loop-headers
+
+;;; Commentary:
+
+ This is the first REAL compiler analysis after control-flow verification.
+ It operates on the same nominal blocks as Graph; a block identifier is
+ not a list index and is never renumbered to make an example convenient.
+
+ Two monotone fixed points control the transformation:
+
+   LiveIn(b)  = Use(b) ∪ (LiveOut(b) ∖ Def(b))
+   LiveOut(b) = ⋃ { LiveIn(s) | b → s }
+
+   Dom(entry) = { entry }
+   Dom(b)     = { b } ∪ ⋂ { Dom(p) | p → b }.
+
+ Liveness ascends in the finite powerset lattice; dominance descends.
+ Both have explicit budgets and report failure if convergence is not
+ observed.  The graph builder has already rejected unreachable blocks,
+ making the non-entry predecessor intersection well-defined.
+
+ φ placement deliberately chooses the LIVE-IN variables of each join block.
+ This is a correct, conservative placement strategy, but not the minimal
+ dominance-frontier algorithm: redundant φs are permitted, and a later
+ sparse-SSA cleanup pass may eliminate them.  A variable missing along any
+ incoming path is rejected by renaming; φ placement does not invent values.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.IR.CFG
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+import Compiler.Analysis.Validate.Source
+
+import Compiler.Analysis.Dataflow.Graph
+import Compiler.Analysis.Dataflow.Backward
+import Compiler.Analysis.Dataflow.Certificate
+
+module Compiler.Analysis.Dataflow.Source where
+
+
+;;; I. Predecessors and exact local def/use equations
+
+data NodeFacts :: Set
+  Facts : BlockId → List LocalId → List LocalId →
+          List BlockId → List BlockId → NodeFacts
+
+facts-id : NodeFacts → BlockId
+facts-id (Facts id _ _ _ _) = id
+
+facts-use : NodeFacts → List LocalId
+facts-use (Facts _ use _ _ _) = use
+
+facts-def : NodeFacts → List LocalId
+facts-def (Facts _ _ defs _ _) = defs
+
+facts-preds : NodeFacts → List BlockId
+facts-preds (Facts _ _ _ preds _) = preds
+
+facts-succs : NodeFacts → List BlockId
+facts-succs (Facts _ _ _ _ succs) = succs
+
+find-facts : BlockId → List NodeFacts → Maybe NodeFacts
+find-facts _ [] = Nothing
+find-facts wanted (facts ∷ rest) =
+  find-facts-result wanted facts rest
+    (_≡ᵇ_ (facts-id facts) wanted)
+
+find-facts-result : BlockId → NodeFacts → List NodeFacts → Bool →
+                    Maybe NodeFacts
+find-facts-result _ facts _ True = Just facts
+find-facts-result wanted _ rest False = find-facts wanted rest
+
+predecessors-of : BlockId → List SourceBlock → List BlockId
+predecessors-of _ [] = []
+predecessors-of id (block ∷ rest) =
+  predecessor-result id block (predecessors-of id rest)
+    (_∈?_ id (successors (block-terminator block)))
+
+predecessor-result : BlockId → SourceBlock → List BlockId → Bool →
+                     List BlockId
+predecessor-result id block already True =
+  insertⁿ (block-name block) already
+predecessor-result _ _ already False = already
+
+| Uses encountered after a definition in the same block are not live-in.
+| The equations are fold-sensitive: swapping statement order may change
+| the result and is never treated as an optimization-preserving rewrite.
+block-uses-and-defs : List SourceInstruction →
+                      List LocalId → List LocalId →
+                      (List LocalId, List LocalId)
+block-uses-and-defs [] uses defs = (uses , defs)
+block-uses-and-defs (instruction ∷ rest) uses defs =
+  block-uses-and-defs-instruction instruction rest uses defs
+
+block-uses-and-defs-instruction : SourceInstruction → List SourceInstruction →
+                                  List LocalId → List LocalId →
+                                  (List LocalId, List LocalId)
+block-uses-and-defs-instruction (Assign target _ args) rest uses defs =
+  block-uses-and-defs rest
+    (_∪_ uses (_∖_ (source-operands-locals args) defs))
+    (insertⁿ target defs)
+
+block-facts : List SourceBlock → SourceBlock → NodeFacts
+block-facts all (RawBlock id statements terminal) =
+  block-uses-and-defs statements [] []
+    | (uses , defs) =
+        Facts id
+          (uses ∪ (terminator-local-uses terminal ∖ defs))
+          defs
+          (predecessors-of id all)
+          (canonicalⁿ (successors terminal))
+
+all-facts : List SourceBlock → List NodeFacts
+all-facts blocks = map (block-facts blocks) blocks
+
+
+;;; II. Live variables at every control-flow edge
+
+data Liveness :: Set
+  LiveAt : BlockId → List LocalId → List LocalId → Liveness
+
+live-id : Liveness → BlockId
+live-id (LiveAt id _ _) = id
+
+live-in : Liveness → List LocalId
+live-in (LiveAt _ ins _) = ins
+
+live-out : Liveness → List LocalId
+live-out (LiveAt _ _ outs) = outs
+
+find-live : BlockId → List Liveness → Maybe Liveness
+find-live _ [] = Nothing
+find-live wanted (row ∷ rest) =
+  find-live-result wanted row rest (_≡ᵇ_ (live-id row) wanted)
+
+find-live-result : BlockId → Liveness → List Liveness → Bool →
+                   Maybe Liveness
+find-live-result _ row _ True = Just row
+find-live-result wanted _ rest False = find-live wanted rest
+
+initial-liveness : List NodeFacts → List Liveness
+initial-liveness [] = []
+initial-liveness (fact ∷ rest) = initial-liveness-row fact rest
+
+initial-liveness-row : NodeFacts → List NodeFacts → List Liveness
+initial-liveness-row (Facts id _ _ _ _) rest =
+  (LiveAt id [] []) ∷ (initial-liveness rest)
+
+live-ins-of : List BlockId → List Liveness → List LocalId
+live-ins-of [] _ = []
+live-ins-of (id ∷ rest) state =
+  live-ins-result rest state (find-live id state)
+
+live-ins-result : List BlockId → List Liveness → Maybe Liveness →
+                  List LocalId
+live-ins-result rest state Nothing = live-ins-of rest state
+live-ins-result rest state (Just row) =
+  _∪_ (live-in row) (live-ins-of rest state)
+
+step-liveness : List NodeFacts → List Liveness → List Liveness
+step-liveness [] _ = []
+step-liveness (fact ∷ rest) state =
+  step-liveness-fact fact rest state
+
+step-liveness-fact : NodeFacts → List NodeFacts → List Liveness →
+                     List Liveness
+step-liveness-fact (Facts id uses defs _ succs) rest state =
+  step-liveness-row id uses defs rest state (live-ins-of succs state)
+
+step-liveness-row : BlockId → List LocalId → List LocalId →
+                    List NodeFacts → List Liveness → List LocalId →
+                    List Liveness
+step-liveness-row id uses defs rest state outs =
+  (LiveAt id (_∪_ uses (_∖_ outs defs)) outs) ∷ (step-liveness rest state)
+
+same-liveness-row? : Liveness → Liveness → Bool
+same-liveness-row? (LiveAt id x y) (LiveAt id' x' y') =
+  _∧_ (_≡ᵇ_ id id') (_∧_ (set=? x x') (set=? y y'))
+
+same-liveness-state? : List Liveness → List Liveness → Bool
+same-liveness-state? [] [] = True
+same-liveness-state? (x ∷ xs) (y ∷ ys) =
+  _∧_ (same-liveness-row? x y) (same-liveness-state? xs ys)
+same-liveness-state? _ _ = False
+
+
+data FlowError :: Set
+  LivenessBudget : FlowError
+  DominanceBudget : FlowError
+  UnreachablePredecessor : BlockId → FlowError
+  NoImmediateDominator : BlockId → FlowError
+  InvalidDominanceTree : BlockId → FlowError
+  InconsistentFlowFacts : BlockId → FlowError
+
+;;; IIa. Canonical engine adapter: source liveness no longer has a solver
+
+source-fact-node : NodeFacts → FlowNode
+source-fact-node (Facts id uses defs _ successors) =
+  Node id uses defs successors
+
+source-flow-nodes : List NodeFacts → List FlowNode
+source-flow-nodes [] = []
+source-flow-nodes (fact ∷ rest) =
+  (source-fact-node fact) ∷ (source-flow-nodes rest)
+
+source-rows : List NodeFacts → List FlowRow → List Liveness
+source-rows [] _ = []
+source-rows (fact ∷ rest) rows =
+  find-flow-row (facts-id fact) rows
+    | Nothing = source-rows rest rows
+    | Just row =
+        (LiveAt (facts-id fact) (row-in row) (row-out row)) ∷ (source-rows rest rows)
+
+| The old API took an iteration seed. Its only production caller always
+| supplies bottom. The verified shared engine now owns the bottom seed.
+| A malformed supplied seed is not adopted as a trusted fixed point.
+solve-liveness : Nat → List NodeFacts → List Liveness →
+                 Either FlowError (List Liveness)
+solve-liveness Z _ _ = Left LivenessBudget
+solve-liveness (S fuel) facts _ =
+  solve-liveness-checked facts
+    (check-flow-graph (plain-flow-graph (source-flow-nodes facts)))
+
+solve-liveness-checked : List NodeFacts →
+                         Either GraphFailure CheckedFlowGraph →
+                         Either FlowError (List Liveness)
+solve-liveness-checked _ (Left _) = Left (InconsistentFlowFacts 0)
+solve-liveness-checked facts (Right checked) =
+  solve-liveness-analyzed facts checked
+    (analyze-flow (flow-work-budget checked) checked)
+
+solve-liveness-analyzed : List NodeFacts → CheckedFlowGraph →
+                          Either CertificateFailure VerifiedFlow →
+                          Either FlowError (List Liveness)
+solve-liveness-analyzed _ _ (Left _) = Left LivenessBudget
+solve-liveness-analyzed facts _ (Right accepted) =
+  solve-liveness-proposed facts
+    (source-rows facts (verified-flow-rows accepted))
+
+solve-liveness-proposed : List NodeFacts → List Liveness →
+                          Either FlowError (List Liveness)
+solve-liveness-proposed facts proposed =
+  solve-liveness-stability facts proposed
+    (same-liveness-state? (step-liveness facts proposed) proposed)
+
+solve-liveness-stability : List NodeFacts → List Liveness → Bool →
+                           Either FlowError (List Liveness)
+solve-liveness-stability _ proposed True = Right proposed
+solve-liveness-stability _ _ False = Left (InconsistentFlowFacts 0)
+
+
+;;; III. Least fixed point of the reverse containment order
+
+data Dominators :: Set
+  DominatedBy : BlockId → List BlockId → Dominators
+
+dominator-id : Dominators → BlockId
+dominator-id (DominatedBy id _) = id
+
+dominator-set : Dominators → List BlockId
+dominator-set (DominatedBy _ dom) = dom
+
+find-dominators : BlockId → List Dominators → Maybe Dominators
+find-dominators _ [] = Nothing
+find-dominators wanted (row ∷ rest) =
+  find-dominators-result wanted row rest
+    (_≡ᵇ_ (dominator-id row) wanted)
+
+find-dominators-result : BlockId → Dominators → List Dominators → Bool →
+                         Maybe Dominators
+find-dominators-result _ row _ True = Just row
+find-dominators-result wanted _ rest False = find-dominators wanted rest
+
+| The full domain must be supplied explicitly.  An initializer based only
+| on a list suffix would incorrectly underapproximate earlier block IDs.
+seed-dominators : BlockId → List BlockId → List BlockId → List Dominators
+seed-dominators _ _ [] = []
+seed-dominators entry all (id ∷ rest) =
+  seed-dominator-step entry all id rest (_≡ᵇ_ id entry)
+
+seed-dominator-step : BlockId → List BlockId → BlockId → List BlockId →
+                      Bool → List Dominators
+seed-dominator-step entry all id rest True =
+  (DominatedBy id [entry]) ∷ (seed-dominators entry all rest)
+seed-dominator-step entry all id rest False =
+  (DominatedBy id all) ∷ (seed-dominators entry all rest)
+
+intersect-dominator-sets : List BlockId → List Dominators →
+                           Either FlowError (List BlockId)
+intersect-dominator-sets [] _ = Right []
+intersect-dominator-sets (parent ∷ rest) state =
+  find-dominators parent state
+    | Nothing = Left (UnreachablePredecessor parent)
+    | Just first =
+        intersect-rest (dominator-set first) rest state
+
+intersect-rest : List BlockId → List BlockId → List Dominators →
+                 Either FlowError (List BlockId)
+intersect-rest accumulated [] _ = Right accumulated
+intersect-rest accumulated (parent ∷ rest) state =
+  find-dominators parent state
+    | Nothing = Left (UnreachablePredecessor parent)
+    | Just next = intersect-rest
+        (accumulated ∩ dominator-set next) rest state
+
+step-dominators : BlockId → List NodeFacts → List Dominators →
+                  Either FlowError (List Dominators)
+step-dominators _ [] _ = Right []
+step-dominators entry (fact ∷ rest) state =
+  step-dominators-fact entry fact rest state
+
+step-dominators-fact : BlockId → NodeFacts → List NodeFacts →
+                       List Dominators → Either FlowError (List Dominators)
+step-dominators-fact entry (Facts id _ _ preds _) rest state =
+  step-dominators-entry entry id preds rest state (_≡ᵇ_ id entry)
+
+step-dominators-entry : BlockId → BlockId → List BlockId →
+                        List NodeFacts → List Dominators → Bool →
+                        Either FlowError (List Dominators)
+step-dominators-entry entry id _ rest state True =
+  step-dominators-entry-result id
+    (step-dominators entry rest state)
+step-dominators-entry entry id preds rest state False =
+  step-dominators-nonentry entry id preds rest state
+
+step-dominators-entry-result : BlockId →
+                               Either FlowError (List Dominators) →
+                               Either FlowError (List Dominators)
+step-dominators-entry-result _ (Left err) = Left err
+step-dominators-entry-result id (Right rows) =
+  Right ((DominatedBy id [id]) ∷ rows)
+
+step-dominators-nonentry : BlockId → BlockId → List BlockId →
+                           List NodeFacts → List Dominators →
+                           Either FlowError (List Dominators)
+step-dominators-nonentry _ id [] _ _ =
+  Left (UnreachablePredecessor id)
+step-dominators-nonentry entry id preds rest state =
+  step-dominators-intersection entry id rest state
+    (intersect-dominator-sets preds state)
+
+step-dominators-intersection : BlockId → BlockId → List NodeFacts →
+                               List Dominators →
+                               Either FlowError (List BlockId) →
+                               Either FlowError (List Dominators)
+step-dominators-intersection _ _ _ _ (Left err) = Left err
+step-dominators-intersection entry id rest state (Right common) =
+  step-dominators-parent id common
+    (step-dominators entry rest state)
+
+step-dominators-parent : BlockId → List BlockId →
+                         Either FlowError (List Dominators) →
+                         Either FlowError (List Dominators)
+step-dominators-parent _ _ (Left err) = Left err
+step-dominators-parent id common (Right rows) =
+  Right ((DominatedBy id (insertⁿ id common)) ∷ rows)
+
+same-dominator-row : Dominators → Dominators → Bool
+same-dominator-row (DominatedBy a x) (DominatedBy b y) =
+  _∧_ (_≡ᵇ_ a b) (set=? x y)
+
+same-dominator-state : List Dominators → List Dominators → Bool
+same-dominator-state [] [] = True
+same-dominator-state (x ∷ xs) (y ∷ ys) =
+  _∧_ (same-dominator-row x y) (same-dominator-state xs ys)
+same-dominator-state _ _ = False
+
+solve-dominators : Nat → BlockId → List NodeFacts → List Dominators →
+                   Either FlowError (List Dominators)
+solve-dominators Z _ _ _ = Left DominanceBudget
+solve-dominators (S fuel) entry facts state =
+  solve-dominators-result fuel entry facts state
+    (step-dominators entry facts state)
+
+solve-dominators-result : Nat → BlockId → List NodeFacts →
+                          List Dominators →
+                          Either FlowError (List Dominators) →
+                          Either FlowError (List Dominators)
+solve-dominators-result _ _ _ _ (Left err) = Left err
+solve-dominators-result fuel entry facts state (Right next) =
+  solve-dominators-stability fuel entry facts state next
+    (same-dominator-state state next)
+
+solve-dominators-stability : Nat → BlockId → List NodeFacts →
+                             List Dominators → List Dominators → Bool →
+                             Either FlowError (List Dominators)
+solve-dominators-stability _ _ _ _ next True = Right next
+solve-dominators-stability fuel entry facts _ next False =
+  solve-dominators fuel entry facts next
+
+
+;;; IV. Derive the immediate-dominator tree, not a guessed traversal order
+
+strict-dominators : BlockId → List Dominators → List BlockId
+strict-dominators id state =
+  find-dominators id state
+    | Nothing = []
+    | Just row = _∖_ (dominator-set row) [id]
+
+dominates? : BlockId → BlockId → List Dominators → Bool
+dominates? ancestor id state = _∈?_ ancestor (dominators-of id state)
+
+dominators-of : BlockId → List Dominators → List BlockId
+dominators-of id state =
+  find-dominators id state
+    | Nothing = []
+    | Just row = dominator-set row
+
+| Among proper dominators, the immediate dominator is the one with the
+| largest dominator set.  Proper dominators form a chain in a valid CFG.
+| We verify this parent relation separately rather than assuming the
+| length heuristic manufactures a correct dominator tree.
+choose-deepest : List BlockId → List Dominators → Maybe BlockId
+choose-deepest [] _ = Nothing
+choose-deepest (id ∷ rest) state =
+  deepest-from id (length (dominators-of id state)) rest state
+
+deepest-from : BlockId → Nat → List BlockId → List Dominators → Maybe BlockId
+deepest-from best _ [] _ = Just best
+deepest-from best size (id ∷ rest) state =
+  deepest-from-result best size id rest state
+    (_<ᵇ_ size (length (dominators-of id state)))
+
+deepest-from-result : BlockId → Nat → BlockId → List BlockId →
+                      List Dominators → Bool → Maybe BlockId
+deepest-from-result _ _ id rest state True =
+  deepest-from id (length (dominators-of id state)) rest state
+deepest-from-result best size _ rest state False =
+  deepest-from best size rest state
+
+
+data DomParent :: Set
+  ParentOf : BlockId → BlockId → DomParent
+
+parent-child : DomParent → BlockId
+parent-child (ParentOf child _) = child
+
+parent-id : DomParent → BlockId
+parent-id (ParentOf _ parent) = parent
+
+build-parents : BlockId → List BlockId → List Dominators →
+                Either FlowError (List DomParent)
+build-parents _ [] _ = Right []
+build-parents entry (id ∷ rest) state =
+  build-parents-entry entry id rest state (_≡ᵇ_ id entry)
+
+build-parents-entry : BlockId → BlockId → List BlockId →
+                      List Dominators → Bool →
+                      Either FlowError (List DomParent)
+build-parents-entry entry _ rest state True = build-parents entry rest state
+build-parents-entry entry id rest state False =
+  build-parents-selected entry id rest state
+    (choose-deepest (strict-dominators id state) state)
+
+build-parents-selected : BlockId → BlockId → List BlockId →
+                         List Dominators → Maybe BlockId →
+                         Either FlowError (List DomParent)
+build-parents-selected _ id _ _ Nothing = Left (NoImmediateDominator id)
+build-parents-selected entry id rest state (Just parent) =
+  build-parents-parent id parent (build-parents entry rest state)
+
+build-parents-parent : BlockId → BlockId →
+                       Either FlowError (List DomParent) →
+                       Either FlowError (List DomParent)
+build-parents-parent _ _ (Left err) = Left err
+build-parents-parent id parent (Right others) =
+  Right ((ParentOf id parent) ∷ others)
+
+children-of : BlockId → List DomParent → List BlockId
+children-of _ [] = []
+children-of id (row ∷ rest) = children-of-row id row rest
+
+children-of-row : BlockId → DomParent → List DomParent → List BlockId
+children-of-row id (ParentOf child parent) rest =
+  children-of-result id child parent rest (_≡ᵇ_ id parent)
+
+children-of-result : BlockId → BlockId → BlockId → List DomParent → Bool →
+                     List BlockId
+children-of-result id child _ rest True =
+  insertⁿ child (children-of id rest)
+children-of-result id _ _ rest False = children-of id rest
+
+check-parent-chain : BlockId → DomParent → List Dominators → Bool
+check-parent-chain entry (ParentOf child parent) state =
+  _∧_ (_∈?_ parent (strict-dominators child state))
+    (set=? (strict-dominators child state)
+      (insertⁿ parent (strict-dominators parent state)))
+
+check-parent-tree : BlockId → List DomParent → List Dominators →
+                    Either FlowError ()
+check-parent-tree _ [] _ = Right ()
+check-parent-tree entry (row ∷ rest) state =
+  check-parent-tree-row entry row rest state
+    (check-parent-chain entry row state)
+
+check-parent-tree-row : BlockId → DomParent → List DomParent →
+                        List Dominators → Bool → Either FlowError ()
+check-parent-tree-row entry _ rest state True =
+  check-parent-tree entry rest state
+check-parent-tree-row _ row _ _ False =
+  Left (InvalidDominanceTree (parent-child row))
+
+
+;;; V. Conservative, liveness-pruned φ insertion at join points
+
+data PhiPlacement :: Set
+  PhiAt : BlockId → LocalId → PhiPlacement
+
+phi-block : PhiPlacement → BlockId
+phi-block (PhiAt block _) = block
+
+phi-variable : PhiPlacement → LocalId
+phi-variable (PhiAt _ local) = local
+
+phi-variables-at : BlockId → List PhiPlacement → List LocalId
+phi-variables-at _ [] = []
+phi-variables-at id (placement ∷ rest) =
+  phi-variables-at-row id placement rest
+
+phi-variables-at-row : BlockId → PhiPlacement → List PhiPlacement →
+                       List LocalId
+phi-variables-at-row id (PhiAt block variable) rest =
+  phi-variables-at-result id variable rest (_≡ᵇ_ block id)
+
+phi-variables-at-result : BlockId → LocalId → List PhiPlacement → Bool →
+                          List LocalId
+phi-variables-at-result id variable rest True =
+  insertⁿ variable (phi-variables-at id rest)
+phi-variables-at-result id _ rest False = phi-variables-at id rest
+
+placements-for : List NodeFacts → List Liveness → List PhiPlacement
+placements-for [] _ = []
+placements-for (fact ∷ rest) liveness =
+  placements-for-fact fact rest liveness
+
+placements-for-fact : NodeFacts → List NodeFacts → List Liveness →
+                      List PhiPlacement
+placements-for-fact (Facts id _ _ preds _) rest liveness =
+  placements-for-row id preds liveness (placements-for rest liveness)
+
+placements-for-row : BlockId → List BlockId → List Liveness →
+                     List PhiPlacement → List PhiPlacement
+placements-for-row id preds liveness later =
+  placements-for-join id preds liveness later
+    (_<ᵇ_ (length preds) (S (S Z)))
+
+placements-for-join : BlockId → List BlockId → List Liveness →
+                      List PhiPlacement → Bool → List PhiPlacement
+placements-for-join _ _ _ later True = later
+placements-for-join id _ liveness later False =
+  placements-for-live id liveness later (find-live id liveness)
+
+placements-for-live : BlockId → List Liveness → List PhiPlacement →
+                      Maybe Liveness → List PhiPlacement
+placements-for-live _ _ later Nothing = later
+placements-for-live id _ later (Just row) =
+  _++_ (phi-for-live id (live-in row)) later
+
+phi-for-live : BlockId → List LocalId → List PhiPlacement
+phi-for-live _ [] = []
+phi-for-live id (variable ∷ rest) =
+  (PhiAt id variable) ∷ (phi-for-live id rest)
+
+
+;;; VI. A single finite, replayable analysis product
+
+data FlowAnalysis :: Set
+  Analyzed : SourceCFG → List NodeFacts → List Liveness →
+             List Dominators → List DomParent → List PhiPlacement →
+             FlowAnalysis
+
+analyzed-graph : FlowAnalysis → SourceCFG
+analyzed-graph (Analyzed graph _ _ _ _ _) = graph
+
+analyzed-facts : FlowAnalysis → List NodeFacts
+analyzed-facts (Analyzed _ facts _ _ _ _) = facts
+
+analyzed-liveness : FlowAnalysis → List Liveness
+analyzed-liveness (Analyzed _ _ live _ _ _) = live
+
+analyzed-dominators : FlowAnalysis → List Dominators
+analyzed-dominators (Analyzed _ _ _ dom _ _) = dom
+
+analyzed-parents : FlowAnalysis → List DomParent
+analyzed-parents (Analyzed _ _ _ _ parents _) = parents
+
+analyzed-phis : FlowAnalysis → List PhiPlacement
+analyzed-phis (Analyzed _ _ _ _ _ phis) = phis
+
+analyze-graph : Nat → CheckedGraph → Either FlowError FlowAnalysis
+analyze-graph fuel (GraphReady (RawCFG entry params blocks) names) =
+  all-facts blocks
+    | facts =
+        solve-liveness fuel facts (initial-liveness facts)
+          | Left err = Left err
+          | Right live =
+              solve-dominators fuel entry facts
+                (seed-dominators entry names names)
+                  | Left err = Left err
+                  | Right dom =
+                      build-parents entry names dom
+                        | Left err = Left err
+                        | Right parents =
+                            check-parent-tree entry parents dom
+                              | Left err = Left err
+                              | Right _ =
+                                  Right (Analyzed
+                                    (RawCFG entry params blocks)
+                                    facts live dom parents
+                                    (placements-for facts live))
+
+;;; VII. Downstream semantic obligation
+
+| These analyses establish no runtime typing.  The next stage compiles
+| each SourceInstruction into a single assigned SSA register, introduces
+| a register for each φ, and proves that every φ has one incoming operand
+| for each original predecessor edge.  A missing operand is an error, not
+| an implicit undef/poison value.  This choice is essential for a future
+| verified lowering from dependent terms with erased computational content.

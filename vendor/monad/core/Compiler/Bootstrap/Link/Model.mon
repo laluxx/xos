@@ -1,0 +1,238 @@
+;;; Model.mon --- Closed-world kernel object linking model and trust boundaries
+
+:author Laluxx
+:version 0.16.0
+:keywords compiler ELF static linker self-hosting kernel symbol semantics
+
+;;; Commentary:
+
+| The only executable inputs are kernel-gated objects from Cycle 15, never
+| arbitrary blob+symbol pairs supplied by a user. A public data constructor
+| is not evidence: the final driver reconstructs the original bundle and
+| checks the output independently before releasing its bytes.
+|
+| Each exported ELF64 ET_REL object has one function symbol with value zero.
+| Link offsets are measured from the *beginning of the executable code*.
+| A separate code segment is put at 0x401000 in a Linux x86-64 ET_EXEC file.
+| All symbols in this first closed-world slice are local to this image.
+| TLS, globals, dynamic imports, shared libraries, PIC, GOT and PLT stubs
+| are deliberately not modelled. An unresolved host assumption is an error.
+|
+| The source-to-runtime ABI relation is inherited from the original Agda
+| Core/representation gate; byte-wise relocation correctness is a new,
+| distinct obligation, not a proof of arbitrary source evaluation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.Bytes
+import Compiler.Driver.RuntimeHIR
+import Compiler.Format.ELF64.Write
+import Compiler.Bootstrap.Interface
+import Compiler.Bootstrap.ObjectLink
+import Compiler.Bootstrap.Kernel.Source
+import Compiler.Bootstrap.Kernel.Plan
+import Compiler.Bootstrap.Kernel.Compile
+
+module Compiler.Bootstrap.Link.Model where
+
+
+;;; I. The subset of runtime programs which has a defined process entry
+
+data LinkEntryContract :: Set
+  ExitWordMain : String → LinkEntryContract
+
+
+link-entry-name : LinkEntryContract → String
+link-entry-name (ExitWordMain name) = name
+
+
+linux-page-size : Nat
+linux-page-size = 4096
+
+
+linux-image-base : Nat
+linux-image-base = 4194304
+
+
+linux-code-address : Nat
+linux-code-address = linux-image-base + linux-page-size
+
+
+linux-stub-size : Nat
+linux-stub-size = 14
+
+
+linux-function-alignment : Nat
+linux-function-alignment = 16
+
+
+;;; II. Objects retain their kernel/source identity through code layout
+
+data LinkUnit :: Set
+  PositionedObject : String → RuntimeFunction → ByteVector →
+                     List ExternalRelocation → Nat → LinkUnit
+
+
+positioned-name : LinkUnit → String
+positioned-name (PositionedObject name _ _ _ _) = name
+
+
+positioned-runtime : LinkUnit → RuntimeFunction
+positioned-runtime (PositionedObject _ runtime _ _ _) = runtime
+
+
+positioned-code : LinkUnit → ByteVector
+positioned-code (PositionedObject _ _ code _ _) = code
+
+
+positioned-relocations : LinkUnit → List ExternalRelocation
+positioned-relocations (PositionedObject _ _ _ relocations _) = relocations
+
+
+positioned-offset : LinkUnit → Nat
+positioned-offset (PositionedObject _ _ _ _ offset) = offset
+
+
+positioned-end : LinkUnit → Nat
+positioned-end unit = positioned-offset unit + length (positioned-code unit)
+
+
+;;; III. A layout can be inspected; only independently audited bytes ship
+
+data LinkLayout :: Set
+  TextLayout : List LinkUnit → ByteVector → LinkLayout
+
+
+layout-units : LinkLayout → List LinkUnit
+layout-units (TextLayout units _) = units
+
+
+layout-unpatched-text : LinkLayout → ByteVector
+layout-unpatched-text (TextLayout _ code) = code
+
+
+data ExecutableImage :: Set
+  LinuxExecutable : String → LinkLayout → ByteVector → ByteVector →
+                    ExecutableImage
+
+
+executable-owner : ExecutableImage → String
+executable-owner (LinuxExecutable name _ _ _) = name
+
+
+executable-layout : ExecutableImage → LinkLayout
+executable-layout (LinuxExecutable _ layout _ _) = layout
+
+
+executable-text : ExecutableImage → ByteVector
+executable-text (LinuxExecutable _ _ text _) = text
+
+
+executable-bytes : ExecutableImage → ByteVector
+executable-bytes (LinuxExecutable _ _ _ bytes) = bytes
+
+
+;;; IV. Error constructors preserve the failed proof boundary
+
+data LinkError :: Set
+  LinkHasHostInterfaces : Nat → LinkError
+  LinkHasUnprovedHostWorld : Nat → LinkError
+  LinkBundleSourceChanged : String → LinkError
+  LinkBundleObjectRejected : String → BootstrapObjectError → LinkError
+  LinkMissingEntry : String → LinkError
+  LinkEntryHasParameters : String → LinkError
+  LinkEntryHasWrongResult : String → LinkError
+  LinkNameConflict : String → LinkError
+  LinkMissingTarget : String → String → LinkError
+  LinkInvalidReferenceKind : String → Nat → LinkError
+  LinkReferenceNotCall : String → Nat → LinkError
+  LinkReferenceNotZero : String → Nat → LinkError
+  LinkReferenceOutOfBounds : String → Nat → LinkError
+  LinkReferenceOverlaps : String → Nat → LinkError
+  LinkReferenceOverflow : String → Nat → LinkError
+  LinkObjectDisplacementFailed : String → ByteError → LinkError
+  LinkExecutableFieldFailed : ByteError → LinkError
+  LinkLayoutFailed : ByteError → LinkError
+  LinkImageInvalid : Nat → LinkError
+  LinkRelocationDisagrees : String → Nat → LinkError
+  LinkCodeOutsideText : String → LinkError
+
+
+;;; V. Unambiguous lookups: duplicates are rejected before linking
+
+lookup-link-unit : String → List LinkUnit → Maybe LinkUnit
+lookup-link-unit _ [] = Nothing
+lookup-link-unit name (unit ∷ rest) =
+  if primStringEquality name (positioned-name unit)
+  then Just unit
+  else lookup-link-unit name rest
+
+
+name-in-link-units? : String → List LinkUnit → Bool
+name-in-link-units? name units =
+  lookup-link-unit name units
+    | Just _ = True
+    | Nothing = False
+
+
+first-duplicate-link-unit : List LinkUnit → Maybe String
+first-duplicate-link-unit [] = Nothing
+first-duplicate-link-unit (unit ∷ rest) =
+  if name-in-link-units? (positioned-name unit) rest
+  then Just (positioned-name unit)
+  else first-duplicate-link-unit rest
+
+
+all-link-unit-names : List LinkUnit → List String
+all-link-unit-names [] = []
+all-link-unit-names (unit ∷ rest) =
+  positioned-name unit ∷ all-link-unit-names rest
+
+
+;;; VI. Process ABI is intentionally narrower than the module ABI
+
+entry-ABI-accepted? : RuntimeFunction → Bool
+entry-ABI-accepted? runtime =
+  length (runtime-parameters runtime) == 0 and
+  (runtime-type=? (runtime-result runtime) Signed64 or
+   runtime-type=? (runtime-result runtime) Unsigned64)
+
+
+link-source-count : LinkLayout → Nat
+link-source-count layout = length (layout-units layout)
+
+
+link-function-text-size : LinkLayout → Nat
+link-function-text-size layout = length (layout-unpatched-text layout)
+
+
+;;; VII. Relocation semantics stated separately from the binary algorithm
+
+data RelocationSemanticCase :: Set
+  DefinedSymbolHasUniqueImageAddress : RelocationSemanticCase
+  PLT32EqualsSymbolPlusAddendMinusPlace : RelocationSemanticCase
+  SignedDisplacementIsRepresentable : RelocationSemanticCase
+  RelocationPatchChangesOnlyFourBytes : RelocationSemanticCase
+  CallInstructionTargetsCalleeEntry : RelocationSemanticCase
+  FunctionABIIsInheritedFromKernelPlan : RelocationSemanticCase
+  InstructionStreamOutsidePatchesUnchanged : RelocationSemanticCase
+
+
+link-semantic-cases : List RelocationSemanticCase
+link-semantic-cases =
+  [ DefinedSymbolHasUniqueImageAddress
+  , PLT32EqualsSymbolPlusAddendMinusPlace
+  , SignedDisplacementIsRepresentable
+  , RelocationPatchChangesOnlyFourBytes
+  , CallInstructionTargetsCalleeEntry
+  , FunctionABIIsInheritedFromKernelPlan
+  , InstructionStreamOutsidePatchesUnchanged
+  ]

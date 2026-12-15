@@ -1,0 +1,373 @@
+;;; Circuit.mon --- Independent 64-wire bit-circuit interpreter
+
+:author Laluxx
+:version 0.12.0
+:keywords compiler ripple-carry schoolbook multiplication bitwise independent verifier
+
+;;; Commentary:
+
+| This second implementation intentionally does NOT invoke Canonical's
+| add-word, multiply-word, negate-word or bitwise word operators. It works
+| on exactly 64 little-endian bit positions and implements carry/borrow and
+| long multiplication with bounded circuit steps. Results are reconstructed
+| into Word64 only at the final boundary.
+|
+| The two interpretations have different failure modes: Canonical operates
+| on unbounded natural numbers reduced modulo 2^64; this file implements
+| the finite logic network. Comparing them checks actual arithmetic rather
+| than comparing two metadata tables or repeating the transform itself.
+|
+| Neither algorithm is a formal proof of its own correctness. Cycle 12's
+| executable refinement checker compares them on inputs and supplies test
+| cases for common overflow, sign, carry and aliasing hazards. General
+| source-level and x86-64 machine-code correctness remain separate work.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Data.Maybe
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Semantics.Word.Canonical
+
+module Compiler.Semantics.Word.Circuit where
+
+
+;;; I. Finite vectors of wires; construction remains auditable
+
+type Wire = Nat
+type Wires = (List Nat)
+
+circuit-width : Nat
+circuit-width = 64
+
+data CircuitFault :: Set
+  WrongCircuitWidth : Nat → CircuitFault
+  NonBinaryWire : Nat → CircuitFault
+  WrongCircuitArity : Operation → CircuitFault
+  UnsupportedCircuitOperation : Operation → CircuitFault
+  CircuitInputInvalid : WordError → CircuitFault
+
+data Carry :: Set
+  Carried : Wire → Wire → Carry
+
+data CarryVector :: Set
+  Added : Wires → Wire → CarryVector
+
+sum-wire : Carry → Wire
+sum-wire (Carried sum _) = sum
+
+carry-wire : Carry → Wire
+carry-wire (Carried _ carry) = carry
+
+wire-valid? : Wire → Bool
+wire-valid? 0 = True
+wire-valid? 1 = True
+wire-valid? _ = False
+
+wires-valid? : List Nat → Bool
+wires-valid? [] = True
+wires-valid? (head ∷ tail) =
+  wire-valid? head and wires-valid? tail
+
+check-wire : Wire → Either CircuitFault Wire
+check-wire wire
+  | wire-valid? wire -> Right wire
+check-wire wire = Left (NonBinaryWire wire)
+
+check-wires : List Nat → Either CircuitFault Wires
+check-wires [] = Right []
+check-wires (head ∷ rest) =
+  check-wire head
+    | Left err = Left err
+    | Right valid =
+        check-wires rest
+          | Left err = Left err
+          | Right remaining = Right (valid ∷ remaining)
+
+check-word-wires : Wires → Either CircuitFault Wires
+check-word-wires wires
+  | length wires /= circuit-width -> Left (WrongCircuitWidth (length wires))
+check-word-wires wires = check-wires wires
+
+zero-wires : Nat → Wires
+zero-wires Z = []
+zero-wires (S n) = 0 ∷ zero-wires n
+
+one-wires : Wires
+one-wires = 1 ∷ zero-wires 63
+
+all-ones-wires : Nat → Wires
+all-ones-wires Z = []
+all-ones-wires (S n) = 1 ∷ all-ones-wires n
+
+wires-of : Word64 → Wires
+wires-of word = word-bits-little circuit-width word
+
+word-of-wires : Wires → Either CircuitFault Word64
+word-of-wires wires =
+  check-word-wires wires
+    | Left err = Left err
+    | Right valid = Right (word-from-bits valid)
+
+
+;;; II. Boolean gates, checked truth tables
+
+wire-not : Wire → Wire
+wire-not 0 = 1
+wire-not _ = 0
+
+wire-and : Wire → Wire → Wire
+wire-and 1 1 = 1
+wire-and _ _ = 0
+
+wire-or : Wire → Wire → Wire
+wire-or 0 0 = 0
+wire-or _ _ = 1
+
+wire-xor : Wire → Wire → Wire
+wire-xor 0 0 = 0
+wire-xor 1 1 = 0
+wire-xor _ _ = 1
+
+wire-majority : Wire → Wire → Wire → Wire
+wire-majority a b carry =
+  wire-or (wire-and a b)
+    (wire-and carry (wire-or a b))
+
+wire-sum : Wire → Wire → Wire → Wire
+wire-sum a b carry = wire-xor (wire-xor a b) carry
+
+full-adder : Wire → Wire → Wire → Carry
+full-adder a b carry =
+  Carried (wire-sum a b carry) (wire-majority a b carry)
+
+wire-complement : List Nat → Wires
+wire-complement [] = []
+wire-complement (head ∷ rest) =
+  wire-not head ∷ wire-complement rest
+
+wire-and-vector : List Nat → List Nat → Wires
+wire-and-vector [] [] = []
+wire-and-vector (a ∷ as) (b ∷ bs) =
+  wire-and a b ∷ wire-and-vector as bs
+wire-and-vector _ _ = []
+
+wire-or-vector : List Nat → List Nat → Wires
+wire-or-vector [] [] = []
+wire-or-vector (a ∷ as) (b ∷ bs) =
+  wire-or a b ∷ wire-or-vector as bs
+wire-or-vector _ _ = []
+
+wire-xor-vector : List Nat → List Nat → Wires
+wire-xor-vector [] [] = []
+wire-xor-vector (a ∷ as) (b ∷ bs) =
+  wire-xor a b ∷ wire-xor-vector as bs
+wire-xor-vector _ _ = []
+
+
+;;; III. Ripple-carry addition with explicit carry chain
+
+| The carry out of the 64th position is intentionally discarded. This is
+| exactly unsigned addition modulo 2^64 and the two's-complement result
+| pattern for signed wrapping addition.
+add-wires-with-carry : Wire → List Nat → List Nat → CarryVector
+add-wires-with-carry carry [] [] = Added [] carry
+add-wires-with-carry carry (a ∷ as) (b ∷ bs) =
+  full-adder a b carry
+    | Carried sum next =
+        add-wires-with-carry next as bs
+          | Added rest final = Added (sum ∷ rest) final
+add-wires-with-carry carry _ _ = Added [] carry
+
+added-bits : CarryVector → Wires
+added-bits (Added bits _) = bits
+
+final-carry : CarryVector → Wire
+final-carry (Added _ carry) = carry
+
+add-wires : Wires → Wires → Wires
+add-wires x y = added-bits (add-wires-with-carry 0 x y)
+
+increment-wires : Wires → Wires
+increment-wires bits = add-wires bits one-wires
+
+negate-wires : Wires → Wires
+negate-wires bits = increment-wires (wire-complement bits)
+
+subtract-wires : Wires → Wires → Wires
+subtract-wires x y = add-wires x (negate-wires y)
+
+
+;;; IV. Shift of a fixed vector (internal multiplier only)
+
+| This shift is a private circuit combinator, not the unsupported HIR
+| Operation.ShiftL. A hardware shift instruction is not manufactured here.
+shift-wires-left-once : List Nat → Wires
+shift-wires-left-once [] = []
+shift-wires-left-once bits = 0 ∷ drop-last-bit bits
+
+drop-last-bit : List Nat → Wires
+drop-last-bit [] = []
+drop-last-bit (_ ∷ []) = []
+drop-last-bit (head ∷ rest) = head ∷ drop-last-bit rest
+
+shift-wires-left : Nat → Wires → Wires
+shift-wires-left Z bits = bits
+shift-wires-left (S n) bits =
+  shift-wires-left n (shift-wires-left-once bits)
+
+select-wires : Wire → Wires → Wires
+select-wires 0 bits = zero-wires (length bits)
+select-wires 1 bits = bits
+select-wires _ bits = zero-wires (length bits)
+
+
+;;; V. Shift-and-add multiplier, exactly sixty-four rounds
+
+| Accumulator and multiplicand are 64 wires throughout. Truncated
+| high partial products never enter the final result. This computes
+| schoolbook multiplication modulo 2^64 without using Nat multiplication.
+multiply-wires-steps : Nat → List Nat → List Nat → List Nat → Wires
+multiply-wires-steps Z _ _ accumulator = accumulator
+multiply-wires-steps (S remaining) [] _ accumulator = accumulator
+multiply-wires-steps (S remaining) (bit ∷ multiplier)
+                     shifted accumulator =
+  multiply-wires-steps remaining multiplier
+    (shift-wires-left-once shifted)
+    (add-wires accumulator (select-wires bit shifted))
+
+multiply-wires : Wires → Wires → Wires
+multiply-wires x y =
+  multiply-wires-steps circuit-width y x (zero-wires circuit-width)
+
+
+;;; VI. Signed comparison without host signed arithmetic
+
+| Two's-complement order: a negative word is less than every nonnegative
+| one, and equal-sign words are ordered lexicographically by their unsigned
+| most-significant bits. This differs deliberately from Canonical, which
+| decodes back into unbounded Int before comparing.
+reverse-wires : List Nat → Wires
+reverse-wires [] = []
+reverse-wires (head ∷ tail) = reverse-wires tail ++ [head]
+
+highest-bit : List Nat → Wire
+highest-bit [] = 0
+highest-bit (head ∷ []) = head
+highest-bit (_ ∷ rest) = highest-bit rest
+
+unsigned-less-high-first : List Nat → List Nat → Bool
+unsigned-less-high-first [] [] = False
+unsigned-less-high-first (0 ∷ _) (1 ∷ _) = True
+unsigned-less-high-first (1 ∷ _) (0 ∷ _) = False
+unsigned-less-high-first (_ ∷ xs) (_ ∷ ys) =
+  unsigned-less-high-first xs ys
+unsigned-less-high-first _ _ = False
+
+signed-less-wires : Wires → Wires → Bool
+signed-less-wires x y
+  | highest-bit x == 1 and highest-bit y == 0 -> True
+signed-less-wires x y
+  | highest-bit x == 0 and highest-bit y == 1 -> False
+signed-less-wires x y =
+  unsigned-less-high-first (reverse-wires x) (reverse-wires y)
+
+wires-equal? : List Nat → List Nat → Bool
+wires-equal? [] [] = True
+wires-equal? (x ∷ xs) (y ∷ ys) =
+  x == y and wires-equal? xs ys
+wires-equal? _ _ = False
+
+boolean-wires : Bool → Wires
+boolean-wires True = one-wires
+boolean-wires False = zero-wires circuit-width
+
+
+;;; VII. Independent operation interpreter
+
+| The interpreter shares the CANONICAL primitive-signature declaration
+| because duplication of type/arity definitions would introduce drift.
+| It deliberately does not call Canonical.evaluate-primitive-bits.
+circuit-primitive : Operation → List Wires → Maybe Wires
+circuit-primitive Copy (x ∷ []) = Just x
+circuit-primitive Add (x ∷ y ∷ []) = Just (add-wires x y)
+circuit-primitive Sub (x ∷ y ∷ []) = Just (subtract-wires x y)
+circuit-primitive Mul (x ∷ y ∷ []) = Just (multiply-wires x y)
+circuit-primitive Negate (x ∷ []) = Just (negate-wires x)
+circuit-primitive BitAnd (x ∷ y ∷ []) = Just (wire-and-vector x y)
+circuit-primitive BitOr (x ∷ y ∷ []) = Just (wire-or-vector x y)
+circuit-primitive BitXor (x ∷ y ∷ []) = Just (wire-xor-vector x y)
+circuit-primitive Equal (x ∷ y ∷ []) =
+  Just (boolean-wires (wires-equal? x y))
+circuit-primitive Less (x ∷ y ∷ []) =
+  Just (boolean-wires (signed-less-wires x y))
+circuit-primitive _ _ = Nothing
+
+checked-circuit-inputs : List Word64 → Either CircuitFault (List Wires)
+checked-circuit-inputs [] = Right []
+checked-circuit-inputs (head ∷ tail) =
+  check-word head
+    | Left err = Left (CircuitInputInvalid err)
+    | Right valid =
+        checked-circuit-inputs tail
+          | Left err = Left err
+          | Right rest = Right (wires-of valid ∷ rest)
+
+run-circuit : Operation → List Word64 → Either CircuitFault Word64
+run-circuit op inputs =
+  checked-circuit-inputs inputs
+    | Left err = Left err
+    | Right wires =
+        circuit-primitive op wires
+          | Nothing = Left (UnsupportedCircuitOperation op)
+          | Just output = word-of-wires output
+
+run-typed-circuit : RuntimeType → Operation → List TypedWord →
+                    Either CircuitFault TypedWord
+run-typed-circuit kind op inputs =
+  primitive-signature kind op
+    | Nothing = Left (UnsupportedCircuitOperation op)
+    | Just signature =
+        check-typed-arguments 0 (signature-arguments signature) inputs
+          | Left err = Left (CircuitInputInvalid err)
+          | Right valid =
+              run-circuit op (collect-word-bits valid)
+                | Left err = Left err
+                | Right output =
+                    check-typed-word (Scalar kind output)
+                      | Left err = Left (CircuitInputInvalid err)
+                      | Right typed = Right typed
+
+
+;;; VIII. Circuit law probes on arbitrary canonical words
+
+circuit-add-carries? : Word64 → Word64 → Bool
+circuit-add-carries? x y =
+  word-equal? (word-from-bits (add-wires (wires-of x) (wires-of y)))
+              (add-word x y)
+
+circuit-mul-agrees? : Word64 → Word64 → Bool
+circuit-mul-agrees? x y =
+  word-equal? (word-from-bits (multiply-wires (wires-of x) (wires-of y)))
+              (multiply-word x y)
+
+circuit-neg-involutive? : Word64 → Bool
+circuit-neg-involutive? x =
+  wires-equal? (negate-wires (negate-wires (wires-of x))) (wires-of x)
+
+circuit-boolean-agrees? : Word64 → Word64 → Bool
+circuit-boolean-agrees? x y =
+  signed-less-wires (wires-of x) (wires-of y) ==
+  (word-signed x < word-signed y)
+
+circuit-and-identity? : Word64 → Bool
+circuit-and-identity? x =
+  wires-equal? (wire-and-vector (wires-of x) (all-ones-wires 64))
+               (wires-of x)

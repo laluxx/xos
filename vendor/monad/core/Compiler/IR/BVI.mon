@@ -1,0 +1,264 @@
+;;; BVI.mon --- First-order code tables and explicitly labelled direct calls
+
+:author Laluxx
+:version 0.6.0
+:keywords CakeML BVL BVI code tables direct calls typed frames self-hosting
+
+;;; Commentary:
+
+| A BVI code table represents separately callable, closed first-order code.
+| Every entry has a source code identity AND a translated code label. The
+| code body is stored once, no matter how often the entry is invoked.
+|
+| Environments are immutable logical records whose identities are disjoint
+| from runtime LocalId and ParamId namespaces. Their capture slots are
+| values sampled at construction time. Direct calls supply the captured
+| values before ordinary parameters. Callee-local binders never alias
+| caller binders; this is a semantic calling convention, not an x86 ABI.
+|
+| The target code label is not a machine address. BVI is an intermediate
+| language and is intentionally NOT an extension to RuntimeInstruction.
+| The existing ELF backend still uses the independently audited expansion
+| until a native interprocedural call ABI and return lowering are available.
+|
+| Design reference: CakeML compiler/backend/bvl_to_bviScript.sml and
+| compiler/backend/proofs/bvl_to_bviProofScript.sml, restricted to known
+| functions, immutable environments and first-order Word64 computations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+
+module Compiler.IR.BVI where
+
+
+;;; I. Label provenance is retained, never inferred from an address
+
+| This GADT records an owner in the type of a source-labelled code entry.
+| It is mathematical evidence of the naming intent, not a kernel theorem
+| about a separately submitted untrusted BVI code table.
+data SourceLabel :: CodeId → Set
+  BVIFrom : (source : CodeId) → SourceLabel source
+
+
+label-owner : SourceLabel owner → CodeId
+label-owner (BVIFrom owner) = owner
+
+
+| Two disjoint label namespaces are reserved: 0..31 for auxiliary runtime
+| stubs, even values thereafter for user code, odd values for call wrappers.
+| The transform uses Nat, so label computation itself cannot overflow.
+bvi-user-label : CodeId → Nat
+bvi-user-label source = 32 + 2 * source
+
+
+bvi-wrapper-label : CodeId → Nat
+bvi-wrapper-label source = 33 + 2 * source
+
+
+bvi-user-label-valid? : CodeId → Nat → Bool
+bvi-user-label-valid? source actual =
+  _≡ᵇ_ actual (bvi-user-label source)
+
+
+bvi-labels-disjoint? : CodeId → Bool
+bvi-labels-disjoint? source =
+  not (_≡ᵇ_ (bvi-user-label source) (bvi-wrapper-label source))
+
+
+;;; II. Reusable declarations are separate from invocation sites
+
+data BVICode :: Set
+  BCode : CodeId → Nat → List RuntimeParameter →
+          List RuntimeParameter → RuntimeType →
+          List RuntimeInstruction → RuntimeAtom → BVICode
+
+
+bvi-code-source : BVICode → CodeId
+bvi-code-source (BCode owner _ _ _ _ _ _) = owner
+
+
+bvi-code-label : BVICode → Nat
+bvi-code-label (BCode _ label _ _ _ _ _) = label
+
+
+bvi-code-captures : BVICode → List RuntimeParameter
+bvi-code-captures (BCode _ _ captures _ _ _ _) = captures
+
+
+bvi-code-arguments : BVICode → List RuntimeParameter
+bvi-code-arguments (BCode _ _ _ arguments _ _ _) = arguments
+
+
+bvi-code-result : BVICode → RuntimeType
+bvi-code-result (BCode _ _ _ _ result _ _) = result
+
+
+bvi-code-body : BVICode → List RuntimeInstruction
+bvi-code-body (BCode _ _ _ _ _ body _) = body
+
+
+bvi-code-return : BVICode → RuntimeAtom
+bvi-code-return (BCode _ _ _ _ _ _ returned) = returned
+
+
+bvi-code-formals : BVICode → List RuntimeParameter
+bvi-code-formals code =
+  _++_ (bvi-code-captures code) (bvi-code-arguments code)
+
+
+bvi-code-arity : BVICode → Nat
+bvi-code-arity code = length (bvi-code-arguments code)
+
+
+bvi-code-env-size : BVICode → Nat
+bvi-code-env-size code = 8 * length (bvi-code-captures code)
+
+
+find-bvi-code : Nat → List BVICode → Maybe BVICode
+find-bvi-code _ [] = Nothing
+find-bvi-code wanted (code ∷ rest)
+  | _≡ᵇ_ wanted (bvi-code-label code) = Just code
+  | otherwise = find-bvi-code wanted rest
+
+
+find-bvi-source : CodeId → List BVICode → Maybe BVICode
+find-bvi-source _ [] = Nothing
+find-bvi-source wanted (code ∷ rest)
+  | _≡ᵇ_ wanted (bvi-code-source code) = Just code
+  | otherwise = find-bvi-source wanted rest
+
+
+bvi-source-labels : List BVICode → List CodeId
+bvi-source-labels [] = []
+bvi-source-labels (code ∷ rest) =
+  bvi-code-source code ∷ bvi-source-labels rest
+
+
+bvi-target-labels : List BVICode → List Nat
+bvi-target-labels [] = []
+bvi-target-labels (code ∷ rest) =
+  bvi-code-label code ∷ bvi-target-labels rest
+
+
+;;; III. Execution explicitly separates the three calling environments
+
+| BStore snapshots a logical environment and cannot be mistaken for a word
+| binder. A call resolves its target from the installed code table. There is
+| no dynamic dispatch in the accepted BVL->BVI subset.
+data BVIInstruction :: Set
+  BStore : ClosureId → Nat → List RuntimeAtom → BVIInstruction
+  BWord : RuntimeInstruction → BVIInstruction
+  BDirect : RuntimeBinder → Nat → ClosureId →
+            List RuntimeAtom → BVIInstruction
+
+
+bvi-word-binder : BVIInstruction → Maybe RuntimeBinder
+bvi-word-binder (BStore _ _ _) = Nothing
+bvi-word-binder (BWord instruction) =
+  Just (runtime-instruction-binder instruction)
+bvi-word-binder (BDirect binder _ _ _) = Just binder
+
+
+bvi-step-operands : BVIInstruction → List RuntimeAtom
+bvi-step-operands (BStore _ _ atoms) = atoms
+bvi-step-operands (BWord instruction) =
+  runtime-instruction-operands instruction
+bvi-step-operands (BDirect _ _ _ atoms) = atoms
+
+
+bvi-step-binders : List BVIInstruction → List RuntimeBinder
+bvi-step-binders [] = []
+bvi-step-binders (instruction ∷ rest) =
+  bvi-word-binder instruction
+    | Nothing = bvi-step-binders rest
+    | Just binder = binder ∷ bvi-step-binders rest
+
+
+bvi-step-count : List BVIInstruction → Nat
+bvi-step-count [] = 0
+bvi-step-count (_ ∷ rest) = S (bvi-step-count rest)
+
+
+bvi-call-count : List BVIInstruction → Nat
+bvi-call-count [] = 0
+bvi-call-count (BDirect _ _ _ _ ∷ rest) = S (bvi-call-count rest)
+bvi-call-count (_ ∷ rest) = bvi-call-count rest
+
+
+bvi-store-count : List BVIInstruction → Nat
+bvi-store-count [] = 0
+bvi-store-count (BStore _ _ _ ∷ rest) = S (bvi-store-count rest)
+bvi-store-count (_ ∷ rest) = bvi-store-count rest
+
+
+;;; IV. A closed code table and one explicit entry function
+
+data BVIProgram :: Set
+  BProgram : String → List RuntimeParameter →
+             List RuntimeForeign → RuntimeType →
+             List BVICode → List BVIInstruction →
+             RuntimeAtom → BVIProgram
+
+
+bvi-owner : BVIProgram → String
+bvi-owner (BProgram owner _ _ _ _ _ _) = owner
+
+
+bvi-parameters : BVIProgram → List RuntimeParameter
+bvi-parameters (BProgram _ parameters _ _ _ _ _) = parameters
+
+
+bvi-foreigns : BVIProgram → List RuntimeForeign
+bvi-foreigns (BProgram _ _ foreigns _ _ _ _) = foreigns
+
+
+bvi-result : BVIProgram → RuntimeType
+bvi-result (BProgram _ _ _ result _ _ _) = result
+
+
+bvi-codes : BVIProgram → List BVICode
+bvi-codes (BProgram _ _ _ _ codes _ _) = codes
+
+
+bvi-main : BVIProgram → List BVIInstruction
+bvi-main (BProgram _ _ _ _ _ main _) = main
+
+
+bvi-return : BVIProgram → RuntimeAtom
+bvi-return (BProgram _ _ _ _ _ _ result) = result
+
+
+bvi-code-count : BVIProgram → Nat
+bvi-code-count program = length (bvi-codes program)
+
+
+bvi-program-call-count : BVIProgram → Nat
+bvi-program-call-count program = bvi-call-count (bvi-main program)
+
+
+bvi-program-environment-count : BVIProgram → Nat
+bvi-program-environment-count program = bvi-store-count (bvi-main program)
+
+
+| A code body occurs once in the representation, irrespective of call count.
+| This measure is intentionally different from RuntimeHIR expansion size.
+bvi-code-table-instructions : List BVICode → Nat
+bvi-code-table-instructions [] = 0
+bvi-code-table-instructions (code ∷ rest) =
+  length (bvi-code-body code) + bvi-code-table-instructions rest
+
+
+bvi-program-storage-cost : BVIProgram → Nat
+bvi-program-storage-cost program =
+  bvi-code-table-instructions (bvi-codes program) +
+  bvi-step-count (bvi-main program)

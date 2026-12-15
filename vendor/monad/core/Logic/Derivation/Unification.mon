@@ -1,0 +1,559 @@
+;;; Unification.mon --- Scoped metavariables and independently checked first-order unification
+
+:author   Laluxx
+:version  0.1.0
+:keywords proof-search unification metavariables occurs-check scope-escape constraints
+
+;;; Commentary:
+
+ Abstract
+
+ A metavariable is not an axiom and an assignment is not a proof. This
+ module implements a deliberately small, auditable first-order unifier for
+ object-type expressions with rigid, scope-indexed parameters. Assignments
+ are persistent editor/elaborator state; only independently checked, closed
+ =Ty= values may be exported to the existing judgment calculus.
+
+ The scope of a metavariable is the number of rigid parameters visible at
+ its declaration. A rigid parameter is identified by its absolute *level*,
+ not its de Bruijn index. Levels remain unchanged under extension of the
+ context. Thus assignment below a deeper context neither captures a local
+ binder nor silently generalizes over an unavailable parameter.
+
+ A binding =?m := t= is admitted only when =?m= is declared, its own
+ occurrence is absent from the *transitive* expansion of =t=, and every
+ rigid level and metavariable referenced by =t= is available in the
+ declaration scope of =?m=. Same-head equations decompose; incompatible
+ rigid heads reject; the remaining problem is never declared proved.
+
+ This is not higher-order unification, dependent elaboration, universe
+ inference, or kernel conversion. For these facilities, an independently
+ trusted checker must still verify the elaborated proof term. In particular,
+ an arbitrary =Unifier= value is not a sealed ambient =Proof=.
+
+ Soundness obligations
+
+                       ?m ∉ FV(σ(t))    FV(σ(t)) ⊆ scope(?m)
+             ───────────────────────────────────────────────  Assign
+                         σ ⊢ ?m := t admissible
+
+                σ ⊢ l ≐ l′       σ ⊢ r ≐ r′
+             ────────────────────────────────────  Arrow
+                  σ ⊢ (l → r) ≐ (l′ → r′)
+
+ The original constraint trail is retained. =solution-valid?= reconstructs
+ every equation under the final substitution, checks its two normal forms
+ structurally, and rejects open work, cyclic assignments, malformed scope
+ declarations and out-of-scope references. Search success alone is not
+ evidence of constraint satisfaction.
+
+;;; Navigation:
+
+  Unification · scoped first-order constraints
+  ├─ Rigid parameters and declaration-scoped metavariables
+  ├─ Immutable equations, assignments and original trail
+  ├─ Explicit transitive occurs and escape checks
+  ├─ Bounded normalization and transactional unification
+  ├─ Independent solution replay and closed-type projection
+  └─ Direct, arrow-free mathematical laws
+
+;;; Code:
+
+import Data.Bool
+import Data.Eq
+import Data.Tuple
+import Text.Show
+import Logic.Derivation.Indexed
+
+module Logic.Derivation.Unification where
+  :types
+    MetaId UType MetaDeclaration TypeAssignment TypeConstraint
+    Unifier Prepared BindingOutcome StepOutcome UnificationOutcome
+    UnificationFailure
+  :constructors
+    Meta UInteger UArrow UParameter UHole
+    Declared Bound EqualType
+    UnifierState Fresh
+    BoundSuccessfully BindingFailed StepAccepted StepRejected
+    Unified Suspended UnificationRejected InvalidUnifier
+    HeadMismatch InfiniteType ScopeEscape UnknownMeta
+  :construction
+    empty-unifier fresh-meta constrain-type
+  :checking
+    valid-unifier? solution-valid? pending-types
+  :solving
+    unify-types
+  :projection
+    close-type render-type
+  :examples
+    example-unifier
+  :unexported
+    same-meta? declared? assignment-of same-type? distinct-declarations?
+    distinct-assignments? known-type? valid-assignment? valid-assignments?
+    occurs-in? allowed-in? seen-meta? normalize-type
+    bind-meta solve-one solve-work equal-after? valid-history?
+    declared-depth assign-if-lower declaration-ids assignment-ids
+    valid-constraints? close-normalized all-declared?
+
+
+;;; Immutable first-order type language
+
+| =UParameter level= denotes a rigid type variable in the surrounding
+| context. It is never assigned by unification. =UHole= is a metavariable
+| and may receive one acyclic, well-scoped assignment.
+;;; I. Mathematical declarations and constructors
+
+data MetaId :: Set
+  Meta : Int → MetaId
+
+
+data UType :: Set
+  UInteger   : UType
+  UArrow     : UType → UType → UType
+  UParameter : Int → UType
+  UHole      : MetaId → UType
+
+
+data MetaDeclaration :: Set
+  Declared : MetaId → Int → MetaDeclaration
+
+
+data TypeAssignment :: Set
+  Bound : MetaId → UType → TypeAssignment
+
+
+data TypeConstraint :: Set
+  EqualType : UType → UType → TypeConstraint
+
+
+| =next= is the high-water mark for stable metavariable IDs. The
+| =original= trail never changes when a pending equation is simplified.
+data Unifier :: Set
+  UnifierState : Int → [MetaDeclaration] → [TypeAssignment] →
+                 [TypeConstraint] → [TypeConstraint] → Unifier
+
+
+empty-unifier : Unifier
+empty-unifier = UnifierState 0 [] [] [] []
+
+
+data Prepared :: Set
+  Fresh : MetaId → Unifier → Prepared
+
+
+fresh-meta : Int → Unifier → Prepared
+fresh-meta depth (UnifierState next declarations assignments pending original) =
+    Fresh (Meta next)
+      (UnifierState (next + 1)
+        (declarations ++ [Declared (Meta next) depth])
+        assignments pending original)
+
+
+constrain-type : UType → UType → Unifier → Unifier
+constrain-type left right (UnifierState next declarations assignments pending original) =
+    UnifierState next declarations assignments
+      (pending ++ [EqualType left right])
+      (original ++ [EqualType left right])
+
+
+;;; Stable identity, scope and occurs checking
+
+same-meta? : MetaId → MetaId → Bool
+same-meta? (Meta left) (Meta right) = left = right
+
+
+seen-meta? : MetaId → [MetaId] → Bool
+seen-meta? _ [] = False
+seen-meta? key [candidate|rest]
+    | same-meta? key candidate = True
+    _ = seen-meta? key rest
+
+
+declared? : MetaId → [MetaDeclaration] → MetaDeclaration?
+declared? _ [] = nil
+declared? key [Declared other depth|rest]
+    | same-meta? key other = Declared other depth
+    _ = declared? key rest
+
+
+declared-depth : MetaId → [MetaDeclaration] → Int?
+declared-depth key entries =
+    declared? key entries
+      | Declared _ depth -> depth
+      _ -> nil
+
+
+assignment-of : MetaId → [TypeAssignment] → UType?
+assignment-of _ [] = nil
+assignment-of key [Bound other candidate|rest]
+    | same-meta? key other = candidate
+    _ = assignment-of key rest
+
+
+distinct-declarations? : Int → [MetaDeclaration] → Bool
+distinct-declarations? _ [] = True
+distinct-declarations? next [Declared (Meta id) depth|rest] =
+    id >= 0 and id < next and depth >= 0 and
+      not (seen-meta? (Meta id) (declaration-ids rest)) and
+      distinct-declarations? next rest
+
+
+declaration-ids : [MetaDeclaration] → [MetaId]
+declaration-ids [] = []
+declaration-ids [Declared id _|rest] = [id|declaration-ids rest]
+
+
+| Every allocated ID is declared exactly once. A forged gap cannot later
+| be mistaken for a fresh hole when the counter is advanced.
+all-declared? : Int → [MetaDeclaration] → Bool
+all-declared? next _ | next <= 0 = True
+all-declared? next declarations =
+    declared? (Meta (next - 1)) declarations
+      | nil -> False
+      _ -> all-declared? (next - 1) declarations
+
+
+distinct-assignments? : [TypeAssignment] → Bool
+distinct-assignments? [] = True
+distinct-assignments? [Bound key _|rest] =
+    not (seen-meta? key (assignment-ids rest)) and distinct-assignments? rest
+
+
+assignment-ids : [TypeAssignment] → [MetaId]
+assignment-ids [] = []
+assignment-ids [Bound id _|rest] = [id|assignment-ids rest]
+
+
+| This validates free references, not inferred types. It is deliberately
+| weaker than =allowed-in?=, which also enforces the owner's scope.
+known-type? : [MetaDeclaration] → UType → Bool
+known-type? _ UInteger = True
+known-type? declarations (UParameter level) = level >= 0
+known-type? declarations (UHole id) =
+    declared? id declarations
+      | Declared _ _ -> True
+      _ -> False
+known-type? declarations (UArrow domain codomain) =
+    known-type? declarations domain and known-type? declarations codomain
+
+
+| Transitive occurrence follows previous assignments. Revisiting an
+| unrelated hole denotes a malformed cycle and conservatively rejects.
+occurs-in? : MetaId → UType → [TypeAssignment] → [MetaId] → Bool
+occurs-in? _ UInteger _ _ = False
+occurs-in? _ (UParameter _) _ _ = False
+occurs-in? target (UArrow domain codomain) assignments seen =
+    occurs-in? target domain assignments seen or
+      occurs-in? target codomain assignments seen
+occurs-in? target (UHole id) assignments seen
+    | same-meta? target id = True
+    | seen-meta? id seen = True
+    _ =
+      assignment-of id assignments
+        | nil -> False
+        | rhs -> occurs-in? target rhs assignments [id|seen]
+
+
+| A rigid level ℓ may occur in an assignment to a hole at depth d only
+| when 0 ≤ ℓ < d. Following aliases is essential: the immediate RHS
+| may be in scope while its previously assigned descendant is not.
+allowed-in? : Int → UType → [MetaDeclaration] →
+                      [TypeAssignment] → [MetaId] → Bool
+allowed-in? _ UInteger _ _ _ = True
+allowed-in? depth (UParameter level) _ _ _ = level >= 0 and level < depth
+allowed-in? depth (UArrow domain codomain) declarations assignments seen =
+    allowed-in? depth domain declarations assignments seen and
+      allowed-in? depth codomain declarations assignments seen
+allowed-in? depth (UHole id) declarations assignments seen
+    | seen-meta? id seen = False
+    _ =
+      declared-depth id declarations
+        | nil -> False
+        | owner
+          | owner > depth -> False
+          _ ->
+            assignment-of id assignments
+              | nil -> True
+              | rhs -> allowed-in? depth rhs declarations assignments [id|seen]
+
+
+valid-assignment? : [MetaDeclaration] → [TypeAssignment] →
+                            TypeAssignment → Bool
+valid-assignment? declarations assignments (Bound id rhs) =
+    declared-depth id declarations
+      | nil -> False
+      | depth ->
+        !(occurs-in? id rhs assignments [])
+        and allowed-in? depth rhs declarations assignments []
+
+
+valid-assignments? : [MetaDeclaration] → [TypeAssignment] →
+                             [TypeAssignment] → Bool
+valid-assignments? _ _ [] = True
+valid-assignments? declarations all [entry|rest] =
+    valid-assignment? declarations all entry
+      and valid-assignments? declarations all rest
+
+
+valid-constraints? : [MetaDeclaration] → [TypeConstraint] → Bool
+valid-constraints? _ [] = True
+valid-constraints? declarations [EqualType left right|rest] =
+    known-type? declarations left
+      and known-type? declarations right
+      and valid-constraints? declarations rest
+
+
+valid-unifier? : Unifier → Bool
+valid-unifier? UnifierState next declarations assignments pending original =
+    next >= 0
+      and distinct-declarations? next declarations
+      and all-declared?          next declarations
+      and distinct-assignments?  assignments
+      and valid-assignments?     declarations assignments assignments
+      and valid-constraints?     declarations pending
+      and valid-constraints?     declarations original
+
+
+;;; Bounded normalization cannot traverse unchecked cyclic substitutions
+
+normalize-type : Int → UType → [TypeAssignment] → [MetaId] → UType?
+normalize-type fuel _ _ _ | fuel <= 0 = nil
+normalize-type _ UInteger _ _ = UInteger
+normalize-type _ (UParameter level) _ _ = UParameter level
+normalize-type fuel (UArrow domain codomain) assignments seen =
+    normalize-type (fuel - 1) domain assignments seen
+      | nil -> nil
+      | normalized-domain ->
+        normalize-type (fuel - 1) codomain assignments seen
+          | nil -> nil
+          | normalized-codomain -> UArrow normalized-domain normalized-codomain
+normalize-type fuel (UHole id) assignments seen
+    | seen-meta? id seen = nil
+    _ =
+      assignment-of id assignments
+        | nil -> UHole id
+        | rhs -> normalize-type (fuel - 1) rhs assignments [id|seen]
+
+
+;;; Transactional, depth-bounded Robinson-style unification
+
+| Both failure and budget exhaustion retain the original caller state.
+| Only =Unified= and =Suspended= return a new immutable unifier value.
+data UnificationFailure :: Set
+  HeadMismatch : UnificationFailure
+  InfiniteType : MetaId → UnificationFailure
+  ScopeEscape  : MetaId → UnificationFailure
+  UnknownMeta  : MetaId → UnificationFailure
+
+
+data BindingOutcome :: Set
+  BoundSuccessfully : [TypeAssignment] → BindingOutcome
+  BindingFailed     : UnificationFailure → BindingOutcome
+
+
+data StepOutcome :: Set
+  StepAccepted : Unifier → StepOutcome
+  StepRejected : UnificationFailure → StepOutcome
+
+
+data UnificationOutcome :: Set
+  Unified             : Unifier → UnificationOutcome
+  Suspended           : Unifier → UnificationOutcome
+  UnificationRejected : UnificationFailure → UnificationOutcome
+  InvalidUnifier      : UnificationOutcome
+
+
+| Assign to a *declared* metavariable only. Existing assignments are
+| normalized before this method is called; it never overwrites a value.
+bind-meta : MetaId → UType → [MetaDeclaration] →
+                    [TypeAssignment] → BindingOutcome
+bind-meta id rhs declarations assignments =
+    declared-depth id declarations
+      | nil -> BindingFailed (UnknownMeta id)
+      | depth ->
+        occurs-in? id rhs assignments []
+          | True -> BindingFailed (InfiniteType id)
+          _ ->
+            allowed-in? depth rhs declarations assignments []
+              | False -> BindingFailed (ScopeEscape id)
+              _ -> BoundSuccessfully (assignments ++ [Bound id rhs])
+
+
+| For ?α@d ≐ ?β@e, bind the *deeper* hole to the shallower one.
+| This keeps a flexible equation solvable without leaking local levels.
+assign-if-lower : MetaId → MetaId → [MetaDeclaration] →
+                         [TypeAssignment] → BindingOutcome
+assign-if-lower left right declarations assignments =
+    declared-depth left declarations
+      | nil -> BindingFailed (UnknownMeta left)
+      | left-depth ->
+        declared-depth right declarations
+          | nil -> BindingFailed (UnknownMeta right)
+          | right-depth ->
+            left-depth < right-depth
+              | True -> bind-meta right (UHole left) declarations assignments
+              _ -> bind-meta left (UHole right) declarations assignments
+
+
+solve-one : UType → UType → Unifier → StepOutcome
+solve-one UInteger UInteger state = StepAccepted state
+solve-one (UParameter left) (UParameter right) state
+    | left = right = StepAccepted state
+    _ = StepRejected HeadMismatch
+solve-one = (UArrow a b) (UArrow c d)
+    (UnifierState next declarations assignments pending original) ->
+      StepAccepted (UnifierState next declarations assignments
+        [EqualType a c, EqualType b d|pending] original)
+solve-one = (UHole left) (UHole right)
+    (UnifierState next declarations assignments pending original)
+    | same-meta? left right ->
+      StepAccepted (UnifierState next declarations assignments pending original)
+    _ =
+      assign-if-lower left right declarations assignments
+        | BoundSuccessfully updated ->
+          StepAccepted (UnifierState next declarations updated pending original)
+        | BindingFailed failure -> StepRejected failure
+solve-one (UHole id) rhs (UnifierState next declarations assignments pending original) =
+    bind-meta id rhs declarations assignments
+      | BoundSuccessfully updated ->
+        StepAccepted (UnifierState next declarations updated pending original)
+      | BindingFailed failure -> StepRejected failure
+solve-one lhs (UHole id) state = solve-one (UHole id) lhs state
+solve-one _ _ _ = StepRejected HeadMismatch
+
+
+| Each loop consumes at least one unit of fuel and a finite equation.
+| =Suspended= is inconclusive, not a failed equation or a proof.
+solve-work : Int → Unifier → UnificationOutcome
+solve-work _ (UnifierState next declarations assignments [] original) =
+    Unified (UnifierState next declarations assignments [] original)
+solve-work fuel (UnifierState next declarations assignments [EqualType left right|pending] original)
+    | fuel <= 0 ->
+      Suspended (UnifierState next declarations assignments
+        [EqualType left right|pending] original)
+    _ =
+      normalize-type fuel left assignments []
+        | nil ->
+          Suspended (UnifierState next declarations assignments
+            [EqualType left right|pending] original)
+        | lhs ->
+          normalize-type fuel right assignments []
+            | nil ->
+              Suspended (UnifierState next declarations assignments
+                [EqualType left right|pending] original)
+            | rhs ->
+              solve-one lhs rhs
+                (UnifierState next declarations assignments pending original)
+                | StepRejected failure -> UnificationRejected failure
+                | StepAccepted reduced -> solve-work (fuel - 1) reduced
+
+
+unify-types : Int → Unifier → UnificationOutcome
+unify-types fuel state
+    | not (valid-unifier? state) = InvalidUnifier
+    | fuel <= 0 = Suspended state
+    _ = solve-work fuel state
+
+
+;;; Independent replay checks every original obligation
+
+same-type? : UType → UType → Bool
+same-type? UInteger UInteger = True
+same-type? (UParameter left) (UParameter right) = left = right
+same-type? (UHole left) (UHole right) = same-meta? left right
+same-type? (UArrow a b) (UArrow c d) =
+    same-type? a c and same-type? b d
+same-type? _ _ = False
+
+
+equal-after? : Int → [TypeAssignment] → TypeConstraint → Bool
+equal-after? fuel assignments (EqualType left right) =
+    normalize-type fuel left assignments []
+      | nil -> False
+      | lhs ->
+        normalize-type fuel right assignments []
+          | nil -> False
+          | rhs -> same-type? lhs rhs
+
+
+valid-history? : Int → [TypeAssignment] → [TypeConstraint] → Bool
+valid-history? _ _ [] = True
+valid-history? fuel assignments [entry|rest] =
+    equal-after? fuel assignments entry and
+      valid-history? fuel assignments rest
+
+
+solution-valid? : Int → Unifier → Bool
+solution-valid? fuel (UnifierState next declarations assignments [] original)
+    | fuel <= 0 = False
+    | not (valid-unifier?
+        (UnifierState next declarations assignments [] original)) -> False
+    _ = valid-history? fuel assignments original
+solution-valid? _ _ = False
+
+
+pending-types : Unifier → Int
+pending-types (UnifierState _ _ _ pending _) = length pending
+
+
+| Projection is allowed only after normalization. A rigid type parameter
+| or an unresolved hole is *not* a closed =Ty= and cannot be exported.
+close-normalized : UType → Ty?
+close-normalized UInteger = TInt
+close-normalized (UArrow domain codomain) =
+    close-normalized domain
+      | nil -> nil
+      | left ->
+        close-normalized codomain
+          | nil -> nil
+          | right -> Arrow left right
+close-normalized _ = nil
+
+
+close-type : Int → Unifier → UType → Ty?
+close-type fuel (UnifierState next declarations assignments pending original) expression
+    | not (solution-valid? fuel
+        (UnifierState next declarations assignments pending original)) -> nil
+    _ =
+      normalize-type fuel expression assignments []
+        | nil -> nil
+        | resolved -> close-normalized resolved
+
+
+render-type : UType → String
+render-type UInteger = "Int"
+render-type (UParameter level) = "α" ++ show level
+render-type (UHole (Meta id)) = "?α" ++ show id
+render-type (UArrow domain codomain) =
+    "(" ++ render-type domain ++ " → " ++ render-type codomain ++ ")"
+
+
+;;; Constructive example and direct laws
+
+example-unifier : Unifier
+example-unifier fresh-meta 0 empty-unifier
+    | Fresh id state ->
+      constrain-type (UArrow (UHole id) UInteger)
+        (UArrow UInteger UInteger) state
+
+
+class UnificationLaws where
+  law concrete-arrow-reconstructs :: Bool
+    unify-types 32 example-unifier
+      | Unified solved ->
+        solution-valid? 32 solved and pending-types solved = 0
+      _ -> False
+
+  law recursive-type-is-rejected :: Bool
+    fresh-meta 0 empty-unifier
+      | Fresh id state ->
+        unify-types 32 (constrain-type (UHole id) (UArrow (UHole id) UInteger) state)
+          | UnificationRejected (InfiniteType _) -> True
+          _ -> False
+
+  law rigid-parameter-does-not-escape :: Bool
+    fresh-meta 0 empty-unifier
+      | Fresh id state ->
+        unify-types 32 (constrain-type (UHole id) (UParameter 0) state)
+          | UnificationRejected (ScopeEscape _) -> True
+          _ -> False

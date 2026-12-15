@@ -1,0 +1,180 @@
+;;; KernelUnifiedReduction.mon --- One typed calculus for kernel head computation
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core small-step beta iota dependent-sums identity-elimination
+
+;;; Commentary:
+
+ A compiler-independent definition of the HEAD computation fragment.
+ Its inhabitants are not machine evaluation results, but the original
+ native beta, iota and Sigma/J computation certificates. A proof is
+ indexed simultaneously by its source, target, type and original kernel.
+
+                            K;Γ ⊢ t : A
+                    K;Γ ⊢ t ↦ᵣ u : A
+                    K;Γ ⊢ u ↦* v : A
+                    ---------------------
+                         K;Γ ⊢ t ↦* v : A
+
+ The five elementary reductions are: beta along left-application spines,
+ constructor-case iota, first projection, second projection with dependent
+ fibre conversion, and reflexive J. The latter two are available only
+ through their existing typed replay algorithms. A sixth constructor,
+ implicit coercion by propositional identity, does not exist.
+
+ Normality here means weak HEAD normality for exactly these five forms.
+ No theorem about strong normalization or arbitrary conversion is claimed.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelSigmaJJudgments
+import Syntax.Agda.Core.Checkers.KernelSpineBetaReplay
+import Syntax.Agda.Core.Checkers.KernelNativeIotaReplay
+
+module Syntax.Agda.Core.Rules.KernelUnifiedReduction where
+
+
+;;; I. Untrusted instructions have no proof constructors
+
+data UnifiedInstruction :: Set
+  ReduceNativeBeta   : UnifiedInstruction
+  ReduceNativeIota   : UnifiedInstruction
+  ReduceNativeFirst  : UnifiedInstruction
+  ReduceNativeSecond : UnifiedInstruction
+  ReduceNativeJ      : UnifiedInstruction
+
+
+;;; II. The one-step kernel judgment
+
+| Each constructor holds an existing certificate. The Σ and J cases
+| pattern-match the precise original rule rather than smuggling an
+| arbitrary primitive step under an unrelated instruction label.
+data KernelUnifiedStep :: KernelSignature Σ keys → Context n →
+                          Term n → Term n → Term n →
+                          UnifiedInstruction → Set
+  UnifiedBeta :
+    NativeSpineBetaCertificate kernel Γ source target A →
+    KernelUnifiedStep kernel Γ source target A ReduceNativeBeta
+
+  UnifiedIota :
+    NativeIotaCertificate kernel Γ source target A →
+    KernelUnifiedStep kernel Γ source target A ReduceNativeIota
+
+  UnifiedFirst :
+    KernelPrimitiveStep kernel Γ
+      (First (Pair x y (Sigma A B))) x A →
+    KernelUnifiedStep kernel Γ
+      (First (Pair x y (Sigma A B))) x A ReduceNativeFirst
+
+  UnifiedSecond :
+    KernelPrimitiveStep kernel Γ
+      (Second (Pair x y (Sigma A B))) y
+      (instantiate n B (First (Pair x y (Sigma A B)))) →
+    KernelUnifiedStep kernel Γ
+      (Second (Pair x y (Sigma A B))) y
+      (instantiate n B (First (Pair x y (Sigma A B)))) ReduceNativeSecond
+
+  UnifiedJ :
+    KernelPrimitiveStep kernel Γ
+      (ElimJ A x P base x (Refl A x)) base
+      (instantiate² n P x (Refl A x)) →
+    KernelUnifiedStep kernel Γ
+      (ElimJ A x P base x (Refl A x)) base
+      (instantiate² n P x (Refl A x)) ReduceNativeJ
+
+
+;;; III. Three total projections expose precisely the same judgments
+
+unified-step-source :
+  KernelUnifiedStep kernel Γ source target A rule →
+  KernelHasType kernel Γ source A
+unified-step-source (UnifiedBeta proof) = spine-beta-source-typing proof
+unified-step-source (UnifiedIota (NativeIotaCertified _ _ _ src _ _)) = src
+unified-step-source (UnifiedFirst proof) = primitive-original proof
+unified-step-source (UnifiedSecond proof) = primitive-original proof
+unified-step-source (UnifiedJ proof) = primitive-original proof
+
+unified-step-target :
+  KernelUnifiedStep kernel Γ source target A rule →
+  KernelHasType kernel Γ target A
+unified-step-target (UnifiedBeta proof) = spine-beta-target-typing proof
+unified-step-target (UnifiedIota (NativeIotaCertified _ _ _ _ dst _)) = dst
+unified-step-target (UnifiedFirst proof) = primitive-result proof
+unified-step-target (UnifiedSecond proof) = primitive-result proof
+unified-step-target (UnifiedJ proof) = primitive-result proof
+
+unified-step-converts :
+  KernelUnifiedStep kernel Γ source target A rule →
+  KernelConverts kernel Γ source target
+unified-step-converts (UnifiedBeta proof) = spine-beta-conversion proof
+unified-step-converts (UnifiedIota proof) = native-iota-conversion proof
+unified-step-converts (UnifiedFirst proof) = primitive-conversion proof
+unified-step-converts (UnifiedSecond proof) = primitive-conversion proof
+unified-step-converts (UnifiedJ proof) = primitive-conversion proof
+
+
+;;; IV. Typed reflexive/transitive closure, indexed by every endpoint
+
+data KernelUnifiedSteps :: KernelSignature Σ keys → Context n →
+                           Term n → Term n →
+                           List UnifiedInstruction → Term n → Set
+  UnifiedDone : KernelHasType kernel Γ source A →
+    KernelUnifiedSteps kernel Γ source A [] source
+
+  UnifiedTake :
+    KernelUnifiedStep kernel Γ source middle A instruction →
+    KernelUnifiedSteps kernel Γ middle A rest target →
+    KernelUnifiedSteps kernel Γ source A (instruction ∷ rest) target
+
+unified-steps-target :
+  KernelUnifiedSteps kernel Γ source A steps target →
+  KernelHasType kernel Γ target A
+unified-steps-target (UnifiedDone typed) = typed
+unified-steps-target (UnifiedTake _ rest) = unified-steps-target rest
+
+unified-steps-converts :
+  KernelUnifiedSteps kernel Γ source A steps target →
+  KernelConverts kernel Γ source target
+unified-steps-converts (UnifiedDone _) = KCOrdinary ConvRefl
+unified-steps-converts (UnifiedTake first rest) =
+  KCTransitive (unified-step-converts first) (unified-steps-converts rest)
+
+unified-instruction-count : List UnifiedInstruction → Nat
+unified-instruction-count [] = Z
+unified-instruction-count (_ ∷ rest) = S (unified-instruction-count rest)
+
+
+;;; V. Complete accepted transcript; no half-checked prefix escapes
+
+data CheckedUnifiedTrace :: KernelSignature Σ keys → Context n →
+                            List UnifiedInstruction →
+                            Term n → Term n → Term n → Set
+  UnifiedTraceAccepted :
+    KernelHasType kernel Γ source A →
+    KernelUnifiedSteps kernel Γ source A instructions target →
+    CheckedUnifiedTrace kernel Γ instructions source target A
+
+unified-trace-source :
+  CheckedUnifiedTrace kernel Γ steps source target A →
+  KernelHasType kernel Γ source A
+unified-trace-source (UnifiedTraceAccepted source _) = source
+
+unified-trace-target :
+  CheckedUnifiedTrace kernel Γ steps source target A →
+  KernelHasType kernel Γ target A
+unified-trace-target (UnifiedTraceAccepted _ steps) = unified-steps-target steps
+
+unified-trace-equality :
+  CheckedUnifiedTrace kernel Γ steps source target A →
+  KernelConverts kernel Γ source target
+unified-trace-equality (UnifiedTraceAccepted _ steps) =
+  unified-steps-converts steps

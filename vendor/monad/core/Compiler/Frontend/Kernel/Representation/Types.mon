@@ -1,0 +1,423 @@
+;;; Types.mon --- Exact representation readback for all retained definitions
+
+:author Laluxx
+:version 0.11.0
+:keywords compiler kernel result-typing runtime representation foreign ABI
+
+;;; Commentary:
+
+ Source binders carry BOTH a RuntimeType and a KernelAnchor. Cycle 10 checked
+ these independently, leaving the possibility of `Unit` : Signed64. This
+ checker rejects that possibility before native code emission by requiring
+ each retained binder's Core type to be precisely one registered nominal
+ machine type. Its purpose is coherence, not construction of a new type.
+
+ The function result is checked at every return edge; foreign formals use
+ an explicit source-order mask with a Core type for each retained position.
+ Erased formals remain distinct and do not acquire an ABI slot. An unrelated
+ but convertible Core type is deliberately rejected until a proof-producing
+ equality rule is threaded through this interface.
+
+ This module never converts the Core term to a runtime value, imports no
+ assembly encoder and invents no second operation signature. Later stages
+ consume the same source and the canonical HIR verifier as before.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Rules.Conversion
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Frontend.Kernel.Source
+import Compiler.Frontend.Kernel.Representation.World
+import Compiler.Frontend.Kernel.Representation.Registry
+
+module Compiler.Frontend.Kernel.Representation.Types where
+
+
+;;; I. Diagnostic site preserves the rejected source location
+
+data RepresentationSite :: Set
+  RootResult : RepresentationSite
+  SourceParameterAt : Nat → RepresentationSite
+  BlockParameterAt : BlockId → Nat → RepresentationSite
+  InstructionAt : BlockId → Nat → RepresentationSite
+  ForeignFormalAt : String → Nat → RepresentationSite
+  ForeignReturnAt : String → RepresentationSite
+  ReturnAt : BlockId → RepresentationSite
+  JumpArgumentAt : BlockId → BlockId → Nat → RepresentationSite
+
+data RepresentationTypeError :: Set
+  TypeWorldFailure : RegistryError → RepresentationTypeError
+  TypeMismatchAt : RepresentationSite → RepresentationTypeError
+  TypeNotWordAt : RepresentationSite → RepresentationTypeError
+  TypeUnknownForeign : String → RepresentationTypeError
+  TypeUnexpectedForeign : String → RepresentationTypeError
+  TypeForeignArity : String → RepresentationTypeError
+  TypeWrongFormalMask : String → Nat → RepresentationTypeError
+  TypeWrongForeignResult : String → RepresentationTypeError
+  TypeMissingBlock : BlockId → RepresentationTypeError
+  TypeMissingReturn : BlockId → RepresentationTypeError
+  TypeRootMissing : RepresentationTypeError
+
+
+;;; II. One canonical source-type comparison
+
+word-type-has-representation : RepresentationWorld n → Term n →
+                               RuntimeType → Bool
+word-type-has-representation world core expected =
+  check-world-type world core expected
+    | Left _ = False
+    | Right _ = True
+
+check-source-anchor : RepresentationWorld n → RepresentationSite →
+  KernelAnchor n → RuntimeType → Either RepresentationTypeError ()
+check-source-anchor world site anchor runtime =
+  check-world-type world (anchor-type anchor) runtime
+    | Left (SourceWordNotGlobal) = Left (TypeNotWordAt site)
+    | Left _ = Left (TypeMismatchAt site)
+    | Right _ = Right ()
+
+check-source-type : RepresentationWorld n → RepresentationSite →
+  Term n → RuntimeType → Either RepresentationTypeError ()
+check-source-type world site original runtime =
+  check-world-type world original runtime
+    | Left (SourceWordNotGlobal) = Left (TypeNotWordAt site)
+    | Left _ = Left (TypeMismatchAt site)
+    | Right _ = Right ()
+
+| Two retained positions must have the SAME Core type, not just identical
+| machine widths. This prevents implicit casts between distinct nominal
+| source types with identical memory/ABI layout.
+check-identity-types : RepresentationSite → Term n → Term n →
+                       Either RepresentationTypeError ()
+check-identity-types site left right =
+  if same-term left right
+  then Right ()
+  else Left (TypeMismatchAt site)
+
+
+;;; III. Source function parameters preserve their exact order
+
+check-source-parameters : RepresentationWorld n → Nat →
+  List (SourceParameter n) → Either RepresentationTypeError ()
+check-source-parameters _ _ [] = Right ()
+check-source-parameters world index
+  (SourceErasedParameter _ _ ∷ rest) =
+  check-source-parameters world (S index) rest
+check-source-parameters world index
+  (SourceWordParameter param anchor ∷ rest) =
+  check-source-anchor world (SourceParameterAt index) anchor
+                      (parameter-representation param)
+    | Left err = Left err
+    | Right _ = check-source-parameters world (S index) rest
+
+check-source-binders : RepresentationWorld n → BlockId → Nat →
+  List (SourceBinder n) → Either RepresentationTypeError ()
+check-source-binders _ _ _ [] = Right ()
+check-source-binders world block index
+  (SourceErasedBinder _ _ ∷ rest) =
+  check-source-binders world block (S index) rest
+check-source-binders world block index
+  (SourceWordBinder binder anchor ∷ rest) =
+  check-source-anchor world (BlockParameterAt block index) anchor
+                      (binder-representation binder)
+    | Left err = Left err
+    | Right _ = check-source-binders world block (S index) rest
+
+
+;;; IV. FFI masks are compared in SOURCE order, not runtime order
+
+check-foreign-formals : RepresentationWorld n → String → Nat →
+  List (SourceFormal n) → List (Maybe (Term n)) →
+  Either RepresentationTypeError ()
+check-foreign-formals _ _ _ [] [] = Right ()
+check-foreign-formals world name index
+  (ProofFormal _ ∷ source) (Nothing ∷ registered) =
+  check-foreign-formals world name (S index) source registered
+check-foreign-formals world name index
+  (WordFormal runtime ∷ source) (Just typ ∷ registered) =
+  check-source-type world (ForeignFormalAt name index) typ runtime
+    | Left err = Left err
+    | Right _ = check-foreign-formals world name (S index)
+                                      source registered
+check-foreign-formals _ name index _ _ =
+  Left (TypeWrongFormalMask name index)
+
+check-foreign-declaration : RepresentationWorld n →
+  SourceForeign n → Either RepresentationTypeError ()
+check-foreign-declaration world foreign =
+  find-foreign-bridge (source-foreign-name foreign) (world-foreigns world)
+    | Nothing = Left (TypeUnknownForeign (source-foreign-name foreign))
+    | Just contract =
+        check-foreign-formals world (source-foreign-name foreign) 0
+          (source-foreign-formals foreign) (foreign-bridge-formals contract)
+          | Left err = Left err
+          | Right _ =
+              check-source-type world
+                (ForeignReturnAt (source-foreign-name foreign))
+                (foreign-bridge-result contract)
+                (source-foreign-result foreign)
+                | Left _ = Left
+                    (TypeWrongForeignResult (source-foreign-name foreign))
+                | Right _ = Right ()
+
+check-foreign-declarations : RepresentationWorld n →
+  List (SourceForeign n) → Either RepresentationTypeError ()
+check-foreign-declarations _ [] = Right ()
+check-foreign-declarations world (foreign ∷ rest) =
+  check-foreign-declaration world foreign
+    | Left err = Left err
+    | Right _ = check-foreign-declarations world rest
+
+| Every registered foreign contract must correspond to a declared foreign;
+| carrying a contract for an unrelated symbol broadens the trusted base.
+check-no-extra-foreigns : List (SourceForeign n) →
+  List (ForeignBridge n) → Either RepresentationTypeError ()
+check-no-extra-foreigns _ [] = Right ()
+check-no-extra-foreigns source (bridge ∷ rest) =
+  find-source-external (foreign-bridge-name bridge) source
+    | Nothing = Left (TypeUnexpectedForeign (foreign-bridge-name bridge))
+    | Just _ = check-no-extra-foreigns source rest
+
+
+;;; V. Source locals are typed at their definitions
+
+check-source-instructions : RepresentationWorld n → BlockId → Nat →
+  List (SourceInstruction n) → Either RepresentationTypeError ()
+check-source-instructions _ _ _ [] = Right ()
+check-source-instructions world block index
+  (SourceProofDefinition _ _ ∷ rest) =
+  check-source-instructions world block (S index) rest
+check-source-instructions world block index
+  (SourcePrimitive binder anchor _ _ ∷ rest) =
+  check-source-anchor world (InstructionAt block index) anchor
+                      (binder-representation binder)
+    | Left err = Left err
+    | Right _ = check-source-instructions world block (S index) rest
+check-source-instructions world block index
+  (SourceCall binder anchor _ _ ∷ rest) =
+  check-source-anchor world (InstructionAt block index) anchor
+                      (binder-representation binder)
+    | Left err = Left err
+    | Right _ = check-source-instructions world block (S index) rest
+
+
+;;; VI. Source type environment is based only on actual declarations
+
+find-source-parameter-anchor : ParamId → List (SourceParameter n) →
+                               Maybe (KernelAnchor n)
+find-source-parameter-anchor _ [] = Nothing
+find-source-parameter-anchor id (SourceWordParameter param anchor ∷ rest)
+  | id == parameter-identity param -> Just anchor
+find-source-parameter-anchor id (_ ∷ rest) =
+  find-source-parameter-anchor id rest
+
+find-source-binder-anchor : LocalId → List (SourceBinder n) →
+                            Maybe (KernelAnchor n)
+find-source-binder-anchor _ [] = Nothing
+find-source-binder-anchor id (SourceWordBinder binder anchor ∷ rest)
+  | id == binder-identity binder -> Just anchor
+find-source-binder-anchor id (_ ∷ rest) =
+  find-source-binder-anchor id rest
+
+find-source-instruction-anchor : LocalId → List (SourceInstruction n) →
+                                 Maybe (KernelAnchor n)
+find-source-instruction-anchor _ [] = Nothing
+find-source-instruction-anchor id (SourcePrimitive binder anchor _ _ ∷ rest)
+  | id == binder-identity binder -> Just anchor
+find-source-instruction-anchor id (SourceCall binder anchor _ _ ∷ rest)
+  | id == binder-identity binder -> Just anchor
+find-source-instruction-anchor id (_ ∷ rest) =
+  find-source-instruction-anchor id rest
+
+find-local-in-block : LocalId → SourceBlock n → Maybe (KernelAnchor n)
+find-local-in-block id block =
+  find-source-binder-anchor id (source-block-parameters block)
+    | Just anchor = Just anchor
+    | Nothing =
+        find-source-instruction-anchor id (source-block-instructions block)
+
+find-source-local-anchor : LocalId → List (SourceBlock n) →
+                           Maybe (KernelAnchor n)
+find-source-local-anchor _ [] = Nothing
+find-source-local-anchor id (block ∷ rest) =
+  find-local-in-block id block
+    | Just anchor = Just anchor
+    | Nothing = find-source-local-anchor id rest
+
+find-proof-parameter-anchor : ParamId → List (SourceParameter n) →
+                              Maybe (KernelAnchor n)
+find-proof-parameter-anchor _ [] = Nothing
+find-proof-parameter-anchor id (SourceErasedParameter name anchor ∷ rest)
+  | id == name -> Just anchor
+find-proof-parameter-anchor id (_ ∷ rest) =
+  find-proof-parameter-anchor id rest
+
+find-proof-local-in-block : LocalId → SourceBlock n →
+                            Maybe (KernelAnchor n)
+find-proof-local-in-block id block =
+  find-proof-binder id (source-block-parameters block)
+    | Just anchor = Just anchor
+    | Nothing = find-proof-instruction id (source-block-instructions block)
+
+find-proof-binder : LocalId → List (SourceBinder n) →
+                    Maybe (KernelAnchor n)
+find-proof-binder _ [] = Nothing
+find-proof-binder id (SourceErasedBinder name anchor ∷ rest)
+  | id == name -> Just anchor
+find-proof-binder id (_ ∷ rest) = find-proof-binder id rest
+
+find-proof-instruction : LocalId → List (SourceInstruction n) →
+                         Maybe (KernelAnchor n)
+find-proof-instruction _ [] = Nothing
+find-proof-instruction id (SourceProofDefinition name anchor ∷ rest)
+  | id == name -> Just anchor
+find-proof-instruction id (_ ∷ rest) = find-proof-instruction id rest
+
+find-proof-local-anchor : LocalId → List (SourceBlock n) →
+                          Maybe (KernelAnchor n)
+find-proof-local-anchor _ [] = Nothing
+find-proof-local-anchor id (block ∷ rest) =
+  find-proof-local-in-block id block
+    | Just anchor = Just anchor
+    | Nothing = find-proof-local-anchor id rest
+
+
+;;; VII. Independently resolve an atom's original Core typing anchor
+
+data AtomTypingError :: Set
+  UnknownWordParameter : ParamId → AtomTypingError
+  UnknownWordLocal : LocalId → AtomTypingError
+  UnknownWordLiteral : Int → RuntimeType → AtomTypingError
+  UnknownProofParameter : ParamId → AtomTypingError
+  UnknownProofLocal : LocalId → AtomTypingError
+
+audit-word-atom : RepresentationWorld n → SourceFunction n →
+  RuntimeAtom → RuntimeType →
+  Either AtomTypingError (KernelAnchor n)
+audit-word-atom _ source (ParamAtom id) _ =
+  find-source-parameter-anchor id (source-function-parameters source)
+    | Nothing = Left (UnknownWordParameter id)
+    | Just anchor = Right anchor
+audit-word-atom _ source (LocalAtom id) _ =
+  find-source-local-anchor id (source-function-blocks source)
+    | Nothing = Left (UnknownWordLocal id)
+    | Just anchor = Right anchor
+audit-word-atom world _ (LiteralAtom number) expected =
+  find-literal-bridge number expected (world-literals world)
+    | Nothing = Left (UnknownWordLiteral number expected)
+    | Just bridge = Right (literal-bridge-anchor bridge)
+
+audit-proof-reference : SourceFunction n → ProofReference →
+  Either AtomTypingError (KernelAnchor n)
+audit-proof-reference source (ProofParameter id) =
+  find-proof-parameter-anchor id (source-function-parameters source)
+    | Nothing = Left (UnknownProofParameter id)
+    | Just anchor = Right anchor
+audit-proof-reference source (ProofLocal id) =
+  find-proof-local-anchor id (source-function-blocks source)
+    | Nothing = Left (UnknownProofLocal id)
+    | Just anchor = Right anchor
+
+
+;;; VIII. Results and basic blocks retain a single representation
+
+check-source-block : RepresentationWorld n → SourceBlock n →
+                     Either RepresentationTypeError ()
+check-source-block world block =
+  check-source-binders world (source-block-name block) 0
+                       (source-block-parameters block)
+    | Left err = Left err
+    | Right _ =
+        check-source-instructions world (source-block-name block) 0
+                                  (source-block-instructions block)
+
+check-source-blocks : RepresentationWorld n → List (SourceBlock n) →
+                      Either RepresentationTypeError ()
+check-source-blocks _ [] = Right ()
+check-source-blocks world (block ∷ rest) =
+  check-source-block world block
+    | Left err = Left err
+    | Right _ = check-source-blocks world rest
+
+| The function root is checked by the independent kernel replay and every
+| return is checked by Correspondence. We do not claim that a Pi telescope
+| has the same type as a single result word merely because it returns one.
+check-representation-types : RepresentationWorld n → SourceFunction n →
+                             Either RepresentationTypeError ()
+check-representation-types world source =
+  check-world-result world (source-function-result source)
+    | Left err = Left (TypeWorldFailure err)
+    | Right _ =
+        check-source-parameters world 0 (source-function-parameters source)
+          | Left err = Left err
+          | Right _ =
+              check-foreign-declarations world (source-function-foreigns source)
+                | Left err = Left err
+                | Right _ =
+                    check-no-extra-foreigns (source-function-foreigns source)
+                                            (world-foreigns world)
+                      | Left err = Left err
+                      | Right _ =
+                          check-source-blocks world (source-function-blocks source)
+
+
+;;; IX. Quantitative observations for proof-relevant diagnostics
+
+typed-runtime-parameters : SourceFunction n → Nat
+typed-runtime-parameters source =
+  source-word-parameter-count (source-function-parameters source)
+
+typed-runtime-definitions : SourceFunction n → Nat
+typed-runtime-definitions source =
+  count-runtime-definitions (source-function-blocks source)
+
+count-runtime-definitions : List (SourceBlock n) → Nat
+count-runtime-definitions [] = 0
+count-runtime-definitions (block ∷ rest) =
+  count-word-instructions (source-block-instructions block) +
+  count-runtime-definitions rest
+
+represented-type-count : SourceFunction n → Nat
+represented-type-count source =
+  typed-runtime-parameters source +
+  represented-block-types (source-function-blocks source)
+
+represented-block-types : List (SourceBlock n) → Nat
+represented-block-types [] = 0
+represented-block-types (block ∷ rest) =
+  count-word-binders (source-block-parameters block) +
+  count-word-instructions (source-block-instructions block) +
+  represented-block-types rest
+
+count-word-binders : List (SourceBinder n) → Nat
+count-word-binders [] = 0
+count-word-binders (SourceWordBinder _ _ ∷ rest) =
+  S (count-word-binders rest)
+count-word-binders (_ ∷ rest) = count-word-binders rest
+
+count-word-instructions : List (SourceInstruction n) → Nat
+count-word-instructions [] = 0
+count-word-instructions (SourcePrimitive _ _ _ _ ∷ rest) =
+  S (count-word-instructions rest)
+count-word-instructions (SourceCall _ _ _ _ ∷ rest) =
+  S (count-word-instructions rest)
+count-word-instructions (_ ∷ rest) = count-word-instructions rest
+
+;;; X. Type ownership principle
+
+| An application of a machine primitive is not accepted just because the
+| result anchor has a registered machine type. Correspondence checks the
+| actual source term as a Core application of the *registered* primitive
+| head, and reconstructs the inputs using original anchors. This module
+| checks *types*, leaving the different proof obligation to that pass.

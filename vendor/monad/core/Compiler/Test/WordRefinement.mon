@@ -1,0 +1,414 @@
+;;; WordRefinement.mon --- Executable canaries for Cycle 12 word refinement
+
+:author Laluxx
+:version 0.12.0
+:keywords compiler byte-precise arithmetic CFG SSA phi foreign calls adversarial
+
+;;; Commentary:
+
+| These are actual Monad Boolean expressions calling Cycle 12 routines.
+| No result is asserted to have been observed from monadc in this release.
+| The external Python oracle can additionally test a mathematically
+| independent reference, but it does NOT execute this Monad source.
+|
+| Boundary cases deliberately include MIN_I64, MAX_I64, UINT64_MAX,
+| arithmetic rollover, signed/unsigned ordering, Boolean canonicalization,
+| incorrect source type, wrong foreign reply, self loops and forged Phi
+| predecessors. The compiler remains fail-closed at unsupported operations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.EffectSSA
+import Compiler.IR.CFG
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Pass.Erasure.Construct
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.Refinement
+import Compiler.Semantics.Word.Execute
+import Compiler.Semantics.Word.SSAReplay
+
+module Compiler.Test.WordRefinement where
+
+
+;;; I. Canonical 64-bit limits, never machine-host literals
+
+u64-max : Nat
+u64-max = word-modulus - 1
+
+i64-max : Nat
+i64-max = word-sign-bit - 1
+
+i64-min : Int
+i64-min = negsuc i64-max
+
+large-negative : Word64
+large-negative = word-of-int i64-min
+
+large-positive : Word64
+large-positive = word-of-int (pos i64-max)
+
+unsigned-maximum : Word64
+unsigned-maximum = canonical-word u64-max
+
+signed-minus-one : Word64
+signed-minus-one = word-of-int (negsuc 0)
+
+word-overflow-canary : Bool
+word-overflow-canary =
+  word-is-zero? (add-word unsigned-maximum word-one) and
+  word-equal? (add-word large-positive word-one) large-negative
+
+word-underflow-canary : Bool
+word-underflow-canary =
+  word-equal? (subtract-word word-zero word-one) unsigned-maximum and
+  word-is-zero? (subtract-word word-zero word-zero)
+
+word-signed-min-canary : Bool
+word-signed-min-canary =
+  word-signed large-negative == i64-min and
+  word-equal? (negate-word large-negative) large-negative
+
+word-negative-one-canary : Bool
+word-negative-one-canary =
+  word-equal? signed-minus-one unsigned-maximum and
+  word-signed signed-minus-one == negsuc 0
+
+word-signed-order-canary : Bool
+word-signed-order-canary =
+  word-equal? (signed-less-word large-negative large-positive) word-one and
+  word-equal? (signed-less-word large-positive large-negative) word-zero
+
+word-unsigned-order-canary : Bool
+word-unsigned-order-canary =
+  word-unsigned unsigned-maximum > word-unsigned word-one and
+  word-signed unsigned-maximum < word-signed word-one
+
+word-modular-product-canary : Bool
+word-modular-product-canary =
+  word-equal? (multiply-word signed-minus-one signed-minus-one) word-one and
+  word-is-zero? (multiply-word large-negative (canonical-word 2))
+
+word-bitwise-boundaries : Bool
+word-bitwise-boundaries =
+  word-equal? (and-word word-all-ones large-positive) large-positive and
+  word-equal? (or-word word-zero large-negative) large-negative and
+  word-is-zero? (xor-word large-negative large-negative)
+
+word-byte-boundaries : Bool
+word-byte-boundaries =
+  bit-at 0 word-one == 1 and
+  bit-at 63 large-negative == 1 and
+  bit-at 62 large-negative == 0 and
+  word-equal? (word-from-bits (word-bits-little 64 large-negative)) large-negative
+
+
+;;; II. Independent circuit comparisons
+
+circuit-add-canary : Bool
+circuit-add-canary =
+  circuit-add-carries? large-positive word-one and
+  circuit-add-carries? unsigned-maximum word-one and
+  circuit-add-carries? large-negative unsigned-maximum
+
+circuit-multiply-canary : Bool
+circuit-multiply-canary =
+  circuit-mul-agrees? (canonical-word 13) (canonical-word 19) and
+  circuit-mul-agrees? large-negative (canonical-word 2) and
+  circuit-mul-agrees? unsigned-maximum unsigned-maximum
+
+circuit-signed-canary : Bool
+circuit-signed-canary =
+  circuit-boolean-agrees? large-negative large-positive and
+  circuit-boolean-agrees? large-positive large-negative and
+  circuit-boolean-agrees? word-zero unsigned-maximum
+
+circuit-negate-canary : Bool
+circuit-negate-canary =
+  circuit-neg-involutive? large-negative and
+  circuit-neg-involutive? word-one and
+  circuit-neg-involutive? unsigned-maximum
+
+circuit-bitwise-canary : Bool
+circuit-bitwise-canary =
+  circuit-and-identity? unsigned-maximum and
+  circuit-and-identity? large-negative and
+  circuit-and-identity? (canonical-word 0)
+
+
+;;; III. Exact typed operand domains
+
+sword : Int → TypedWord
+sword number = Scalar Signed64 (word-of-int number)
+
+uword : Nat → TypedWord
+uword number = Scalar Unsigned64 (canonical-word number)
+
+bword : Nat → TypedWord
+bword number = Scalar Boolean64 (Word number)
+
+pword : Nat → TypedWord
+pword number = Scalar Pointer64 (canonical-word number)
+
+positive-add-observation : Either RefinementError CheckedPrimitive
+positive-add-observation =
+  check-primitive-step Signed64 Add [sword (pos 4), sword (pos 9)]
+
+positive-multiply-observation : Either RefinementError CheckedPrimitive
+positive-multiply-observation =
+  check-primitive-step Signed64 Mul [sword (pos 8), sword (negsuc 2)]
+
+positive-compare-observation : Either RefinementError CheckedPrimitive
+positive-compare-observation =
+  check-primitive-step Boolean64 Less [sword i64-min, sword (pos 1)]
+
+positive-xor-observation : Either RefinementError CheckedPrimitive
+positive-xor-observation =
+  check-primitive-step Unsigned64 BitXor
+    [uword word-max, uword word-max]
+
+accept-positive-arithmetic : Bool
+accept-positive-arithmetic =
+  primitive-accepted? Signed64 Add [sword (pos 4), sword (pos 9)] and
+  primitive-accepted? Signed64 Mul [sword (pos 8), sword (negsuc 2)] and
+  primitive-accepted? Boolean64 Less [sword i64-min, sword (pos 1)]
+
+reject-wrong-signatures : Bool
+reject-wrong-signatures =
+  primitive-rejected? Unsigned64 Add [uword 1, uword 2] and
+  primitive-rejected? Boolean64 Add [bword 1, bword 0] and
+  primitive-rejected? Signed64 Equal [sword (pos 1), sword (pos 1)] and
+  primitive-rejected? Pointer64 Negate [pword 0]
+
+reject-unsupported-operators : Bool
+reject-unsupported-operators =
+  primitive-rejected? Signed64 Quot [sword (pos 12), sword (pos 3)] and
+  primitive-rejected? Unsigned64 ShiftL [uword 1, uword 3] and
+  primitive-rejected? Unsigned64 ShiftR [uword 1, uword 1] and
+  primitive-rejected? Pointer64 (Field 0) [pword 0]
+
+reject-malformed-words : Bool
+reject-malformed-words =
+  primitive-rejected? Signed64 Add
+    [Scalar Signed64 (Word word-modulus), sword (pos 1)] and
+  primitive-rejected? Boolean64 Copy [bword 2] and
+  primitive-rejected? Boolean64 Copy [bword word-modulus]
+
+reject-wrong-arity : Bool
+reject-wrong-arity =
+  primitive-rejected? Signed64 Add [sword (pos 1)] and
+  primitive-rejected? Signed64 Negate [sword (pos 1), sword (pos 2)]
+
+check-bool-result-canary : Bool
+check-bool-result-canary =
+  check-primitive-step Boolean64 Less
+                       [sword (negsuc 0), sword (pos 1)]
+    | Left _ = False
+    | Right checked =
+        same-typed-word? (checked-result checked) (bword 1)
+
+
+;;; IV. Straight-line RuntimeHIR and matching EffectSSA
+
+word-add-function : RuntimeFunction
+word-add-function =
+  HFunction "add_words" 0
+    [RuntimeParam 0 Signed64, RuntimeParam 1 Signed64]
+    [] Signed64
+    [HBlock 0 []
+       [HPrimitive (RuntimeBind 10 Signed64) Add
+         [ParamAtom 0, ParamAtom 1]]
+       (HReturn (LocalAtom 10))]
+
+word-add-ssa : EffectCFG
+word-add-ssa =
+  EffectGraph 0 [0, 1]
+    [EffectBasicBlock 0 []
+       [Compute 10 Add [Parameter 0, Parameter 1]]
+       (SSAReturn (Register 10))]
+
+word-add-source-accepted? : Bool
+word-add-source-accepted? =
+  runtime-word-accepts? 20 word-add-function
+    [sword (pos i64-max), sword (pos 1)] []
+
+word-add-ssa-preserved? : Bool
+word-add-ssa-preserved? =
+  concrete-erasure-accepts? 50 word-add-function word-add-ssa
+    [sword (pos i64-max), sword (pos 1)] []
+
+word-forged-ssa : EffectCFG
+word-forged-ssa =
+  EffectGraph 0 [0, 1]
+    [EffectBasicBlock 0 []
+       [Compute 10 Sub [Parameter 0, Parameter 1]]
+       (SSAReturn (Register 10))]
+
+word-forged-ssa-rejected? : Bool
+word-forged-ssa-rejected? =
+  concrete-erasure-rejects? 50 word-add-function word-forged-ssa
+    [sword (pos 11), sword (pos 4)] []
+
+
+;;; V. One branch and phi, no fabricated edge assignments
+
+word-diamond-function : RuntimeFunction
+word-diamond-function =
+  HFunction "branch_words" 0
+    [RuntimeParam 0 Boolean64, RuntimeParam 1 Signed64]
+    [] Signed64
+    [HBlock 0 [] []
+       (HBranch (ParamAtom 0) (HTarget 1 []) (HTarget 2 [])),
+     HBlock 1 []
+       [HPrimitive (RuntimeBind 10 Signed64) Negate [ParamAtom 1]]
+       (HJump (HTarget 3 [LocalAtom 10])),
+     HBlock 2 []
+       [HPrimitive (RuntimeBind 11 Signed64) Copy [ParamAtom 1]]
+       (HJump (HTarget 3 [LocalAtom 11])),
+     HBlock 3 [RuntimeBind 12 Signed64] []
+       (HReturn (LocalAtom 12))]
+
+word-diamond-ssa : EffectCFG
+word-diamond-ssa =
+  EffectGraph 0 [0, 1]
+    [EffectBasicBlock 0 [] []
+       (SSABranch (Parameter 0) 1 2),
+     EffectBasicBlock 1 []
+       [Compute 10 Negate [Parameter 1]] (SSAJump 3),
+     EffectBasicBlock 2 []
+       [Compute 11 Copy [Parameter 1]] (SSAJump 3),
+     EffectBasicBlock 3
+       [Merge 12 12 [(1, Register 10), (2, Register 11)]] []
+       (SSAReturn (Register 12))]
+
+word-branch-true-preserved? : Bool
+word-branch-true-preserved? =
+  concrete-erasure-accepts? 60 word-diamond-function word-diamond-ssa
+    [bword 1, sword (pos 9)] []
+
+word-branch-false-preserved? : Bool
+word-branch-false-preserved? =
+  concrete-erasure-accepts? 60 word-diamond-function word-diamond-ssa
+    [bword 0, sword (pos 9)] []
+
+word-diamond-forged : EffectCFG
+word-diamond-forged =
+  EffectGraph 0 [0, 1]
+    [EffectBasicBlock 0 [] []
+       (SSABranch (Parameter 0) 1 2),
+     EffectBasicBlock 1 []
+       [Compute 10 Negate [Parameter 1]] (SSAJump 3),
+     EffectBasicBlock 2 []
+       [Compute 11 Copy [Parameter 1]] (SSAJump 3),
+     EffectBasicBlock 3
+       [Merge 12 12 [(1, Register 11), (2, Register 10)]] []
+       (SSAReturn (Register 12))]
+
+word-diamond-forgery-rejected? : Bool
+word-diamond-forgery-rejected? =
+  concrete-erasure-rejects? 60 word-diamond-function word-diamond-forged
+    [bword 1, sword (pos 9)] []
+
+
+;;; VI. Ordered external effects and typed return capture
+
+word-foreign-function : RuntimeFunction
+word-foreign-function =
+  HFunction "foreign_words" 0 [RuntimeParam 0 Signed64]
+    [ForeignWord "f0" [Signed64] Signed64,
+     ForeignWord "f1" [Signed64] Signed64]
+    Signed64
+    [HBlock 0 []
+       [HCall (RuntimeBind 10 Signed64) "f0" [ParamAtom 0],
+        HPrimitive (RuntimeBind 11 Signed64) Add
+          [LocalAtom 10, LiteralAtom (pos 1)],
+        HCall (RuntimeBind 12 Signed64) "f1" [LocalAtom 11]]
+       (HReturn (LocalAtom 12))]
+
+word-foreign-ssa : EffectCFG
+word-foreign-ssa =
+  EffectGraph 0 [0]
+    [EffectBasicBlock 0 []
+       [Invoke 10 "f0" [Parameter 0],
+        Compute 11 Add [Register 10, Constant (pos 1)],
+        Invoke 12 "f1" [Register 11]]
+       (SSAReturn (Register 12))]
+
+word-foreign-replies : List ExternalReply
+word-foreign-replies =
+  [Reply "f0" [sword (pos 8)] (sword (pos 16)),
+   Reply "f1" [sword (pos 17)] (sword (pos 34))]
+
+word-call-chain-preserved? : Bool
+word-call-chain-preserved? =
+  concrete-erasure-accepts? 80 word-foreign-function word-foreign-ssa
+    [sword (pos 8)] word-foreign-replies
+
+word-reversed-replies-rejected? : Bool
+word-reversed-replies-rejected? =
+  runtime-word-rejects? 80 word-foreign-function
+    [sword (pos 8)]
+    [Reply "f1" [sword (pos 17)] (sword (pos 34)),
+     Reply "f0" [sword (pos 8)] (sword (pos 16))]
+
+word-wrong-call-value-rejected? : Bool
+word-wrong-call-value-rejected? =
+  runtime-word-rejects? 80 word-foreign-function
+    [sword (pos 8)]
+    [Reply "f0" [sword (pos 8)] (sword (pos 15)),
+     Reply "f1" [sword (pos 17)] (sword (pos 34))]
+
+word-wrong-call-kind-rejected? : Bool
+word-wrong-call-kind-rejected? =
+  runtime-word-rejects? 80 word-foreign-function
+    [sword (pos 8)]
+    [Reply "f0" [sword (pos 8)] (uword 16),
+     Reply "f1" [sword (pos 17)] (sword (pos 34))]
+
+
+;;; VII. Total acceptance summary (pure Monad, not executed here)
+
+all-word-model-canaries? : Bool
+all-word-model-canaries? =
+  word-overflow-canary and word-underflow-canary and
+  word-signed-min-canary and word-negative-one-canary and
+  word-signed-order-canary and word-unsigned-order-canary and
+  word-modular-product-canary and word-bitwise-boundaries and
+  word-byte-boundaries
+
+all-circuit-canaries? : Bool
+all-circuit-canaries? =
+  circuit-add-canary and circuit-multiply-canary and
+  circuit-signed-canary and circuit-negate-canary and
+  circuit-bitwise-canary
+
+all-rejection-canaries? : Bool
+all-rejection-canaries? =
+  reject-wrong-signatures and reject-unsupported-operators and
+  reject-malformed-words and reject-wrong-arity and
+  word-forged-ssa-rejected? and word-diamond-forgery-rejected? and
+  word-reversed-replies-rejected? and
+  word-wrong-call-value-rejected? and
+  word-wrong-call-kind-rejected?
+
+all-simulation-canaries? : Bool
+all-simulation-canaries? =
+  word-add-source-accepted? and word-add-ssa-preserved? and
+  word-branch-true-preserved? and word-branch-false-preserved? and
+  word-call-chain-preserved? and check-bool-result-canary
+
+all-cycle12-canaries? : Bool
+all-cycle12-canaries? =
+  all-word-model-canaries? and all-circuit-canaries? and
+  all-rejection-canaries? and all-simulation-canaries?
+

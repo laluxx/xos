@@ -1,0 +1,156 @@
+;;; ContextEquivalences.mon --- Back-and-forth typed substitutions, not raw maps
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core telescopes proof-relevant-unification context-equivalences
+
+;;; Commentary:
+
+ A dependent context equivalence contains context maps in both directions,
+ and conversion witnesses for BOTH composites. We cannot manufacture the
+ inverse laws from an occurs check or a syntactic head comparison.
+
+ This is the proof-relevant notion used in Cockx/Devriese/Piessens:
+ unification is the composition of justified telescope equivalences.
+ There is NO axiom K, equality reflection, or implicit proof erasure.
+
+ The conversion witnesses below are pointwise. Full typed naturality of
+ substitution under each constructor of Term is a distinct metatheorem.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Maybe
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.TypedContextMaps
+import Syntax.Agda.Core.Checkers.Converter
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Rules.ContextEquivalences where
+
+
+;;; I. Explicit pointwise equivalence between substitution images
+
+| The types of substitution images are established independently by
+| TypedContextMap. This layer records evidence for equality of images.
+| Each equation is in the SAME ambient target context.
+data PointwiseConversion :: (Σ : Signature k) → (Δ : Context m) →
+                            Sub n m → Sub n m → Set
+  NoImages    : PointwiseConversion Σ Δ CMEmptySubstitution CMEmptySubstitution
+  EqualImages : Converts Σ Δ t u →
+                PointwiseConversion Σ Δ σ τ →
+                PointwiseConversion Σ Δ (CMConsSubstitution t σ)
+                                           (CMConsSubstitution u τ)
+
+pointwise-refl : (σ : Sub n m) → PointwiseConversion Σ Δ σ σ
+pointwise-refl CMEmptySubstitution = NoImages
+pointwise-refl (CMConsSubstitution t rest) =
+  EqualImages ConvRefl (pointwise-refl rest)
+
+pointwise-sym : PointwiseConversion Σ Δ σ τ →
+                PointwiseConversion Σ Δ τ σ
+pointwise-sym NoImages = NoImages
+pointwise-sym (EqualImages witness tail) =
+  EqualImages (ConvSym witness) (pointwise-sym tail)
+
+pointwise-trans : PointwiseConversion Σ Δ σ τ →
+                  PointwiseConversion Σ Δ τ υ →
+                  PointwiseConversion Σ Δ σ υ
+pointwise-trans NoImages NoImages = NoImages
+pointwise-trans (EqualImages one rest) (EqualImages two rest′) =
+  EqualImages (ConvTrans one two) (pointwise-trans rest rest′)
+
+
+;;; II. Executable, bounded search for evidence of imagewise conversion
+
+data PointwiseError :: Set
+  NonConvertibleImage : PointwiseError
+  ConverterFailed     : PointwiseError
+
+check-pointwise : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                  (Δ : Context m) → (σ τ : Sub n m) →
+                  Either PointwiseError (PointwiseConversion Σ Δ σ τ)
+check-pointwise _ _ _ CMEmptySubstitution CMEmptySubstitution =
+  Right NoImages
+check-pointwise fuel valid Δ (CMConsSubstitution t σ)
+                             (CMConsSubstitution u τ) = do
+  convert-evidence fuel valid Δ t u
+    | Left _ → Left NonConvertibleImage
+    | Right head → do
+        tail ← check-pointwise fuel valid Δ σ τ
+        Right (EqualImages head tail)
+
+
+;;; III. A contextual equivalence carries the two inverse laws
+
+| Source is Γ, target is Δ. Forward maps Γ-variables to Δ-terms,
+| and backward maps Δ-variables to Γ-terms. Neither may be untyped.
+|
+| The first inverse is witnessed in Γ, the second in Δ.
+| These equalities are conversion relations, not equality reflection.
+data CertifiedContextEquivalence :: (Σ : Signature k) →
+                                    Context n → Context m → Set
+  ContextIsomorphism :
+                       (forward : TypedContextMap Σ Γ Δ σ) →
+                       (backward : TypedContextMap Σ Δ Γ τ) →
+                       PointwiseConversion Σ Γ (compose σ τ) (identity n) →
+                       PointwiseConversion Σ Δ (compose τ σ) (identity m) →
+                       CertifiedContextEquivalence Σ Γ Δ
+
+| Constructing an equivalence requires ALL four pieces of evidence.
+| A substitution proposal can never be passed to this function.
+certify-equivalence : (forward : TypedContextMap Σ Γ Δ σ) →
+                      (backward : TypedContextMap Σ Δ Γ τ) →
+                      PointwiseConversion Σ Γ (compose σ τ) (identity n) →
+                      PointwiseConversion Σ Δ (compose τ σ) (identity m) →
+                      CertifiedContextEquivalence Σ Γ Δ
+certify-equivalence = ContextIsomorphism
+
+reverse-equivalence : CertifiedContextEquivalence Σ Γ Δ →
+                      CertifiedContextEquivalence Σ Δ Γ
+reverse-equivalence (ContextIsomorphism f b left right) =
+  ContextIsomorphism b f right left
+
+
+;;; IV. Checked composition: no conjectured coherence proof is inserted
+
+| Composing equivalences is correct in the mathematical theory. Until
+| substitution associativity/congruence is mechanized, the caller must
+| supply proofs for the composites' inverse laws. A generated Boolean
+| success flag is NOT an acceptable argument.
+compose-equivalences-checked :
+  (left : CertifiedContextEquivalence Σ Γ Δ) →
+  (right : CertifiedContextEquivalence Σ Δ Θ) →
+  (forward : TypedContextMap Σ Γ Θ σ) →
+  (backward : TypedContextMap Σ Θ Γ τ) →
+  PointwiseConversion Σ Γ (compose σ τ) (identity n) →
+  PointwiseConversion Σ Θ (compose τ σ) (identity p) →
+  CertifiedContextEquivalence Σ Γ Θ
+compose-equivalences-checked _ _ f b inverse-one inverse-two =
+  ContextIsomorphism f b inverse-one inverse-two
+
+
+;;; V. The identity algorithm is proof-producing but remains total
+
+| The identity/context composition equations are checked constructively
+| against the actual substitution representations. If normalization of
+| their representation does not make the pointwise relation obvious,
+| the caller receives an explicit error rather than a forged proof.
+identity-equivalence : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                       (Γ : Context n) → ValidContext Σ Γ →
+                       Either PointwiseError (CertifiedContextEquivalence Σ Γ Γ)
+identity-equivalence fuel valid Γ validΓ = do
+  let id = identity n
+  left ← check-pointwise fuel valid Γ (compose id id) id
+  right ← check-pointwise fuel valid Γ (compose id id) id
+  Right (ContextIsomorphism (IdentityContextMap validΓ)
+                            (IdentityContextMap validΓ) left right)
+
+| No constructor permits a unilateral map or a syntactic occurs check to
+| be passed off as an equivalence. Full reduction under dependent binders
+| still needs independently established substitution preservation.

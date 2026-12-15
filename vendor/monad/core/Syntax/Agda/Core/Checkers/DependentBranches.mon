@@ -1,0 +1,165 @@
+;;; DependentBranches.mon --- Checking dependent constructor branch functions
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-cases GADT branch-motive correct-by-construction
+
+;;; Commentary:
+
+ Every branch of a constructor case is checked against the Π telescope
+ obtained by substituting the actual constructed value into the motive.
+ Under each constructor field binder, ambient motive variables and preceding
+ arguments are weakened while the motive's own scrutinee binder is protected.
+ The NEW field is Var zero. This makes the result
+ dependent on all previously introduced constructor fields, rather than
+ flattening the constructor to a list of unrelated arrows.
+
+ The indexed return is deliberately retained. When a GADT return index
+ imposes equations, the general branch requires typed index transport.
+ Such transport is NOT invented by this module. Every accepted branch
+ still carries a HasType derivation for its actual computed goal.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Checkers.Derivations
+
+module Syntax.Agda.Core.Checkers.DependentBranches where
+
+
+;;; I. A constructor branch's full dependent function type
+
+weaken-terms : (n : Nat) → List (Term n) → List (Term (S n))
+weaken-terms _ [] = []
+weaken-terms n (t ∷ rest) = weaken n t ∷ weaken-terms n rest
+
+| A constructor is already a telescope; recurse under its field binders
+| and instantiate the motive with the final constructed value.
+constructor-branch-goal : (n : Nat) → Constructor n →
+                          Term (S n) → List (Term n) → Term n
+constructor-branch-goal n (Returns id name result) motive arguments =
+  instantiate n motive (Con id arguments)
+constructor-branch-goal n (Takes parameter rest) motive arguments =
+  Pi (parameter-type parameter)
+     (constructor-branch-goal (S n) rest
+       (weaken-motive n motive)
+       (weaken-terms n arguments ++ (V FZ ∷ [])))
+
+branch-goal : (n : Nat) → Constructor n → Term (S n) → Term n
+branch-goal n constructor motive =
+  constructor-branch-goal n constructor motive []
+
+| This law is one of the compiler's substitution-fusion obligations:
+| branch-goal must commute with capture-avoiding reindexing. The explicit
+| mapping keeps nominal constructor identities fixed.
+renamed-branch-goal : (n m : Nat) → Ren n m → Constructor n →
+                      Term (S n) → Term m
+renamed-branch-goal n m ρ constructor motive =
+  branch-goal m (rename-constructor ρ constructor)
+    (rename (lift-renaming ρ) motive)
+
+
+;;; II. The typing evidence is tied to the exact computed goal
+
+data CheckedConstructorBranch :: (Σ : Signature k) →
+                                 (Γ : Context n) →
+                                 Constructor n → Term (S n) → Set
+  CheckedBranch : (body : Term n) →
+                  HasType Σ Γ body (branch-goal n constructor motive) →
+                  CheckedConstructorBranch Σ Γ constructor motive
+
+branch-term : CheckedConstructorBranch Σ Γ constructor motive → Term n
+branch-term (CheckedBranch body proof) = body
+
+branch-identifier : CheckedConstructorBranch Σ Γ constructor motive → Nat
+branch-identifier {constructor = ctor} _ = constructor-id ctor
+
+check-constructor-branch : (fuel : Nat) →
+                           (checked : CheckedSignature Σ) →
+                           (Γ : Context n) →
+                           (constructor : Constructor n) →
+                           (motive : Term (S n)) →
+                           (body : Term n) →
+                           Either DerivationError
+                             (CheckedConstructorBranch Σ Γ constructor motive)
+check-constructor-branch fuel checked Γ constructor motive body = do
+  Done proof ← check-proof fuel checked Γ body (branch-goal n constructor motive)
+  Right (CheckedBranch body proof)
+
+
+;;; III. Complete typed inventories, never mere lists of checked flags
+
+data CheckedBranchTelescope :: (Σ : Signature k) → (Γ : Context n) →
+                               List (Constructor n) → Term (S n) → Set
+  NoCheckedBranches   : CheckedBranchTelescope Σ Γ [] motive
+  MoreCheckedBranches : CheckedConstructorBranch Σ Γ c motive →
+                        CheckedBranchTelescope Σ Γ cs motive →
+                        CheckedBranchTelescope Σ Γ (c ∷ cs) motive
+
+checked-alternatives : CheckedBranchTelescope Σ Γ cs motive →
+                       List (Nat, Term n)
+checked-alternatives NoCheckedBranches = []
+checked-alternatives (MoreCheckedBranches branch rest) =
+  (branch-identifier branch, branch-term branch) ∷ checked-alternatives rest
+
+data BranchError :: Set
+  MissingBody     : Nat → BranchError
+  InvalidBody     : Nat → DerivationError → BranchError
+  UnknownBody     : Nat → BranchError
+  DuplicateBody   : Nat → BranchError
+  InvalidCoverage : CaseError → BranchError
+
+| Every successful path produces actual HasType inhabitants. We separately
+| validate the source alternative inventory before producing evidence.
+check-constructor-branches : (fuel : Nat) →
+                             (checked : CheckedSignature Σ) →
+                             (Γ : Context n) →
+                             (constructors : List (Constructor n)) →
+                             (motive : Term (S n)) →
+                             (alternatives : List (Nat, Term n)) →
+                             Either BranchError
+                               (CheckedBranchTelescope Σ Γ constructors motive)
+check-constructor-branches fuel checked Γ [] motive _ =
+  Right NoCheckedBranches
+check-constructor-branches fuel checked Γ (constructor ∷ rest) motive alternatives =
+  branch-for (constructor-id constructor) alternatives
+    | Nothing → Left (MissingBody (constructor-id constructor))
+    | Just body →
+        check-constructor-branch fuel checked Γ constructor motive body
+          | Left err → Left (InvalidBody (constructor-id constructor) err)
+          | Right witness → do
+              tail ← check-constructor-branches fuel checked Γ rest motive alternatives
+              Right (MoreCheckedBranches witness tail)
+
+| This entrypoint checks the actual inventory, not just the supplied arms.
+| General indexed omissions still need impossibility witnesses and are
+| delegated to IndexedCoverage; no branch is dropped here by default.
+
+
+;;; IV. Exact source inventory validation precedes proof-producing checking
+
+| A complete typed telescope is stronger than a list of valid-looking arms:
+| the source must neither duplicate an identifier nor supply a foreign arm.
+| An indexed omission must instead be justified through IndexedCoverage.
+check-exact-branches : (fuel : Nat) →
+                       (checked : CheckedSignature Σ) →
+                       (Γ : Context n) →
+                       (constructors : List (Constructor n)) →
+                       (motive : Term (S n)) →
+                       (alternatives : List (Nat, Term n)) →
+                       Either BranchError
+                         (CheckedBranchTelescope Σ Γ constructors motive)
+check-exact-branches fuel checked Γ constructors motive alternatives =
+  exact-coverage (constructor-identifiers constructors) alternatives
+    | Left err → Left (InvalidCoverage err)
+    | Right _ → check-constructor-branches fuel checked Γ constructors motive alternatives

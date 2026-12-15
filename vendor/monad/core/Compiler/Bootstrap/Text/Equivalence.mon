@@ -1,0 +1,258 @@
+;;; Equivalence.mon --- Source-directed alpha equivalence for one-block word code
+
+:author Laluxx
+:version 0.18.0
+:keywords compiler translation-validation alpha-equivalence provenance
+
+;;; Commentary:
+
+| The untrusted text lowerer emits canonical binder IDs starting at zero.
+| Original Agda-Core-annotated source may use *different* IDs and a
+| different single block number. A syntactic numeric-ID comparison would
+| incorrectly reject alpha-renamings, but accepting only matching operation
+| names would permit changing the program's meaning.
+|
+| This module independently checks a bijection for parameters and local
+| binders, in instruction order. Each operand must refer to an already
+| related binder; literals, primitive operands, operation tags, foreign
+| ABI and return uses are matched exactly. An original CFG with branches,
+| phi block parameters, traps, extra blocks or erased arguments outside the
+| word-only fragment is rejected, not misrepresented as source text.
+|
+| This is a finite translation validation check, not a kernel theorem.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.EffectSSA
+import Compiler.Frontend.Kernel.Source
+import Compiler.Frontend.Kernel.Driver
+
+module Compiler.Bootstrap.Text.Equivalence where
+
+
+;;; I. Nominal maps keep params and locals distinct despite their Nat IDs
+
+data IndexPair :: Set
+  Indices : Nat → Nat → IndexPair
+
+text-index : IndexPair → Nat
+text-index (Indices text _) = text
+
+core-index : IndexPair → Nat
+core-index (Indices _ core) = core
+
+find-core-index : Nat → List IndexPair → Maybe Nat
+find-core-index _ [] = Nothing
+find-core-index name (entry ∷ rest) =
+  if name == text-index entry then Just (core-index entry)
+  else find-core-index name rest
+
+find-text-index : Nat → List IndexPair → Maybe Nat
+find-text-index _ [] = Nothing
+find-text-index name (entry ∷ rest) =
+  if name == core-index entry then Just (text-index entry)
+  else find-text-index name rest
+
+new-bijection-entry? : Nat → Nat → List IndexPair → Bool
+new-bijection-entry? text core entries =
+  find-core-index text entries
+    | Just _ = False
+    | Nothing = find-text-index core entries
+        | Just _ = False
+        | Nothing = True
+
+
+data AlphaEnvironment :: Set
+  Alpha : List IndexPair → List IndexPair → AlphaEnvironment
+
+environment-parameters : AlphaEnvironment → List IndexPair
+environment-parameters (Alpha parameters _) = parameters
+
+environment-locals : AlphaEnvironment → List IndexPair
+environment-locals (Alpha _ locals) = locals
+
+extend-local : RuntimeBinder → RuntimeBinder → AlphaEnvironment →
+               Maybe AlphaEnvironment
+extend-local text original (Alpha params locals) =
+  if not (runtime-type=? (binder-representation text)
+                         (binder-representation original))
+  then Nothing
+  else let left = binder-identity text in
+       let right = binder-identity original in
+       if new-bijection-entry? left right locals
+       then Just (Alpha params (Indices left right ∷ locals))
+       else Nothing
+
+
+;;; II. Parameters are paired by ABI position with no implicit permutation
+
+alpha-parameters : List RuntimeParameter → List RuntimeParameter →
+                   List IndexPair → Maybe AlphaEnvironment
+alpha-parameters [] [] reversed = Just (Alpha reversed [])
+alpha-parameters (left ∷ rest) (right ∷ remaining) reversed =
+  let text = parameter-identity left in
+  let original = parameter-identity right in
+  if runtime-type=? (parameter-representation left)
+                    (parameter-representation right) and
+     new-bijection-entry? text original reversed
+  then alpha-parameters rest remaining (Indices text original ∷ reversed)
+  else Nothing
+alpha-parameters _ _ _ = Nothing
+
+
+;;; III. The relation on atoms uses the *source* namespace of the operand
+
+alpha-atom? : AlphaEnvironment → RuntimeAtom → RuntimeAtom → Bool
+alpha-atom? (Alpha params _) (ParamAtom text) (ParamAtom original) =
+  find-core-index text params
+    | Just stored = stored == original
+    | Nothing = False
+alpha-atom? (Alpha _ locals) (LocalAtom text) (LocalAtom original) =
+  find-core-index text locals
+    | Just stored = stored == original
+    | Nothing = False
+alpha-atom? _ (LiteralAtom left) (LiteralAtom right) =
+  integer-equal left right
+alpha-atom? _ _ _ = False
+
+alpha-atoms? : AlphaEnvironment → List RuntimeAtom → List RuntimeAtom → Bool
+alpha-atoms? _ [] [] = True
+alpha-atoms? env (a ∷ rest) (b ∷ remaining) =
+  alpha-atom? env a b and alpha-atoms? env rest remaining
+alpha-atoms? _ _ _ = False
+
+
+;;; IV. Semantically exact instruction correspondence, then binder extension
+
+alpha-instruction : AlphaEnvironment → RuntimeInstruction →
+                    RuntimeInstruction → Maybe AlphaEnvironment
+alpha-instruction env (HPrimitive left operation arguments)
+                      (HPrimitive right originalOperation originals) =
+  if operation-equal operation originalOperation and
+     alpha-atoms? env arguments originals
+  then extend-local left right env
+  else Nothing
+alpha-instruction env (HCall left name arguments)
+                      (HCall right originalName originals) =
+  if primStringEquality name originalName and
+     alpha-atoms? env arguments originals
+  then extend-local left right env
+  else Nothing
+alpha-instruction _ _ _ = Nothing
+
+alpha-instructions : AlphaEnvironment → List RuntimeInstruction →
+                     List RuntimeInstruction → Maybe AlphaEnvironment
+alpha-instructions env [] [] = Just env
+alpha-instructions env (instruction ∷ rest) (original ∷ remaining) =
+  alpha-instruction env instruction original
+    | Nothing = Nothing
+    | Just extended = alpha-instructions extended rest remaining
+alpha-instructions _ _ _ = Nothing
+
+
+;;; V. Foreign ABI is an unordered *set*, but must be duplicate-free
+
+foreign-contract-equal? : RuntimeForeign → RuntimeForeign → Bool
+foreign-contract-equal? left right =
+  primStringEquality (foreign-name left) (foreign-name right) and
+  runtime-type=? (foreign-result left) (foreign-result right) and
+  type-sequences-equal? (foreign-arguments left) (foreign-arguments right)
+
+type-sequences-equal? : List RuntimeType → List RuntimeType → Bool
+type-sequences-equal? [] [] = True
+type-sequences-equal? (left ∷ rest) (right ∷ remaining) =
+  runtime-type=? left right and type-sequences-equal? rest remaining
+type-sequences-equal? _ _ = False
+
+find-named-foreign : String → List RuntimeForeign → Maybe RuntimeForeign
+find-named-foreign _ [] = Nothing
+find-named-foreign name (foreign ∷ rest) =
+  if primStringEquality name (foreign-name foreign)
+  then Just foreign
+  else find-named-foreign name rest
+
+foreign-names-unique? : List RuntimeForeign → Bool
+foreign-names-unique? [] = True
+foreign-names-unique? (foreign ∷ rest) =
+  find-named-foreign (foreign-name foreign) rest
+    | Just _ = False
+    | Nothing = foreign-names-unique? rest
+
+foreign-contracts-contained? : List RuntimeForeign → List RuntimeForeign →
+                               Bool
+foreign-contracts-contained? [] _ = True
+foreign-contracts-contained? (foreign ∷ rest) originals =
+  find-named-foreign (foreign-name foreign) originals
+    | Nothing = False
+    | Just original = foreign-contract-equal? foreign original and
+        foreign-contracts-contained? rest originals
+
+alpha-foreigns? : List RuntimeForeign → List RuntimeForeign → Bool
+alpha-foreigns? text original =
+  length text == length original and
+  foreign-names-unique? text and foreign-names-unique? original and
+  foreign-contracts-contained? text original and
+  foreign-contracts-contained? original text
+
+
+;;; VI. The only supported original shape has exactly one entry basic block
+
+alpha-single-entry? : RuntimeFunction → RuntimeFunction → Bool
+alpha-single-entry? text original =
+  runtime-blocks text
+    | [HBlock textBlock [] instructions (HReturn returned)] =
+        runtime-blocks original
+          | [HBlock originalBlock [] originals (HReturn expected)] =
+              if not (textBlock == runtime-entry text and
+                      originalBlock == runtime-entry original)
+              then False
+              else alpha-parameters (runtime-parameters text)
+                                    (runtime-parameters original) []
+                | Nothing = False
+                | Just initial =
+                    alpha-instructions initial instructions originals
+                      | Nothing = False
+                      | Just complete = alpha-atom? complete returned expected
+          | _ = False
+    | _ = False
+
+alpha-runtime-function? : RuntimeFunction → RuntimeFunction → Bool
+alpha-runtime-function? text original =
+  primStringEquality (runtime-owner text) (runtime-owner original) and
+  runtime-type=? (runtime-result text) (runtime-result original) and
+  alpha-foreigns? (runtime-foreigns text) (runtime-foreigns original) and
+  alpha-single-entry? text original
+
+
+;;; VII. Explicit finite relation, never confused with Agda Core typing
+
+data AlphaComparison :: Set
+  AlphaCandidate : String → Nat → Nat → AlphaComparison
+
+compare-alpha-source : RuntimeFunction → RuntimeFunction →
+                       Maybe AlphaComparison
+compare-alpha-source text original =
+  if alpha-runtime-function? text original
+  then Just (AlphaCandidate (runtime-owner original)
+    (length (runtime-parameters original))
+    (runtime-program-instruction-count (runtime-blocks original)))
+  else Nothing
+
+
+;;; The preservation obligation is intentionally not marked as a theorem:
+| Suppose `source` is original Core-backed source and `lowered` is produced
+| by the textual elaborator. If alpha-runtime-function? lowered (erase source)
+| succeeds, then the one-block RuntimeHIR transition semantics should be
+| equivariant under the induced parameter/local renaming, for every matching
+| machine-word argument vector. Prove this by induction over instruction
+| lists, including HCall trace preservation, after a native kernel compiler
+| is available. A Bool comparison is *not* that proof.

@@ -1,0 +1,99 @@
+;;; MachineAgreement.mon --- Do not confuse evaluation with proof authority
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core evaluator agreement conversion derivations
+
+;;; Commentary:
+
+ A successful machine evaluation is a computational observation. We compare
+ it with the separately constructed reduction derivation from Cycle 67.
+ Only the derivation, after an exact indexed equality pattern, can enter
+ the proof-producing checker. An evaluator mismatch rejects the request;
+ neither a hash nor a Boolean equality is a trusted conversion witness.
+
+ The computational paths may use different step counts. Both budgets are
+ explicit, and either exhaustion produces a distinct failure.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.ConversionEvidence
+import Syntax.Agda.Core.Reduce.Machine
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.Converter
+
+module Syntax.Agda.Core.Checkers.MachineAgreement where
+
+
+;;; I. Agreement is checked, not asserted
+
+data AgreementError :: Set
+  EvaluatorExhausted : AgreementError
+  WitnessExhausted   : AgreementError
+  EvaluationMismatch : AgreementError
+
+data AgreedHead :: (Σ : Signature k) → (Γ : Context n) → (t : Term n) → Set
+  Agreed : (result : Term n) → ReductionPath Σ Γ t result → AgreedHead Σ Γ t
+
+agree-head : (machine-fuel proof-fuel : Nat) →
+             (valid : CheckedSignature Σ) → (Γ : Context n) → (t : Term n) →
+             Either AgreementError (AgreedHead Σ Γ t)
+agree-head machine-fuel proof-fuel valid Γ t =
+  head-normalize machine-fuel valid n t
+    | Left _ → Left EvaluatorExhausted
+    | Right observed →
+        head-evidence proof-fuel valid Γ t
+          | Left _ → Left WitnessExhausted
+          | Right (Head justified path) →
+              same-scoped observed justified
+                | Just refl → Right (Agreed justified path)
+                | Nothing   → Left EvaluationMismatch
+
+
+;;; II. A trusted conversion can only come from the earlier derivation
+
+data AgreedConversion :: (Σ : Signature k) → (Γ : Context n) → (t : Term n) → Set
+  VerifiedConversion : (result : Term n) → Converts Σ Γ t result → AgreedConversion Σ Γ t
+
+agreed-conversion : AgreedHead Σ Γ t → AgreedConversion Σ Γ t
+agreed-conversion (Agreed result path) =
+  VerifiedConversion result (path-conversion path)
+
+| Neither agree-head nor agreed-conversion takes a raw Signature or an
+| untrusted synthetic HasType constructor. A caller cannot force a match
+| by supplying the expected normal form; both sides are computed anew.
+
+
+;;; III. Optional conservative gate before proof-producing conversion
+
+| The underlying conversion checker remains the ONLY constructor of the
+| returned Converts result. Machine conformance is additional rejection,
+| not an unchecked proof-coercion from normalization.
+convert-with-machine : (machine-fuel proof-fuel : Nat) →
+                       (valid : CheckedSignature Σ) → (Γ : Context n) →
+                       (a b : Term n) →
+                       Either AgreementError (Converts Σ Γ a b)
+convert-with-machine machine-fuel proof-fuel valid Γ a b = do
+  _ ← agree-head machine-fuel proof-fuel valid Γ a
+  _ ← agree-head machine-fuel proof-fuel valid Γ b
+  convert-evidence proof-fuel valid Γ a b
+    | Right proof → Right proof
+    | Left _      → Left WitnessExhausted
+
+
+tests
+  :cycle92-j-proof-alias:
+  assert-eq (match (agree-head 8 8 CheckedNil Empty
+    (ElimJ Unit Trivial Unit Trivial Trivial
+      (Ascribe (Refl Unit Trivial) (Equal Unit Trivial Trivial)))) with
+      | Right (Agreed Trivial
+          (PathStep (ConvJPath ConvAscription)
+            (PathStep ConvJ PathRefl))) → True
+      | _ → False) True
+    "The independent evaluator agrees with proof-carrying J path reduction"
+  :cycle92-j-proof-alias:

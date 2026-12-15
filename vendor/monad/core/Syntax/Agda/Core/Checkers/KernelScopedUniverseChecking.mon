@@ -1,0 +1,309 @@
+;;; KernelScopedUniverseChecking.mon --- Replay scoped levels before kernel admission
+
+:author Laluxx
+:version 0.1.0
+:keywords universe-solving scoped-metas closed-kernel original-ledger transactional
+
+;;; Commentary:
+
+  The supplied acyclic Horn solver is reused, including original symbolic
+  ledger replay. This boundary adds contextual support checks, explicit closed
+  rigid arguments, proof-indexed closing of SCExpr and independent native typing.
+  Equal numeric arguments do not identify distinct rigid parameter scopes.
+
+  A proposal is replayed against CURRENT input and policy, not its own receipt.
+  Every original constraint is then replayed with closed LevelEquality or
+  ClosedLevelBelow evidence. Solver status alone constructs no typing rule.
+  A failed candidate or exhausted fuel is not an impossibility theorem.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Equality
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.LevelSemantics
+import Syntax.Agda.Core.Syntax.ScopedUniverseClosing
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelScopedUniverseAdmission
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Logic.Derivation.LevelConstraints
+import Logic.Derivation.Universe.Polynomial
+import Logic.Derivation.Universe.Constraints
+import Logic.Derivation.Universe.Solver
+import Logic.Derivation.Universe.Elaboration
+
+module Syntax.Agda.Core.Checkers.KernelScopedUniverseChecking where
+
+
+;;; I. Failures distinguish solving, scope, closing and kernel replay
+
+data ScopedUniverseError :: Set
+  ScopeNoFuel : ScopedUniverseError
+  ScopeUnknownMeta : Nat → ScopedUniverseError
+  ScopeUnknownRigid : ScopedUniverseError
+  ScopeEscapingMeta : Nat → ScopedUniverseError
+  ScopeInvalidArguments : ScopedUniverseError
+  ScopeMalformedMetas : ScopedUniverseError
+  ScopeMalformedProposal : ScopedUniverseError
+  ScopeUnconstrainedMetas : List Nat → ScopedUniverseError
+  ScopeConstraintCompile : CompileError → ScopedUniverseError
+  ScopeSolverRejected : UniverseOutcome → ScopedUniverseError
+  ScopeClosingRejected : UniverseClosingError → ScopedUniverseError
+  ScopeConstraintRejected : ConstraintOrigin → ScopedUniverseError
+  ScopeContextRejected : NativeCheckError → ScopedUniverseError
+  ScopeTypingRejected : NativeCheckError → ScopedUniverseError
+  ScopeWrongContext : ScopedUniverseError
+  ScopeWrongTerm : ScopedUniverseError
+  ScopeWrongType : ScopedUniverseError
+
+
+;;; II. Symbolic scopes are checked before numeric rigid instantiation
+
+check-declared-universe-metas : List Nat → List ScopedUniverseMeta →
+  Either ScopedUniverseError Bool
+check-declared-universe-metas [] _ = Right True
+check-declared-universe-metas [id|rest] metas =
+  find-universe-meta id metas
+    | Nothing → Left (ScopeUnknownMeta id)
+    | Just _ → check-declared-universe-metas rest metas
+
+
+check-symbolic-levels-scope : List RigidUniverseArgument → List ScopedUniverseMeta →
+  Level → Level → Either ScopedUniverseError Bool
+check-symbolic-levels-scope rigids metas a b =
+  polynomial-of a
+    | Left _ → Left ScopeUnknownRigid
+    | Right left →
+        polynomial-of b
+          | Left _ → Left ScopeUnknownRigid
+          | Right right →
+              universe-names-in? (rigid-support left) (rigid-argument-names rigids) and
+                universe-names-in? (rigid-support right) (rigid-argument-names rigids)
+                | False → Left ScopeUnknownRigid
+                | True → check-declared-universe-metas
+                    (merge-nats (flexible-support left) (flexible-support right)) metas
+
+
+check-symbolic-constraint-scope : List RigidUniverseArgument → List ScopedUniverseMeta →
+  SourcedConstraint → Either ScopedUniverseError Bool
+check-symbolic-constraint-scope rigids metas (Stated _ (SameLevel a b)) =
+  check-symbolic-levels-scope rigids metas a b
+check-symbolic-constraint-scope rigids metas (Stated _ (BelowLevel a b)) =
+  check-symbolic-levels-scope rigids metas a b
+
+
+check-symbolic-constraint-scopes : List RigidUniverseArgument → List ScopedUniverseMeta →
+  List SourcedConstraint → Either ScopedUniverseError Bool
+check-symbolic-constraint-scopes _ _ [] = Right True
+check-symbolic-constraint-scopes rigids metas [request|rest] =
+  check-symbolic-constraint-scope rigids metas request
+    | Left err → Left err
+    | Right _ → check-symbolic-constraint-scopes rigids metas rest
+
+
+check-symbolic-binding-scopes : List ScopedUniverseMeta → List GroundBinding →
+  Either ScopedUniverseError Bool
+check-symbolic-binding-scopes _ [] = Right True
+check-symbolic-binding-scopes metas [(id ↦ᵘ polynomial)|rest] =
+  find-universe-meta id metas
+    | Nothing → Left (ScopeUnknownMeta id)
+    | Just allowed →
+        universe-names-in? (rigid-support polynomial) allowed
+          | False → Left (ScopeEscapingMeta id)
+          | True → check-symbolic-binding-scopes metas rest
+
+
+validate-universe-scopes : (rigids : List RigidUniverseArgument) →
+  (metas : List ScopedUniverseMeta) → (bindings : List GroundBinding) →
+  Either ScopedUniverseError (universe-scopes? rigids metas bindings ≡ True)
+validate-universe-scopes rigids metas bindings =
+  check-symbolic-binding-scopes metas bindings
+    | Left err → Left err
+    | Right _ →
+        true-comparison (universe-scopes? rigids metas bindings)
+          | Nothing → Left ScopeMalformedProposal
+          | Just checked → Right checked
+
+
+;;; III. Defaulting is visible and the complete active meta context is retained
+
+prepare-scoped-universe-ledger : LevelPolicy → List RigidUniverseArgument →
+  List ScopedUniverseMeta → List SourcedConstraint → Context n → Term n → Term n →
+  Either ScopedUniverseError (List SourcedConstraint)
+prepare-scoped-universe-ledger policy rigids metas input sourceΓ source sourceType =
+  rigid-arguments-scoped? [] rigids
+    | False → Left ScopeInvalidArguments
+    | True →
+        universe-metas-scoped? [] (rigid-argument-names rigids) metas
+          | False → Left ScopeMalformedMetas
+          | True →
+              check-declared-universe-metas
+                (merge-nats (context-universe-metas sourceΓ)
+                  (merge-nats (scoped-universe-metas source) (scoped-universe-metas sourceType))) metas
+                | Left err → Left err
+                | Right _ →
+                    check-symbolic-constraint-scopes rigids metas input
+                      | Left err → Left err
+                      | Right _ →
+                          input-metas input
+                            | Left err → Left (ScopeConstraintCompile err)
+                            | Right constrained →
+                                let missing = filter (λ id → not (contains? id constrained))
+                                      (universe-meta-ids metas)
+                                in case-default policy input missing
+                                  | Left err → Left (ScopeConstraintCompile err)
+                                  | Right (prepared, []) → Right prepared
+                                  | Right (_, unknown) → Left (ScopeUnconstrainedMetas unknown)
+
+
+;;; IV. Closed constraint replay returns original indexed derivations
+
+replay-closed-constraint : (fuel : Nat) → (rigids : List RigidUniverseArgument) →
+  (bindings : List GroundBinding) → (request : SourcedConstraint) →
+  Either ScopedUniverseError (ClosedUniverseConstraint rigids bindings request)
+replay-closed-constraint fuel rigids bindings (Stated origin (SameLevel a b)) =
+  close-universe-level fuel rigids bindings a
+    | Left err → Left (ScopeClosingRejected err)
+    | Right (UniverseLevelClosed left _ lp _) →
+        close-universe-level fuel rigids bindings b
+          | Left err → Left (ScopeClosingRejected err)
+          | Right (UniverseLevelClosed right _ rp _) →
+              level-equality left right
+                | Nothing → Left (ScopeConstraintRejected origin)
+                | Just same → Right (ClosedUniverseEquality lp rp same)
+replay-closed-constraint fuel rigids bindings (Stated origin (BelowLevel a b)) =
+  close-universe-level fuel rigids bindings a
+    | Left err → Left (ScopeClosingRejected err)
+    | Right (UniverseLevelClosed left _ lp _) →
+        close-universe-level fuel rigids bindings b
+          | Left err → Left (ScopeClosingRejected err)
+          | Right (UniverseLevelClosed right _ rp _) →
+              closed-level-below left right
+                | Nothing → Left (ScopeConstraintRejected origin)
+                | Just ordered → Right (ClosedUniverseInequality lp rp ordered)
+
+
+replay-closed-constraints : (fuel : Nat) → (rigids : List RigidUniverseArgument) →
+  (bindings : List GroundBinding) → (input : List SourcedConstraint) →
+  Either ScopedUniverseError (ClosedUniverseConstraints rigids bindings input)
+replay-closed-constraints _ _ _ [] = Right ClosedUniverseEnd
+replay-closed-constraints Z _ _ _ = Left ScopeNoFuel
+replay-closed-constraints (S fuel) rigids bindings [request|rest] =
+  replay-closed-constraint fuel rigids bindings request
+    | Left err → Left err
+    | Right first →
+        replay-closed-constraints fuel rigids bindings rest
+          | Left err → Left err
+          | Right tail → Right (ClosedUniverseTake first tail)
+
+
+;;; V. Rebuild everything from the current request, even for a supplied proposal
+
+replay-scoped-universe-proposal : (solveFuel closeFuel checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (rigids : List RigidUniverseArgument) →
+  (metas : List ScopedUniverseMeta) → (policy : LevelPolicy) →
+  (input : List SourcedConstraint) → (sourceΓ : Context n) →
+  (source sourceType : Term n) → (proposal : GroundEnvironment) →
+  Either ScopedUniverseError
+    (SomeScopedUniverseTyping kernel rigids metas policy input sourceΓ source sourceType)
+replay-scoped-universe-proposal solveFuel closeFuel checkFuel kernel rigids metas policy
+    input sourceΓ source sourceType proposal =
+  prepare-scoped-universe-ledger policy rigids metas input sourceΓ source sourceType
+    | Left err → Left err
+    | Right prepared →
+        recheck-candidate solveFuel prepared proposal
+          | UniversesAccepted validated _ _ →
+              | Canonicalize only AFTER whole-proposal replay: sorting first
+              | could erase duplicate assignments through insert-binding.
+              let Ground bindings = canonical-environment validated
+              in validate-universe-scopes rigids metas bindings
+                | Left err → Left err
+                | Right scopes →
+                    replay-closed-constraints closeFuel rigids bindings input
+                      | Left err → Left err
+                      | Right originalConstraints →
+                          replay-closed-constraints closeFuel rigids bindings prepared
+                            | Left err → Left err
+                            | Right preparedConstraints →
+                                close-universe-context closeFuel rigids bindings sourceΓ
+                                  | Left err → Left (ScopeClosingRejected err)
+                                  | Right (UniverseContextClosed closedΓ contextProof) →
+                                      close-universe-term closeFuel rigids bindings source
+                                        | Left err → Left (ScopeClosingRejected err)
+                                        | Right (UniverseTermClosed result termProof) →
+                                            close-universe-term closeFuel rigids bindings sourceType
+                                              | Left err → Left (ScopeClosingRejected err)
+                                              | Right (UniverseTermClosed A typeProof) →
+                                                  check-native-context checkFuel kernel closedΓ
+                                                    | Left err → Left (ScopeContextRejected err)
+                                                    | Right valid →
+                                                        check-native-term checkFuel kernel closedΓ result A
+                                                          | Left err → Left (ScopeTypingRejected err)
+                                                          | Right (NativeDone typed) →
+                                                              Right (ScopedUniverseTypingFound closedΓ result A
+                                                                (ScopedUniverseTyped prepared bindings scopes
+                                                                  originalConstraints preparedConstraints contextProof
+                                                                  termProof typeProof valid typed))
+          | outcome → Left (ScopeSolverRejected outcome)
+
+
+solve-scoped-universe-typing : (solveFuel closeFuel checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (rigids : List RigidUniverseArgument) →
+  (metas : List ScopedUniverseMeta) → (policy : LevelPolicy) →
+  (input : List SourcedConstraint) → (sourceΓ : Context n) →
+  (source sourceType : Term n) → Either ScopedUniverseError
+    (SomeScopedUniverseTyping kernel rigids metas policy input sourceΓ source sourceType)
+solve-scoped-universe-typing solveFuel closeFuel checkFuel kernel rigids metas policy
+    input sourceΓ source sourceType =
+  prepare-scoped-universe-ledger policy rigids metas input sourceΓ source sourceType
+    | Left err → Left err
+    | Right prepared →
+        solve-universes solveFuel prepared
+          | UniversesAccepted proposal _ _ →
+              replay-scoped-universe-proposal solveFuel closeFuel checkFuel kernel rigids metas policy
+                input sourceΓ source sourceType proposal
+          | outcome → Left (ScopeSolverRejected outcome)
+
+
+;;; VI. Compiler goals demand exact context, term and type endpoints
+
+same-universe-context : (Γ Δ : Context n) → Maybe (Γ ≡ Δ)
+same-universe-context Empty Empty = Just refl
+same-universe-context (Extend Γ A) (Extend Δ B) =
+  same-universe-context Γ Δ
+    | Nothing → Nothing
+    | Just refl →
+        same-scoped A B
+          | Nothing → Nothing
+          | Just refl → Just refl
+
+
+replay-exact-scoped-universe : (solveFuel closeFuel checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (rigids : List RigidUniverseArgument) →
+  (metas : List ScopedUniverseMeta) → (policy : LevelPolicy) →
+  (input : List SourcedConstraint) → (sourceΓ expectedΓ : Context n) →
+  (source sourceType expected expectedType : Term n) → Either ScopedUniverseError
+    (CheckedScopedUniverseTyping kernel rigids metas policy input sourceΓ expectedΓ
+      source sourceType expected expectedType)
+replay-exact-scoped-universe solveFuel closeFuel checkFuel kernel rigids metas policy
+    input sourceΓ expectedΓ source sourceType expected expectedType =
+  solve-scoped-universe-typing solveFuel closeFuel checkFuel kernel rigids metas policy
+    input sourceΓ source sourceType
+    | Left err → Left err
+    | Right (ScopedUniverseTypingFound closedΓ result A proof) →
+        same-universe-context closedΓ expectedΓ
+          | Nothing → Left ScopeWrongContext
+          | Just refl →
+              same-scoped result expected
+                | Nothing → Left ScopeWrongTerm
+                | Just refl →
+                    same-scoped A expectedType
+                      | Nothing → Left ScopeWrongType
+                      | Just refl → Right proof
+
+;;; KernelScopedUniverseChecking.mon ends here

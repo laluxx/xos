@@ -1,0 +1,234 @@
+;;; PrefixCertificate.mon --- Replay every weighted carry-chain prefix
+
+:author Laluxx
+:version 0.20.0
+:keywords compiler ripple invariant prefix trace carry proof diagnostic
+
+;;; Commentary:
+
+| The universal ripple theorem is a proof over structural evidence.  This
+| module complements it with a finite, independently audited prefix trace.
+| It uses the EXISTING AdderInduction.trace-adder and each actual Carry step.
+| No second full-adder, register map or Word64 implementation is created.
+|
+| For every processed k-bit prefix, verify:
+|
+|    value(prefix x) + value(prefix y) + inputCarry
+|      = value(prefix sum) + 2^k · carryAfterK.
+|
+| A wrong carry that later happens to cancel cannot pass this prefix test.
+| The checker reports the earliest failed prefix and does not mistake an
+| observed equality of Nat values for a kernel-generated proof term.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.AdderInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.RippleComplete
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.PrefixCertificate where
+
+
+;;; I. Little-endian finite prefixes, with explicit width handling
+
+prefix-bits : Nat → Wires → Wires
+prefix-bits Z _ = []
+prefix-bits (S _) [] = []
+prefix-bits (S n) (bit ∷ rest) = bit ∷ prefix-bits n rest
+
+prefix-bits-zero : (xs : Wires) → prefix-bits 0 xs ≡ []
+prefix-bits-zero xs = refl
+
+prefix-bits-successor : (n : Nat) → (bit : Wire) → (rest : Wires) →
+  prefix-bits (S n) (bit ∷ rest) ≡ bit ∷ prefix-bits n rest
+prefix-bits-successor n bit rest = refl
+
+prefix-bits-of-total : (xs : Wires) →
+  prefix-bits (length xs) xs ≡ xs
+prefix-bits-of-total [] = refl
+prefix-bits-of-total (x ∷ xs) =
+  cong (λ rest → x ∷ rest) (prefix-bits-of-total xs)
+
+
+;;; II. Read the original AdderPrefix's carry and emitted sum bits
+
+prefix-start : AdderPrefix → Wire
+prefix-start (DonePrefix carry) = carry
+prefix-start (BitPrefix _ _ carry _ _ _) = carry
+
+trace-produced-bits : AdderPrefix → Wires
+trace-produced-bits (DonePrefix _) = []
+trace-produced-bits (BitPrefix _ _ _ sum _ tail) =
+  sum ∷ trace-produced-bits tail
+
+trace-carry-after : Nat → AdderPrefix → Maybe Wire
+trace-carry-after Z trace = Just (prefix-start trace)
+trace-carry-after (S _) (DonePrefix _) = Nothing
+trace-carry-after (S n) (BitPrefix _ _ _ _ _ tail) =
+  trace-carry-after n tail
+
+trace-produced-prefix : Nat → AdderPrefix → Wires
+trace-produced-prefix n trace = prefix-bits n (trace-produced-bits trace)
+
+trace-start-carry-agrees : Wire → AdderPrefix → Bool
+trace-start-carry-agrees input trace = input == prefix-start trace
+
+
+;;; III. Prefix-invariant comparison never lifts Booleans into proofs
+
+data PrefixFailure :: Set
+  PrefixInputRejected : AdderFault → PrefixFailure
+  WrongStartCarry : PrefixFailure
+  WrongInputTrace : PrefixFailure
+  PrefixOverrun : Nat → PrefixFailure
+  PrefixFailed : Nat → Nat → Nat → PrefixFailure
+  IncorrectFinalCarry : PrefixFailure
+  IncorrectOutputVector : PrefixFailure
+  ForgedPrefixClaim : PrefixFailure
+
+data PrefixObservation :: Set
+  PrefixChecked : Nat → Nat → Nat → Nat → Nat → PrefixObservation
+
+prefix-index : PrefixObservation → Nat
+prefix-index (PrefixChecked index _ _ _ _) = index
+
+prefix-left-total : PrefixObservation → Nat
+prefix-left-total (PrefixChecked _ left _ _ _) = left
+
+prefix-right-total : PrefixObservation → Nat
+prefix-right-total (PrefixChecked _ _ right _ _) = right
+
+prefix-output-total : PrefixObservation → Nat
+prefix-output-total (PrefixChecked _ _ _ output _) = output
+
+prefix-carry-total : PrefixObservation → Nat
+prefix-carry-total (PrefixChecked _ _ _ _ carry) = carry
+
+observe-prefix : Nat → Wire → Wires → Wires → AdderPrefix →
+                 Either PrefixFailure PrefixObservation
+observe-prefix index input xs ys trace =
+  trace-carry-after index trace
+    | Nothing = Left (PrefixOverrun index)
+    | Just carry =
+        value-little (prefix-bits index xs)
+          | leftValue
+            | value-little (prefix-bits index ys)
+              | rightValue
+                | value-little (trace-produced-prefix index trace)
+                  | outputValue
+                    | leftValue + rightValue + input /=
+                        outputValue + radix-two index * carry =
+                        Left (PrefixFailed index
+                                (leftValue + rightValue + input)
+                                (outputValue + radix-two index * carry))
+                    | otherwise =
+                        Right (PrefixChecked index leftValue
+                                 rightValue outputValue carry)
+
+
+;;; IV. Exact prefix report, including the first failing position
+
+data PrefixReport :: Set
+  CertifiedPrefixes : Wire → Wires → Wires → AdderPrefix →
+                      List PrefixObservation → PrefixReport
+
+report-steps : PrefixReport → List PrefixObservation
+report-steps (CertifiedPrefixes _ _ _ _ steps) = steps
+
+report-trace : PrefixReport → AdderPrefix
+report-trace (CertifiedPrefixes _ _ _ trace _) = trace
+
+check-prefix-range : Nat → Nat → Wire → Wires → Wires → AdderPrefix →
+                     Either PrefixFailure (List PrefixObservation)
+check-prefix-range index Z input xs ys trace =
+  observe-prefix index input xs ys trace
+    | Left err = Left err
+    | Right observation = Right [observation]
+check-prefix-range index (S remaining) input xs ys trace =
+  observe-prefix index input xs ys trace
+    | Left err = Left err
+    | Right observation =
+        check-prefix-range (S index) remaining input xs ys trace
+          | Left err = Left err
+          | Right rest = Right (observation ∷ rest)
+
+check-all-prefixes : Wire → Wires → Wires →
+                     Either PrefixFailure PrefixReport
+check-all-prefixes input xs ys =
+  trace-adder input xs ys
+    | Left err = Left (PrefixInputRejected err)
+    | Right trace
+      | not (trace-start-carry-agrees input trace) =
+          Left WrongStartCarry
+      | not (trace-adder-readback input xs ys trace) =
+          Left WrongInputTrace
+      | otherwise =
+          check-prefix-range 0 (length xs) input xs ys trace
+            | Left err = Left err
+            | Right steps =
+                Right (CertifiedPrefixes input xs ys trace steps)
+
+
+;;; V. Independent readback for all generated observations
+
+prefix-observation-equal? : PrefixObservation → PrefixObservation → Bool
+prefix-observation-equal?
+  (PrefixChecked ia la ra oa ca) (PrefixChecked ib lb rb ob cb) =
+  ia == ib and la == lb and ra == rb and oa == ob and ca == cb
+
+prefix-observations-equal? :
+  List PrefixObservation → List PrefixObservation → Bool
+prefix-observations-equal? [] [] = True
+prefix-observations-equal? (a ∷ as) (b ∷ bs) =
+  prefix-observation-equal? a b and prefix-observations-equal? as bs
+prefix-observations-equal? _ _ = False
+
+prefix-report-readback : PrefixReport → Bool
+prefix-report-readback (CertifiedPrefixes input xs ys claimedTrace claimed) =
+  trace-adder input xs ys
+    | Left _ = False
+    | Right actualTrace
+      | not (trace-adder-readback input xs ys claimedTrace) = False
+      | otherwise =
+          check-prefix-range 0 (length xs) input xs ys actualTrace
+            | Left _ = False
+            | Right original =
+                prefix-observations-equal? original claimed and
+                trace-adder-readback input xs ys actualTrace
+
+
+;;; VI. Direct relationship to the original circuit output
+
+prefix-report-matches-circuit : PrefixReport → Bool
+prefix-report-matches-circuit (CertifiedPrefixes input xs ys trace _) =
+  add-wires-with-carry input xs ys
+    | Added sum outputCarry =
+        wires-equal? sum (trace-produced-bits trace) and
+        outputCarry == prefix-final-carry trace and
+        length sum == length xs and length xs == length ys
+
+prefix-report-accept : PrefixReport → Either PrefixFailure PrefixReport
+prefix-report-accept report
+  | not (prefix-report-readback report) = Left ForgedPrefixClaim
+  | not (prefix-report-matches-circuit report) =
+      Left IncorrectOutputVector
+  | otherwise = Right report
+
+
+;;; VII. Explicit boundary between a transcript and a universal theorem
+
+| The result of check-all-prefixes is an audited finite trace.  Its
+| acceptance does not establish a dependent equality for arbitrary
+| inputs.  That theorem lives in RippleComplete.ripple-induction and
+| requires actual BinaryWire and AdderSpine evidence.
+|
+| The prefix transcript is nevertheless useful at the compiler boundary:
+| if a selector, arithmetic lowering, or binary encoding stage changes
+| the nth sum bit or carry, the verifier names the earliest affected
+| prefix instead of merely reporting a different final Word64 value.

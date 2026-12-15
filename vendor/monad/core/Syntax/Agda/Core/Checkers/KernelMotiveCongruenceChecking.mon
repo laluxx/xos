@@ -1,0 +1,331 @@
+;;; KernelMotiveCongruenceChecking.mon --- Independent motive and branch replay
+
+:author   Laluxx
+:version  0.1.0
+:keywords Agda dependent motives canonical methods local kernel replay
+
+;;; Commentary:
+
+  This module is the constructive algorithm behind motive congruence.
+  It receives RAW cases, not allegedly verified case certificates.
+  Each operation is total for finite fuel; an exhausted check is neither
+  a proof of conversion nor a proof of inequivalence.
+
+  The original global signature is immutable. We independently synthesize
+  both native cases; verify their nominal family, scrutinee, and canonical
+  branch inventory; compare the motives UNDER THE FAMILY BINDER; then
+  transport every original branch goal with the same motive change.
+
+  This is strictly stronger than checking that the left and right methods
+  have the same names and syntax. Their dependent types need not be
+  syntactically the same: BranchGoal(c,P) ≡ BranchGoal(c,Q) must be proved,
+  while the very SAME method is separately checked at both goals.
+
+  A second algorithm composes motive conversion with Cycle 109's
+  pointwise method conversion. A third composes with Cycle 108's neutral
+  scrutinee comparison. No new trusted rule is introduced for these
+  compositions: KCTransitive and KKernelConversion provide the proofs.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelMotiveCongruence
+import Syntax.Agda.Core.Rules.KernelBranchCongruence
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+import Syntax.Agda.Core.Checkers.KernelBranchCongruenceChecking
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelMotiveCongruenceChecking where
+
+
+;;; I. Precise failure conditions (every positive result carries proofs)
+
+data MotiveEqualityError :: Set
+  MEOutOfFuel : MotiveEqualityError
+  MEContext : NativeCheckError → MotiveEqualityError
+  MESource : NativeCheckError → MotiveEqualityError
+  METarget : NativeCheckError → MotiveEqualityError
+  MENotNativeCase : MotiveEqualityError
+  MEDifferentScrutinee : MotiveEqualityError
+  MEDifferentFamily : MotiveEqualityError
+  MEDifferentArms : MotiveEqualityError
+  MEWrongOriginalInventory : MotiveEqualityError
+  MEWrongRequestedType : MotiveEqualityError
+  MEFamilyFormation : KernelSortError → MotiveEqualityError
+  MEMotiveFormation : NativeCheckError → MotiveEqualityError
+  MEMotiveComparison : DefinitionError → MotiveEqualityError
+  MEScrutineeTyping : NativeCheckError → MotiveEqualityError
+  MEBranchInventory : MotiveEqualityError
+  MEBranchNominal : MotiveEqualityError
+  MEBranchOld : NativeCheckError → MotiveEqualityError
+  MEBranchNew : NativeCheckError → MotiveEqualityError
+  MEBranchGoalFormation : NativeCheckError → MotiveEqualityError
+  MEBranchGoalComparison : DefinitionError → MotiveEqualityError
+  MEResultFormation : NativeCheckError → MotiveEqualityError
+  MEBranchComposition : BranchEqualityError → MotiveEqualityError
+  MENeutralComposition : BranchEqualityError → MotiveEqualityError
+
+
+;;; II. Canonical method transport is induction on ORIGINAL constructors
+
+| The recursive equation indexes the actual constructor inventory. A
+| forged method ID cannot inhabit the head obligation by arithmetic
+| coincidence: same-identifier must construct a propositional equality.
+check-motive-branch-telescope : (fuel depth whnfFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  KernelValidContext kernel Γ →
+  (constructors : List (Constructor n)) → (P Q : Term (S n)) →
+  (arms : List (Nat, Term n)) →
+  Either MotiveEqualityError
+    (KernelMotiveBranchPointwise kernel Γ constructors P Q arms)
+check-motive-branch-telescope Z _ _ _ _ _ _ _ _ _ = Left MEOutOfFuel
+check-motive-branch-telescope (S fuel) _ _ _ _ _ [] _ _ [] = Right KMBEnd
+check-motive-branch-telescope (S fuel) depth whnfFuel kernel Γ valid
+    (ctor ∷ rest) P Q ((id, method) ∷ methods) =
+  same-identifier id (constructor-id ctor)
+    | Nothing → Left MEBranchNominal
+    | Just refl →
+        let oldGoal = branch-goal n ctor P in
+        let newGoal = branch-goal n ctor Q in
+        native-sort fuel kernel Γ valid oldGoal
+          | Left err → Left (MEBranchGoalFormation err)
+          | Right (SortInKernel ℓ oldGoalProof) →
+              check-native fuel kernel Γ valid newGoal (U ℓ)
+                | Left err → Left (MEBranchGoalFormation err)
+                | Right (NativeDone newGoalProof) →
+                    check-native fuel kernel Γ valid method oldGoal
+                      | Left err → Left (MEBranchOld err)
+                      | Right (NativeDone oldMethod) →
+                          check-native fuel kernel Γ valid method newGoal
+                            | Left err → Left (MEBranchNew err)
+                            | Right (NativeDone newMethod) →
+                                check-kernel-definitional depth whnfFuel fuel
+                                  kernel Γ oldGoal newGoal (U ℓ)
+                                  | Left err → Left (MEBranchGoalComparison err)
+                                  | Right equality →
+                                      check-motive-branch-telescope fuel depth
+                                        whnfFuel kernel Γ valid rest P Q methods
+                                        | Left err → Left err
+                                        | Right tail →
+                                            Right (KMBTake method oldMethod
+                                              newMethod
+                                              (checked-definition-conversion equality)
+                                              tail)
+check-motive-branch-telescope (S fuel) _ _ _ _ _ _ _ _ _ =
+  Left MEBranchInventory
+
+
+;;; III. Motive equality UNDER THE FAMILY BINDER
+
+| The result is indexed by EXACTLY the two motives and the scrutinee.
+| A type equality under Γ,x:D does not become equality in Γ unless
+| the original scrutinee has separately been checked at D.
+check-motive-fibre : (fuel depth whnfFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  KernelValidContext kernel Γ → (family : Nat) →
+  (s : Term n) → (P Q : Term (S n)) →
+  Either MotiveEqualityError (CheckedMotiveFibre kernel Γ (Global family) P Q s)
+check-motive-fibre Z _ _ _ _ _ _ _ _ _ = Left MEOutOfFuel
+check-motive-fibre (S fuel) depth whnfFuel kernel Γ valid family s P Q =
+  check-kernel-global-sort fuel kernel Γ family
+    | Left err → Left (MEFamilyFormation err)
+    | Right (SortInKernel _ familyProof) →
+        let Γfamily = Extend Γ (Global family) in
+        let validFamily = KernelContextExtend valid familyProof in
+        check-native fuel kernel Γ valid s (Global family)
+          | Left err → Left (MEScrutineeTyping err)
+          | Right (NativeDone typedS) →
+              native-sort fuel kernel Γfamily validFamily P
+                | Left err → Left (MEMotiveFormation err)
+                | Right (SortInKernel ℓ typedP) →
+                    check-native fuel kernel Γfamily validFamily Q (U ℓ)
+                      | Left err → Left (MEMotiveFormation err)
+                      | Right (NativeDone typedQ) →
+                          check-kernel-definitional depth whnfFuel fuel
+                            kernel Γfamily P Q (U ℓ)
+                            | Left err → Left (MEMotiveComparison err)
+                            | Right eq →
+                                Right (MotiveFibreAccepted typedP typedQ
+                                  typedS (checked-definition-conversion eq))
+
+
+;;; IV. Two independent original case judgments, no trusted input proofs
+
+| The checked return value is indexed by the caller's REAL raw endpoints.
+| The source fibre P(s) is authoritative; the target Q(s) is retyped
+| through a checked KCMotiveInstantiation, never a syntactic rewrite.
+replay-motive-only : (fuel depth whnfFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (s : Term n) → (P Q : Term (S n)) →
+  (arms : List (Nat, Term n)) → (A : Term n) →
+  Either MotiveEqualityError
+    (CheckedMotiveCase kernel Γ (Case s P arms) (Case s Q arms) A)
+replay-motive-only Z _ _ _ _ _ _ _ _ _ = Left MEOutOfFuel
+replay-motive-only (S fuel) depth whnfFuel kernel Γ s P Q arms A =
+  check-native-context fuel kernel Γ
+    | Left err → Left (MEContext err)
+    | Right valid →
+        public-synth-native fuel kernel Γ (Case s P arms)
+          | Left err → Left (MESource err)
+          | Right (NativeInferred originalType (KNativeCase original)) →
+              same-scoped originalType A
+                | Nothing → Left MEWrongRequestedType
+                | Just refl →
+                    same-scoped (kernel-native-term original) (Case s P arms)
+                      | Nothing → Left MEWrongOriginalInventory
+                      | Just refl →
+                          public-synth-native fuel kernel Γ (Case s Q arms)
+                            | Left err → Left (METarget err)
+                            | Right (NativeInferred targetType (KNativeCase other)) →
+                                same-scoped targetType (instantiate n Q s)
+                                  | Nothing → Left MEWrongRequestedType
+                                  | Just refl →
+                                      same-scoped (kernel-native-term other)
+                                        (Case s Q arms)
+                                        | Nothing → Left MEWrongOriginalInventory
+                                        | Just refl →
+                                            same-scoped (kernel-native-scrutinee original)
+                                              (kernel-native-scrutinee other)
+                                              | Nothing → Left MEDifferentScrutinee
+                                              | Just refl →
+                                                  same-fields (kernel-native-branches original)
+                                                    (kernel-native-branches other)
+                                                    | Nothing → Left MEDifferentArms
+                                                    | Just refl →
+                                                        same-identifier (kernel-native-family original)
+                                                          (kernel-native-family other)
+                                                          | Nothing → Left MEDifferentFamily
+                                                          | Just refl →
+                                                              replay-motive-premises fuel depth whnfFuel
+                                                                kernel Γ valid s P Q arms A original other
+                                                                  refl refl refl refl refl
+                            | Right _ → Left MENotNativeCase
+          | Right _ → Left MENotNativeCase
+
+
+;;; V. Complete the proof from canonical case formation and branch goals
+
+replay-motive-premises : (fuel depth whnfFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  KernelValidContext kernel Γ → (s : Term n) →
+  (P Q : Term (S n)) → (arms : List (Nat, Term n)) →
+  (A : Term n) →
+  (original other : KernelNativeCase kernel Γ) →
+  kernel-native-term original ≡ Case s P arms →
+  kernel-native-term other ≡ Case s Q arms →
+  kernel-native-scrutinee original ≡ kernel-native-scrutinee other →
+  kernel-native-branches original ≡ kernel-native-branches other →
+  kernel-native-family original ≡ kernel-native-family other →
+  Either MotiveEqualityError
+    (CheckedMotiveCase kernel Γ (Case s P arms) (Case s Q arms) A)
+replay-motive-premises fuel depth whnfFuel kernel Γ valid s P Q arms A
+    original other refl refl sameS sameBranches sameFamily =
+  check-motive-fibre fuel depth whnfFuel kernel Γ valid
+    (kernel-native-family original) s P Q
+    | Left err → Left err
+    | Right fibre →
+        check-motive-branch-telescope fuel depth whnfFuel kernel Γ valid
+          (kernel-native-constructors original) P Q arms
+          | Left err → Left err
+          | Right methods →
+              native-sort fuel kernel Γ valid A
+                | Left err → Left (MEResultFormation err)
+                | Right (SortInKernel _ formedA) →
+                    let resultConversion = motive-fibre-converts fibre in
+                    let sourceProof = KNativeCase original in
+                    let targetProof = KKernelConversion (KNativeCase other)
+                          formedA (KCSymmetric resultConversion) in
+                    Right (MotiveCaseAccepted sourceProof targetProof
+                      (KCCaseMotive original other sameS sameBranches
+                        sameFamily (motive-fibre-converts-under-binder fibre)
+                        methods resultConversion targetProof))
+
+
+;;; VI. Raw input and composition with Cycle 109 branch replacement
+
+| This function requires same literal scrutinee and branches, but P and
+| Q may differ. Different branches are handled by replay-motive-branches.
+replay-raw-motive : (fuel depth whnfFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) →
+  Either MotiveEqualityError (CheckedMotiveCase kernel Γ source target A)
+replay-raw-motive Z _ _ _ _ _ _ _ = Left MEOutOfFuel
+replay-raw-motive (S fuel) depth whnfFuel kernel Γ
+    (Case s P old) (Case t Q new) A =
+  same-scoped s t
+    | Nothing → Left MEDifferentScrutinee
+    | Just refl →
+        same-fields old new
+          | Nothing → Left MEDifferentArms
+          | Just refl → replay-motive-only fuel depth whnfFuel
+              kernel Γ s P Q old A
+replay-raw-motive _ _ _ _ _ _ _ = Left MENotNativeCase
+
+
+;;; VII. Motivic and branch congruence are orthogonal, not duplicated
+
+| Motive change is performed FIRST with unchanged arms. Then pointwise
+| equality replaces methods at the new motive. Their conversions compose;
+| target typing is separately retargeted through the original fibre.
+replay-motive-and-branches : (fuel depth whnfFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (s : Term n) → (P Q : Term (S n)) →
+  (old new : List (Nat, Term n)) → (A : Term n) →
+  Either MotiveEqualityError
+    (CheckedMotiveCase kernel Γ (Case s P old) (Case s Q new) A)
+replay-motive-and-branches fuel depth whnfFuel kernel Γ s P Q old new A =
+  replay-motive-only fuel depth whnfFuel kernel Γ s P Q old A
+    | Left err → Left err
+    | Right first →
+        replay-pointwise-cases fuel depth whnfFuel kernel Γ
+          s Q old new (instantiate n Q s)
+          | Left err → Left (MEBranchComposition err)
+          | Right second →
+              check-native-context fuel kernel Γ
+                | Left err → Left (MEContext err)
+                | Right valid →
+                    native-sort fuel kernel Γ valid A
+                      | Left err → Left (MEResultFormation err)
+                      | Right (SortInKernel ℓ formedA) →
+                          check-native fuel kernel Γ valid
+                            (instantiate n Q s) (U ℓ)
+                            | Left err → Left (MEMotiveFormation err)
+                            | Right (NativeDone typedRightFibre) →
+                                check-kernel-definitional depth whnfFuel fuel
+                                  kernel Γ A (instantiate n Q s) (U ℓ)
+                                  | Left err → Left (MEMotiveComparison err)
+                                  | Right typeEquality →
+                                      let targetAtSource = KKernelConversion
+                                            (branch-case-target second) formedA
+                                            (KCSymmetric
+                                              (checked-definition-conversion typeEquality)) in
+                                      Right (MotiveCaseAccepted
+                                        (motive-case-source first)
+                                        targetAtSource
+                                        (KCTransitive (motive-case-converts first)
+                                          (branch-case-converts second)))
+
+
+;;; VIII. Public outcome: rejection never carries a conversion proof
+
+data MotiveComparisonReport :: Set
+  MotiveConvertible : MotiveComparisonReport
+  MotiveRejected : MotiveEqualityError → MotiveComparisonReport
+
+inspect-motive-cases : (fuel depth whnfFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) → MotiveComparisonReport
+inspect-motive-cases fuel depth whnfFuel kernel Γ source target A =
+  replay-raw-motive fuel depth whnfFuel kernel Γ source target A
+    | Left err → MotiveRejected err
+    | Right _ → MotiveConvertible

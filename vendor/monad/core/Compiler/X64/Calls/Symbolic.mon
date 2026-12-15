@@ -1,0 +1,368 @@
+;;; Symbolic.mon --- Independent transfer semantics for foreign call fragments
+
+:author   Laluxx
+:version  0.5.0
+:keywords compiler semantics symbolic replay foreign-call parallel-copy
+
+;;; Commentary:
+
+ This interpreter does NOT call the call-lowering producer.  It executes
+ the proposed instruction fragment symbolically and checks the actual
+ values at the CALL boundary.  Architectural registers, source spills,
+ immutable captured parameters, new temporary slots, and external return
+ values have distinct constructors.  A wrong shuffle or an omitted save is
+ observable even if the final binary happens to assemble successfully.
+
+ An external call destroys every System V caller-saved GPR.  After the
+ call RAX denotes a fresh value `ForeignReturn symbol`, not its previous
+ contents.  Live-through registers must be restored to `InitialRegister r`.
+ Remaining original spill and parameter slots must stay unchanged unless
+ the manifest explicitly names a result spill.
+
+ The interpreter rejects arithmetic and frame manipulation inside a call
+ expansion.  Such instructions can be legitimate in the surrounding native
+ program; this restriction is solely for the administrative call fragment.
+ Therefore this checker cannot be tricked into treating side effects as
+ register shuffles, and it is immune to the producer's sequence decisions.
+
+ The checker inspects a relocation separately: symbolic call correctness
+ does not imply a correct `E8 rel32` encoding or correct ELF symbol index.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.X64.ABI
+import Compiler.X64.ISA
+import Compiler.X64.Calls.IR
+import Compiler.X64.Calls.Frame
+
+module Compiler.X64.Calls.Symbolic where
+
+
+;;; I. Values are namespaced by origin, not by their numeric payload
+
+data ForeignValue :: Set
+  InitialRegister : GPR → ForeignValue
+  InitialSpill : SlotId → ForeignValue
+  InitialParameter : ParamId → ForeignValue
+  ConstantWord : Int → ForeignValue
+  ForeignReturn : String → ForeignValue
+  ForeignDestroyed : GPR → ForeignValue
+
+foreign-value=? : ForeignValue → ForeignValue → Bool
+foreign-value=? (InitialRegister a) (InitialRegister b) = register=? a b
+foreign-value=? (InitialSpill a) (InitialSpill b) = a == b
+foreign-value=? (InitialParameter a) (InitialParameter b) = a == b
+foreign-value=? (ConstantWord a) (ConstantWord b) = a == b
+foreign-value=? (ForeignReturn a) (ForeignReturn b) = primStringEquality a b
+foreign-value=? (ForeignDestroyed a) (ForeignDestroyed b) = register=? a b
+foreign-value=? _ _ = False
+
+call-expected-argument : CallArgument → ForeignValue
+call-expected-argument (ArgumentRegister reg) = InitialRegister reg
+call-expected-argument (ArgumentSpill slot) = InitialSpill slot
+call-expected-argument (ArgumentParameter parameter) =
+  InitialParameter parameter
+call-expected-argument (ArgumentLiteral value) = ConstantWord value
+
+
+data RegisterFact :: Set
+  RegisterHolds : GPR → ForeignValue → RegisterFact
+
+data MemoryFact :: Set
+  SlotHolds : SlotId → ForeignValue → MemoryFact
+
+register-fact-register : RegisterFact → GPR
+register-fact-register (RegisterHolds r _) = r
+
+slot-fact-slot : MemoryFact → SlotId
+slot-fact-slot (SlotHolds slot _) = slot
+
+
+data ForeignState :: Set
+  ForeignMachine : List RegisterFact → List MemoryFact →
+                   Nat → ForeignState
+
+foreign-registers : ForeignState → List RegisterFact
+foreign-registers (ForeignMachine regs _ _) = regs
+
+foreign-stack : ForeignState → List MemoryFact
+foreign-stack (ForeignMachine _ stack _) = stack
+
+foreign-call-count : ForeignState → Nat
+foreign-call-count (ForeignMachine _ _ calls) = calls
+
+foreign-initial : ForeignState
+foreign-initial = ForeignMachine [] [] 0
+
+
+;;; II. Register and slot reads are total through initial-state defaults
+
+lookup-register : GPR → List RegisterFact → ForeignValue
+lookup-register wanted [] = InitialRegister wanted
+lookup-register wanted (RegisterHolds reg value ∷ rest)
+  | register=? wanted reg -> value
+lookup-register wanted (_ ∷ rest) = lookup-register wanted rest
+
+lookup-slot : SlotId → List MemoryFact → ForeignValue
+lookup-slot wanted [] = InitialSpill wanted
+lookup-slot wanted (SlotHolds slot value ∷ rest)
+  | wanted == slot -> value
+lookup-slot wanted (_ ∷ rest) = lookup-slot wanted rest
+
+foreign-read-register : GPR → ForeignState → ForeignValue
+foreign-read-register wanted state =
+  lookup-register wanted (foreign-registers state)
+
+foreign-read-slot : SlotId → ForeignState → ForeignValue
+foreign-read-slot wanted state = lookup-slot wanted (foreign-stack state)
+
+foreign-read-parameter : ParamId → ForeignValue
+foreign-read-parameter parameter = InitialParameter parameter
+
+
+;;; III. Functional updates have exactly one owner for each location
+
+remove-register-fact : GPR → List RegisterFact → List RegisterFact
+remove-register-fact _ [] = []
+remove-register-fact reg (RegisterHolds other value ∷ rest)
+  | register=? reg other -> remove-register-fact reg rest
+remove-register-fact reg (head ∷ rest) =
+  head ∷ remove-register-fact reg rest
+
+remove-slot-fact : SlotId → List MemoryFact → List MemoryFact
+remove-slot-fact _ [] = []
+remove-slot-fact slot (SlotHolds other value ∷ rest)
+  | slot == other -> remove-slot-fact slot rest
+remove-slot-fact slot (head ∷ rest) = head ∷ remove-slot-fact slot rest
+
+foreign-write-register : GPR → ForeignValue → ForeignState → ForeignState
+foreign-write-register reg value (ForeignMachine regs stack count) =
+  ForeignMachine (RegisterHolds reg value ∷ remove-register-fact reg regs)
+                 stack count
+
+foreign-write-slot : SlotId → ForeignValue → ForeignState → ForeignState
+foreign-write-slot slot value (ForeignMachine regs stack count) =
+  ForeignMachine regs (SlotHolds slot value ∷ remove-slot-fact slot stack)
+                 count
+
+
+;;; IV. Read only the legal word shapes accepted for call admin code
+
+foreign-source : WordSource → ForeignState → Either CallError ForeignValue
+foreign-source (FromGPR source) state =
+  Right (foreign-read-register source state)
+foreign-source (FromMemory (LocalWord slot)) state =
+  Right (foreign-read-slot slot state)
+foreign-source (FromMemory (ParameterWord parameter)) state =
+  Right (foreign-read-parameter parameter)
+foreign-source (FromMemory (IncomingArgument _)) _ =
+  Left (CallInvariantViolation 101)
+foreign-source (FromSigned32 value) _ = Right (ConstantWord value)
+
+foreign-safe-write-register? : GPR → Bool
+foreign-safe-write-register? reg =
+  not (register=? reg RSP) and not (register=? reg RBP)
+
+foreign-write-allowed? : CallFrame → CallRequest → ForeignState → SlotId → Bool
+foreign-write-allowed? frame request state slot =
+  slot >= call-save-begin frame and
+  slot < call-snapshot-begin frame + call-snapshot-slots frame or
+  slot >= call-outgoing-begin frame and slot < call-total-slots frame or
+  result-slot-write-allowed? request state slot
+
+result-slot-write-allowed? : CallRequest → ForeignState → SlotId → Bool
+result-slot-write-allowed? request state slot =
+  call-request-result request
+    | ReturnSpill target = slot == target and foreign-call-count state == 1
+    | _ = False
+
+foreign-admin-step : CallFrame → CallRequest → Instruction → ForeignState →
+                     Either CallError ForeignState
+foreign-admin-step _ _ (Move64 destination source) state
+  | not (foreign-safe-write-register? destination) ->
+      Left (CallInvariantViolation 103)
+foreign-admin-step _ _ (Move64 destination source) state =
+  foreign-source source state
+    | Left err = Left err
+    | Right value = Right (foreign-write-register destination value state)
+foreign-admin-step _ _ (MoveImmediate64 destination value) state
+  | not (foreign-safe-write-register? destination) ->
+      Left (CallInvariantViolation 104)
+foreign-admin-step _ _ (MoveImmediate64 destination value) state =
+  Right (foreign-write-register destination (ConstantWord value) state)
+foreign-admin-step frame request (Move64ToMemory (LocalWord slot) source) state
+  | not (foreign-write-allowed? frame request state slot) ->
+      Left (CallInvariantViolation 105)
+foreign-admin-step _ _ (Move64ToMemory (LocalWord slot) source) state =
+  Right (foreign-write-slot slot (foreign-read-register source state) state)
+foreign-admin-step _ _ _ _ = Left (CallInvariantViolation 102)
+
+
+;;; V. The foreign transition is a real caller-save clobber boundary
+
+foreign-volatile-registers : List GPR
+foreign-volatile-registers =
+  [RAX , RCX , RDX , RSI , RDI , R8 , R9 , R10 , R11]
+
+foreign-clobber-register : String → GPR → ForeignState → ForeignState
+foreign-clobber-register name RAX state =
+  foreign-write-register RAX (ForeignReturn name) state
+foreign-clobber-register _ reg state =
+  foreign-write-register reg (ForeignDestroyed reg) state
+
+foreign-clobber-list : String → List GPR → ForeignState → ForeignState
+foreign-clobber-list _ [] state = state
+foreign-clobber-list name (reg ∷ rest) state =
+  foreign-clobber-list name rest (foreign-clobber-register name reg state)
+
+foreign-clobber : String → ForeignState → ForeignState
+foreign-clobber name state =
+  foreign-clobber-list name foreign-volatile-registers state
+    | ForeignMachine regs stack count =
+        ForeignMachine regs stack (S count)
+
+
+;;; VI. At CALL, simultaneously observe all argument values
+
+foreign-check-register-argument : Nat → CallArgument → ForeignState → Bool
+foreign-check-register-argument index argument state =
+  argument-register index
+    | Nothing = False
+    | Just reg =
+        foreign-value=? (foreign-read-register reg state)
+                        (call-expected-argument argument)
+
+foreign-check-stack-argument : CallFrame → Nat → CallArgument →
+                               ForeignState → Bool
+foreign-check-stack-argument frame index argument state =
+  call-outgoing-slot frame (index - 6)
+    | Nothing = False
+    | Just slot =
+        foreign-value=? (foreign-read-slot slot state)
+                        (call-expected-argument argument)
+
+foreign-arguments-correct? : CallFrame → Nat → List CallArgument →
+                             ForeignState → Bool
+foreign-arguments-correct? _ _ [] _ = True
+foreign-arguments-correct? frame index (head ∷ rest) state
+  | index < 6 ->
+      foreign-check-register-argument index head state and
+      foreign-arguments-correct? frame (S index) rest state
+foreign-arguments-correct? frame index (head ∷ rest) state =
+  foreign-check-stack-argument frame index head state and
+  foreign-arguments-correct? frame (S index) rest state
+
+
+;;; VII. Execute an arbitrary candidate fragment, rejecting extra calls
+
+foreign-run-atom : CallFrame → CallRequest → CallAtom → ForeignState →
+                   Either CallError ForeignState
+foreign-run-atom frame request (ExistingInstruction instruction) state =
+  foreign-admin-step frame request instruction state
+foreign-run-atom frame request (ExternalJumpAndLink symbol) state
+  | foreign-call-count state /= 0 -> Left (WrongCallTarget symbol)
+  | not (primStringEquality symbol (call-request-name request)) ->
+      Left (WrongCallTarget symbol)
+  | not (foreign-arguments-correct? frame 0
+          (call-request-arguments request) state) ->
+      Left (WrongCallArgumentOrder 0)
+  | otherwise -> Right (foreign-clobber symbol state)
+
+foreign-run-fragment : CallFrame → CallRequest → List CallAtom →
+                       ForeignState → Either CallError ForeignState
+foreign-run-fragment _ _ [] state = Right state
+foreign-run-fragment frame request (head ∷ rest) state =
+  foreign-run-atom frame request head state
+    | Left err = Left err
+    | Right next = foreign-run-fragment frame request rest next
+
+
+;;; VIII. Readback of every required postcondition
+
+foreign-live-preserved? : List GPR → ForeignState → Bool
+foreign-live-preserved? [] _ = True
+foreign-live-preserved? (head ∷ rest) state =
+  foreign-value=? (foreign-read-register head state)
+                  (InitialRegister head) and
+  foreign-live-preserved? rest state
+
+foreign-result-correct? : String → CallResult → ForeignState → Bool
+foreign-result-correct? _ IgnoreReturn _ = True
+foreign-result-correct? name (ReturnRegister reg) state =
+  foreign-value=? (foreign-read-register reg state) (ForeignReturn name)
+foreign-result-correct? name (ReturnSpill slot) state =
+  foreign-value=? (foreign-read-slot slot state) (ForeignReturn name)
+
+foreign-spill-unchanged? : CallResult → SlotId → ForeignState → Bool
+foreign-spill-unchanged? (ReturnSpill target) slot _
+  | slot == target -> True
+foreign-spill-unchanged? _ slot state =
+  foreign-value=? (foreign-read-slot slot state) (InitialSpill slot)
+
+foreign-original-spills-preserved? : CallResult → Nat → ForeignState → Bool
+foreign-original-spills-preserved? result slots state =
+  all-original-spills-from result 0 slots state
+
+all-original-spills-from : CallResult → Nat → Nat → ForeignState → Bool
+all-original-spills-from _ _ Z _ = True
+all-original-spills-from result index (S count) state =
+  foreign-spill-unchanged? result index state and
+  all-original-spills-from result (S index) count state
+
+foreign-parameters-preserved? : List ParameterHome → ForeignState → Bool
+foreign-parameters-preserved? [] _ = True
+foreign-parameters-preserved? (ParameterInFrame name slot ∷ rest) state =
+  foreign-value=? (foreign-read-slot slot state) (InitialSpill slot) and
+  foreign-parameters-preserved? rest state
+
+| Parameter homes have their own representation in real memory.  In the
+| symbolic state, the uninitialized default of a LocalWord read is a slot
+| token, whereas a ParameterWord read creates a parameter token.  This is
+| harmless for the chosen call producer, which never writes either.
+
+foreign-call-correct? : FramePlan → CallFrame → CallRequest →
+                        List CallAtom → Bool
+foreign-call-correct? source frame request candidate =
+  foreign-run-fragment frame request candidate foreign-initial
+    | Left _ = False
+    | Right state =
+        foreign-call-count state == 1 and
+        foreign-live-preserved? (call-request-live request) state and
+        foreign-result-correct? (call-request-name request)
+          (call-request-result request) state and
+        foreign-original-spills-preserved?
+          (call-request-result request) (frame-spills source) state and
+        foreign-parameters-preserved? (frame-parameters source) state
+
+
+;;; IX. Adversarial probes: replays may reject even syntactically valid MOVs
+
+foreign-wrong-shuffle? : CallFrame → CallRequest → List CallAtom → Bool
+foreign-wrong-shuffle? frame request candidate =
+  foreign-run-fragment frame request candidate foreign-initial
+    | Left _ = True
+    | Right state =
+        not (foreign-result-correct? (call-request-name request)
+              (call-request-result request) state) or
+        not (foreign-live-preserved? (call-request-live request) state)
+
+foreign-replay-deterministic? : CallFrame → CallRequest →
+                                List CallAtom → Bool
+foreign-replay-deterministic? frame request candidate =
+  foreign-run-fragment frame request candidate foreign-initial
+    | Left _ =
+        foreign-run-fragment frame request candidate foreign-initial
+          | Left _ = True
+          | Right _ = False
+    | Right _ =
+        foreign-run-fragment frame request candidate foreign-initial
+          | Left _ = False
+          | Right _ = True

@@ -1,0 +1,116 @@
+;;; IO.mon --- explicit Core world boundary
+
+:author   Laluxx
+:version  0.3.0
+:keywords io effects bytes text handles posix
+
+;;; Commentary:
+
+ IO is an effectful façade, not a computation container. Values retain their
+ ordinary types; arrows state exactly where interaction occurs. File
+ descriptors are explicit at the primitive boundary so tests can use pipes,
+ applications can redirect streams, and no ambient global handle is hidden.
+
+ This lowest structured layer exposes byte and text operations. Single-attempt
+ writes remain available when callers need raw progress, while exact text output
+ retries prefixes and detects zero progress explicitly. =IOCombinedFailure=
+ preserves causal information when an owned workflow encounters both a primary
+ failure and a cleanup/secondary failure. Resource-safe owned handles and
+ platform-specific policies live above this boundary rather than becoming
+ compiler magic.
+
+;;; Code:
+
+import System.Posix.Term
+import Sequence
+import Data.Either
+
+module IO
+  [IOError IOEndOfInput IOWriteNoProgress IOInputSequenceTooLong IOStatus IOSameFile IOCombinedFailure
+   stdin stdout stderr
+   read-byte write-byte write-text write-buffer
+   read-byte-result write-byte-result write-text-result write-text-all-result]
+
+                      • The portable primitive currently distinguishes a byte from a negative
+                      • status. `IOStatus` deliberately retains that status rather than claiming an
+data IOError          • errno classification the backend has not supplied. Structured reads use
+  = IOEndOfInput      • the raw read count directly: zero is EOF, a negative status is failure, and
+  | IOWriteNoProgress • a zero write before completion is an explicit failure.
+  | IOInputSequenceTooLong • bounded terminal escape parsing cannot consume its terminator.
+  | IOStatus Int      • must never spin forever or silently lose a suffix. IOCombinedFailure preserves
+  | IOSameFile        • a copy destination resolves to the already-open source inode; no truncate occurs.
+  | IOCombinedFailure IOError IOError
+                      • two independent failures when cleanup/secondary work also fails instead of
+                      • silently discarding one cause. The legacy `read-byte` primitive remains
+                      • available for callers using its compact -1 sentinel protocol.
+
+define stdin  STDIN
+define stdout STDOUT
+define stderr STDERR
+
+
+define read-byte :: Int -io-> Int
+  fd -> read-char fd
+
+
+define write-byte :: Int -> Int -io-> Int
+  fd byte -> write-char fd byte
+
+
+define write-text :: Int -> String -io-> Int
+  fd text -> write-str fd text (length text)
+
+
+define write-buffer :: Int -> [a] -> Int -io-> Int
+  fd buffer count -> __rt_write_array fd buffer count
+
+
+define read-byte-nonzero-result :: Int -> Int -> Either IOError Int
+  status byte -> if status < 0 then Left (IOStatus status) else Right byte
+
+
+define classify-read-byte :: Int -> Int -> Either IOError Int
+  status byte -> (if (= status 0)
+                     (Left IOEndOfInput)
+                     (read-byte-nonzero-result status byte))
+
+
+define read-byte-result :: Int -io-> Either IOError Int
+  fd -> byte :: (Int 0)
+        def status (read-buf fd &byte 1)
+        classify-read-byte status byte
+
+
+define write-byte-result :: Int -> Int -io-> Either IOError Int
+  fd byte -> def status (write-byte fd byte)
+             | < 0       -> Left (IOStatus status)
+             | otherwise -> Right status
+
+
+define write-text-result :: Int -> String -io-> Either IOError Int
+  fd text -> def status (write-text fd text)
+             if status < 0 then Left (IOStatus status) else Right status
+
+
+;;; Exact text output
+
+| POSIX-style byte sinks may complete only a prefix. `write-text-result`
+| deliberately reports one primitive attempt; this helper owns the stronger
+| all-or-error contract used by structured Console and File operations.
+define write-text-all-loop :: Int -> String -> Int -io-> Either IOError Int
+  _ text written | (= (length text) 0) -> Right written
+  fd text written ->
+    write-text-all-step fd text written (write-text-result fd text)
+
+
+define write-text-all-step :: Int -> String -> Int -> Either IOError Int -io-> Either IOError Int
+  _ _ _ [Left error] -> Left error
+  _ _ _ [Right byte-count] | (= byte-count 0) -> Left IOWriteNoProgress
+  _ text written [Right byte-count] | (>= byte-count (length text)) ->
+    Right (written + byte-count)
+  fd text written [Right byte-count] ->
+    write-text-all-loop fd (drop byte-count text) (written + byte-count)
+
+
+define write-text-all-result :: Int -> String -io-> Either IOError Int
+  fd text -> write-text-all-loop fd text 0

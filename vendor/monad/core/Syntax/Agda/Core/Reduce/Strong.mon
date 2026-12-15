@@ -1,0 +1,156 @@
+;;; Strong.mon --- Strong normalization driven by the environment machine
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core strong-normalization under-binders j-motive
+
+;;; Commentary:
+
+ Weak-head reduction is a machine operation. Strong normalization is a
+ second, structural traversal of the machine's result, including terms
+ inside binder bodies and under the two J-motive binders. A normalization
+ budget is explicit. Exhaustion is never equated with conversion failure.
+
+ The traversal uses the SAME canonical Term n as every earlier cycle. It
+ doesn't insert new closures into SCExpr, nor replace dependent substitution
+ with unscoped names. A newly created head redex is sent back through the
+ environment machine, rather than being silently returned as normal form.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Reduce.Machine
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Reduce.Strong where
+
+
+;;; I. Strong normalization with one budget shared by recursive calls
+
+mutual
+  strong-normalize : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                     (n : Nat) → Term n → Either MachineError (Term n)
+  strong-normalize Z _ _ _ = Left MachineFuelExhausted
+  strong-normalize (S fuel) valid n term = do
+    head ← head-normalize fuel valid n term
+    normalize-form fuel valid n head
+
+  normalize-form : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                   (n : Nat) → Term n → Either MachineError (Term n)
+  normalize-form _ _ _ (V i) = Right (V i)
+  normalize-form _ _ _ (Global id) = Right (Global id)
+  normalize-form _ _ _ (U level) = Right (U level)
+  normalize-form _ _ _ Unit = Right Unit
+  normalize-form _ _ _ Trivial = Right Trivial
+
+  normalize-form fuel valid n (Pi A B) = do
+    A′ ← strong-normalize fuel valid n A
+    B′ ← strong-normalize fuel valid (S n) B
+    Right (Pi A′ B′)
+  normalize-form fuel valid n (Sigma A B) = do
+    A′ ← strong-normalize fuel valid n A
+    B′ ← strong-normalize fuel valid (S n) B
+    Right (Sigma A′ B′)
+  normalize-form fuel valid n (Lam A body) = do
+    A′ ← strong-normalize fuel valid n A
+    body′ ← strong-normalize fuel valid (S n) body
+    Right (Lam A′ body′)
+
+  normalize-form fuel valid n (App f x) = do
+    f′ ← strong-normalize fuel valid n f
+    x′ ← strong-normalize fuel valid n x
+    resume-after-rebuild fuel valid n (App f′ x′)
+  normalize-form fuel valid n (Pair a b T) = do
+    a′ ← strong-normalize fuel valid n a
+    b′ ← strong-normalize fuel valid n b
+    T′ ← strong-normalize fuel valid n T
+    Right (Pair a′ b′ T′)
+  normalize-form fuel valid n (First p) = do
+    p′ ← strong-normalize fuel valid n p
+    resume-after-rebuild fuel valid n (First p′)
+  normalize-form fuel valid n (Second p) = do
+    p′ ← strong-normalize fuel valid n p
+    resume-after-rebuild fuel valid n (Second p′)
+
+  normalize-form fuel valid n (Equal A a b) = do
+    A′ ← strong-normalize fuel valid n A
+    a′ ← strong-normalize fuel valid n a
+    b′ ← strong-normalize fuel valid n b
+    Right (Equal A′ a′ b′)
+  normalize-form fuel valid n (Refl A a) = do
+    A′ ← strong-normalize fuel valid n A
+    a′ ← strong-normalize fuel valid n a
+    Right (Refl A′ a′)
+  normalize-form fuel valid n (ElimJ A a P d y p) = do
+    A′ ← strong-normalize fuel valid n A
+    a′ ← strong-normalize fuel valid n a
+    P′ ← strong-normalize fuel valid (S (S n)) P
+    d′ ← strong-normalize fuel valid n d
+    y′ ← strong-normalize fuel valid n y
+    p′ ← strong-normalize fuel valid n p
+    resume-after-rebuild fuel valid n (ElimJ A′ a′ P′ d′ y′ p′)
+
+  | These forms are ordinarily consumed during WHNF, but reconstruction
+  | must still be exhaustive: no hidden wildcard leaves them untouched.
+  normalize-form fuel valid n (Con constructor arguments) = do
+    arguments′ ← normalize-arguments fuel valid n arguments
+    Right (Con constructor arguments′)
+  normalize-form fuel valid n (Record record fields) = do
+    fields′ ← normalize-fields fuel valid n fields
+    Right (Record record fields′)
+  normalize-form fuel valid n (Proj field record) = do
+    record′ ← strong-normalize fuel valid n record
+    resume-after-rebuild fuel valid n (Proj field record′)
+  normalize-form fuel valid n (Case scrutinee motive branches) = do
+    scrutinee′ ← strong-normalize fuel valid n scrutinee
+    motive′ ← strong-normalize fuel valid (S n) motive
+    branches′ ← normalize-fields fuel valid n branches
+    resume-after-rebuild fuel valid n (Case scrutinee′ motive′ branches′)
+
+  normalize-arguments : (fuel : Nat) → CheckedSignature Σ → (n : Nat) →
+                        List (Term n) → Either MachineError (List (Term n))
+  normalize-arguments _ _ _ [] = Right []
+  normalize-arguments fuel valid n (x ∷ xs) = do
+    x′ ← strong-normalize fuel valid n x
+    xs′ ← normalize-arguments fuel valid n xs
+    Right (x′ ∷ xs′)
+
+  normalize-fields : (fuel : Nat) → CheckedSignature Σ → (n : Nat) →
+                     List (Nat, Term n) →
+                     Either MachineError (List (Nat, Term n))
+  normalize-fields _ _ _ [] = Right []
+  normalize-fields fuel valid n ((id, x) ∷ xs) = do
+    x′ ← strong-normalize fuel valid n x
+    xs′ ← normalize-fields fuel valid n xs
+    Right ((id, x′) ∷ xs′)
+
+  normalize-form fuel valid n (Let A value body) =
+    strong-normalize fuel valid n (Let A value body)
+  normalize-form fuel valid n (Ascribe term A) =
+    strong-normalize fuel valid n (Ascribe term A)
+
+  | A normalized argument may expose a new outer β/J/projection redex.
+  | We distinguish unchanged heads by constructive structural equality;
+  | no Boolean result is promoted into a conversion certificate.
+  resume-after-rebuild : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                         (n : Nat) → Term n → Either MachineError (Term n)
+  resume-after-rebuild fuel valid n original = do
+    result ← head-normalize fuel valid n original
+    same-scoped original result
+      | Just refl → Right original
+      | Nothing   → strong-normalize fuel valid n result
+
+
+;;; II. Useful closed and ambient-context entrypoints
+
+strong-closed : (fuel : Nat) → CheckedSignature Σ →
+                Term 0 → Either MachineError (Term 0)
+strong-closed fuel valid term = strong-normalize fuel valid Z term
+
+| A non-empty context doesn't automatically give a HasType proof. This
+| evaluator can operate on scoped candidates, but only an independent
+| typing derivation can authorize their use as proof evidence.

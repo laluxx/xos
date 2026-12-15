@@ -1,0 +1,128 @@
+;;; DependentEquationTelescopes.mon --- Proof binders are genuine context extensions
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core equation-telescope dependent-context proof-relevant-unification
+
+;;; Commentary:
+
+ A sequence of equations is a dependent telescope of identity types.
+ Each succeeding equation lives in a context extended by an actual proof
+ binder for the preceding equation. The previous flat EquationTelescope
+ remains a useful diagnostic worklist but cannot express this dependency.
+
+ In intensional type theory an equality t ≡ t need not be contractible.
+ In particular, observing reflexivity does NOT authorize deleting its
+ proof binder. Such deletion needs a genuine equivalence of telescopes,
+ rather than equality reflection, UIP, K, or a syntactic test.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.CheckedIndexEquations
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Syntax.DependentEquationTelescopes where
+
+
+;;; I. Intrinsically scoped, dependently ordered equation requests
+
+| The tail is written in Γ extended with an equality-proof variable.
+| Its terms may mention that variable, and their types are checked there.
+data DependentEquationRequests :: Nat → Nat → Set
+  RequestsDone : DependentEquationRequests n 0
+  RequestsBind : (A lhs rhs : Term n) →
+                 DependentEquationRequests (S n) m →
+                 DependentEquationRequests n (S m)
+
+request-count : DependentEquationRequests n m → Nat
+request-count RequestsDone = Z
+request-count (RequestsBind _ _ _ tail) = S (request-count tail)
+
+| The constructor's premise witnesses that the equation itself is well
+| formed *before* introducing its proof variable.
+data CheckedEquationTelescope :: (Σ : Signature k) →
+                                 Context n →
+                                 DependentEquationRequests n m → Set
+  CheckedEquationsDone : CheckedEquationTelescope Σ Γ RequestsDone
+  CheckedEquationsBind :
+                         (typing : WellTypedEquation Σ Γ A lhs rhs) →
+                         CheckedEquationTelescope Σ (Extend Γ (Equal A lhs rhs)) tail →
+                         CheckedEquationTelescope Σ Γ (RequestsBind A lhs rhs tail)
+
+
+;;; II. Total elaboration preserves every dependent proof binder
+
+data DependentEquationError :: Set
+  BadDependentEquation   : Nat → EquationError → DependentEquationError
+  EquationCheckOutOfFuel : DependentEquationError
+
+| The ordinal is diagnostic only; no ordinal or source string becomes
+| evidence of an inhabited equality type.
+check-dependent-equations : (fuel : Nat) →
+                            (valid : CheckedSignature Σ) →
+                            (Γ : Context n) → ValidContext Σ Γ →
+                            (requests : DependentEquationRequests n m) →
+                            Either DependentEquationError
+                              (CheckedEquationTelescope Σ Γ requests)
+check-dependent-equations _ _ _ _ RequestsDone =
+  Right CheckedEquationsDone
+check-dependent-equations fuel valid Γ validΓ (RequestsBind A lhs rhs rest) =
+  check-equation fuel valid Γ A lhs rhs
+    | Left err → Left (BadDependentEquation Z err)
+    | Right premise →
+        premise
+          | EquationTyping sortProof leftProof rightProof →
+              check-dependent-equations fuel valid
+                (Extend Γ (Equal A lhs rhs))
+                (ValidExtend validΓ (TyIdentity sortProof leftProof rightProof))
+                rest
+                | Left (BadDependentEquation ordinal err) →
+                    Left (BadDependentEquation (S ordinal) err)
+                | Left err → Left err
+                | Right tail → Right (CheckedEquationsBind premise tail)
+
+
+;;; III. Observations are not proofs that an equality binder can be erased
+
+data EquationHeadObservation :: Set
+  SyntacticallyReflexive : EquationHeadObservation
+  NeedsEqualityReasoning : EquationHeadObservation
+
+observe-equation-head : (A lhs rhs : Term n) → EquationHeadObservation
+observe-equation-head _ lhs rhs =
+  same-scoped lhs rhs
+    | Just refl → SyntacticallyReflexive
+    | Nothing → NeedsEqualityReasoning
+
+observed-heads : DependentEquationRequests n m → List EquationHeadObservation
+observed-heads RequestsDone = []
+observed-heads (RequestsBind A lhs rhs rest) =
+  observe-equation-head A lhs rhs ∷ observed-heads rest
+
+| Every request remains in its original dependent order. No function
+| from EquationHeadObservation to a context-equivalence is defined.
+
+
+;;; IV. Structural bookkeeping without opening an unchecked proof
+
+proof-binder-count : CheckedEquationTelescope Σ Γ requests → Nat
+proof-binder-count CheckedEquationsDone = Z
+proof-binder-count (CheckedEquationsBind _ rest) =
+  S (proof-binder-count rest)
+
+has-constraints : DependentEquationRequests n m → Bool
+has-constraints RequestsDone = False
+has-constraints (RequestsBind _ _ _ _) = True
+
+| For a true variable-solving rule one will need a typed substitution for
+| every dependent binder AND an inverse substitution up to conversion.
+| This module deliberately does not fabricate either one.

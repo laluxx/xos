@@ -1,0 +1,111 @@
+;;; CertifiedSignature.mon --- Pure proof-relevant prefix admission
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core certified-global-environment atomic-admission self-host
+
+;;; Commentary:
+
+ The value CheckedSignature Σ can only be constructed from typing derivations
+ for EVERY declaration, each checked in the preceding certified prefix.
+ It is not a mutable global reference or a checker-chosen Boolean flag.
+ This replaces the opaque seam between syntactic Signature and HasType.
+
+ The existing Checkers.Signature.admit continues to provide untrusted
+ observation-compatible errors; this module implements the stronger
+ mathematical admission operation that must ultimately own the kernel API.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Sigma
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.SignatureMembership
+import Syntax.Agda.Core.Checkers.Derivations
+
+module Syntax.Agda.Core.Checkers.CertifiedSignature where
+
+
+;;; I. Failure retains which obligation was not proved
+
+data CertificationError :: Set
+  DuplicateGlobal : Nat → CertificationError
+  IllFormedType   : Nat → DerivationError → CertificationError
+  IllTypedBody    : Nat → DerivationError → CertificationError
+  InvalidPrefix   : CertificationError → CertificationError
+  InvalidContext  : DerivationError → CertificationError
+
+
+;;; II. Certify a single immutable prefix extension
+
+certify-extension : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                    (d : Definition) →
+                    Either CertificationError (CheckedSignature (SigSnoc Σ d))
+certify-extension fuel checked d =
+  fresh-checked checked (identifier d)
+    | Nothing → Left (DuplicateGlobal (identifier d))
+    | Just fresh →
+        sort-proof fuel checked Empty (declared-type d)
+          | Left err → Left (IllFormedType (identifier d) err)
+          | Right (SortDone ℓ well-formed) →
+              check-proof fuel checked Empty
+                (definition-body d) (declared-type d)
+                | Left err → Left (IllTypedBody (identifier d) err)
+                | Right (Done body) →
+                    Right (CheckedSnoc d checked fresh well-formed body)
+
+
+;;; III. Validate arbitrary, untrusted signatures from the empty prefix
+
+certify : (fuel : Nat) → (Σ : Signature k) →
+          Either CertificationError (CheckedSignature Σ)
+certify _ SigNil = Right CheckedNil
+certify fuel (SigSnoc Σ d) =
+  certify fuel Σ
+    | Left err → Left (InvalidPrefix err)
+    | Right checked → certify-extension fuel checked d
+
+
+;;; IV. Transactional staging retains proof evidence for the complete result
+
+data CertifiedBatch :: Set
+  Batch : CheckedSignature Σ → CertifiedBatch
+
+certify-batch : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                List Definition → Either CertificationError CertifiedBatch
+certify-batch fuel checked [] =
+  Right (Batch checked)
+certify-batch fuel checked (d ∷ rest) = do
+  next ← certify-extension fuel checked d
+  certify-batch fuel next rest
+
+| Constructing this value never mutates the kernel-owned signature. A caller
+| must publish the complete Batch atomically, AFTER a kernel-owned replay.
+| An error contains no partial Batch and no externally available certificate.
+
+
+;;; V. Checked local contexts are not implicitly valid
+
+certify-context : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                  (Γ : Context n) →
+                  Either CertificationError (ValidContext Σ Γ)
+certify-context _ _ Empty = Right ValidEmpty
+certify-context fuel checked (Extend Γ A) = do
+  prefix ← certify-context fuel checked Γ
+  sort-proof fuel checked Γ A
+    | Right (SortDone ℓ proof) → Right (ValidExtend prefix proof)
+    | Left err → Left (InvalidContext err)
+
+
+;;; VI. Rechecking a preexisting certificate can be made explicit
+
+| The signature is obtained FROM the certificate, never from the request.
+| This deliberately does not expose a primitive 'validated : Bool → ...'.
+replay-certificate : (fuel : Nat) → CheckedSignature Σ →
+                     Either CertificationError
+                       (CheckedSignature (signature-of evidence))
+replay-certificate fuel evidence = certify fuel (signature-of evidence)

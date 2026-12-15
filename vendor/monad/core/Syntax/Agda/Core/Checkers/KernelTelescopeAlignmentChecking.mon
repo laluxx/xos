@@ -1,0 +1,197 @@
+;;; KernelTelescopeAlignmentChecking.mon --- Reconstruct each dependent prefix
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core telescope-alignment source-to-proof replay
+
+;;; Commentary:
+
+ The public operation takes an untrusted scoped telescope. It checks the
+ base context, recursively establishes a certificate for the prefix,
+ rechecks the next domain comparison in BOTH independently established
+ prefix contexts, and finally validates BOTH extended contexts.
+
+ In particular, failure at binder j rejects the entire telescope. There
+ is no exception for a convenient syntactic equality and no conversion
+ between contexts inferred from a diagnostic or finite fuel result.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelDomainTransport
+import Syntax.Agda.Core.Rules.KernelTelescopeAlignment
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelDomainTransportChecking
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+
+module Syntax.Agda.Core.Checkers.KernelTelescopeAlignmentChecking where
+
+
+;;; I. Precisely indexed errors, with independent left/right provenance
+
+data TelescopeAlignmentError :: Set
+  TelescopeBaseRejected : NativeCheckError → TelescopeAlignmentError
+  TelescopeLeftDomainRejected : Nat → DomainBridgeError → TelescopeAlignmentError
+  TelescopeRightDomainRejected : Nat → DomainBridgeError → TelescopeAlignmentError
+  TelescopeLeftContextRejected : Nat → NativeCheckError → TelescopeAlignmentError
+  TelescopeRightContextRejected : Nat → NativeCheckError → TelescopeAlignmentError
+  TelescopeResourceExhausted : TelescopeAlignmentError
+
+
+;;; II. Checked induction along the complete source telescope
+
+| The recursive call is performed FIRST. The domain check is then indexed
+| by the exact contexts computed from that accepted prefix, never by a
+| context reconstructed from a user-provided proof or string.
+check-telescope-alignment :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) →
+  Either TelescopeAlignmentError (KernelAlignedTelescope kernel Γ raw)
+check-telescope-alignment _ _ checkFuel kernel Γ RawTelescopeDone =
+  check-native-context checkFuel kernel Γ
+    | Left err → Left (TelescopeBaseRejected err)
+    | Right valid → Right (TelescopeAlignedDone valid)
+check-telescope-alignment comparisonFuel headBudget checkFuel kernel Γ
+    (RawTelescopeStep prefix A D) =
+  check-telescope-alignment comparisonFuel headBudget checkFuel
+    kernel Γ prefix
+    | Left err → Left err
+    | Right accepted →
+        check-domain-bridge comparisonFuel headBudget checkFuel kernel
+          (raw-left-context Γ prefix) A D
+          | Left err → Left (TelescopeLeftDomainRejected
+              (raw-telescope-length prefix) err)
+          | Right left-proof →
+              check-domain-bridge comparisonFuel headBudget checkFuel kernel
+                (raw-right-context Γ prefix) A D
+                | Left err → Left (TelescopeRightDomainRejected
+                    (raw-telescope-length prefix) err)
+                | Right right-proof →
+                    check-native-context checkFuel kernel
+                      (Extend (raw-left-context Γ prefix) A)
+                      | Left err → Left (TelescopeLeftContextRejected
+                          (raw-telescope-length prefix) err)
+                      | Right left-valid →
+                          check-native-context checkFuel kernel
+                            (Extend (raw-right-context Γ prefix) D)
+                            | Left err → Left (TelescopeRightContextRejected
+                                (raw-telescope-length prefix) err)
+                            | Right right-valid →
+                                Right (TelescopeAlignedStep accepted
+                                  left-proof right-proof
+                                  left-valid right-valid)
+
+
+;;; III. Terminal type-family conversion in two independently checked contexts
+
+data TelescopeFamilyError :: Set
+  FamilyAlignmentRejected : TelescopeAlignmentError → TelescopeFamilyError
+  FamilyLeftNotAType : NativeCheckError → TelescopeFamilyError
+  FamilyLeftNotConvertible : DefinitionError → TelescopeFamilyError
+  FamilyRightNotConvertible : DefinitionError → TelescopeFamilyError
+  FamilyResourceExhausted : TelescopeFamilyError
+
+check-telescope-family-with :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) →
+  KernelAlignedTelescope kernel Γ raw →
+  (B C : Term m) →
+  Either TelescopeFamilyError (KernelTelescopeFamily kernel Γ raw B C)
+check-telescope-family-with comparisonFuel headBudget checkFuel kernel Γ
+    raw aligned B C =
+  native-sort checkFuel kernel (raw-left-context Γ raw)
+    (alignment-left-context aligned) B
+    | Left err → Left (FamilyLeftNotAType err)
+    | Right (SortInKernel level _) →
+        check-kernel-definitional comparisonFuel headBudget checkFuel
+          kernel (raw-left-context Γ raw) B C (U level)
+          | Left err → Left (FamilyLeftNotConvertible err)
+          | Right left →
+              check-kernel-definitional comparisonFuel headBudget checkFuel
+                kernel (raw-right-context Γ raw) B C (U level)
+                | Left err → Left (FamilyRightNotConvertible err)
+                | Right right →
+                    Right (TelescopeFamily aligned level left right)
+
+check-telescope-family :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) → (B C : Term m) →
+  Either TelescopeFamilyError (KernelTelescopeFamily kernel Γ raw B C)
+check-telescope-family comparisonFuel headBudget checkFuel kernel Γ raw B C =
+  check-telescope-alignment comparisonFuel headBudget checkFuel kernel Γ raw
+    | Left err → Left (FamilyAlignmentRejected err)
+    | Right aligned →
+        check-telescope-family-with comparisonFuel headBudget checkFuel
+          kernel Γ raw aligned B C
+
+
+;;; IV. Terminal term equality, with independent formation at each endpoint
+
+data TelescopeTermError :: Set
+  TermAlignmentRejected : TelescopeAlignmentError → TelescopeTermError
+  TermLeftTypeRejected : NativeCheckError → TelescopeTermError
+  TermRightTypeRejected : NativeCheckError → TelescopeTermError
+  TermLeftEqualityRejected : DefinitionError → TelescopeTermError
+  TermRightEqualityRejected : DefinitionError → TelescopeTermError
+
+check-telescope-term-with :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) →
+  KernelAlignedTelescope kernel Γ raw →
+  (T t u : Term m) →
+  Either TelescopeTermError (KernelTelescopeTerm kernel Γ raw T t u)
+check-telescope-term-with comparisonFuel headBudget checkFuel kernel Γ
+    raw aligned T t u =
+  native-sort checkFuel kernel (raw-left-context Γ raw)
+    (alignment-left-context aligned) T
+    | Left err → Left (TermLeftTypeRejected err)
+    | Right (SortInKernel level left-sort) →
+        check-native checkFuel kernel (raw-right-context Γ raw)
+          (alignment-right-context aligned) T (U level)
+          | Left err → Left (TermRightTypeRejected err)
+          | Right (NativeDone right-sort) →
+              check-kernel-definitional comparisonFuel headBudget checkFuel
+                kernel (raw-left-context Γ raw) t u T
+                | Left err → Left (TermLeftEqualityRejected err)
+                | Right left-proof →
+                    check-kernel-definitional comparisonFuel headBudget checkFuel
+                      kernel (raw-right-context Γ raw) t u T
+                      | Left err → Left (TermRightEqualityRejected err)
+                      | Right right-proof →
+                          Right (TelescopeTerm aligned level left-sort
+                            right-sort left-proof right-proof)
+
+check-telescope-term :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) → (T t u : Term m) →
+  Either TelescopeTermError (KernelTelescopeTerm kernel Γ raw T t u)
+check-telescope-term comparisonFuel headBudget checkFuel kernel Γ raw T t u =
+  check-telescope-alignment comparisonFuel headBudget checkFuel kernel Γ raw
+    | Left err → Left (TermAlignmentRejected err)
+    | Right aligned →
+        check-telescope-term-with comparisonFuel headBudget checkFuel
+          kernel Γ raw aligned T t u
+
+
+;;; V. Reporting cannot be injected as judgmental equality
+
+data TelescopeAlignmentReport :: Set
+  TelescopeAccepted : Nat → TelescopeAlignmentReport
+  TelescopeRejected : TelescopeAlignmentError → TelescopeAlignmentReport
+
+inspect-telescope : (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) → TelescopeAlignmentReport
+inspect-telescope comparisonFuel headBudget checkFuel kernel Γ raw =
+  check-telescope-alignment comparisonFuel headBudget checkFuel kernel Γ raw
+    | Left err → TelescopeRejected err
+    | Right proof → TelescopeAccepted (alignment-depth proof)

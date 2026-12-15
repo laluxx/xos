@@ -1,0 +1,166 @@
+;;; KernelCaseRefinement.mon --- Constructor-aware case refinement without K
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core case-splitting coverage constructors unification
+
+;;; Commentary:
+
+ This layer consumes the immutable KernelSignature from Cycle 76 and the
+ telescope equivalences from Cycle 78. It never creates a new constructor
+ identity and never uses nominal inequality as an identity-type refuter.
+
+ Closed families can be scheduled exhaustively using their *original*
+ constructor inventories. For indexed families, a negative index match
+ remains a branch obligation unless an explicit typed no-confusion and
+ transport proof has been established. Total refinement returns Pending
+ rather than deleting branches by an unsafe reflexivity/UIP assumption.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Rules.CanonicalHeads
+import Syntax.Agda.Core.Rules.NoConfusionCodes
+import Syntax.Agda.Core.Rules.ContextEquivalences
+import Syntax.Agda.Core.Checkers.KernelPatternSplitting
+import Syntax.Agda.Core.Checkers.InductiveCoverage
+
+import Syntax.Agda.Core.Rules.ClosedCaseElimination
+
+module Syntax.Agda.Core.Checkers.KernelCaseRefinement where
+
+
+;;; I. The exact constructor coverage judgement is owned by the family
+
+data ClosedCoverage :: KernelSignature Σ keys → Nat → Set
+  CoverageOf : (family : DataFamily 0) →
+               DataMember kernel family →
+               CertifiedInductive Σ family →
+               (ids : List Nat) →
+               (ids ≡ constructor-identifiers (closed-constructors family)) →
+               ClosedCoverage kernel (family-id family)
+
+| Total lookup preserves the declared list order, including the empty
+| datatype. That order is a source-level presentation, not an identity.
+data SomeClosedCoverage :: KernelSignature Σ keys → Set
+  FoundCoverage : (family : Nat) →
+                  ClosedCoverage kernel family →
+                  SomeClosedCoverage kernel
+
+lookup-closed-coverage : (kernel : KernelSignature Σ keys) →
+                         (family : Nat) → Maybe (SomeClosedCoverage kernel)
+lookup-closed-coverage kernel family =
+  lookup-kernel-data kernel family
+    | Nothing → Nothing
+    | Just (FoundData declared certified member) →
+        Just (FoundCoverage (family-id declared)
+          (CoverageOf declared member certified
+            (constructor-identifiers (closed-constructors declared)) refl))
+
+
+;;; II. A branch decision retains its original kernel-originated inventory
+
+data BranchDecision :: KernelSignature Σ keys → Context n → Set
+  BranchMustCheck     : KernelClosedHead kernel → BranchDecision kernel Γ
+  BranchBlocked       : Nat → BranchDecision kernel Γ
+  BranchAbsentByProof : NoConfusionAuthority kernel Γ →
+                        BranchDecision kernel Γ
+
+| A source-level omission cannot use BranchBlocked as if it were a proof
+| of absurdity. The third case needs a kernel-owned eliminator that the
+| current trusted signature does not yet supply for indexed families.
+
+
+;;; III. Exact finite coverage for admitted closed datatypes
+
+data ClosedCasePlan :: KernelSignature Σ keys → Set
+  ClosedCaseReady : (family : Nat) →
+                    ClosedCoverage kernel family →
+                    (arms : List (Nat, Term 0)) →
+                    CompleteCase 0 →
+                    ClosedCasePlan kernel
+
+data CaseRefinementError :: Set
+  UnknownClosedFamily        : Nat → CaseRefinementError
+  IncompleteClosedArms       : CaseError → CaseRefinementError
+  UnsupportedIndexedOmission : CaseRefinementError
+
+prepare-closed-case : (kernel : KernelSignature Σ keys) →
+                      (family : Nat) → List (Nat, Term 0) →
+                      Either CaseRefinementError (ClosedCasePlan kernel)
+prepare-closed-case kernel family arms =
+  lookup-closed-coverage kernel family
+    | Nothing → Left (UnknownClosedFamily family)
+    | Just (FoundCoverage id proof) →
+        compile-complete (family-case-ids kernel id) arms
+          | Left err → Left (IncompleteClosedArms err)
+          | Right tree → Right (ClosedCaseReady id proof arms tree)
+
+
+;;; IV. An open indexed case remains a dependent-context obligation
+
+data IndexedCaseRefinement :: KernelSignature Σ keys → Context n → Set
+  IndexedCasePending     : PreparedOpenSplit kernel Γ →
+                           IndexedCaseRefinement kernel Γ
+  IndexedCaseTransported : PreparedOpenSplit kernel Γ →
+                           CertifiedContextEquivalence Σ Γ Δ →
+                           IndexedCaseRefinement kernel Γ
+
+begin-indexed-refinement : PreparedOpenSplit kernel Γ →
+                           IndexedCaseRefinement kernel Γ
+begin-indexed-refinement = IndexedCasePending
+
+transport-indexed-refinement : IndexedCaseRefinement kernel Γ →
+                               CertifiedContextEquivalence Σ Γ Δ →
+                               IndexedCaseRefinement kernel Γ
+transport-indexed-refinement (IndexedCasePending split) iso =
+  IndexedCaseTransported split iso
+transport-indexed-refinement (IndexedCaseTransported split old) new =
+  IndexedCasePending split
+
+| The second equation deliberately keeps the source request pending.
+| Composition of context equivalences requires explicit inverse laws;
+| simply composing two raw substitutions here would be unsound.
+
+
+;;; V. A stable acceptance gate for generated ADT case syntax
+
+data CaseGate :: Set
+  ExactClosedCase          : CaseGate
+  IndexedCaseRequiresProof : CaseGate
+  MalformedCase            : CaseGate
+
+case-gate : Either CaseRefinementError (ClosedCasePlan kernel) → CaseGate
+case-gate (Right _) = ExactClosedCase
+case-gate (Left (UnknownClosedFamily _)) = MalformedCase
+case-gate (Left (IncompleteClosedArms _)) = MalformedCase
+case-gate (Left UnsupportedIndexedOmission) = IndexedCaseRequiresProof
+
+| The checked branch type still belongs to DependentCaseTyping and the
+| kernel case rule. Exact coverage is only one premise, never the whole
+| typing derivation of an arbitrary dependent eliminator.
+
+
+;;; VI. Cycle 80: checked closed-case preparation
+
+| Previously this module returned only an exact-coverage plan. Its
+| new entrypoint also constructs proof-relevant motive, scrutinee and
+| complete branch evidence; it cannot be invoked for a merely formed
+| indexed family or a record namespace.
+prepare-typed-closed-case :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (family : Nat) →
+  (scrutinee : Term n) → (P : Term (S n)) →
+  (arms : List (Nat, Term n)) →
+  Either ClosedEliminationError (ClosedEliminator kernel Γ)
+prepare-typed-closed-case = check-closed-eliminator
+
+| This entrypoint never treats UnknownClosedFamily or IncompleteClosedArms
+| as impossibility proofs for an indexed GADT branch.

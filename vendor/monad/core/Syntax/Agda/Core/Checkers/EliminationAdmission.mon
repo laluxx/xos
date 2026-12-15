@@ -1,0 +1,150 @@
+;;; EliminationAdmission.mon --- Certified first-class ADT case elaboration
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core automatic-syntax dependent-case typechecking
+
+;;; Commentary:
+
+ The user writes a case on an executable ADT value. This function does not
+ rebuild constructors from source names. It first resolves a family through
+ the immutable KernelSignature, elaborates its canonical motive and branches,
+ and returns precisely the new KernelHasType judgment. Parser-generated
+ constructor spellings are not accepted as typing premises.
+
+ This layer also handles batches of checked cases with atomic publication:
+ a failed case returns Left without yielding a partially staged set.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Syntax.GeneratedGrammar
+import Syntax.Agda.Core.Rules.ClosedCaseElimination
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Reduce.KernelIota
+
+module Syntax.Agda.Core.Checkers.EliminationAdmission where
+
+
+;;; I. Typed source requests, with explicit nominal references
+
+data CaseRequest :: Nat → Set
+  Eliminate :
+              (family : Nat) →
+              (scrutinee : Term n) →
+              (motive : Term (S n)) →
+              (branches : List (Nat, Term n)) →
+              CaseRequest n
+
+request-family : CaseRequest n → Nat
+request-family (Eliminate family _ _ _) = family
+
+request-branch-count : CaseRequest n → Nat
+request-branch-count (Eliminate _ _ _ branches) = length branches
+
+request-expression : CaseRequest n → Term n
+request-expression (Eliminate _ scrutinee motive branches) =
+  Case scrutinee motive branches
+
+
+;;; II. Executable admission with the exact same kernel signature
+
+data ElaborationError :: Set
+  CaseRejected : ClosedEliminationError → ElaborationError
+
+data CheckedSourceCase :: KernelSignature Σ keys → Context n → Set
+  SourceCaseChecked :
+                      (request : CaseRequest n) →
+                      (term result : Term n) →
+                      KernelHasType kernel Γ term result →
+                      CheckedSourceCase kernel Γ
+
+elaborate-source-case :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → CaseRequest n →
+  Either ElaborationError (CheckedSourceCase kernel Γ)
+elaborate-source-case fuel kernel Γ request =
+  request
+    | Eliminate family scrutinee motive branches →
+        check-kernel-case fuel kernel Γ family scrutinee motive branches
+          | Left err → Left (CaseRejected err)
+          | Right (TypedKernelCase term A evidence) →
+              Right (SourceCaseChecked request term A evidence)
+
+source-case-term : CheckedSourceCase kernel Γ → Term n
+source-case-term (SourceCaseChecked _ term _ _) = term
+
+source-case-type : CheckedSourceCase kernel Γ → Term n
+source-case-type (SourceCaseChecked _ _ A _) = A
+
+source-case-request : CheckedSourceCase kernel Γ → CaseRequest n
+source-case-request (SourceCaseChecked req _ _ _) = req
+
+
+;;; III. Transactional sequences of cases
+
+| The same kernel, context, and signature are used for EVERY candidate.
+| Intermediate successes are only returned on complete success. Unlike an
+| IO-based compiler registry, this definition is a pure total function.
+data CheckedSourceCases :: KernelSignature Σ keys → Context n → Set
+  NoSourceCases : CheckedSourceCases kernel Γ
+  AddSourceCase : CheckedSourceCase kernel Γ →
+                  CheckedSourceCases kernel Γ →
+                  CheckedSourceCases kernel Γ
+
+check-case-batch :
+  Nat → (kernel : KernelSignature Σ keys) → Context n →
+  List (CaseRequest n) →
+  Either ElaborationError (CheckedSourceCases kernel Γ)
+check-case-batch fuel kernel Γ [] = Right NoSourceCases
+check-case-batch fuel kernel Γ (request ∷ rest) =
+  elaborate-source-case fuel kernel Γ request
+    | Left err → Left err
+    | Right checked →
+        check-case-batch fuel kernel Γ rest
+          | Left err → Left err
+          | Right tail → Right (AddSourceCase checked tail)
+
+checked-case-count : CheckedSourceCases kernel Γ → Nat
+checked-case-count NoSourceCases = Z
+checked-case-count (AddSourceCase _ remaining) = S (checked-case-count remaining)
+
+checked-case-expressions : CheckedSourceCases kernel Γ → List (Term n)
+checked-case-expressions NoSourceCases = []
+checked-case-expressions (AddSourceCase item remaining) =
+  source-case-term item ∷ checked-case-expressions remaining
+
+
+;;; IV. A checked case may be evaluated, but it remains type indexed
+
+| Only a syntactically canonical scrutinee can perform an iota head step.
+| Neutral and opaque cases are represented as a non-reduction, not as an
+| error that the program was ill-typed.
+data CaseExecution :: KernelSignature Σ keys → Context n → Set
+  CaseStuck   : CheckedSourceCase kernel Γ → CaseExecution kernel Γ
+  CaseReduces : CheckedSourceCase kernel Γ →
+                SomeKernelIota kernel Γ →
+                CaseExecution kernel Γ
+
+execute-source-case : CheckedSourceCase kernel Γ → CaseExecution kernel Γ
+execute-source-case checked =
+  checked
+    | SourceCaseChecked (Eliminate _ scrutinee _ _) _ _ (KClosedCase evidence) →
+        step-kernel-iota evidence
+          | Left _ → CaseStuck checked
+          | Right step → CaseReduces checked step
+    | _ → CaseStuck checked
+
+execution-result : CaseExecution kernel Γ → Term n
+execution-result (CaseStuck checked) = source-case-term checked
+execution-result (CaseReduces _ step) = kernel-iota-target step
+
+| A CaseReduces result is computational and has no power to rewrite a
+| theorem. The proof-producing conversion checker must separately prove
+| that the computed result retains the original dependent motive type.

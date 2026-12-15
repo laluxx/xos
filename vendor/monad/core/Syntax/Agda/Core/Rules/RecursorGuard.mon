@@ -1,0 +1,186 @@
+;;; RecursorGuard.mon --- Original-telescope structural-call certificates
+
+:author Laluxx
+:version 0.1.0
+:keywords structural-descent pointwise-recursion exact-body original-inventory
+
+;;; Commentary:
+
+  The judgment Γ ; c ⊢ branch guarded retains the ORIGINAL constructor
+  telescope c. A recursive argument originates only at a Takes binder;
+  a function field contributes λ a. r (children a), never r children.
+  HypothesisSelf alone is not descent authority: its value is fixed here
+  to the newest original field, and HypothesisFunction preserves its spine.
+
+  This is a deliberately restricted guard grammar for canonical recursors.
+  It covers the ENTIRE generated body, including annotations and methods,
+  by exact equality with the ordinary λ/case elaboration. Methods are closed
+  before embedding; they cannot capture the recursive local variable.
+  No list of observed good calls can excuse an additional unchecked call.
+
+  Guard evidence and native typing are separate obligations. Only an owner
+  from KernelRecursorFormation can associate these telescopes with an
+  admitted strictly-positive family. This module alone admits no family,
+  grants no typing and publishes no recursive global.
+
+  Research: Agda structural recursion descends through original constructor
+  arguments; the pointwise All construction handles functional children.
+  https://agda.readthedocs.io/en/latest/language/termination-checking.html
+  https://jmchapman.io/papers/levitation.pdf (Figure 4)
+  This restricted schema is not Agda's general size-change checker.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.RecursorSchemes
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Rules.RecursorGuard where
+
+
+;;; I. A complete branch derivation, indexed by its original field telescope
+
+data GuardedBranch :: (n family : Nat) → Constructor n → Term (S n) →
+  Term n → Term n → List (Term n) → List (Term n) → Term n → Set
+  GuardReturn : result ≡ Global family →
+    GuardedBranch n family (Returns id name result) motive recursive method args ihs
+      (apply-arguments (apply-arguments method args) ihs)
+  GuardAbsent : NoSelf family (weaken n (parameter-type p)) →
+    GuardedBranch (S n) family rest (weaken-motive n motive)
+      (weaken n recursive) (weaken n method)
+      (weaken-recursor-terms n args ++ [V FZ])
+      (weaken-recursor-terms n ihs) body →
+    GuardedBranch n family (Takes p rest) motive recursive method args ihs
+      (Lam (parameter-type p) body)
+  GuardRecursive : (goal : Term (S n)) →
+    (descent : RecursorHypothesis family (weaken-motive n motive)
+      (weaken n (parameter-type p)) (V FZ) goal) →
+    GuardedBranch (S n) family rest (weaken-motive n motive)
+      (weaken n recursive) (weaken n method)
+      (weaken-recursor-terms n args ++ [V FZ])
+      (weaken-recursor-terms n ihs ++ [hypothesis-witness descent (weaken n recursive)]) body →
+    GuardedBranch n family (Takes p rest) motive recursive method args ihs
+      (Lam (parameter-type p) body)
+
+
+data SomeGuardedBranch :: (n family : Nat) → Constructor n → Term (S n) →
+  Term n → Term n → List (Term n) → List (Term n) → Set
+  BranchGuarded : (body : Term n) →
+    GuardedBranch n family c motive recursive method args ihs body →
+    SomeGuardedBranch n family c motive recursive method args ihs
+
+
+data GuardError :: Set
+  GuardField : RecursorSchemeError → GuardError
+  GuardReturnFamily : GuardError
+  GuardMethodOrder : GuardError
+  GuardMissingMethod : GuardError
+  GuardExtraMethod : GuardError
+  GuardBodyMismatch : GuardError
+
+
+build-guarded-branch : (n family : Nat) → (c : Constructor n) →
+  (motive : Term (S n)) → (recursive method : Term n) →
+  (args ihs : List (Term n)) →
+  Either GuardError (SomeGuardedBranch n family c motive recursive method args ihs)
+build-guarded-branch n family (Returns id name result) motive recursive method args ihs =
+  same-scoped result (Global family)
+    | nothing → Left GuardReturnFamily
+    | just refl → Right (BranchGuarded
+        (apply-arguments (apply-arguments method args) ihs) (GuardReturn refl))
+build-guarded-branch n family (Takes p rest) motive recursive method args ihs =
+  recursor-hypothesis family (weaken-motive n motive)
+    (weaken n (parameter-type p)) (V FZ)
+    | Left err → Left (GuardField err)
+    | Right (HypothesisAbsent absent) →
+        build-guarded-branch (S n) family rest (weaken-motive n motive)
+          (weaken n recursive) (weaken n method)
+          (weaken-recursor-terms n args ++ [V FZ])
+          (weaken-recursor-terms n ihs)
+          | Left err → Left err
+          | Right (BranchGuarded body proof) →
+              Right (BranchGuarded (Lam (parameter-type p) body) (GuardAbsent absent proof))
+    | Right (HypothesisPresent goal descent) →
+        build-guarded-branch (S n) family rest (weaken-motive n motive)
+          (weaken n recursive) (weaken n method)
+          (weaken-recursor-terms n args ++ [V FZ])
+          (weaken-recursor-terms n ihs ++ [hypothesis-witness descent (weaken n recursive)])
+          | Left err → Left err
+          | Right (BranchGuarded body proof) → Right
+              (BranchGuarded (Lam (parameter-type p) body) (GuardRecursive goal descent proof))
+
+
+;;; II. Every original constructor appears exactly once in its original order
+
+data GuardedBranches :: (n family : Nat) → List (Constructor 0) → Term (S n) →
+  Term n → List (Nat, Term 0) → List (Nat, Term n) → Set
+  GuardsNil : GuardedBranches n family [] motive recursive [] []
+  GuardsCons :
+    GuardedBranch n family (rename-constructor (empty-renaming n) c)
+      motive recursive (embed-closed n method) [] [] body →
+    GuardedBranches n family cs motive recursive methods branches →
+    GuardedBranches n family (c ∷ cs) motive recursive
+      ((constructor-id c, method) ∷ methods) ((constructor-id c, body) ∷ branches)
+
+
+data SomeGuardedBranches :: (n family : Nat) → List (Constructor 0) →
+  Term (S n) → Term n → List (Nat, Term 0) → Set
+  BranchesGuarded : (branches : List (Nat, Term n)) →
+    GuardedBranches n family cs motive recursive methods branches →
+    SomeGuardedBranches n family cs motive recursive methods
+
+
+build-guarded-branches : (n family : Nat) → (cs : List (Constructor 0)) →
+  (motive : Term (S n)) → (recursive : Term n) → (methods : List (Nat, Term 0)) →
+  Either GuardError (SomeGuardedBranches n family cs motive recursive methods)
+build-guarded-branches _ _ [] _ _ [] = Right (BranchesGuarded [] GuardsNil)
+build-guarded-branches _ _ [] _ _ (_ ∷ _) = Left GuardExtraMethod
+build-guarded-branches _ _ (_ ∷ _) _ _ [] = Left GuardMissingMethod
+build-guarded-branches n family (c ∷ cs) motive recursive ((wanted, method) ∷ methods) =
+  equal-nat wanted (constructor-id c)
+    | nothing → Left GuardMethodOrder
+    | just refl →
+        build-guarded-branch n family (rename-constructor (empty-renaming n) c)
+          motive recursive (embed-closed n method) [] []
+          | Left err → Left err
+          | Right (BranchGuarded body guarded) →
+              build-guarded-branches n family cs motive recursive methods
+                | Left err → Left err
+                | Right (BranchesGuarded branches rest) → Right
+                    (BranchesGuarded ((wanted, body) ∷ branches) (GuardsCons guarded rest))
+
+
+;;; III. The recursive variable is local; closed methods cannot capture it
+
+data GuardedStep :: Nat → List (Constructor 0) → Term 1 →
+  List (Nat, Term 0) → Term 0 → Set
+  StepGuarded :
+    GuardedBranches 2 family cs (open-recursor-motive 2 motive)
+      (V (FS FZ)) methods branches →
+    GuardedStep family cs motive methods
+      (Lam (recursor-type family motive)
+        (Lam (Global family) (Case (V FZ) (open-recursor-motive 2 motive) branches)))
+
+
+check-recursor-guard : (family : Nat) → (cs : List (Constructor 0)) →
+  (motive : Term 1) → (methods : List (Nat, Term 0)) → (candidate : Term 0) →
+  Either GuardError (GuardedStep family cs motive methods candidate)
+check-recursor-guard family cs motive methods candidate =
+  build-guarded-branches 2 family cs (open-recursor-motive 2 motive) (V (FS FZ)) methods
+    | Left err → Left err
+    | Right (BranchesGuarded branches guarded) →
+        let generated = Lam (recursor-type family motive)
+              (Lam (Global family) (Case (V FZ) (open-recursor-motive 2 motive) branches))
+        in same-scoped candidate generated
+          | nothing → Left GuardBodyMismatch
+          | just refl → Right (StepGuarded guarded)
+
+;;; RecursorGuard.mon ends here

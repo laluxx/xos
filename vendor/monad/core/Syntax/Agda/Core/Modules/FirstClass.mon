@@ -1,0 +1,221 @@
+;;; FirstClass.mon --- Mutaform descriptions ARE typed source literals
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core mutaform syntax-literals first-class-GADT modules
+
+;;; Commentary:
+
+ Monad is a language for constructing languages. A datatype declaration
+ determines its constructors, its generated namespace and the grammar
+ fragments that may construct values of its type. These are derived from
+ the SAME first-class DataFamily; no second handwritten syntax table exists.
+
+ A SyntaxLiteral is a typed, scoped mathematical object, not a string to
+ eval. Elaborating a literal exposes its declaration data and its namespace
+ but cannot manufacture signature admission or a typing derivation. After
+ the checker approves it, the compiler may generate reader notation from
+ the returned grammars. Actual parser integration is a compiler milestone.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Module
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Globals
+import Syntax.Agda.Core.Syntax.GeneratedGrammar
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Checkers.AutomaticDeclarations
+import Syntax.Agda.Core.Checkers.AutomaticSyntax
+import Syntax.Agda.Core.Syntax.InductiveSignature
+import Syntax.Agda.Core.Checkers.InductiveAdmission
+import Syntax.Agda.Core.Checkers.CertifiedAutomaticSyntax
+
+module Syntax.Agda.Core.Modules.FirstClass where
+
+
+;;; I. The type of a declaration determines its literal grammar
+
+data Literal :: Nat → Set
+  ModuleLiteral : Module n → Literal n
+  DataLiteral   : DataFamily n → Literal n
+  RecordLiteral : RecordFamily n → Literal n
+
+
+data LiteralKind :: Set
+  ModuleLiteralKind : LiteralKind
+  DataLiteralKind   : LiteralKind
+  RecordLiteralKind : LiteralKind
+
+literal-kind : Literal n → LiteralKind
+literal-kind (ModuleLiteral _) = ModuleLiteralKind
+literal-kind (DataLiteral _) = DataLiteralKind
+literal-kind (RecordLiteral _) = RecordLiteralKind
+
+| Literal semantics are inspectable, not opaque compiler exceptions.
+data Meaning :: Nat → Set
+  ModuleMeaning : Module n → Meaning n
+  DataMeaning   : DataFamily n → Meaning n
+  RecordMeaning : RecordFamily n → Meaning n
+
+interpret : Literal n → Meaning n
+interpret (ModuleLiteral m) = ModuleMeaning m
+interpret (DataLiteral d) = DataMeaning d
+interpret (RecordLiteral r) = RecordMeaning r
+
+quote-meaning : Meaning n → Literal n
+quote-meaning (ModuleMeaning m) = ModuleLiteral m
+quote-meaning (DataMeaning d) = DataLiteral d
+quote-meaning (RecordMeaning r) = RecordLiteral r
+
+
+;;; II. Generated syntax metadata is a total function of declarations
+
+data GrammarEntry :: Set
+  Introduces          : GlobalName → GrammarEntry
+  IntroducesParameter : String → Visibility → Quantity → GrammarEntry
+
+parameter-grammar : Parameter n → GrammarEntry
+parameter-grammar (Parameter name vis qty _) =
+  IntroducesParameter name vis qty
+
+module-grammar : Module n → List GrammarEntry
+module-grammar (Body id name declarations) =
+  Introduces (Named id name ModuleKind RootOwner) ∷
+  member-grammar id declarations
+module-grammar (Bind p body) =
+  parameter-grammar p ∷ module-grammar body
+
+member-grammar : Nat → List (Member n) → List GrammarEntry
+member-grammar _ [] = []
+member-grammar owner (entry ∷ rest) =
+  Introduces (Named (member-identity entry) (member-name entry)
+    (member-global-kind entry) (UnderModule owner)) ∷ member-grammar owner rest
+
+member-global-kind : Member n → GlobalKind
+member-global-kind (Value _ _ _ _ _) = DefinitionKind
+member-global-kind (Abstract _ _ _ _) = DefinitionKind
+member-global-kind (ConstructorName _ _ _ _) = ConstructorKind
+member-global-kind (FieldName _ _ _ _) = ProjectionKind
+
+data-grammar : DataFamily n → List GrammarEntry
+data-grammar family = name-grammar (family-names family)
+
+record-grammar : RecordFamily n → List GrammarEntry
+record-grammar record = name-grammar (record-names record)
+
+name-grammar : List GlobalName → List GrammarEntry
+name-grammar [] = []
+name-grammar (name ∷ rest) = Introduces name ∷ name-grammar rest
+
+literal-grammar : Literal n → List GrammarEntry
+literal-grammar (ModuleLiteral m) = module-grammar m
+literal-grammar (DataLiteral d) = data-grammar d
+literal-grammar (RecordLiteral r) = record-grammar r
+
+| No hand-authored constructor literal needs to duplicate this grammar.
+| A future parser uses the returned names and scoped types to resolve
+| constructors, applications, infix presentation and GADT return indices.
+
+
+;;; III. A literal cannot grant unchecked authority to the global signature
+
+module-names : Module n → List GlobalName
+module-names (Bind _ rest) = module-names rest
+module-names (Body id name declarations) =
+  Named id name ModuleKind RootOwner ∷ member-global-names id declarations
+
+member-global-names : Nat → List (Member n) → List GlobalName
+member-global-names _ [] = []
+member-global-names owner (entry ∷ rest) =
+  Named (member-identity entry) (member-name entry)
+        (member-global-kind entry) (UnderModule owner) ∷
+  member-global-names owner rest
+
+literal-names : Literal n → List GlobalName
+literal-names (ModuleLiteral m) = module-names m
+literal-names (DataLiteral d) = family-names d
+literal-names (RecordLiteral r) = record-names r
+
+register-literal : Globals → Literal n → Either ScopeError Globals
+register-literal globals literal =
+  register-many globals (literal-names literal)
+
+| Registration checks nominal scope only. Typechecking/positivity belong
+| in a separate independent admission pass; GrammarEntry carries no
+| constructor for HasType and no unchecked casting operation.
+
+
+;;; IV. A literal is an executable syntax producer, not just metadata
+
+| The ADT itself is the source of truth for its reader and its notation.
+| Parameterized datatypes remain FIRST-CLASS and generate constructors
+| automatically when a checked dependent application removes the binders.
+literal-executable-grammar : Literal n → Either GrammarError (GeneratedGrammar n)
+literal-executable-grammar (DataLiteral family) = compile-data-grammar family
+literal-executable-grammar (RecordLiteral record) = compile-record-grammar record
+literal-executable-grammar (ModuleLiteral module) = Right empty-grammar
+
+| Modules have a different mathematical role: their checked member scope
+| and substitutions are supplied by ModuleElaboration. There is no
+| fabricated constructor grammar for a module with no ADT declarations.
+
+| The same first-class literal participates in source elaboration and
+| execution. Its emitted terms are the canonical SCExpr, never a second
+| dynamically interpreted syntax tree.
+data ExecutableMeaning :: Nat → Set
+  Ready         : GeneratedGrammar n → ExecutableMeaning n
+  Parameterized : Literal n → ExecutableMeaning n
+
+executable-meaning : Literal n → ExecutableMeaning n
+executable-meaning literal =
+  literal-executable-grammar literal
+    | Right grammar → Ready grammar
+    | Left _ → Parameterized literal
+
+| This is a direct, total source-to-Term interpretation. The compiler's
+| concrete reader should call it after resolving a constructor name.
+elaborate-data-literal : (fuel : Nat) → Signature k →
+  (n : Nat) → Context n → Literal n → ADTLiteral n →
+  Either GrammarError (Either AutoSyntaxError (LiteralResult n))
+elaborate-data-literal fuel Σ n Γ literal expression =
+  literal-executable-grammar literal
+    | Left err → Left err
+    | Right grammar → Right (elaborate-literal fuel Σ n Γ grammar expression)
+
+| A type's own constructor telescope thus determines the accepted
+| arguments, its indexed return type and its executable constructor term.
+
+
+;;; V. First-class syntax has a separately checked interpretation
+
+| An ADT literal is a genuine mathematical data declaration. It becomes
+| trusted *only* after independently admitted constructor formation. The
+| raw literal-executable-grammar operation above remains a useful IDE view
+| but is intentionally not the proof-bearing compiler entrypoint.
+data CertifiedLiteralMeaning :: Signature k → Set
+  AdmittedLiteral : SomeInductiveWorld Σ → CertifiedLiteralMeaning Σ
+
+certify-data-literal : (fuel : Nat) → SomeInductiveWorld Σ →
+                       Literal 0 →
+                       Either InductiveError (CertifiedLiteralMeaning Σ)
+certify-data-literal fuel world (DataLiteral family) =
+  admit-into fuel world family
+    | Left err → Left err
+    | Right result → Right (AdmittedLiteral result)
+certify-data-literal fuel world (ModuleLiteral module) =
+  Left (UnsupportedParameterizedFamily Z)
+certify-data-literal fuel world (RecordLiteral record) =
+  Left (UnsupportedParameterizedFamily (record-id record))
+
+| Once admitted, syntax generation is a projection of the checked world.
+| No separate parser authority flag or constructor-registration table.
+certified-literal-grammar : CertifiedLiteralMeaning Σ → GeneratedGrammar 0
+certified-literal-grammar (AdmittedLiteral (CompleteWorld keys world)) =
+  projection-grammar (certified-grammar world)

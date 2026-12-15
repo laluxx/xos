@@ -1,0 +1,215 @@
+;;; KernelBootstrapCaseNormalization.mon --- Typed normalization across case boundaries
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core self-hosting mixed-whnf iota beta exact-replay
+
+;;; Commentary:
+
+ A certified constructor case is a *computation*, not a heuristic for
+ choosing a branch. A constructor-field application can subsequently
+ perform several β steps. This module assembles those steps into one
+ immutable, proof-relevant trace, preserving the original kernel and
+ one common dependent motive instance throughout.
+
+ An executable weak-head normalizer has two resource bounds:
+
+   steps : number of successful computation steps
+   checkFuel : recursive effort of each typing/replay operation
+
+ Exhausting either budget is an error, not a proof of normality. A case
+ whose reduction cannot be certified is also an error, never silently
+ classified as neutral. No result is published until the ENTIRE trace
+ has been independently rechecked and terminates in a supported head.
+
+                 source --ι--> branch c xs --β*--> result
+                    |                                |
+               KernelHasType                     KernelHasType
+                    |                                |
+                    +------------KernelConverts------+
+
+ This is weak-head normalization for a limited fragment. It is not
+ general normalization under binders, general induction, or a proof of
+ totality of all admitted recursive definitions.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.BootstrapHeadMachine
+import Syntax.Agda.Core.Rules.BootstrapCertifiedCases
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelBootstrapCaseReplay
+import Syntax.Agda.Core.Checkers.KernelNeutralCaseChecking
+
+module Syntax.Agda.Core.Checkers.KernelBootstrapCaseNormalization where
+
+
+;;; I. Error algebra: no successful prefix escapes from an incomplete run
+
+data KernelMixedNormalError :: Set
+  MixedNormalIllTyped : NativeCheckError → KernelMixedNormalError
+  MixedNormalStepRejected : Nat → KernelMixedError → KernelMixedNormalError
+  MixedNormalStepLimit : Nat → KernelMixedNormalError
+  MixedNormalWrongEndpoint : KernelMixedNormalError
+  MixedNormalWrongType : KernelMixedNormalError
+  MixedNormalNeutralRejected : KernelNeutralError → KernelMixedNormalError
+
+| Keep the entire proof, not just a purported endpoint and an integer.
+data SomeKernelMixedNormal :: KernelSignature Σ keys → Context n →
+                              Term n → Term n → Set
+  KernelMixedNormalFound : (result : Term n) →
+    KernelMixedNormal kernel Γ source result A →
+    SomeKernelMixedNormal kernel Γ source A
+
+mixed-normal-target : SomeKernelMixedNormal kernel Γ source A → Term n
+mixed-normal-target (KernelMixedNormalFound term _) = term
+
+mixed-normal-converts : (normal : SomeKernelMixedNormal kernel Γ source A) →
+  KernelConverts kernel Γ source (mixed-normal-target normal)
+mixed-normal-converts (KernelMixedNormalFound _ proof) =
+  mixed-normal-conversion proof
+
+mixed-normal-result-typing :
+  (normal : SomeKernelMixedNormal kernel Γ source A) →
+  KernelHasType kernel Γ (mixed-normal-target normal) A
+mixed-normal-result-typing (KernelMixedNormalFound _ proof) =
+  mixed-normal-typing proof
+
+
+
+;;; II. A failed step is admissible as neutral ONLY in selected cases
+
+| Unsupported case or no-head-step reports are not positive evidence.
+| They merely permit a SECOND, stronger check against the original
+| signature. Type errors, fuel exhaustion and invalid ι are NEVER
+| converted into successful normality by this predicate.
+neutral-candidate-error? : KernelMixedError → Bool
+neutral-candidate-error? MixedNoHeadStep = True
+neutral-candidate-error? MixedUnsupportedCase = True
+neutral-candidate-error? (MixedFunctionFailure err) =
+  neutral-candidate-error? err
+neutral-candidate-error? _ = False
+
+
+;;; III. Worker: typed head steps only, never untyped constructor dispatch
+
+| The normality premise is operationally established by re-running the
+| head decision procedure at the final term, rather than receiving a
+| bare Boolean from the caller. An unsupported case is not terminal.
+normalize-mixed-tail : (steps checkFuel index : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (current A : Term n) → KernelHasType kernel Γ current A →
+  Either KernelMixedNormalError (SomeKernelMixedNormal kernel Γ current A)
+normalize-mixed-tail steps checkFuel index kernel Γ current A typed =
+  replay-mixed-one checkFuel kernel Γ current A
+    | Left err →
+        neutral-candidate-error? err
+          | False → Left (MixedNormalStepRejected index err)
+          | True →
+              head-candidate current
+                | Just _ → Left (MixedNormalStepRejected index
+                    MixedOperationalDisagreement)
+                | Nothing →
+                    head-has-case current
+                      | False → Right (KernelMixedNormalFound current
+                          (MixedHeadNormal (MixedDone typed)
+                            (MixedNeutralVerified refl refl)))
+                      | True →
+                          certify-neutral-case-head checkFuel kernel Γ current
+                            | Left neutralErr → Left
+                                (MixedNormalNeutralRejected neutralErr)
+                            | Right (CertifiedNeutralFound certificate) →
+                                Right (KernelMixedNormalFound current
+                                  (MixedHeadNormal (MixedDone typed)
+                                    (MixedNeutralCertifiedCase certificate
+                                      refl refl)))
+    | Right (MixedStepFound original next inferred proof) →
+        steps
+          | Z → Left (MixedNormalStepLimit index)
+          | S remaining →
+              same-scoped original current
+                | Nothing → Left (MixedNormalStepRejected index
+                    MixedUnexpectedSource)
+                | Just refl →
+                    same-scoped inferred A
+                      | Nothing → Left (MixedNormalWrongType)
+                      | Just refl →
+                          normalize-mixed-tail remaining checkFuel (S index)
+                            kernel Γ next A (mixed-step-target proof)
+                            | Left err → Left err
+                            | Right (KernelMixedNormalFound result
+                                (MixedHeadNormal rest neutral)) →
+                                Right (KernelMixedNormalFound result
+                                  (MixedHeadNormal (MixedTake proof rest)
+                                    neutral))
+
+
+;;; III. Public entrypoint reconstructs original typing before evaluation
+
+check-mixed-normalization : (steps checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source A : Term n) →
+  Either KernelMixedNormalError (SomeKernelMixedNormal kernel Γ source A)
+check-mixed-normalization steps checkFuel kernel Γ source A =
+  check-native-term checkFuel kernel Γ source A
+    | Left err → Left (MixedNormalIllTyped err)
+    | Right (NativeDone typed) →
+        normalize-mixed-tail steps checkFuel Z kernel Γ source A typed
+
+
+;;; IV. Exact compiler claim, type and target are not trusted
+
+data ExactKernelMixedNormal :: KernelSignature Σ keys → Context n →
+                               Term n → Term n → Term n → Set
+  ExactMixedNormal : KernelMixedNormal kernel Γ source target A →
+    ExactKernelMixedNormal kernel Γ source target A
+
+check-exact-mixed-normalization : (steps checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) →
+  Either KernelMixedNormalError
+    (ExactKernelMixedNormal kernel Γ source target A)
+check-exact-mixed-normalization steps checkFuel kernel Γ source target A =
+  check-mixed-normalization steps checkFuel kernel Γ source A
+    | Left err → Left err
+    | Right (KernelMixedNormalFound result proof) →
+        same-scoped result target
+          | Nothing → Left MixedNormalWrongEndpoint
+          | Just refl → Right (ExactMixedNormal proof)
+
+mixed-exact-source : ExactKernelMixedNormal kernel Γ source target A →
+  KernelHasType kernel Γ source A
+mixed-exact-source (ExactMixedNormal proof) = mixed-normal-source proof
+
+mixed-exact-typing : ExactKernelMixedNormal kernel Γ source target A →
+  KernelHasType kernel Γ target A
+mixed-exact-typing (ExactMixedNormal proof) = mixed-normal-typing proof
+
+mixed-exact-conversion : ExactKernelMixedNormal kernel Γ source target A →
+  KernelConverts kernel Γ source target
+mixed-exact-conversion (ExactMixedNormal proof) = mixed-normal-conversion proof
+
+mixed-exact-steps : ExactKernelMixedNormal kernel Γ source target A → Nat
+mixed-exact-steps (ExactMixedNormal (MixedHeadNormal trace _)) =
+  mixed-trace-length trace
+
+
+;;; V. Observable conformance results are NOT new typing judgments
+
+data KernelMixedReport :: Set
+  MixedAccepted : Nat → KernelMixedReport
+  MixedRejected : KernelMixedNormalError → KernelMixedReport
+
+inspect-mixed-normalization : (steps checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) → KernelMixedReport
+inspect-mixed-normalization steps checkFuel kernel Γ source target A =
+  check-exact-mixed-normalization steps checkFuel kernel Γ source target A
+    | Left err → MixedRejected err
+    | Right proof → MixedAccepted (mixed-exact-steps proof)

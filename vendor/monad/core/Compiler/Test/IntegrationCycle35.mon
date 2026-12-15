@@ -1,0 +1,190 @@
+;;; IntegrationCycle35.mon --- Independent functional compilation canaries
+
+:author Laluxx
+:version 0.35.0
+:keywords compiler tests symbolic frames integration readback
+
+;;; Commentary:
+
+ These laws exercise the restored source-to-first-order-to-flat-runtime
+ boundary. They deliberately import narrow drivers rather than the aggregate
+ recursive-native dispatch module. A host must evaluate the Boolean laws;
+ merely parsing their declarations does not establish that they hold.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Either
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Compiler.Analysis.FirstOrder.Scope
+import Compiler.Proof.FirstOrder.Call
+import Compiler.Proof.FirstOrder.Symbolic
+import Compiler.Proof.FirstOrder.ClosureObservation
+import Compiler.Proof.FirstOrder.Simulation
+import Compiler.Proof.FirstOrder.UsageObservation
+import Compiler.Pass.Closure.RepresentAudit
+import Compiler.Driver.FirstOrder
+import Compiler.Driver.UsageRuntime
+import Compiler.Test.ClosureCycle03
+import Compiler.Test.FirstOrderCycle04
+import Compiler.Test.OptimizeCycle34
+
+module Compiler.Test.IntegrationCycle35 where
+
+
+;;; Frame layout and source observations
+
+
+| The call positions are 3 and 4: capture declaration is itself a step.
+| Capture and argument counts must be read from the declaration, not from
+| the total number of arguments supplied at a particular invocation.
+frames-resolve-exactly? : Bool
+frames-resolve-exactly? =
+  verify-first-order-calls clock-first
+    | Left _ = False
+    | Right witness =
+        call-frames witness
+          | [a, b] =
+              nat-equal? (logical-position a) 3 and nat-equal? (logical-position b) 4 and
+              nat-equal? (logical-environment a) 70 and nat-equal? (logical-code a) 40 and
+              nat-equal? (frame-word-count a) 2 and nat-equal? (frame-word-count b) 2
+          | _ = False
+
+
+| A locally well-shaped but false target must not become a frame witness.
+wrong-call-label-rejected? : Bool
+wrong-call-label-rejected? =
+  verify-first-order-calls clock-label-forgery
+    | Left _ = True
+    | Right _ = False
+
+
+future-capture-rejected? : Bool
+future-capture-rejected? =
+  verify-first-order-calls clock-forward-capture
+    | Left _ = True
+    | Right _ = False
+
+
+| Two invocations reuse one code body. The same symbolic foreign operation
+| appears with distinct occurrence identities in the ordered trace.
+clock-three-way-agreement? : Bool
+clock-three-way-agreement? =
+  verify-first-order-simulation clock-source clock-first clock-expected
+    | Left _ = False
+    | Right checked =
+        nat-equal? (symbolic-effect-count (simulation-closure checked)) 2 and
+        symbolic-observation-equal? (simulation-closure checked) (simulation-runtime checked)
+
+
+clock-two-events? : Bool
+clock-two-events? =
+  closure-symbolic-observation clock-source
+    | Left _ = False
+    | Right observed =
+        observation-effects observed
+          | [SymbolicExternal 0 _ args, SymbolicExternal 1 _ others] =
+              symbolic-words-equal args others
+          | _ = False
+
+
+| An additional call in the lifted body must fail original representation
+| admission even if the original source and flat runtime are unchanged.
+extra-effect-rejected-before-observation? : Bool
+extra-effect-rejected-before-observation? =
+  verify-first-order-simulation clock-source clock-extra-effect clock-expected
+    | Left (SimulationRepresentationRejected _) = True
+    | _ = False
+
+
+| The symbolic flat evaluator has no semantics for branches or traps.
+| A candidate with a trap is not accepted by pretending the body returned.
+flat-trap-rejected? : Bool
+flat-trap-rejected? =
+  flat-symbolic-observation
+    (HFunction "trap" 0 [] [] Signed64 [HBlock 0 [] [] (HTrap 7)])
+    | Left _ = True
+    | Right _ = False
+
+
+;;; Strict usage and observable evaluation
+
+
+usage-three-events? : Bool
+usage-three-events? =
+  verify-usage-observations usage-source usage-expected
+    | Left _ = False
+    | Right observed =
+        nat-equal? (symbolic-effect-count (observed-usage-source observed)) 3 and
+        symbolic-observation-equal? (observed-usage-source observed) (observed-usage-target observed)
+
+
+usage-effect-deletion-rejected? : Bool
+usage-effect-deletion-rejected? =
+  verify-usage-observations usage-source missing-body-effect
+    | Left (UsageRestrictionRejected _) = True
+    | _ = False
+
+
+usage-original-malformation-rejected? : Bool
+usage-original-malformation-rejected? =
+  verify-usage-observations invalid-unused-actual usage-expected
+    | Left (UsageRestrictionRejected _) = True
+    | _ = False
+
+
+;;; Actual host-executed compiler entry points
+
+
+first-order-object-emitted? : Bool
+first-order-object-emitted? = first-object-nonempty? 96 clock-source clock-first
+
+
+| This exercises the fresh source-anchored readback, not just byte length.
+usage-object-roundtrip? : Bool
+usage-object-roundtrip? =
+  compile-usage-runtime 150 usage-source
+    | Left _ = False
+    | Right artifact =
+        readback-usage-runtime 150 usage-source artifact
+          | Left _ = False
+          | Right _ = True
+
+
+| The supplied kernel fixture has unbound global declarations. Optimization
+| must not manufacture permission to compile it.
+kernel-original-admission-retained? : Bool
+kernel-original-admission-retained? = kernel-optimized-rejects-unbound-globals?
+
+
+| A late mismatch must report the complete telescope lengths, not the
+| sizes of the suffixes at which traversal encountered the mismatch.
+whole-arity-diagnostic-law : Bool
+whole-arity-diagnostic-law =
+  symbolic-bind-arguments [RuntimeParam 3 Signed64, RuntimeParam 4 Signed64]
+    [SymbolicInput 7]
+    | Left (SymbolicWrongArity 2 1) = True
+    | _ = False
+
+
+| The callee must not see caller locals even if a formal or a local has
+| the same numerical identity. The formal environment is exactly the
+| supplied argument vector; locals start empty.
+frame-local-isolation-law : Bool
+frame-local-isolation-law =
+  enter-symbolic-callee [RuntimeParam 3 Signed64] [SymbolicInput 7]
+    (SymbolicAt [] [SymbolicBind 3 (SymbolicInput 99)] [] 0)
+    | Left _ = False
+    | Right frame =
+        machine-atom frame (LocalAtom 3)
+          | Left (SymbolicMissingLocal 3) =
+              machine-atom frame (ParamAtom 3)
+                | Right (SymbolicInput 7) = True
+                | _ = False
+          | _ = False

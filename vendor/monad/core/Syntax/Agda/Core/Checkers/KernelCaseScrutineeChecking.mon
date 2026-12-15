@@ -1,0 +1,175 @@
+;;; KernelCaseScrutineeChecking.mon --- Dependent case-context preservation
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core contextual-reduction dependent-motive iota bootstrap
+
+;;; Commentary:
+
+ A case cannot inspect its constructor until its scrutinee has reached a
+ canonical constructor. This module fills the gap between the operational
+ head machine and the original KernelNativeCase typing judgment.
+
+               K;Γ ⊢ s ↦ t : D         Γ,x:D ⊢ P(x) : Uℓ
+               K;Γ ⊢ case s P bs : P(s)
+               K;Γ ⊢ case t P bs : P(t)
+               ---------------------------------------------
+               K;Γ ⊢ case s P bs ↦ case t P bs : P(s)
+
+ The conclusion requires a genuine fibre conversion P(t) ≡ P(s), so the
+ checked reduct is transported to the exact ORIGINAL case type. This
+ matters for motives involving the scrutinee: evaluating a scrutinee
+ does NOT give permission to silently replace its dependent result type.
+
+ The child proof is indexed by the original family, and BOTH cases are
+ reconstructed against the admitted constructor inventories. No branch
+ may be substituted, omitted or matched by a numerical tag alone.
+
+ This module does not perform recursive head evaluation. It consumes an
+ already certified child step; the operational traversal is in the one
+ existing KernelBootstrapCaseReplay. This separation prevents an import
+ cycle and preserves a single KernelConverts authority.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.BootstrapCertifiedCases
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelCaseScrutineeChecking where
+
+
+;;; I. Error algebra: different boundaries, different failure causes
+
+data CaseScrutineeError :: Set
+  ScrutineeSourceRejected : NativeCheckError → CaseScrutineeError
+  ScrutineeTargetRejected : NativeCheckError → CaseScrutineeError
+  ScrutineeSourceNotCase : CaseScrutineeError
+  ScrutineeTargetNotCase : CaseScrutineeError
+  ScrutineeOriginalFamilyMismatch : CaseScrutineeError
+  ScrutineeTargetFamilyMismatch : CaseScrutineeError
+  ScrutineeSourceMismatch : CaseScrutineeError
+  ScrutineeTargetMismatch : CaseScrutineeError
+  ScrutineeContextRejected : NativeCheckError → CaseScrutineeError
+  ScrutineeFamilyUnformed : KernelSortError → CaseScrutineeError
+  ScrutineeMotiveUnformed : NativeCheckError → CaseScrutineeError
+  ScrutineeOriginalFibreUnformed : NativeCheckError → CaseScrutineeError
+
+
+;;; II. The only published result carries the ORIGINAL case-source type
+
+data CheckedScrutineeStep :: KernelSignature Σ keys → Context n →
+                             Term n → Term n → Term (S n) →
+                             List (Nat, Term n) → Set
+  ScrutineeStepCertified :
+    KernelMixedStep kernel Γ (Case source motive branches)
+      (Case target motive branches) (instantiate n motive source) →
+    CheckedScrutineeStep kernel Γ source target motive branches
+
+
+;;; III. Reconstruct exact source and target and the family before proof
+
+| The input is a proof of a scrutinee step at the admitted family, not an
+| alleged operational reduction. The checker must recheck that BOTH full
+| cases remain legal in that family and with the SAME canonical inventory.
+check-case-scrutinee-step : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (family : Nat) → (source target : Term n) →
+  (motive : Term (S n)) → (branches : List (Nat, Term n)) →
+  KernelMixedStep kernel Γ source target (Global family) →
+  Either CaseScrutineeError
+    (CheckedScrutineeStep kernel Γ source target motive branches)
+check-case-scrutinee-step fuel kernel Γ family source target P arms head =
+  public-synth-native fuel kernel Γ (Case source P arms)
+    | Left err → Left (ScrutineeSourceRejected err)
+    | Right (NativeInferred originalType (KNativeCase originalCase)) →
+        same-identifier (kernel-native-family originalCase) family
+          | Nothing → Left ScrutineeOriginalFamilyMismatch
+          | Just refl →
+              same-scoped (kernel-native-term originalCase)
+                (Case source P arms)
+                | Nothing → Left ScrutineeSourceMismatch
+                | Just refl →
+                    public-synth-native fuel kernel Γ (Case target P arms)
+                      | Left err → Left (ScrutineeTargetRejected err)
+                      | Right (NativeInferred targetType (KNativeCase targetCase)) →
+                          same-identifier (kernel-native-family targetCase) family
+                            | Nothing → Left ScrutineeTargetFamilyMismatch
+                            | Just refl →
+                                same-scoped (kernel-native-term targetCase)
+                                  (Case target P arms)
+                                  | Nothing → Left ScrutineeTargetMismatch
+                                  | Just refl →
+                                      check-case-scrutinee-fibres fuel kernel Γ
+                                        family source target P arms head
+                                        (KNativeCase originalCase)
+                                        (KNativeCase targetCase)
+                      | Right _ → Left ScrutineeTargetNotCase
+    | Right _ → Left ScrutineeSourceNotCase
+
+
+;;; IV. The motive is checked at Γ,D, never at an unrelated telescope
+
+check-case-scrutinee-fibres : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (family : Nat) → (source target : Term n) →
+  (P : Term (S n)) → (arms : List (Nat, Term n)) →
+  KernelMixedStep kernel Γ source target (Global family) →
+  KernelHasType kernel Γ (Case source P arms) (instantiate n P source) →
+  KernelHasType kernel Γ (Case target P arms) (instantiate n P target) →
+  Either CaseScrutineeError
+    (CheckedScrutineeStep kernel Γ source target P arms)
+check-case-scrutinee-fibres fuel kernel Γ family source target P arms
+    head typedSource typedTarget =
+  check-native-context fuel kernel Γ
+    | Left err → Left (ScrutineeContextRejected err)
+    | Right context →
+        check-kernel-global-sort fuel kernel Γ family
+          | Left err → Left (ScrutineeFamilyUnformed err)
+          | Right (SortInKernel familyLevel familyFormed) →
+              native-sort fuel kernel (Extend Γ (Global family))
+                (KernelContextExtend context familyFormed) P
+                | Left err → Left (ScrutineeMotiveUnformed err)
+                | Right (SortInKernel motiveLevel motiveFormed) →
+                    native-sort fuel kernel Γ context
+                      (instantiate n P source)
+                      | Left err → Left (ScrutineeOriginalFibreUnformed err)
+                      | Right (SortInKernel resultLevel resultFormed) →
+                          let fibre = KCFibreInstantiation P motiveFormed
+                                (mixed-step-source head)
+                                (mixed-step-target head)
+                                (mixed-step-conversion head)
+                              targetAtSource = KKernelConversion typedTarget
+                                resultFormed (KCSymmetric fibre)
+                          in Right (ScrutineeStepCertified
+                            (MixedScrutinee source target P arms head fibre
+                              typedSource targetAtSource))
+
+
+;;; V. Derivation projections do not confer new authority
+
+scrutinee-step-source :
+  CheckedScrutineeStep kernel Γ source target P arms →
+  KernelHasType kernel Γ (Case source P arms) (instantiate n P source)
+scrutinee-step-source (ScrutineeStepCertified checked) =
+  mixed-step-source checked
+
+scrutinee-step-target :
+  CheckedScrutineeStep kernel Γ source target P arms →
+  KernelHasType kernel Γ (Case target P arms) (instantiate n P source)
+scrutinee-step-target (ScrutineeStepCertified checked) =
+  mixed-step-target checked
+
+scrutinee-step-converts :
+  CheckedScrutineeStep kernel Γ source target P arms →
+  KernelConverts kernel Γ (Case source P arms) (Case target P arms)
+scrutinee-step-converts (ScrutineeStepCertified checked) =
+  mixed-step-conversion checked

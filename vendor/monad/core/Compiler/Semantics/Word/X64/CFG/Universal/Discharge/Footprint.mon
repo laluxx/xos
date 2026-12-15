@@ -1,0 +1,373 @@
+;;; Footprint.mon --- Canonical x86-64 effect and flag-use obligations
+
+:author Laluxx
+:version 0.17.0
+:keywords resource effects flags provenance safety instructions compiler theory
+
+;;; Commentary:
+
+| A compositional machine refinement needs more than a relationship between
+| final values.  It needs to know which resources each microstep can read,
+| which it can change, and whether EFLAGS is defined at an observation.
+|
+| These are *requirements on the existing ISA*.  No alternate ISA, register
+| enumeration, memory kind, or primitive algebra is introduced here.  The
+| canonical ISA owns register/memory write footprints; this module derives
+| the remaining read and flag-flow obligations and compares them to actual
+| execution.  A write to an unrelated location is not permitted merely
+| because that location is dead in the source program: the simulation
+| relation is deliberately stronger than observational equivalence.
+|
+| Compare and Test establish different flag capabilities.  Ordinary MOV
+| preserves the capability.  ALU operations kill it.  SETcc consumes CMP
+| for equality/signed less-than; JNZ consumes TEST for nonzero.  None of
+| these capabilities may be synthesized from a Boolean result.
+|
+| We use a regular automaton for flag provenance.  Its acceptance is a
+| static necessary condition, NOT a universal semantic theorem: one still
+| has to establish that the emitting instructions calculate the right
+| register values and the right flag bits on every admitted machine state.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Footprint where
+
+
+;;; I. One abstract effect record, projected from the canonical ISA
+
+data FlagEffect :: Set
+  LeavesFlags : FlagEffect
+  KillsFlags : FlagEffect
+  MakesComparison : FlagEffect
+  MakesTest : FlagEffect
+  ReadsComparison : FlagEffect
+  ReadsTest : FlagEffect
+
+data InstructionEffect :: Set
+  BodyEffect : List GPR → List GPR → List Memory →
+               List Memory → FlagEffect → InstructionEffect
+
+effect-register-reads : InstructionEffect → List GPR
+effect-register-reads (BodyEffect reads _ _ _ _) = reads
+
+effect-register-writes : InstructionEffect → List GPR
+effect-register-writes (BodyEffect _ writes _ _ _) = writes
+
+effect-memory-reads : InstructionEffect → List Memory
+effect-memory-reads (BodyEffect _ _ reads _ _) = reads
+
+effect-memory-writes : InstructionEffect → List Memory
+effect-memory-writes (BodyEffect _ _ _ writes _) = writes
+
+effect-flags : InstructionEffect → FlagEffect
+effect-flags (BodyEffect _ _ _ _ flag) = flag
+
+source-memory-reads : WordSource → List Memory
+source-memory-reads (FromMemory address) = [address]
+source-memory-reads _ = []
+
+instruction-effect : Instruction → InstructionEffect
+instruction-effect (Move64 destination source) =
+  BodyEffect (source-registers source) [destination]
+    (source-memory-reads source) [] LeavesFlags
+instruction-effect (Move64ToMemory destination source) =
+  BodyEffect [source] [] [] [destination] LeavesFlags
+instruction-effect (MoveImmediate64 destination _) =
+  BodyEffect [] [destination] [] [] LeavesFlags
+instruction-effect (Add64 dest src) =
+  BodyEffect (dest ∷ source-registers src) [dest]
+    (source-memory-reads src) [] KillsFlags
+instruction-effect (Sub64 dest src) =
+  BodyEffect (dest ∷ source-registers src) [dest]
+    (source-memory-reads src) [] KillsFlags
+instruction-effect (Multiply64 dest src) =
+  BodyEffect (dest ∷ source-registers src) [dest]
+    (source-memory-reads src) [] KillsFlags
+instruction-effect (And64 dest src) =
+  BodyEffect (dest ∷ source-registers src) [dest]
+    (source-memory-reads src) [] KillsFlags
+instruction-effect (Or64 dest src) =
+  BodyEffect (dest ∷ source-registers src) [dest]
+    (source-memory-reads src) [] KillsFlags
+instruction-effect (Xor64 dest src) =
+  BodyEffect (dest ∷ source-registers src) [dest]
+    (source-memory-reads src) [] KillsFlags
+instruction-effect (Neg64 dest) =
+  BodyEffect [dest] [dest] [] [] KillsFlags
+instruction-effect (Compare64 dest src) =
+  BodyEffect (dest ∷ source-registers src) []
+    (source-memory-reads src) [] MakesComparison
+instruction-effect (Test64 a b) =
+  BodyEffect [a , b] [] [] [] MakesTest
+instruction-effect (SetLowByte IfEqual dest) =
+  BodyEffect [dest] [dest] [] [] ReadsComparison
+instruction-effect (SetLowByte IfSignedLess dest) =
+  BodyEffect [dest] [dest] [] [] ReadsComparison
+instruction-effect (SetLowByte IfNonzero dest) =
+  BodyEffect [dest] [dest] [] [] ReadsTest
+instruction-effect PushFramePointer =
+  BodyEffect [] [] [] [] KillsFlags
+instruction-effect SetFramePointer =
+  BodyEffect [] [] [] [] KillsFlags
+instruction-effect (ReserveFrame _) =
+  BodyEffect [] [] [] [] KillsFlags
+instruction-effect ReleaseFrame =
+  BodyEffect [] [] [] [] KillsFlags
+
+
+;;; II. Domain membership and disjointness, without integer coercions
+
+contains-register? : GPR → List GPR → Bool
+contains-register? _ [] = False
+contains-register? wanted (head ∷ rest) =
+  register=? wanted head or contains-register? wanted rest
+
+contains-memory? : Memory → List Memory → Bool
+contains-memory? _ [] = False
+contains-memory? wanted (head ∷ rest) =
+  memory=? wanted head or contains-memory? wanted rest
+
+register-disjoint? : List GPR → List GPR → Bool
+register-disjoint? [] _ = True
+register-disjoint? (head ∷ tail) other =
+  not (contains-register? head other) and register-disjoint? tail other
+
+memory-disjoint? : List Memory → List Memory → Bool
+memory-disjoint? [] _ = True
+memory-disjoint? (head ∷ tail) other =
+  not (contains-memory? head other) and memory-disjoint? tail other
+
+register-subset? : List GPR → List GPR → Bool
+register-subset? [] _ = True
+register-subset? (head ∷ tail) all =
+  contains-register? head all and register-subset? tail all
+
+memory-subset? : List Memory → List Memory → Bool
+memory-subset? [] _ = True
+memory-subset? (head ∷ tail) all =
+  contains-memory? head all and memory-subset? tail all
+
+register-inventory : ConcreteState → List GPR
+register-inventory state = map-register-names (concrete-registers state)
+
+map-register-names : List (GPR, Word64) → List GPR
+map-register-names [] = []
+map-register-names ((name , _) ∷ tail) = name ∷ map-register-names tail
+
+memory-inventory : ConcreteState → List Memory
+memory-inventory state = map-memory-names (concrete-memory state)
+
+map-memory-names : List (Memory, Word64) → List Memory
+map-memory-names [] = []
+map-memory-names ((name , _) ∷ tail) = name ∷ map-memory-names tail
+
+reads-defined? : Instruction → ConcreteState → Bool
+reads-defined? instruction state =
+  instruction-effect instruction
+    | BodyEffect regs _ memory _ _ =
+        register-subset? regs (register-inventory state) and
+        memory-subset? memory (memory-inventory state)
+
+writes-owned? : Instruction → ConcreteState → Bool
+writes-owned? instruction state =
+  instruction-effect instruction
+    | BodyEffect _ regs _ memory _ =
+        register-subset? regs (register-inventory state) and
+        memory-subset? memory (memory-inventory state)
+
+
+;;; III. Frame laws: read every resource that is not supposed to change
+
+all-other-registers-preserved? : List GPR →
+                                 List (GPR, Word64) → ConcreteState → Bool
+all-other-registers-preserved? _ [] _ = True
+all-other-registers-preserved? writes ((name , old) ∷ tail) after
+  | contains-register? name writes =
+      all-other-registers-preserved? writes tail after
+  | otherwise =
+      read-concrete-register name after
+        | Left _ = False
+        | Right new =
+            word-equal? old new and
+            all-other-registers-preserved? writes tail after
+
+all-other-memory-preserved? : List Memory →
+                              List (Memory, Word64) → ConcreteState → Bool
+all-other-memory-preserved? _ [] _ = True
+all-other-memory-preserved? writes ((name , old) ∷ tail) after
+  | contains-memory? name writes =
+      all-other-memory-preserved? writes tail after
+  | otherwise =
+      read-concrete-memory name after
+        | Left _ = False
+        | Right new =
+            word-equal? old new and
+            all-other-memory-preserved? writes tail after
+
+same-register-domain? : ConcreteState → ConcreteState → Bool
+same-register-domain? before after =
+  register-subset? (register-inventory before) (register-inventory after) and
+  register-subset? (register-inventory after) (register-inventory before)
+
+same-memory-domain? : ConcreteState → ConcreteState → Bool
+same-memory-domain? before after =
+  memory-subset? (memory-inventory before) (memory-inventory after) and
+  memory-subset? (memory-inventory after) (memory-inventory before)
+
+unchanged-flags? : ConcreteState → ConcreteState → Bool
+unchanged-flags? before after =
+  flag-knowledge-equal? (concrete-flags before) (concrete-flags after)
+
+flags-are-killed? : ConcreteState → Bool
+flags-are-killed? after =
+  flag-knowledge-equal? (concrete-flags after) UntrackedFlags
+
+flag-effect-correct? : FlagEffect → ConcreteState → ConcreteState → Bool
+flag-effect-correct? LeavesFlags before after = unchanged-flags? before after
+flag-effect-correct? KillsFlags _ after = flags-are-killed? after
+flag-effect-correct? MakesComparison _ after =
+  concrete-flags after
+    | ComparisonFlags _ = True
+    | _ = False
+flag-effect-correct? MakesTest _ after =
+  concrete-flags after
+    | TestFlags _ = True
+    | _ = False
+flag-effect-correct? ReadsComparison before after =
+  concrete-flags before
+    | ComparisonFlags _ = unchanged-flags? before after
+    | _ = False
+flag-effect-correct? ReadsTest before after =
+  concrete-flags before
+    | TestFlags _ = unchanged-flags? before after
+    | _ = False
+
+body-instruction? : Instruction → Bool
+body-instruction? PushFramePointer = False
+body-instruction? SetFramePointer = False
+body-instruction? (ReserveFrame _) = False
+body-instruction? ReleaseFrame = False
+body-instruction? _ = True
+
+check-exact-frame : Instruction → ConcreteState → ConcreteState → Bool
+check-exact-frame instruction before after =
+  instruction-effect instruction
+    | BodyEffect _ regs _ memory flags =
+        body-instruction? instruction and
+        valid-concrete-state? before and
+        valid-concrete-state? after and
+        same-register-domain? before after and
+        same-memory-domain? before after and
+        all-other-registers-preserved? regs
+          (concrete-registers before) after and
+        all-other-memory-preserved? memory
+          (concrete-memory before) after and
+        flag-effect-correct? flags before after
+
+
+;;; IV. Flag history is an automaton, not an arbitrary Bool witness
+
+data FlagOrigin :: Set
+  OriginUnknown : FlagOrigin
+  OriginCompare : FlagOrigin
+  OriginTest : FlagOrigin
+
+origin-equal? : FlagOrigin → FlagOrigin → Bool
+origin-equal? OriginUnknown OriginUnknown = True
+origin-equal? OriginCompare OriginCompare = True
+origin-equal? OriginTest OriginTest = True
+origin-equal? _ _ = False
+
+origin-of-knowledge : FlagKnowledge → FlagOrigin
+origin-of-knowledge UntrackedFlags = OriginUnknown
+origin-of-knowledge (ComparisonFlags _) = OriginCompare
+origin-of-knowledge (TestFlags _) = OriginTest
+
+data OriginFault :: Set
+  OriginNeedsComparison : Instruction → OriginFault
+  OriginNeedsTest : Instruction → OriginFault
+  OriginInvalidBody : Instruction → OriginFault
+  OriginUnsupportedSetNonzero : Instruction → OriginFault
+  OriginBranchNeedsTest : OriginFault
+
+transfer-origin : Instruction → FlagOrigin → Either OriginFault FlagOrigin
+transfer-origin instruction origin
+  | not (body-instruction? instruction) =
+      Left (OriginInvalidBody instruction)
+  | otherwise =
+      effect-flags (instruction-effect instruction)
+        | LeavesFlags = Right origin
+        | KillsFlags = Right OriginUnknown
+        | MakesComparison = Right OriginCompare
+        | MakesTest = Right OriginTest
+        | ReadsComparison
+          | origin-equal? origin OriginCompare -> Right origin
+          | otherwise -> Left (OriginNeedsComparison instruction)
+        | ReadsTest = Left (OriginUnsupportedSetNonzero instruction)
+
+scan-origins : List Instruction → FlagOrigin →
+               Either OriginFault FlagOrigin
+scan-origins [] origin = Right origin
+scan-origins (head ∷ rest) origin =
+  transfer-origin head origin
+    | Left fault = Left fault
+    | Right next = scan-origins rest next
+
+check-terminal-origin : Terminal → FlagOrigin → Either OriginFault FlagOrigin
+check-terminal-origin (BranchNonzero _ _) OriginTest = Right OriginTest
+check-terminal-origin (BranchNonzero _ _) _ = Left OriginBranchNeedsTest
+check-terminal-origin _ origin = Right origin
+
+check-body-origin : List Instruction → Terminal → FlagOrigin →
+                    Either OriginFault FlagOrigin
+check-body-origin body terminal starting =
+  scan-origins body starting
+    | Left fault = Left fault
+    | Right after = check-terminal-origin terminal after
+
+
+;;; V. Exact witness readback, with an explicit first failing index
+
+data FrameFault :: Set
+  FrameMissingOperand : Nat → Instruction → FrameFault
+  FrameUnknownDestination : Nat → Instruction → FrameFault
+  FrameResourceCorrupted : Nat → Instruction → FrameFault
+  FrameFlagHistoryInvalid : Nat → OriginFault → FrameFault
+  FrameIncompleteTrace : Nat → FrameFault
+  FrameExtraTrace : Nat → FrameFault
+  FrameInitialOriginMismatch : FrameFault
+
+check-frame-trace : Nat → FlagOrigin →
+                    List Instruction → List ConcreteState →
+                    Either FrameFault FlagOrigin
+check-frame-trace _ origin [] [_] = Right origin
+check-frame-trace index _ [] [] = Left (FrameIncompleteTrace index)
+check-frame-trace index _ [] (_ ∷ _ ∷ _) = Left (FrameExtraTrace index)
+check-frame-trace index origin (_ ∷ _) [] = Left (FrameIncompleteTrace index)
+check-frame-trace index origin (instruction ∷ rest) (before ∷ afters) =
+  transfer-origin instruction origin
+    | Left fault = Left (FrameFlagHistoryInvalid index fault)
+    | Right next =
+        afters
+          | [] = Left (FrameIncompleteTrace index)
+          | after ∷ _
+            | not (reads-defined? instruction before) =
+                Left (FrameMissingOperand index instruction)
+            | not (writes-owned? instruction before) =
+                Left (FrameUnknownDestination index instruction)
+            | not (check-exact-frame instruction before after) =
+                Left (FrameResourceCorrupted index instruction)
+            | otherwise = check-frame-trace (S index) next rest afters
+
+;;; End of Footprint.mon

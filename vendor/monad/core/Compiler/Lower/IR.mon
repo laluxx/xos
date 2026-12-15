@@ -1,0 +1,323 @@
+;;; IR.mon --- Explicit machine-independent virtual-register control flow
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler virtual-registers lower-SSA control-flow identity semantics
+
+;;; Commentary:
+
+ SSA is the correct form for sparse computation and global reasoning, but it
+ is not an instruction set.  An SSA φ is a simultaneous edge assignment.  A
+ physical or virtual machine executes one instruction after another.  The
+ transition between those models must be represented, not silently assumed.
+
+ This module owns the first non-SSA intermediate representation of Monad.
+ Values have stable virtual-register identities; assignment is permitted;
+ parameter registers and immediate integers remain separate.  There is no
+ machine ABI, unboxed width, allocator, memory layout, or FFI fiction here.
+ Each later phase must state and verify those choices explicitly.
+
+ Every branch is total at the CFG level: a constructor switch has a default;
+ trap is a terminator; no block falls through into its successor by layout.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.SSA.Graph
+import Compiler.IR.Virtual
+
+module Compiler.Lower.IR where
+
+
+;;; I. The virtual instruction language
+
+;;; II. A first-class record of each critical or ordinary split edge
+
+| An EdgeRoute is directed.  The first identifier is the ORIGINAL source,
+| the second the ORIGINAL destination, and the third the newly introduced
+| block.  This is not a graph edge labeled only with a destination: that
+| would conflate separate incoming φ operands in a diamond.
+
+route-from : EdgeRoute → BlockId
+route-from (Route source _ _) = source
+
+route-to : EdgeRoute → BlockId
+route-to (Route _ target _) = target
+
+route-via : EdgeRoute → BlockId
+route-via (Route _ _ split) = split
+
+same-route-key? : EdgeRoute → EdgeRoute → Bool
+same-route-key? (Route a b _) (Route c d _) =
+  and (_≡ᵇ_ a c) (_≡ᵇ_ b d)
+
+same-route? : EdgeRoute → EdgeRoute → Bool
+same-route? (Route a b x) (Route c d y) =
+  and (_≡ᵇ_ a c) (and (_≡ᵇ_ b d) (_≡ᵇ_ x y))
+
+find-route : BlockId → BlockId → List EdgeRoute → Maybe BlockId
+find-route _ _ [] = Nothing
+find-route source destination (route ∷ rest) =
+  (if (and (_≡ᵇ_ source (route-from route))
+           (_≡ᵇ_ destination (route-to route)))
+    (Just (route-via route))
+    (find-route source destination rest))
+
+
+;;; III. Stable projections and exact successors
+
+virtual-name : VBlock → BlockId
+virtual-name (VirtualBlock name _ _) = name
+
+virtual-code : VBlock → List VInstruction
+virtual-code (VirtualBlock _ instructions _) = instructions
+
+virtual-end : VBlock → VTerminator
+virtual-end (VirtualBlock _ _ terminal) = terminal
+
+virtual-entry : VCFG → BlockId
+virtual-entry (VirtualCFG entry _ _) = entry
+
+virtual-parameters : VCFG → List ParamId
+virtual-parameters (VirtualCFG _ parameters _) = parameters
+
+virtual-blocks : VCFG → List VBlock
+virtual-blocks (VirtualCFG _ _ blocks) = blocks
+
+virtual-block-names : List VBlock → List BlockId
+virtual-block-names [] = []
+virtual-block-names (block ∷ tail) =
+  (virtual-name block) ∷ virtual-block-names tail
+
+find-virtual : BlockId → List VBlock → Maybe VBlock
+find-virtual _ [] = Nothing
+find-virtual wanted (block ∷ tail) =
+  (if (_≡ᵇ_ wanted (virtual-name block))
+    (Just block)
+    (find-virtual wanted tail))
+
+virtual-successors : VTerminator → List BlockId
+virtual-successors (VJump target) = [target]
+virtual-successors (VBranch _ yes no) = [yes , no]
+virtual-successors (VSwitch _ cases fallback) =
+  switch-destinations cases ++ [fallback]
+virtual-successors (VReturn _) = []
+virtual-successors (VTrap _) = []
+
+
+;;; IV. Register use and definition inventories
+
+operand-registers : VOperand → List ValueId
+operand-registers (VRegister id) = [id]
+operand-registers _ = []
+
+operands-registers : List VOperand → List ValueId
+operands-registers [] = []
+operands-registers (operand ∷ tail) =
+  _∪_ (operand-registers operand) (operands-registers tail)
+
+instruction-def : VInstruction → ValueId
+instruction-def (VMove target _) = target
+instruction-def (VApply target _ _) = target
+
+instruction-uses : VInstruction → List ValueId
+instruction-uses (VMove _ value) = operand-registers value
+instruction-uses (VApply _ _ operands) = operands-registers operands
+
+terminator-uses : VTerminator → List ValueId
+terminator-uses (VBranch value _ _) = operand-registers value
+terminator-uses (VSwitch value _ _) = operand-registers value
+terminator-uses (VReturn value) = operand-registers value
+terminator-uses _ = []
+
+instruction-defs : List VInstruction → List ValueId
+instruction-defs [] = []
+instruction-defs (instruction ∷ tail) =
+  insertⁿ (instruction-def instruction) (instruction-defs tail)
+
+all-virtual-values : List VBlock → List ValueId
+all-virtual-values [] = []
+all-virtual-values (block ∷ tail) =
+  _∪_ (virtual-block-values block) (all-virtual-values tail)
+
+virtual-block-values : VBlock → List ValueId
+virtual-block-values (VirtualBlock _ body terminal) =
+  block-values body terminal
+
+block-values : List VInstruction → VTerminator → List ValueId
+block-values body end =
+  _∪_ (instruction-values body) (terminator-uses end)
+
+instruction-values : List VInstruction → List ValueId
+instruction-values [] = []
+instruction-values (instruction ∷ rest) =
+  insertⁿ (instruction-def instruction)
+    (_∪_ (instruction-uses instruction) (instruction-values rest))
+
+
+;;; V. Structural equality is explicit, not based on printer output
+
+voperand=? : VOperand → VOperand → Bool
+voperand=? (VRegister a) (VRegister b) = _≡ᵇ_ a b
+voperand=? (VParameter a) (VParameter b) = _≡ᵇ_ a b
+voperand=? (VImmediate a) (VImmediate b) = integer=? a b
+voperand=? _ _ = False
+
+integer=? : Int → Int → Bool
+integer=? (pos a) (pos b) = _≡ᵇ_ a b
+integer=? (negsuc a) (negsuc b) = _≡ᵇ_ a b
+integer=? _ _ = False
+
+voperands=? : List VOperand → List VOperand → Bool
+voperands=? [] [] = True
+voperands=? (a ∷ as) (b ∷ bs) =
+  and (voperand=? a b) (voperands=? as bs)
+voperands=? _ _ = False
+
+vinstruction=? : VInstruction → VInstruction → Bool
+vinstruction=? left right =
+  and (_≡ᵇ_ (instruction-kind left) (instruction-kind right))
+    (and (_≡ᵇ_ (instruction-def left) (instruction-def right))
+      (and (operation-equal (instruction-operation left)
+                            (instruction-operation right))
+           (voperands=? (instruction-operands left)
+                        (instruction-operands right))))
+
+instruction-kind : VInstruction → Nat
+instruction-kind (VMove _ _) = 0
+instruction-kind (VApply _ _ _) = 1
+
+instruction-operation : VInstruction → Operation
+instruction-operation (VApply _ operation _) = operation
+instruction-operation _ = Copy
+
+instruction-operands : VInstruction → List VOperand
+instruction-operands (VMove _ operand) = [operand]
+instruction-operands (VApply _ _ operands) = operands
+
+vinstructions=? : List VInstruction → List VInstruction → Bool
+vinstructions=? [] [] = True
+vinstructions=? (x ∷ xs) (y ∷ ys) =
+  and (vinstruction=? x y) (vinstructions=? xs ys)
+vinstructions=? _ _ = False
+
+same-switch-cases? : List (ConId, BlockId) →
+                     List (ConId, BlockId) → Bool
+same-switch-cases? [] [] = True
+same-switch-cases? ((a , b) ∷ xs) ((c , d) ∷ ys) =
+  and (_≡ᵇ_ a c)
+    (and (_≡ᵇ_ b d) (same-switch-cases? xs ys))
+same-switch-cases? _ _ = False
+
+vterminator=? : VTerminator → VTerminator → Bool
+vterminator=? (VJump a) (VJump b) = _≡ᵇ_ a b
+vterminator=? (VBranch x a b) (VBranch y c d) =
+  and (voperand=? x y) (and (_≡ᵇ_ a c) (_≡ᵇ_ b d))
+vterminator=? (VSwitch x cases fallback) (VSwitch y other alternative) =
+  and (voperand=? x y)
+    (and (same-switch-cases? cases other) (_≡ᵇ_ fallback alternative))
+vterminator=? (VReturn a) (VReturn b) = voperand=? a b
+vterminator=? (VTrap a) (VTrap b) = _≡ᵇ_ a b
+vterminator=? _ _ = False
+
+
+;;; VI. The SSA to virtual-register operand correspondence
+
+virtualize : SSAOperand → VOperand
+virtualize (Register id) = VRegister id
+virtualize (Parameter id) = VParameter id
+virtualize (Constant value) = VImmediate value
+
+virtualize-all : List SSAOperand → List VOperand
+virtualize-all [] = []
+virtualize-all (value ∷ rest) =
+  (virtualize value) ∷ virtualize-all rest
+
+virtualize-instruction : SSAInstruction → VInstruction
+virtualize-instruction (Bind version _ opcode inputs) =
+  VApply version opcode (virtualize-all inputs)
+
+virtualize-instructions : List SSAInstruction → List VInstruction
+virtualize-instructions [] = []
+virtualize-instructions (instruction ∷ rest) =
+  (virtualize-instruction instruction) ∷ virtualize-instructions rest
+
+
+;;; VII. Freshness below register allocation
+
+maxⁿ : Nat → Nat → Nat
+maxⁿ Z y = y
+maxⁿ (S x) Z = S x
+maxⁿ (S x) (S y) = S (maxⁿ x y)
+
+max-list : List Nat → Nat
+max-list [] = Z
+max-list (head ∷ tail) = maxⁿ head (max-list tail)
+
+ssa-operand-ids : SSAOperand → List ValueId
+ssa-operand-ids (Register id) = [id]
+ssa-operand-ids _ = []
+
+ssa-operands-ids : List SSAOperand → List ValueId
+ssa-operands-ids [] = []
+ssa-operands-ids (x ∷ xs) =
+  _∪_ (ssa-operand-ids x) (ssa-operands-ids xs)
+
+ssa-phi-ids : Phi → List ValueId
+ssa-phi-ids (Merge _ output incoming) =
+  insertⁿ output (ssa-incoming-ids incoming)
+
+ssa-incoming-ids : List (BlockId, SSAOperand) → List ValueId
+ssa-incoming-ids [] = []
+ssa-incoming-ids ((_ , value) ∷ rest) =
+  _∪_ (ssa-operand-ids value) (ssa-incoming-ids rest)
+
+ssa-phis-ids : List Phi → List ValueId
+ssa-phis-ids [] = []
+ssa-phis-ids (phi ∷ rest) =
+  _∪_ (ssa-phi-ids phi) (ssa-phis-ids rest)
+
+ssa-instruction-ids : SSAInstruction → List ValueId
+ssa-instruction-ids (Bind output _ _ operands) =
+  insertⁿ output (ssa-operands-ids operands)
+
+ssa-instructions-ids : List SSAInstruction → List ValueId
+ssa-instructions-ids [] = []
+ssa-instructions-ids (head ∷ tail) =
+  _∪_ (ssa-instruction-ids head) (ssa-instructions-ids tail)
+
+ssa-terminator-ids : SSATerminator → List ValueId
+ssa-terminator-ids (SSABranch test _ _) = ssa-operand-ids test
+ssa-terminator-ids (SSASwitch test _ _) = ssa-operand-ids test
+ssa-terminator-ids (SSAReturn value) = ssa-operand-ids value
+ssa-terminator-ids _ = []
+
+ssa-block-ids : SSABlock → List ValueId
+ssa-block-ids (BasicBlock _ phis body end) =
+  _∪_ (ssa-phis-ids phis)
+    (_∪_ (ssa-instructions-ids body) (ssa-terminator-ids end))
+
+ssa-graph-values : List SSABlock → List ValueId
+ssa-graph-values [] = []
+ssa-graph-values (head ∷ tail) =
+  _∪_ (ssa-block-ids head) (ssa-graph-values tail)
+
+first-fresh-register : SSACFG → ValueId
+first-fresh-register (GraphSSA _ _ blocks) =
+  S (max-list (ssa-graph-values blocks))
+
+first-fresh-block : SSACFG → BlockId
+first-fresh-block (GraphSSA entry _ blocks) =
+  S (maxⁿ entry (max-list (all-ssa-block-names blocks)))
+
+| Using strictly higher identifiers does not depend on source block order,
+| register numbering density, or integer overflow in a machine backend.
+| IDs are Nats and remain virtual until an allocator chooses representations.

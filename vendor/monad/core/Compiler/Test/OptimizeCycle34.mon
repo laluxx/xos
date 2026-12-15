@@ -1,0 +1,253 @@
+;;; OptimizeCycle34.mon --- Strict relevance and kernel-gate regression laws
+
+:author   Laluxx
+:version  0.34.0
+:keywords compiler tests closure relevance strictness original admission
+
+;;; Commentary:
+
+ The minimal counterexamples concern two different notions of erasure:
+ unused private word formals and explicitly proof-only Core anchors.
+ Neither permits skipping original admission. These Boolean declarations
+ are native-source canaries; executing a Python model cannot check them.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Compiler.IR.Closure
+import Compiler.Analysis.Closure.Scope
+import Compiler.Pass.Closure.Convert
+import Compiler.Pass.Closure.Usage.Demand
+import Compiler.Pass.Closure.Usage.Projection
+import Compiler.Pass.Closure.Usage.Audit
+import Compiler.Driver.Closure
+import Compiler.Driver.UsageRuntime
+import Compiler.Frontend.Kernel.Driver
+import Compiler.Driver.KernelOptimized
+import Compiler.Test.KernelRepresentation
+
+module Compiler.Test.OptimizeCycle34 where
+
+
+;;; I. Demand is not an evaluation strategy
+
+
+| Captures 10 and 11 are distinct from local 10. Formal 11 and argument
+| 13 are used only by a dead arithmetic chain. Argument 12 feeds an
+| observable call; its unused result cannot justify deleting that call.
+usage-code : ClosureCode
+usage-code =
+  CCode 40 [RuntimeParam 10 Signed64, RuntimeParam 11 Signed64]
+    [RuntimeParam 12 Signed64, RuntimeParam 13 Signed64] Signed64
+    [ HPrimitive (RuntimeBind 10 Signed64) Add [ParamAtom 11, ParamAtom 13]
+    , HPrimitive (RuntimeBind 21 Signed64) Mul [LocalAtom 10, ParamAtom 13]
+    , HCall (RuntimeBind 22 Signed64) "observe" [ParamAtom 12]
+    , HPrimitive (RuntimeBind 23 Signed64) Add [ParamAtom 10, LiteralAtom 1]
+    ] (LocalAtom 23)
+
+
+usage-code-small : ClosureCode
+usage-code-small =
+  CCode 40 [RuntimeParam 10 Signed64] [RuntimeParam 12 Signed64] Signed64
+    [ HCall (RuntimeBind 22 Signed64) "observe" [ParamAtom 12]
+    , HPrimitive (RuntimeBind 23 Signed64) Add [ParamAtom 10, LiteralAtom 1]
+    ] (LocalAtom 23)
+
+
+| The caller's unused actual is the result of a foreign call. Its
+| evaluation is strict and precedes closure invocation. Both invocations
+| observe their own arguments; the capture remains immutable.
+usage-source : ClosureProgram
+usage-source =
+  CProgram "strict_usage" [] [ForeignWord "observe" [Signed64] Signed64] Signed64
+    [usage-code]
+    [ SForeign (RuntimeBind 1 Signed64) "observe" [LiteralAtom 99]
+    , SClosure 70 40 [LiteralAtom 5, LocalAtom 1]
+    , SInvoke (RuntimeBind 2 Signed64) 70 [LiteralAtom 7, LocalAtom 1]
+    , SInvoke (RuntimeBind 3 Signed64) 70 [LiteralAtom 8, LocalAtom 1]
+    , SPrimitive (RuntimeBind 4 Signed64) Add [LocalAtom 2, LocalAtom 3]
+    ] (LocalAtom 4)
+
+
+usage-expected : ClosureProgram
+usage-expected =
+  CProgram "strict_usage" [] [ForeignWord "observe" [Signed64] Signed64] Signed64
+    [usage-code-small]
+    [ SForeign (RuntimeBind 1 Signed64) "observe" [LiteralAtom 99]
+    , SClosure 70 40 [LiteralAtom 5]
+    , SInvoke (RuntimeBind 2 Signed64) 70 [LiteralAtom 7]
+    , SInvoke (RuntimeBind 3 Signed64) 70 [LiteralAtom 8]
+    , SPrimitive (RuntimeBind 4 Signed64) Add [LocalAtom 2, LocalAtom 3]
+    ] (LocalAtom 4)
+
+
+usage-projection-exact? : Bool
+usage-projection-exact? =
+  propose-usage-projection usage-source
+    | Left _ = False
+    | Right candidate = same-closure-source? candidate usage-expected
+
+
+usage-audit-accepts? : ClosureProgram → ClosureProgram → Bool
+usage-audit-accepts? source candidate =
+  audit-usage source candidate
+    | Left _ = False
+    | Right _ = True
+
+
+usage-projection-audited? : Bool
+usage-projection-audited? = usage-audit-accepts? usage-source usage-expected
+
+
+| Minimality is an optimization objective, not a premise of soundness.
+usage-identity-audited? : Bool
+usage-identity-audited? = usage-audit-accepts? usage-source usage-source
+
+
+usage-demand-exact? : Bool
+usage-demand-exact? =
+  project-code usage-code
+    | Nothing = False
+    | Just plan =
+        capture-mask plan
+          | True ∷ False ∷ [] =
+              argument-mask plan
+                | True ∷ False ∷ [] = True
+                | _ = False
+          | _ = False
+
+
+;;; II. Adversarial but locally well-typed candidates
+
+
+replace-usage-code : ClosureCode → ClosureProgram
+replace-usage-code code =
+  CProgram (closure-owner usage-expected) (closure-parameters usage-expected)
+    (closure-foreigns usage-expected) (closure-result usage-expected)
+    [code] (closure-steps usage-expected) (closure-return usage-expected)
+
+
+| Deleting an unused foreign result changes the trace even if the return
+| value is preserved and the candidate is otherwise well typed.
+missing-body-effect : ClosureProgram
+missing-body-effect = replace-usage-code
+  (CCode 40 [RuntimeParam 10 Signed64] [RuntimeParam 12 Signed64] Signed64
+    [HPrimitive (RuntimeBind 23 Signed64) Add [ParamAtom 10, LiteralAtom 1]]
+    (LocalAtom 23))
+
+
+missing-body-effect-rejected? : Bool
+missing-body-effect-rejected? =
+  closure-program-valid? missing-body-effect and
+  not (usage-audit-accepts? usage-source missing-body-effect)
+
+
+missing-caller-effect : ClosureProgram
+missing-caller-effect =
+  closure-steps usage-expected
+    | [] = usage-expected
+    | _ ∷ rest = CProgram "strict_usage" [] (closure-foreigns usage-expected) Signed64
+        [usage-code-small] rest (LocalAtom 4)
+
+
+missing-caller-effect-rejected? : Bool
+missing-caller-effect-rejected? =
+  closure-program-valid? missing-caller-effect and
+  not (usage-audit-accepts? usage-source missing-caller-effect)
+
+
+wrong-capture : ClosureProgram
+wrong-capture =
+  CProgram "strict_usage" [] (closure-foreigns usage-expected) Signed64 [usage-code-small]
+    [ SForeign (RuntimeBind 1 Signed64) "observe" [LiteralAtom 99]
+    , SClosure 70 40 [LiteralAtom 6]
+    , SInvoke (RuntimeBind 2 Signed64) 70 [LiteralAtom 7]
+    , SInvoke (RuntimeBind 3 Signed64) 70 [LiteralAtom 8]
+    , SPrimitive (RuntimeBind 4 Signed64) Add [LocalAtom 2, LocalAtom 3]
+    ] (LocalAtom 4)
+
+
+wrong-capture-rejected? : Bool
+wrong-capture-rejected? =
+  closure-program-valid? wrong-capture and not (usage-audit-accepts? usage-source wrong-capture)
+
+
+| A malformed discarded argument cannot be made valid by projecting it.
+invalid-unused-actual : ClosureProgram
+invalid-unused-actual =
+  CProgram "strict_usage" [] (closure-foreigns usage-source) Signed64 [usage-code]
+    [ SForeign (RuntimeBind 1 Signed64) "observe" [LiteralAtom 99]
+    , SClosure 70 40 [LiteralAtom 5, LocalAtom 999]
+    , SInvoke (RuntimeBind 2 Signed64) 70 [LiteralAtom 7, LocalAtom 1]
+    , SInvoke (RuntimeBind 3 Signed64) 70 [LiteralAtom 8, LocalAtom 1]
+    , SPrimitive (RuntimeBind 4 Signed64) Add [LocalAtom 2, LocalAtom 3]
+    ] (LocalAtom 4)
+
+
+invalid-unused-actual-rejected? : Bool
+invalid-unused-actual-rejected? =
+  propose-usage-projection invalid-unused-actual
+    | Left UsageOriginalRejected = True
+    | _ = False
+
+
+;;; III. Exact substitution and positional arity
+
+
+short-projection-rejected? : Bool
+short-projection-rejected? =
+  project-slots [True, False] [LiteralAtom 1]
+    | Nothing = True
+    | _ = False
+
+
+long-projection-rejected? : Bool
+long-projection-rejected? =
+  project-slots [False] [LiteralAtom 1, LiteralAtom 2]
+    | Nothing = True
+    | _ = False
+
+
+partial-substitution-rejected? : Bool
+partial-substitution-rejected? =
+  bind-code-parameters (code-captures usage-code) [LiteralAtom 1]
+    | Nothing = True
+    | _ = False
+
+
+arity-error-before-expansion? : Bool
+arity-error-before-expansion? =
+  expand-known-call usage-code [LiteralAtom 1] [] (RuntimeBind 90 Signed64) 100
+    | Left ClosureArityMismatch = True
+    | _ = False
+
+
+;;; IV. Driver composition retains both admission boundaries
+
+
+usage-native-object? : Bool
+usage-native-object? =
+  compile-usage-runtime 150 usage-source
+    | Left _ = False
+    | Right object =
+        readback-usage-runtime 150 usage-source object
+          | Left _ = False
+          | Right rebuilt = length (usage-object-bytes rebuilt) > 0
+
+
+| This earlier fixture passes structural representation checks but its
+| globals are absent from SigNil. Optimization cannot make them exist.
+kernel-optimized-rejects-unbound-globals? : Bool
+kernel-optimized-rejects-unbound-globals? =
+  compile-kernel-optimized 150 SigNil Empty [] basic-word-world source-represented-add
+    | Left (KernelAdmissionFailed (OriginalKernelRejected _)) = True
+    | _ = False

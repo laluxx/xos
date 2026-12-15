@@ -1,0 +1,134 @@
+;;; Translate.mon --- First-order BVI to continuation-aware Data lowering
+
+:author Laluxx
+:version 0.7.0
+:keywords CakeML bvi_to_data phase lowering call state
+
+;;; Commentary:
+
+| This UNTRUSTED producer retains BVI's installed code exactly once and
+| exposes its execution as individual Data instructions with returns.
+| Direct calls are not expanded. No machine-code ABI or heap layout is
+| chosen here. A separate validator must compare the original BVI input.
+|
+| The transformation intentionally supports only BVI's established
+| straight-line function bodies; general Data nested calls may be executed
+| by the interpreter but cannot yet be produced from an accepted BVI body.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.BVI
+import Compiler.IR.Data
+
+module Compiler.Pass.BVIToData.Translate where
+
+
+;;; I. Translate ordinary word statements without changing operands
+
+install-word-body : List RuntimeInstruction → List DataInstruction
+install-word-body [] = []
+install-word-body (instruction ∷ rest) =
+  DWord instruction ∷ install-word-body rest
+
+
+install-data-code : BVICode → DataCode
+install-data-code code =
+  DCode (bvi-code-source code) (bvi-code-label code)
+    (bvi-code-captures code) (bvi-code-arguments code)
+    (bvi-code-result code)
+    (install-word-body (bvi-code-body code))
+    (bvi-code-return code)
+
+
+install-data-codes : List BVICode → List DataCode
+install-data-codes [] = []
+install-data-codes (code ∷ rest) =
+  install-data-code code ∷ install-data-codes rest
+
+
+;;; II. Preserve call order and environment capture points
+
+install-data-instruction : BVIInstruction → DataInstruction
+install-data-instruction (BStore environment code atoms) =
+  DSave environment code atoms
+install-data-instruction (BWord instruction) =
+  DWord instruction
+install-data-instruction (BDirect binder label owner args) =
+  DInvoke binder label owner args
+
+
+install-data-instructions : List BVIInstruction → List DataInstruction
+install-data-instructions [] = []
+install-data-instructions (instruction ∷ rest) =
+  install-data-instruction instruction ∷
+  install-data-instructions rest
+
+
+install-bvi-data : BVIProgram → DataProgram
+install-bvi-data source =
+  DProgram (bvi-owner source) (bvi-parameters source)
+    (bvi-foreigns source) (bvi-result source)
+    (install-data-codes (bvi-codes source))
+    (install-data-instructions (bvi-main source))
+    (bvi-return source)
+
+
+;;; III. A proposal carries source identity but grants no authority
+
+data DataProposal :: Set
+  ProposedData : BVIProgram → DataProgram → DataProposal
+
+
+data-proposal-source : DataProposal → BVIProgram
+data-proposal-source (ProposedData source _) = source
+
+
+data-proposal-target : DataProposal → DataProgram
+data-proposal-target (ProposedData _ target) = target
+
+
+propose-data : BVIProgram → DataProposal
+propose-data source = ProposedData source (install-bvi-data source)
+
+
+;;; IV. Producer-side invariants are diagnostics, not correctness proofs
+
+data-producer-preserves-codes? : BVIProgram → Bool
+data-producer-preserves-codes? source =
+  bvi-code-count source == data-code-count (install-bvi-data source)
+
+
+data-producer-preserves-calls? : BVIProgram → Bool
+data-producer-preserves-calls? source =
+  bvi-program-call-count source ==
+  data-main-call-count (install-bvi-data source)
+
+
+data-producer-preserves-stores? : BVIProgram → Bool
+data-producer-preserves-stores? source =
+  bvi-program-environment-count source ==
+  data-main-save-count (install-bvi-data source)
+
+
+data-producer-stores-bodies-once? : BVIProgram → Bool
+data-producer-stores-bodies-once? source =
+  bvi-code-instruction-total (bvi-codes source) ==
+  data-program-body-count (install-bvi-data source)
+
+
+bvi-code-instruction-total : List BVICode → Nat
+bvi-code-instruction-total [] = 0
+bvi-code-instruction-total (code ∷ rest) =
+  length (bvi-code-body code) + bvi-code-instruction-total rest
+
+
+| The lowering has no pass that invents an internal or foreign call.
+| A future code generator must consume a separately audited Data program.
+data-producer-no-nested-calls? : BVIProgram → Bool
+data-producer-no-nested-calls? source =
+  not (data-codes-contain-calls? (data-code-table (install-bvi-data source)))

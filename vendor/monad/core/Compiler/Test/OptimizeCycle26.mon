@@ -1,0 +1,238 @@
+;;; OptimizeCycle26.mon --- Regression obligations for phase composition
+
+:author   Laluxx
+:version  0.26.0
+:keywords compiler phase ordering saturation provenance analysis invalidation
+
+;;; Commentary:
+
+ Phase ordering is observable through optimization quality, not through
+ program behavior. The main fixture deliberately places two equivalent
+ computations in different lexical blocks without carrying the first
+ result through a block argument. Cycle 24 cannot legally substitute it
+ until Cycle 25 fuses those blocks. A second round can then discover the
+ now-local expression and remove its redundant definition.
+
+ The first computation is used by an observable external call, making
+ it impossible for the initial DCE round to eliminate it. The second
+ computation is returned. We therefore test genuine feedback between
+ passes, rather than merely running the same idempotent pass twice.
+
+ Other canaries distinguish resource exhaustion from saturation, reject
+ disconnected histories and forged incidence rows, and exercise exact
+ readback of the resulting native object. The index fixture contains
+ parallel arms intentionally; its purpose is to test edge multiplicity,
+ not to assert that the current erasure admits such a graph.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Control.Index
+import Compiler.Analysis.Control.IndexAudit
+import Compiler.Pass.Optimize.Revision
+import Compiler.Pass.Optimize.Schedule
+import Compiler.Pass.Optimize.ControlPipeline
+import Compiler.Driver.RuntimeHIR
+import Compiler.Driver.OptimizedRuntime
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Execute
+
+module Compiler.Test.OptimizeCycle26 where
+
+
+;;; I. A real interaction: normalization enables local congruence
+
+feedback-source : RuntimeFunction
+feedback-source = HFunction "schedule_feedback" 0 [RuntimeParam 0 Signed64]
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 0 []
+      [ HPrimitive (RuntimeBind 1 Signed64) Add [ParamAtom 0, LiteralAtom 7]
+      , HCall (RuntimeBind 2 Signed64) "observe_word" [LocalAtom 1] ]
+      (HJump (HTarget 9 []))
+  , HBlock 9 []
+      [ HPrimitive (RuntimeBind 91 Signed64) Add [LiteralAtom 7, ParamAtom 0] ]
+      (HReturn (LocalAtom 91)) ]
+
+
+feedback-final : RuntimeFunction
+feedback-final = HFunction "schedule_feedback" 0 [RuntimeParam 0 Signed64]
+  [ForeignWord "observe_word" [Signed64] Signed64] Signed64
+  [ HBlock 0 []
+      [ HPrimitive (RuntimeBind 1 Signed64) Add [ParamAtom 0, LiteralAtom 7]
+      , HCall (RuntimeBind 2 Signed64) "observe_word" [LocalAtom 1] ]
+      (HReturn (LocalAtom 1)) ]
+
+
+feedback-law : Bool
+feedback-law =
+  optimize-runtime-schedule 256 8 feedback-source
+    | Left _ = False
+    | Right schedule =
+        nat-equal? 3 (length (schedule-rounds schedule)) and
+        same-stop? StableRound (schedule-stop schedule) and
+        nat-equal? 3 (size-instructions (program-size (round-target (schedule-first schedule)))) and
+        runtime-source-identical? feedback-final (schedule-target schedule) and
+        schedule-agrees? 8 feedback-source schedule
+
+
+limit-law : Bool
+limit-law =
+  optimize-runtime-schedule 256 1 feedback-source
+    | Left _ = False
+    | Right schedule =
+        same-stop? RoundLimit (schedule-stop schedule) and
+        nat-equal? 1 (length (schedule-rounds schedule)) and
+        not (runtime-source-identical? feedback-final (schedule-target schedule))
+
+
+zero-budget-law : Bool
+zero-budget-law =
+  optimize-runtime-schedule 256 0 feedback-source
+    | Left OptimizedZeroRoundBudget = True
+    | _ = False
+
+
+stable-law : Bool
+stable-law =
+  optimize-runtime-schedule 256 1 feedback-final
+    | Left _ = False
+    | Right schedule = same-stop? StableRound (schedule-stop schedule) and
+        runtime-source-identical? feedback-final (schedule-target schedule)
+
+
+recurrence-law : Bool
+recurrence-law =
+  decide-round 0 [feedback-source] feedback-final feedback-source
+    | FinishRounds RepeatedRevision = True
+    | _ = False
+
+
+rejects-truncated-trace? : Bool
+rejects-truncated-trace? =
+  optimize-runtime-schedule 256 1 feedback-source
+    | Left _ = False
+    | Right (ScheduleAccepted first _ _) =
+        not (schedule-agrees? 8 feedback-source (ScheduleAccepted first [] RoundLimit)) and
+        not (schedule-agrees? 1 feedback-source (ScheduleAccepted first [] StableRound))
+
+
+rejects-disconnected-trace? : Bool
+rejects-disconnected-trace? =
+  optimize-runtime-schedule 256 8 feedback-source
+    | Left _ = False
+    | Right (ScheduleAccepted first _ _) =
+        not (schedule-agrees? 8 feedback-source
+          (ScheduleAccepted first [first] StableRound))
+
+
+;;; II. The analysis key is a projection, not a numeric revision label
+
+parallel-source : Int → RuntimeFunction
+parallel-source value = HFunction "schedule_edges" 0 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 0 [] []
+      (HBranch (ParamAtom 0) (HTarget 17 [LiteralAtom value]) (HTarget 17 [LiteralAtom 9]))
+  , HBlock 17 [RuntimeBind 170 Signed64] [] (HReturn (LocalAtom 170)) ]
+
+
+parallel-law : Bool
+parallel-law =
+  build-control-index (parallel-source 7)
+    | index = index-agrees? (parallel-source 7) index and
+        nat-equal? 2 (indexed-incoming-count 17 index) and
+        nat-equal? 0 (indexed-incoming-count 0 index) and
+        nat-equal? 2 (indexed-edge-count index)
+
+
+rejects-missing-arm? : Bool
+rejects-missing-arm? =
+  not (index-agrees? (parallel-source 7)
+    (IndexedControl [IncomingRow 17 [Occurrence 0 TrueArm (HTarget 17 [LiteralAtom 7])]]))
+
+
+rejects-duplicate-row? : Bool
+rejects-duplicate-row? =
+  not (index-agrees? (parallel-source 7)
+    (IndexedControl
+      [ IncomingRow 17 [Occurrence 0 TrueArm (HTarget 17 [LiteralAtom 7])]
+      , IncomingRow 17 [Occurrence 0 FalseArm (HTarget 17 [LiteralAtom 9])] ]))
+
+
+projection-law : Bool
+projection-law =
+  revision-delta (parallel-source 7) (parallel-source 8)
+    | delta = preserves-shape? delta and preserves-definitions? delta and
+        not (preserves-incidence? delta) and not (preserves-source? delta)
+
+
+refresh-law : Bool
+refresh-law =
+  refresh-index (parallel-source 8) (capture-index (parallel-source 7))
+    | snapshot = runtime-source-identical? (parallel-source 8) (snapshot-source snapshot) and
+        index-agrees? (parallel-source 8) (snapshot-index snapshot) and
+        not (index-agrees? (parallel-source 7) (snapshot-index snapshot))
+
+
+forged-snapshot-law : Bool
+forged-snapshot-law =
+  refresh-index (parallel-source 7) (SnapshotIndex (parallel-source 7) (IndexedControl []))
+    | snapshot = index-agrees? (parallel-source 7) (snapshot-index snapshot)
+
+
+;;; III. Composition preserves the observable call and native source anchor
+
+feedback-observation? : Bool
+feedback-observation? =
+  optimize-runtime-schedule 256 8 feedback-source
+    | Left _ = False
+    | Right schedule = compare-feedback? (schedule-target schedule)
+
+
+compare-feedback? : RuntimeFunction → Bool
+compare-feedback? target =
+  execute-runtime-words 64 feedback-source [Scalar Signed64 (word-of-int 5)]
+    [Reply "observe_word" [Scalar Signed64 (word-of-int 12)] (Scalar Signed64 word-one)]
+    | Left _ = False
+    | Right before =
+        execute-runtime-words 64 target [Scalar Signed64 (word-of-int 5)]
+          [Reply "observe_word" [Scalar Signed64 (word-of-int 12)] (Scalar Signed64 word-one)]
+          | Left _ = False
+          | Right after = same-outcome? before after
+
+
+native-schedule-law : Bool
+native-schedule-law =
+  compile-optimized-runtime 256 feedback-source
+    | Left _ = False
+    | Right object =
+        readback-optimized-runtime 256 feedback-source object
+          | Left _ = False
+          | Right rebuilt =
+              runtime-source-identical? feedback-final (optimized-function rebuilt) and
+              same-schedule? (optimized-schedule object) (optimized-schedule rebuilt) and
+              (length (optimized-object-bytes rebuilt) > 0)
+
+
+tests
+  :cycle26-checked-composition:
+  assert-eq feedback-law True "fusion exposes redundancy in a subsequent round"
+  assert-eq limit-law True "bounded optimization does not claim stability"
+  assert-eq zero-budget-law True "zero rounds cannot admit an original source"
+  assert-eq stable-law True "one unchanged round establishes boundary stability"
+  assert-eq recurrence-law True "nonadjacent recurrence takes precedence over budget"
+  assert-eq rejects-truncated-trace? True "truncation and forged convergence are rejected"
+  assert-eq rejects-disconnected-trace? True "each round is anchored to its predecessor"
+  assert-eq parallel-law True "incidence preserves both transfer occurrences"
+  assert-eq rejects-missing-arm? True "cardinality detects omitted transfers"
+  assert-eq rejects-duplicate-row? True "target rows cannot overlap"
+  assert-eq projection-law True "edge payload change invalidates incidence but not shape"
+  assert-eq refresh-law True "changed incidence forces source-bound reconstruction"
+  assert-eq forged-snapshot-law True "public snapshots are checked before reuse"
+  assert-eq feedback-observation? True "saturated program preserves observable call"
+  assert-eq native-schedule-law True "native artifact reads back every round boundary"

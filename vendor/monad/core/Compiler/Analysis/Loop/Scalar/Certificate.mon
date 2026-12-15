@@ -1,0 +1,99 @@
+;;; Certificate.mon --- Sparse iteration-local facts and recurrence claims
+
+:author   Laluxx
+:version  0.30.0
+:keywords compiler scalar evolution certificate finite map
+
+;;; Commentary:
+
+| Each row denotes a local as an affine function of the selected
+| header parameter at the most recent visit to that header. A missing
+| row means unknown. There is no claim of completeness: an inductive
+| subset is sufficient for subsequent transformations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Semantics.Word.Canonical
+import Compiler.Analysis.Loop.Scalar.Expression
+import Compiler.Analysis.Loop.Scalar.Recurrence
+
+module Compiler.Analysis.Loop.Scalar.Certificate where
+
+
+record AffineFact : Set where
+  constructor AffineAt
+  field
+    fact-local : LocalId
+    fact-form  : AffineForm
+
+
+type AffineFacts = (List AffineFact)
+
+
+| Local names are globally unique after RuntimeHIR admission. The
+| sparse table contains at most one row per name, irrespective of order.
+affine-lookup : LocalId → AffineFacts → Maybe AffineForm
+affine-lookup _ [] = Nothing
+affine-lookup name (AffineAt key form ∷ rest) =
+  nat-equal? name key
+    | True  = Just form
+    | False = affine-lookup name rest
+
+
+| A producer only extends the table. Rows, once justified, cannot be
+| weakened by later sweeps; all incoming edges were already considered.
+insert-affine : LocalId → Maybe AffineForm → AffineFacts → AffineFacts
+insert-affine _ Nothing facts = facts
+insert-affine name (Just form) facts =
+  affine-lookup name facts
+    | Just _  = facts
+    | Nothing = AffineAt name form ∷ facts
+
+
+| The seed is a header-local value, not a symbolic global parameter.
+| ParamAtom is deliberately unknown here. An initial parameter may
+| appear in AddRec, but a different invariant parameter used in an
+| update is not a *constant coefficient* in this first algebra.
+affine-atom : AffineFacts → RuntimeAtom → Maybe AffineForm
+affine-atom facts (LocalAtom name) = affine-lookup name facts
+affine-atom _ (LiteralAtom number) = Just (constant-form (word-of-int number))
+affine-atom _ (ParamAtom _) = Nothing
+
+
+affine-operands : AffineFacts → List RuntimeAtom → Maybe (List AffineForm)
+affine-operands _ [] = Just []
+affine-operands facts (atom ∷ rest) =
+  affine-atom facts atom
+    | Nothing = Nothing
+    | Just form =
+        affine-operands facts rest
+          | Nothing = Nothing
+          | Just forms = Just (form ∷ forms)
+
+
+| All claims are conditional on the same loop activation and header
+| parameter. A witness is not authority until Audit checks the source.
+record ScalarCertificate : Set where
+  constructor ScalarWitness
+  field
+    scalar-header    : BlockId
+    scalar-preheader : BlockId
+    scalar-seed      : LocalId
+    scalar-recurrence : AddRecurrence
+    scalar-facts     : AffineFacts
+
+
+| Obtain the derived sequence of an already certified local. The caller
+| must use the original certificate's exact source revision and loop.
+certified-sequence : ScalarCertificate → LocalId → Maybe DerivedSequence
+certified-sequence (ScalarWitness _ _ _ (AddRec _ d) facts) name =
+  affine-lookup name facts
+    | Nothing   = Nothing
+    | Just form = Just (derive-sequence form d)

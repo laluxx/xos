@@ -1,0 +1,429 @@
+;;; RuntimeHIR.mon --- Bounded symbolic replay across typed HIR and EffectSSA
+
+:author   Laluxx
+:version  0.9.0
+:keywords compiler erasure symbolic effect-trace phi simultaneous semantics
+
+;;; Commentary:
+
+ The structural audit proves that the produced SSA is an exact encoding of
+ each source instruction, call and edge argument. This executable reference
+ semantics provides an additional, independently written trace comparison.
+
+ Values not known to be concrete remain symbolic syntax. In particular,
+ this interpreter deliberately does NOT use unbounded Int addition to
+ pretend it has simulated modulo-2⁶⁴ x86-64 arithmetic. It preserves Add,
+ Mul, bit operations, etc. as symbolic applications. Copy is transparent;
+ Equal and Less on concrete signed literals may be evaluated to Boolean64.
+
+ Foreign calls are uninterpreted. The result is a symbolic value tagged with
+ its ordinal call occurrence, symbol and arguments; the event is also appended
+ to the observable trace. Thus two reordered equal-name invocations cannot
+ masquerade as an order-preserving compiler transformation.
+
+ A branch must have a concrete zero/nonzero condition. Unknown conditions
+ fail explicitly; this bounded evaluator is not a general symbolic executor.
+ Its purpose is to exercise exact phi transfers and effect-order replay on
+ concrete paths. Both interpreters stage all edge arguments BEFORE changing
+ any of the target binders, so cyclic swaps are simultaneous.
+
+ This module is not required by the production driver. Its finite fuel and
+ explicit failures make it suitable for adversarial, executable canaries.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.CFG
+import Compiler.IR.EffectSSA
+import Compiler.IR.RuntimeHIR
+import Compiler.Semantics.Word.Canonical
+
+module Compiler.Semantics.RuntimeHIR where
+
+
+;;; I. Symbolic words and ordered foreign observations
+
+data TraceWord :: Set
+  Concrete : Int → TraceWord
+  UnknownParameter : ParamId → TraceWord
+  SymbolicOperation : Operation → List TraceWord → TraceWord
+  ForeignResult : Nat → String → List TraceWord → TraceWord
+
+data TraceEvent :: Set
+  ExternalEvent : Nat → String → List TraceWord → TraceEvent
+
+data TraceOutcome :: Set
+  Returned : TraceWord → List TraceEvent → TraceOutcome
+  Trapped : Nat → List TraceEvent → TraceOutcome
+
+data TraceError :: Set
+  TraceFuelExhausted : TraceError
+  TraceMissingBlock : BlockId → TraceError
+  TraceMissingWord : Nat → TraceError
+  TraceMissingEdgeArgument : BlockId → Nat → TraceError
+  TraceSymbolicCondition : BlockId → TraceError
+  TraceInvalidPhi : BlockId → Nat → TraceError
+  TraceUnsupportedTerm : BlockId → TraceError
+
+
+data TraceMachine :: Set
+  TraceState : List (Nat, TraceWord) → List (ParamId, TraceWord) →
+               List TraceEvent → TraceMachine
+
+machine-locals : TraceMachine → List (Nat, TraceWord)
+machine-locals (TraceState locals _ _) = locals
+
+machine-params : TraceMachine → List (ParamId, TraceWord)
+machine-params (TraceState _ params _) = params
+
+machine-events : TraceMachine → List TraceEvent
+machine-events (TraceState _ _ events) = events
+
+
+;;; II. Symbolic lookup and comparison
+
+find-trace-word : Nat → List (Nat, TraceWord) → Maybe TraceWord
+find-trace-word _ [] = Nothing
+find-trace-word wanted ((name , value) ∷ rest) =
+  (if (nat-equal? wanted name)
+      (Just value)
+      (find-trace-word wanted rest))
+
+trace-words=? : List TraceWord → List TraceWord → Bool
+trace-words=? [] [] = True
+trace-words=? (head ∷ rest) (other ∷ remaining) =
+  trace-word=? head other and trace-words=? rest remaining
+trace-words=? _ _ = False
+
+trace-word=? : TraceWord → TraceWord → Bool
+trace-word=? (Concrete a) (Concrete b) = (= a b)
+trace-word=? (UnknownParameter a) (UnknownParameter b) = nat-equal? a b
+trace-word=? (SymbolicOperation op args)
+             (SymbolicOperation other rest) =
+  operation-equal op other and trace-words=? args rest
+trace-word=? (ForeignResult site name args)
+             (ForeignResult other symbol rest) =
+  and (nat-equal? site other)
+    (and (primStringEquality name symbol) (trace-words=? args rest))
+trace-word=? _ _ = False
+
+trace-events=? : List TraceEvent → List TraceEvent → Bool
+trace-events=? [] [] = True
+trace-events=? (ExternalEvent a name args ∷ rest)
+               (ExternalEvent b symbol vals ∷ remaining) =
+  and (nat-equal? a b)
+    (and (primStringEquality name symbol)
+      (and (trace-words=? args vals) (trace-events=? rest remaining)))
+trace-events=? _ _ = False
+
+trace-outcome=? : TraceOutcome → TraceOutcome → Bool
+trace-outcome=? (Returned a as) (Returned b bs) =
+  trace-word=? a b and trace-events=? as bs
+trace-outcome=? (Trapped a as) (Trapped b bs) =
+  nat-equal? a b and trace-events=? as bs
+trace-outcome=? _ _ = False
+
+
+;;; III. Concrete folding reuses the canonical word semantics
+
+| The formerly symbolic-only trace interpreter computed Equal and Less
+| directly with unbounded Int and left all other operations uninterpreted.
+| For concrete inputs it now delegates to the SINGLE Word64 interpretation.
+| This matters for 2^63/-2^63 boundaries, wraparound and bitwise results.
+| A missing concrete model leaves a symbolic node instead of guessing.
+concrete-operands : List TraceWord → Maybe (List Int)
+concrete-operands [] = Just []
+concrete-operands (Concrete number ∷ rest) =
+  concrete-operands rest
+    | Nothing = Nothing
+    | Just remaining = Just (number ∷ remaining)
+concrete-operands _ = Nothing
+
+symbolic-apply : Operation → List TraceWord → TraceWord
+symbolic-apply Copy (value ∷ []) = value
+symbolic-apply operation operands =
+  concrete-operands operands
+    | Nothing = SymbolicOperation operation operands
+    | Just concrete =
+        evaluate-concrete-operation operation concrete
+          | Nothing = SymbolicOperation operation operands
+          | Just result = Concrete result
+
+trace-branch : BlockId → TraceWord → Either TraceError Bool
+trace-branch _ (Concrete 0) = Right False
+trace-branch _ (Concrete 1) = Right True
+trace-branch block _ = Left (TraceSymbolicCondition block)
+
+
+;;; IV. Evaluation of source atoms and SSA operands
+
+read-runtime-atom : TraceMachine → RuntimeAtom → Either TraceError TraceWord
+read-runtime-atom state (LocalAtom name) =
+  find-trace-word name (machine-locals state)
+    | Nothing = Left (TraceMissingWord name)
+    | Just value = Right value
+read-runtime-atom state (ParamAtom name) =
+  find-trace-word name (machine-params state)
+    | Nothing = Left (TraceMissingWord name)
+    | Just value = Right value
+read-runtime-atom _ (LiteralAtom literal) = Right (Concrete literal)
+
+read-effect-operand : TraceMachine → SSAOperand → Either TraceError TraceWord
+read-effect-operand state (Register name) =
+  find-trace-word name (machine-locals state)
+    | Nothing = Left (TraceMissingWord name)
+    | Just value = Right value
+read-effect-operand state (Parameter name) =
+  find-trace-word name (machine-params state)
+    | Nothing = Left (TraceMissingWord name)
+    | Just value = Right value
+read-effect-operand _ (Constant literal) = Right (Concrete literal)
+
+read-runtime-arguments : TraceMachine → List RuntimeAtom →
+                         Either TraceError (List TraceWord)
+read-runtime-arguments _ [] = Right []
+read-runtime-arguments state (atom ∷ rest) =
+  read-runtime-atom state atom
+    | Left err = Left err
+    | Right value =
+        read-runtime-arguments state rest
+          | Left err = Left err
+          | Right remaining = Right (value ∷ remaining)
+
+read-effect-arguments : TraceMachine → List SSAOperand →
+                        Either TraceError (List TraceWord)
+read-effect-arguments _ [] = Right []
+read-effect-arguments state (operand ∷ rest) =
+  read-effect-operand state operand
+    | Left err = Left err
+    | Right value =
+        read-effect-arguments state rest
+          | Left err = Left err
+          | Right remaining = Right (value ∷ remaining)
+
+
+;;; V. Local execution shares only symbolic values, not IR semantics
+
+write-trace-local : Nat → TraceWord → TraceMachine → TraceMachine
+write-trace-local id value (TraceState locals params events) =
+  TraceState ((id , value) ∷ locals) params events
+
+emit-trace-call : Nat → String → List TraceWord → TraceMachine →
+                  TraceMachine
+emit-trace-call result name arguments (TraceState locals params events) =
+  TraceState ((result , ForeignResult (length events) name arguments) ∷ locals)
+             params (events ++ [ExternalEvent (length events) name arguments])
+
+execute-runtime-instruction : TraceMachine → RuntimeInstruction →
+                              Either TraceError TraceMachine
+execute-runtime-instruction state (HPrimitive binder operation operands) =
+  read-runtime-arguments state operands
+    | Left err = Left err
+    | Right values = Right
+        (write-trace-local (binder-identity binder)
+                           (symbolic-apply operation values) state)
+execute-runtime-instruction state (HCall binder name operands) =
+  read-runtime-arguments state operands
+    | Left err = Left err
+    | Right values = Right
+        (emit-trace-call (binder-identity binder) name values state)
+
+execute-effect-instruction : TraceMachine → EffectInstruction →
+                             Either TraceError TraceMachine
+execute-effect-instruction state (Compute id operation operands) =
+  read-effect-arguments state operands
+    | Left err = Left err
+    | Right values = Right (write-trace-local id
+                              (symbolic-apply operation values) state)
+execute-effect-instruction state (Invoke id name operands) =
+  read-effect-arguments state operands
+    | Left err = Left err
+    | Right values = Right (emit-trace-call id name values state)
+
+execute-runtime-instructions : TraceMachine → List RuntimeInstruction →
+                               Either TraceError TraceMachine
+execute-runtime-instructions state [] = Right state
+execute-runtime-instructions state (head ∷ rest) =
+  execute-runtime-instruction state head
+    | Left err = Left err
+    | Right next = execute-runtime-instructions next rest
+
+execute-effect-instructions : TraceMachine → List EffectInstruction →
+                              Either TraceError TraceMachine
+execute-effect-instructions state [] = Right state
+execute-effect-instructions state (head ∷ rest) =
+  execute-effect-instruction state head
+    | Left err = Left err
+    | Right next = execute-effect-instructions next rest
+
+
+;;; VI. Simultaneous edge-argument staging for the source HIR
+
+stage-block-arguments : List RuntimeBinder → List TraceWord →
+                        Maybe (List (Nat, TraceWord))
+stage-block-arguments [] [] = Just []
+stage-block-arguments (binder ∷ rest) (value ∷ others) =
+  stage-block-arguments rest others
+    | Nothing = Nothing
+    | Just pairs = Just ((binder-identity binder , value) ∷ pairs)
+stage-block-arguments _ _ = Nothing
+
+apply-staged : List (Nat, TraceWord) → TraceMachine → TraceMachine
+apply-staged new (TraceState old params events) =
+  TraceState (new ++ old) params events
+
+
+;;; VII. A bounded small-step HIR interpreter (one fuel per block)
+
+run-runtime-target : Nat → RuntimeFunction → TraceMachine → RuntimeTarget →
+                     Either TraceError TraceOutcome
+run-runtime-target fuel source state (HTarget next arguments) =
+  find-runtime-block next (runtime-blocks source)
+    | Nothing = Left (TraceMissingBlock next)
+    | Just block =
+        read-runtime-arguments state arguments
+          | Left err = Left err
+          | Right values =
+              stage-block-arguments (runtime-block-parameters block) values
+                | Nothing = Left (TraceMissingEdgeArgument next (length values))
+                | Just staged =
+                    run-runtime-block fuel source
+                      (apply-staged staged state) next
+
+run-runtime-terminator : Nat → RuntimeFunction → BlockId → TraceMachine →
+                         RuntimeTerminator → Either TraceError TraceOutcome
+run-runtime-terminator fuel source _ state (HJump target) =
+  run-runtime-target fuel source state target
+run-runtime-terminator fuel source block state (HBranch test yes no) =
+  read-runtime-atom state test
+    | Left err = Left err
+    | Right value =
+        trace-branch block value
+          | Left err = Left err
+          | Right True = run-runtime-target fuel source state yes
+          | Right False = run-runtime-target fuel source state no
+run-runtime-terminator _ _ _ state (HReturn atom) =
+  read-runtime-atom state atom
+    | Left err = Left err
+    | Right value = Right (Returned value (machine-events state))
+run-runtime-terminator _ _ _ state (HTrap reason) =
+  Right (Trapped reason (machine-events state))
+
+run-runtime-block : Nat → RuntimeFunction → TraceMachine → BlockId →
+                    Either TraceError TraceOutcome
+run-runtime-block Z _ _ _ = Left TraceFuelExhausted
+run-runtime-block (S fuel) source state block =
+  find-runtime-block block (runtime-blocks source)
+    | Nothing = Left (TraceMissingBlock block)
+    | Just body =
+        execute-runtime-instructions state (runtime-block-instructions body)
+          | Left err = Left err
+          | Right after =
+              run-runtime-terminator fuel source block after
+                (runtime-block-terminator body)
+
+
+;;; VIII. Independent SSA edge evaluation with simultaneous phi staging
+
+phi-input-from : BlockId → List (BlockId, SSAOperand) → Maybe SSAOperand
+phi-input-from _ [] = Nothing
+phi-input-from wanted ((pred , atom) ∷ rest) =
+  (if (nat-equal? wanted pred)
+      (Just atom)
+      (phi-input-from wanted rest))
+
+stage-effect-phis : BlockId → BlockId → TraceMachine → List Phi →
+                    Either TraceError (List (Nat, TraceWord))
+stage-effect-phis _ _ _ [] = Right []
+stage-effect-phis predecessor block state (Merge _ id incoming ∷ rest) =
+  phi-input-from predecessor incoming
+    | Nothing = Left (TraceInvalidPhi block id)
+    | Just operand =
+        read-effect-operand state operand
+          | Left err = Left err
+          | Right value =
+              stage-effect-phis predecessor block state rest
+                | Left err = Left err
+                | Right others = Right ((id , value) ∷ others)
+
+run-effect-edge : Nat → EffectCFG → TraceMachine → BlockId → BlockId →
+                  Either TraceError TraceOutcome
+run-effect-edge fuel graph state predecessor destination =
+  find-effect-block destination (effect-blocks graph)
+    | Nothing = Left (TraceMissingBlock destination)
+    | Just block =
+        stage-effect-phis predecessor destination state (effect-phis block)
+          | Left err = Left err
+          | Right staged =
+              run-effect-block fuel graph destination
+                (apply-staged staged state)
+
+run-effect-terminator : Nat → EffectCFG → BlockId → TraceMachine →
+                        SSATerminator → Either TraceError TraceOutcome
+run-effect-terminator fuel graph block state (SSAJump next) =
+  run-effect-edge fuel graph state block next
+run-effect-terminator fuel graph block state (SSABranch test yes no) =
+  read-effect-operand state test
+    | Left err = Left err
+    | Right value =
+        trace-branch block value
+          | Left err = Left err
+          | Right True = run-effect-edge fuel graph state block yes
+          | Right False = run-effect-edge fuel graph state block no
+run-effect-terminator _ _ _ state (SSAReturn value) =
+  read-effect-operand state value
+    | Left err = Left err
+    | Right resolved = Right (Returned resolved (machine-events state))
+run-effect-terminator _ _ _ state (SSATrap reason) =
+  Right (Trapped reason (machine-events state))
+run-effect-terminator _ _ block _ (SSASwitch _ _ _) =
+  Left (TraceUnsupportedTerm block)
+
+run-effect-block : Nat → EffectCFG → BlockId → TraceMachine →
+                   Either TraceError TraceOutcome
+run-effect-block Z _ _ _ = Left TraceFuelExhausted
+run-effect-block (S fuel) graph block state =
+  find-effect-block block (effect-blocks graph)
+    | Nothing = Left (TraceMissingBlock block)
+    | Just body =
+        execute-effect-instructions state (effect-instructions body)
+          | Left err = Left err
+          | Right after =
+              run-effect-terminator fuel graph block after
+                (effect-terminal body)
+
+
+;;; IX. Observable path equivalence; an executable differential canary
+
+initial-trace : List (ParamId, TraceWord) → TraceMachine
+initial-trace params = TraceState [] params []
+
+run-runtime-trace : Nat → RuntimeFunction →
+                    List (ParamId, TraceWord) → Either TraceError TraceOutcome
+run-runtime-trace fuel source inputs =
+  run-runtime-block fuel source (initial-trace inputs) (runtime-entry source)
+
+run-effect-trace : Nat → EffectCFG →
+                   List (ParamId, TraceWord) → Either TraceError TraceOutcome
+run-effect-trace fuel graph inputs =
+  run-effect-block fuel graph (effect-entry graph) (initial-trace inputs)
+
+compare-runtime-traces : Nat → RuntimeFunction → EffectCFG →
+                         List (ParamId, TraceWord) → Either TraceError Bool
+compare-runtime-traces fuel source graph inputs =
+  run-runtime-trace fuel source inputs
+    | Left err = Left err
+    | Right original =
+        run-effect-trace fuel graph inputs
+          | Left err = Left err
+          | Right lowered = Right (trace-outcome=? original lowered)

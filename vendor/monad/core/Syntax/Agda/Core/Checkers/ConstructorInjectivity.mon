@@ -1,0 +1,125 @@
+;;; ConstructorInjectivity.mon --- Total dependent constructor comparison
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core constructor-injectivity dependent-fields j-transport
+
+;;; Commentary:
+
+ We distinguish equality of constructor *head presentation*, equality of
+ fully saturated canonical constructor *syntax*, and injectivity in the
+ identity type. The last is not derivable by untyped list comparison.
+
+ On a same-head comparison we check both applications against the original
+ constructor telescope. If the complete argument lists agree, we can
+ produce syntax equality. If a field differs, the result is a precisely
+ typed dependent-transport obligation. For different heads we return only
+ certified nominal apartness; its semantic no-confusion interpretation
+ belongs to the elimination theorem of the admitted inductive family.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.CanonicalHeads
+import Syntax.Agda.Core.Rules.DependentFieldEquations
+import Syntax.Agda.Core.Checkers.CanonicalValues
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.ConstructorInjectivity where
+
+
+;;; I. Result types are computed by the existing canonical value checker
+
+data ComparisonError :: Set
+  InvalidLeftValue            : CanonicalValueError → ComparisonError
+  InvalidRightValue           : CanonicalValueError → ComparisonError
+  MissingConstructorAuthority : ComparisonError
+
+| Even a successful syntactic comparison must retain two independently
+| checked value witnesses. A source term cannot spoof its constructor by
+| attaching an arbitrary tag or result type.
+data ConstructorRelation :: KernelSignature Σ keys → Context n → Set
+  SameConstructorValue        : (a b : SomeCanonicalValue kernel Γ) →
+                                (canonical-term a ≡ canonical-term b) →
+                                ConstructorRelation kernel Γ
+  DistinctConstructors        : (a b : SomeCanonicalValue kernel Γ) →
+                                Apart (canonical-head a) (canonical-head b) →
+                                ConstructorRelation kernel Γ
+  DependentInjectivityPending : (a b : SomeCanonicalValue kernel Γ) →
+                                 PendingDependentTransport n →
+                                 ConstructorRelation kernel Γ
+  NoncanonicalArguments       : ConstructorRelation kernel Γ
+
+
+;;; II. A conservative, total decision procedure
+
+compare-checked-constructors : (fuel : Nat) →
+                               (kernel : KernelSignature Σ keys) →
+                               (Γ : Context n) →
+                               (family left right : Nat) →
+                               (xs ys : List (Term n)) →
+                               Either ComparisonError (ConstructorRelation kernel Γ)
+compare-checked-constructors fuel kernel Γ family left right xs ys =
+  check-canonical-value fuel kernel Γ family left xs
+    | Left error → Left (InvalidLeftValue error)
+    | Right a →
+        check-canonical-value fuel kernel Γ family right ys
+          | Left error → Left (InvalidRightValue error)
+          | Right b →
+              compare-closed-heads kernel family left right
+                | ApartClosedHeads _ _ distinct →
+                    Right (DistinctConstructors a b distinct)
+                | UnknownClosedHead → Left MissingConstructorAuthority
+                | MatchedClosedHead head →
+                    same-scoped (canonical-term a) (canonical-term b)
+                      | Just refl → Right (SameConstructorValue a b refl)
+                      | Nothing →
+                          compare-dependent-fields Γ
+                            (rename-constructor (empty-renaming n)
+                              (head-constructor head)) xs ys
+                            | RequiresFieldTransport _ missing →
+                                Right (DependentInjectivityPending a b missing)
+                            | _ → Right NoncanonicalArguments
+
+
+;;; III. Shape-only decisions cannot create internal equality theorems
+
+data ConstructorOutcome :: Set
+  SameCanonicalSyntax             : ConstructorOutcome
+  DifferentCanonicalHeads         : ConstructorOutcome
+  DependentFieldConstraint        : ConstructorOutcome
+  UnresolvedConstructorConstraint : ConstructorOutcome
+
+constructor-outcome : ConstructorRelation kernel Γ → ConstructorOutcome
+constructor-outcome (SameConstructorValue _ _ _) = SameCanonicalSyntax
+constructor-outcome (DistinctConstructors _ _ _) = DifferentCanonicalHeads
+constructor-outcome (DependentInjectivityPending _ _ _) = DependentFieldConstraint
+constructor-outcome NoncanonicalArguments = UnresolvedConstructorConstraint
+
+| DifferentCanonicalHeads does not mean a term of the empty type exists:
+| the no-confusion map for a certified family must interpret it under a
+| typed scrutinee equation. It is unsafe to erase this distinction.
+
+
+;;; IV. Deterministic results for ordinary generated ADT programs
+
+| The same checker handles constructors emitted automatically from a
+| first-class DataFamily declaration. No additional syntax table is read.
+checked-same-syntax : (fuel : Nat) →
+                      (kernel : KernelSignature Σ keys) →
+                      (Γ : Context n) →
+                      (family head : Nat) →
+                      (xs ys : List (Term n)) → Bool
+checked-same-syntax fuel kernel Γ family head xs ys =
+  compare-checked-constructors fuel kernel Γ family head head xs ys
+    | Right (SameConstructorValue _ _ _) → True
+    | _ → False
+
+| A negative observation is not proof of propositional inequality.
+| It can inform diagnostics and a deterministic case-tree scheduler.

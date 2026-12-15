@@ -1,0 +1,219 @@
+;;; Driver.mon --- Checked multi-object RuntimeHIR bootstrap compilation
+
+:author Laluxx
+:version 0.14.0
+:keywords compiler bootstrap typed modules x86-64 ELF readback
+
+;;; Commentary:
+
+| This is a concrete vertical slice through Monad's existing compiler:
+|
+|  RuntimeHIR source candidates (one exported function per unit)
+|    -> exact manifest and host-interface validation
+|    -> source-directed, reproducible dependency scheduling
+|    -> independent full-source order replay
+|    -> typed-HIR erasure and effect SSA independent verification
+|    -> call-aware x86-64 object construction and ELF64 readback
+|    -> independent relocation multiplicity and symbol ownership replay.
+|
+| A successful result consists of MULTIPLE independently verified ET_REL
+| objects, NOT a linked ELF executable. No host compiler is invoked here.
+| An explicit host interface is a trusted ABI premise but not host code.
+| Neither a source manifest nor machine bytes proves the Monad compiler is
+| itself representable in RuntimeHIR. Syntax.Agda owns kernel validation.
+|
+| No speculative fallback from a failed stage is permitted: failure leaves
+| no partially accepted public program. Intermediate lists exist only in
+| the internal return type of compile-units.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.Bytes
+import Compiler.Driver.RuntimeHIR
+import Compiler.Bootstrap.Interface
+import Compiler.Bootstrap.Resolve
+import Compiler.Bootstrap.Schedule
+import Compiler.Bootstrap.Audit
+import Compiler.Bootstrap.ObjectLink
+
+module Compiler.Bootstrap.Driver where
+
+
+;;; I. Each verified function retains its checked compiled source
+
+data BootstrapObject :: Set
+  BootstrapFunctionObject : BootstrapUnit → VerifiedRuntimeObject →
+                            BootstrapObject
+
+
+bootstrap-object-name : BootstrapObject → String
+bootstrap-object-name (BootstrapFunctionObject source _) = unit-name source
+
+
+bootstrap-object-source : BootstrapObject → BootstrapUnit
+bootstrap-object-source (BootstrapFunctionObject source _) = source
+
+
+bootstrap-object-native : BootstrapObject → VerifiedRuntimeObject
+bootstrap-object-native (BootstrapFunctionObject _ compiled) = compiled
+
+
+bootstrap-object-bytes : BootstrapObject → ByteVector
+bootstrap-object-bytes object =
+  runtime-object-bytes (bootstrap-object-native object)
+
+
+;;; II. Errors preserve the precise compiler phase and source owner
+
+data BootstrapCompileError :: Set
+  DependencyPlanningFailed : BootstrapResolutionError → BootstrapCompileError
+  ScheduleAuditFailed : ScheduleAuditError → BootstrapCompileError
+  UnitBackendFailed : String → RuntimeObjectError → BootstrapCompileError
+  UnitRelocationFailed : String → BootstrapObjectError → BootstrapCompileError
+  CompiledSourceMissing : String → BootstrapCompileError
+  CompiledSourceModified : String → BootstrapCompileError
+  CompiledOrderMismatch : BootstrapCompileError
+  CompiledImportNotReady : String → String → BootstrapCompileError
+
+
+;;; III. Compile strictly after independently rechecking the planned order
+
+compile-ordered-units : Nat → List BootstrapUnit →
+                        Either BootstrapCompileError (List BootstrapObject)
+compile-ordered-units _ [] = Right []
+compile-ordered-units fuel (unit ∷ rest) =
+  compile-runtime-object fuel (unit-source unit)
+    | Left err = Left (UnitBackendFailed (unit-name unit) err)
+    | Right accepted =
+        check-bootstrap-object (unit-source unit) accepted
+          | Left err = Left (UnitRelocationFailed (unit-name unit) err)
+          | Right _ =
+              compile-ordered-units fuel rest
+                | Left err = Left err
+                | Right tail =
+                    Right (BootstrapFunctionObject unit accepted ∷ tail)
+
+
+;;; IV. Compiled output replay never accepts a fabricated unit constructor
+
+verify-compiled-order : List BootstrapUnit → List BootstrapObject →
+                        Either BootstrapCompileError ()
+verify-compiled-order [] [] = Right ()
+verify-compiled-order (unit ∷ rest) (object ∷ tail) =
+  if not (primStringEquality (unit-name unit) (bootstrap-object-name object))
+  then Left CompiledOrderMismatch
+  else if not (runtime-source-identical?
+                 (unit-source unit)
+                 (unit-source (bootstrap-object-source object)))
+       then Left (CompiledSourceModified (unit-name unit))
+       else check-bootstrap-object (unit-source unit)
+                                    (bootstrap-object-native object)
+              | Left err = Left (UnitRelocationFailed (unit-name unit) err)
+              | Right _ = verify-compiled-order rest tail
+verify-compiled-order _ _ = Left CompiledOrderMismatch
+
+
+;;; V. Accepted whole-program artifact, still unlinked
+
+data BootstrapBundle :: Set
+  CheckedBootstrapBundle : BootstrapManifest → AuditedSchedule →
+                           List BootstrapObject → BootstrapBundle
+
+
+bundle-manifest : BootstrapBundle → BootstrapManifest
+bundle-manifest (CheckedBootstrapBundle manifest _ _) = manifest
+
+
+bundle-schedule : BootstrapBundle → AuditedSchedule
+bundle-schedule (CheckedBootstrapBundle _ schedule _) = schedule
+
+
+bundle-objects : BootstrapBundle → List BootstrapObject
+bundle-objects (CheckedBootstrapBundle _ _ objects) = objects
+
+
+bundle-is-closed? : BootstrapBundle → Bool
+bundle-is-closed? bundle =
+  closed-bootstrap-manifest? (bundle-manifest bundle)
+
+
+bundle-object-names : BootstrapBundle → List String
+bundle-object-names bundle =
+  object-names (bundle-objects bundle)
+
+
+object-names : List BootstrapObject → List String
+object-names [] = []
+object-names (object ∷ rest) =
+  bootstrap-object-name object ∷ object-names rest
+
+
+bundle-object-count : BootstrapBundle → Nat
+bundle-object-count bundle = length (bundle-objects bundle)
+
+
+bundle-total-bytes : BootstrapBundle → Nat
+bundle-total-bytes bundle = object-byte-count (bundle-objects bundle)
+
+
+object-byte-count : List BootstrapObject → Nat
+object-byte-count [] = 0
+object-byte-count (object ∷ rest) =
+  length (bootstrap-object-bytes object) + object-byte-count rest
+
+
+;;; VI. Only gateway for a complete reproducible object collection
+
+compile-bootstrap : Nat → BootstrapManifest →
+                    Either BootstrapCompileError BootstrapBundle
+compile-bootstrap fuel manifest =
+  schedule-with-trace manifest
+    | Left err = Left (DependencyPlanningFailed err)
+    | Right trace =
+        replay-traced-schedule trace
+          | Left err = Left (ScheduleAuditFailed err)
+          | Right audited =
+              compile-ordered-units fuel (audited-order audited)
+                | Left err = Left err
+                | Right objects =
+                    verify-compiled-order (audited-order audited) objects
+                      | Left err = Left err
+                      | Right _ =
+                          Right (CheckedBootstrapBundle manifest audited objects)
+
+
+;;; VII. Independently replay a previously supplied bundle from original input
+
+verify-bootstrap-bundle : BootstrapManifest → BootstrapBundle →
+                          Either BootstrapCompileError ()
+verify-bootstrap-bundle original claimed =
+  replay-schedule original (audited-order (bundle-schedule claimed))
+    | Left err = Left (ScheduleAuditFailed err)
+    | Right audited =
+        verify-compiled-order (audited-order audited) (bundle-objects claimed)
+
+
+;;; VIII. A closed bundle is not an independently self-built compiler
+
+data BootstrapBoundary :: Set
+  WordFunctionObjectBoundary : BootstrapBoundary
+  ModuleLinkerStillRequired : BootstrapBoundary
+  SourceParserStillRequired : BootstrapBoundary
+  KernelErasureTheoremStillRequired : BootstrapBoundary
+  ExecutingCompilerStillRequired : BootstrapBoundary
+
+
+outstanding-bootstrap-boundaries : List BootstrapBoundary
+outstanding-bootstrap-boundaries =
+  [ ModuleLinkerStillRequired
+  , SourceParserStillRequired
+  , KernelErasureTheoremStillRequired
+  , ExecutingCompilerStillRequired
+  ]

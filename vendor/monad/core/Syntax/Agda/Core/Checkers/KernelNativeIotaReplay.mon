@@ -1,0 +1,194 @@
+;;; KernelNativeIotaReplay.mon --- Constructor-case computation as typed conversion
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core native-iota typed-conversion reduction-preservation
+
+;;; Commentary:
+
+ A machine step is not a judgmental equality. In a closed native case,
+ reducing a checked constructor scrutinee selects the *original* branch
+ and applies its checked field spine. The result is admitted as a
+ conversion ONLY after the kernel has reconstructed a typing derivation
+ at the exact motive instance.
+
+ The certified source and target are computed, never supplied as trusted
+ proof indexes. Replaying an external request reconstructs them anew,
+ then compares every requested endpoint by structural identity.
+
+       K ; Γ ⊢ case (c as) P bs : P (c as)
+       K ; Γ ⊢ branch-c as       : P (c as)
+       ----------------------------------------------------  ι
+       K ; Γ ⊢ case (c as) P bs ≡ branch-c as
+
+ This remains nonrecursive dependent elimination. It does not assert
+ strong normalization, reduction under binders, or no-K injectivity.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Reduce.CertifiedIota
+import Syntax.Agda.Core.Checkers.KernelNativeBranchSelection
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelNativeIotaReplay where
+
+
+;;; I. A reduction certificate indexes the actual three judgments
+
+| There are no constructors taking a mere observed 'success' flag.
+| The typing and conversion witnesses have exactly the same endpoints.
+data NativeIotaCertificate :: KernelSignature Σ keys → Context n →
+                              Term n → Term n → Term n → Set
+  NativeIotaCertified :
+    (case : KernelNativeCase kernel Γ) →
+    source ≡ kernel-native-term case →
+    A ≡ kernel-native-type case →
+    KernelHasType kernel Γ source A →
+    KernelHasType kernel Γ target A →
+    KernelConverts kernel Γ source target →
+    NativeIotaCertificate kernel Γ source target A
+
+data SomeNativeIotaCertificate :: KernelSignature Σ keys → Context n → Set
+  NativeIotaFound : (source target A : Term n) →
+    NativeIotaCertificate kernel Γ source target A →
+    SomeNativeIotaCertificate kernel Γ
+
+native-iota-source : SomeNativeIotaCertificate kernel Γ → Term n
+native-iota-source (NativeIotaFound source _ _ _) = source
+
+native-iota-target : SomeNativeIotaCertificate kernel Γ → Term n
+native-iota-target (NativeIotaFound _ target _ _) = target
+
+native-iota-type : SomeNativeIotaCertificate kernel Γ → Term n
+native-iota-type (NativeIotaFound _ _ A _) = A
+
+native-iota-conversion :
+  NativeIotaCertificate kernel Γ source target A →
+  KernelConverts kernel Γ source target
+native-iota-conversion (NativeIotaCertified _ _ _ _ _ convert) = convert
+
+native-iota-case :
+  NativeIotaCertificate kernel Γ source target A → KernelNativeCase kernel Γ
+native-iota-case (NativeIotaCertified case _ _ _ _ _) = case
+
+
+;;; II. Exact diagnostics at the native computation boundary
+
+data NativeIotaReplayError :: Set
+  NativeIotaFuel : NativeIotaReplayError
+  NativeIotaCaseRejected : NativeCheckError → NativeIotaReplayError
+  NativeIotaNeutral : NativeIotaReplayError
+  NativeIotaMissingBranch : Nat → NativeIotaReplayError
+  NativeIotaTargetRejected : NativeCheckError → NativeIotaReplayError
+  NativeIotaWrongSource : NativeIotaReplayError
+  NativeIotaWrongTarget : NativeIotaReplayError
+  NativeIotaWrongType : NativeIotaReplayError
+  NativeIotaWrongFamily : NativeIotaReplayError
+
+
+;;; III. Independently synthesize the case, then check its selected reduct
+
+| Only the KNativeCase derivation is eligible for this computation.
+| A source with a neutral scrutinee has no ι-step. The branch proof is
+| retained inside the same KernelNativeCase that supplies KNativeCase.
+reconstruct-native-iota : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (scrutinee : Term n) → (motive : Term (S n)) →
+  (arms : List (Nat, Term n)) →
+  Either NativeIotaReplayError (SomeNativeIotaCertificate kernel Γ)
+reconstruct-native-iota Z _ _ _ _ _ = Left NativeIotaFuel
+reconstruct-native-iota (S fuel) kernel Γ scrutinee motive arms =
+  public-synth-native fuel kernel Γ (Case scrutinee motive arms)
+    | Left err → Left (NativeIotaCaseRejected err)
+    | Right (NativeInferred A (KNativeCase checked)) →
+        | A single reduction algorithm applies to BOTH original and linked
+        | closed cases. The case derivation supplies the constructor origin,
+        | checked dependent motive, canonical inventory, and branch types.
+        find-native-redex checked
+          | Nothing → Left NativeIotaNeutral
+          | Just (CaseIotaRedex id args body scrutinee-equality branch-equality) →
+              let source = kernel-native-term checked
+                  target = apply-constructor-branch body args
+                  result = kernel-native-type checked
+              in check-native-term fuel kernel Γ target result
+                | Left err → Left (NativeIotaTargetRejected err)
+                | Right (NativeDone target-typed) →
+                    Right (NativeIotaFound source target result
+                      (NativeIotaCertified checked refl refl
+                        (KNativeCase checked) target-typed
+                        (KCIotaNative checked id args body
+                          scrutinee-equality branch-equality target-typed)))
+    | Right _ → Left NativeIotaNeutral
+
+
+;;; IV. Rechecking a compiler-supplied conversion is exact and fail closed
+
+| The input A, source and target are claims, not trusted derivations.
+| Their independently recomputed witnesses can be used only after the
+| three definitional equality decisions refine all dependent indices.
+data ExactNativeIota :: KernelSignature Σ keys → Context n →
+                        Nat → Term n → Term (S n) → List (Nat, Term n) →
+                        Term n → Term n → Term n → Set
+  ExactIota :
+    (certificate : NativeIotaCertificate kernel Γ source target A) →
+    kernel-native-family (native-iota-case certificate) ≡ family →
+    kernel-native-scrutinee (native-iota-case certificate) ≡ scrutinee →
+    kernel-native-motive (native-iota-case certificate) ≡ motive →
+    kernel-native-branches (native-iota-case certificate) ≡ arms →
+    ExactNativeIota kernel Γ family scrutinee motive arms source target A
+
+replay-exact-native-iota : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (family : Nat) → (scrutinee : Term n) →
+  (motive : Term (S n)) → (arms : List (Nat, Term n)) →
+  (source target A : Term n) →
+  Either NativeIotaReplayError
+    (ExactNativeIota kernel Γ family scrutinee motive arms source target A)
+replay-exact-native-iota fuel kernel Γ family scrutinee motive arms source target A =
+  reconstruct-native-iota fuel kernel Γ scrutinee motive arms
+    | Left err → Left err
+    | Right (NativeIotaFound original computed result certificate) →
+        let original-case = native-iota-case certificate
+        in same-identifier (kernel-native-family original-case) family
+          | Nothing → Left NativeIotaWrongFamily
+          | Just refl →
+              same-scoped (kernel-native-scrutinee original-case) scrutinee
+                | Nothing → Left NativeIotaWrongSource
+                | Just refl →
+                    same-scoped (kernel-native-motive original-case) motive
+                      | Nothing → Left NativeIotaWrongSource
+                      | Just refl →
+                          same-fields (kernel-native-branches original-case) arms
+                            | Nothing → Left NativeIotaWrongSource
+                            | Just refl →
+                                same-scoped original source
+                                  | Nothing → Left NativeIotaWrongSource
+                                  | Just refl →
+                                      same-scoped computed target
+                                        | Nothing → Left NativeIotaWrongTarget
+                                        | Just refl →
+                                            same-scoped result A
+                                              | Nothing → Left NativeIotaWrongType
+                                              | Just refl →
+                                                  Right (ExactIota certificate
+                                                    refl refl refl refl)
+
+
+;;; V. Proof handoff does not require a new intermediate expression syntax
+
+native-exact-conversion :
+  ExactNativeIota kernel Γ family scrutinee motive arms source target A →
+  KernelConverts kernel Γ source target
+native-exact-conversion (ExactIota proof _ _ _ _) = native-iota-conversion proof
+
+| The production backend can erase the derivation only *after* independent
+| replay. Its successful execution is still a separate acceptance test.

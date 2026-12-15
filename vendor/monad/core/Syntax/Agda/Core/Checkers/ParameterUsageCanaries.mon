@@ -1,0 +1,157 @@
+;;; ParameterUsageCanaries.mon --- Capture, erasure and restored module boundaries
+
+:author Laluxx
+:version 0.1.0
+:keywords erased-parameter capture dependent-module regression
+
+;;; Commentary:
+
+  These are usage and scope requests, not kernel-typing examples. An
+  ill-typed expression may still have no occurrence of a given variable.
+  The certificates make exactly that narrower structural assertion.
+  Native compilation and execution must be reported separately.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Module
+import Syntax.Agda.Core.Syntax.Globals
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.ParameterUsage
+
+module Syntax.Agda.Core.Checkers.ParameterUsageCanaries where
+
+
+;;; I. An erased parameter may not occur, including inside annotations
+
+erased-admitted? : Term 1 → Bool
+erased-admitted? body =
+  check-certified-runtime-binder (erased-instance "𝑒" Unit) body
+    | Left _ → False
+    | Right _ → True
+
+linear-rejected? : Bool
+linear-rejected? =
+  check-certified-runtime-binder (Parameter "𝑥" Explicit One Unit) (V FZ)
+    | Left (LinearUseNeedsCounting _) → True
+    | _ → False
+
+
+;;; II. Module substitution lifts below the residual parameter
+
+dependent-module : Module 1
+dependent-module = Bind (explicit "𝑥" (V FZ))
+  (Body 114 "𝑀" [ Value 115 "𝑓" (V (FS FZ)) (V FZ) Public ])
+
+module-substitution-good? : Bool
+module-substitution-good? =
+  substitute-module (single 0 Unit) dependent-module
+    | Bind (Parameter _ _ _ domain)
+        (Body id _ [ Value member _ A body _ ]) →
+        same-scoped domain Unit
+          | Nothing → False
+          | Just refl →
+              same-scoped A Unit
+                | Nothing → False
+                | Just refl →
+                    same-scoped body (V FZ)
+                      | Nothing → False
+                      | Just refl → same-id id 114 and same-id member 115
+    | _ → False
+
+
+;;; III. Opening preserves privacy, nominal identity and simultaneous names
+
+view-good? : Bool
+view-good? =
+  validate-view (View (Only [])
+    [ RenameName ObjectSpace "𝑎" "𝑏", RenameName ObjectSpace "𝑏" "𝑐" ] Public)
+    | Left _ → False
+    | Right view →
+        view-members view
+          [ Value 117 "𝑎" Unit Trivial Public,
+            Value 118 "𝑎" Unit Trivial Private ]
+          | [ shown ] →
+              primStringEquality (presentation-name shown) "𝑏" and
+              same-id (presentation-origin shown) 117
+          | _ → False
+
+
+;;; IV. A rejected nominal batch cannot publish its successful prefix
+
+registration-good? : Bool
+registration-good? =
+  register-many GlobalNil
+    [ Named 120 "𝑀" ModuleKind RootOwner,
+      Named 121 "𝑓" DefinitionKind (UnderModule 120),
+      Named 121 "duplicate" DefinitionKind (UnderModule 120) ]
+    | Left (GlobalAlreadyDeclared _) →
+        lookup-global GlobalNil 120 ModuleKind
+          | Nothing → True
+          | _ → False
+    | _ → False
+
+
+;;; V. Sixteen requests with explicit expected observations
+
+data FoundationCase :: Set
+  FoundationCase : Nat → Bool → Bool → FoundationCase
+
+foundation-canaries : List FoundationCase
+foundation-canaries =
+  [ FoundationCase 11401 False (erased-admitted? (V FZ)),
+    FoundationCase 11402 True (erased-admitted? (Lam Unit (V FZ))),
+    FoundationCase 11403 False (erased-admitted? (Lam Unit (V (FS FZ)))),
+    FoundationCase 11404 True
+      (erased-admitted? (ElimJ Unit Trivial (V FZ) Trivial Trivial Trivial)),
+    FoundationCase 11405 False
+      (erased-admitted? (ElimJ Unit Trivial (V (FS (FS FZ))) Trivial Trivial Trivial)),
+    FoundationCase 11406 True (erased-admitted? (Case Trivial (V FZ) [])),
+    FoundationCase 11407 False (erased-admitted? (Case Trivial (V (FS FZ)) [])),
+    FoundationCase 11408 False
+      (erased-admitted? (Case Trivial Unit [ (1, Lam Unit (V (FS FZ))) ])),
+    FoundationCase 11409 False (erased-admitted? (Con 1 [ V FZ ])),
+    FoundationCase 11410 False (erased-admitted? (Record 1 [ (2, V FZ) ])),
+    FoundationCase 11411 False (erased-admitted? (Proj 2 (V FZ))),
+    FoundationCase 11412 False (erased-admitted? (Ascribe Trivial (V FZ))),
+    FoundationCase 11413 True linear-rejected?,
+    FoundationCase 11414 True module-substitution-good?,
+    FoundationCase 11415 True view-good?,
+    FoundationCase 11416 True registration-good? ]
+
+foundation-case-good? : FoundationCase → Bool
+foundation-case-good? (FoundationCase _ True True) = True
+foundation-case-good? (FoundationCase _ False False) = True
+foundation-case-good? _ = False
+
+foundation-suite-good? : List FoundationCase → Bool
+foundation-suite-good? [] = True
+foundation-suite-good? (test ∷ rest) =
+  foundation-case-good? test and foundation-suite-good? rest
+
+
+tests
+  assert-eq (erased-admitted? (V FZ)) False "erased variable is rejected"
+  assert-eq (erased-admitted? (Lam Unit (V FZ))) True "local binder shadows safely"
+  assert-eq (erased-admitted? (Lam Unit (V (FS FZ)))) False "outer occurrence survives lambda"
+  assert-eq (erased-admitted? (ElimJ Unit Trivial (V FZ) Trivial Trivial Trivial)) True "J motive binds twice"
+  assert-eq (erased-admitted? (ElimJ Unit Trivial (V (FS (FS FZ))) Trivial Trivial Trivial)) False "J motive captures outer variable"
+  assert-eq (erased-admitted? (Case Trivial (V FZ) [])) True "case motive owns its binder"
+  assert-eq (erased-admitted? (Case Trivial (V (FS FZ)) [])) False "case motive captures outer variable"
+  assert-eq (erased-admitted? (Case Trivial Unit [ (1, Lam Unit (V (FS FZ))) ])) False "branch method retains outer occurrence"
+  assert-eq (erased-admitted? (Con 1 [ V FZ ])) False "constructor fields are traversed"
+  assert-eq (erased-admitted? (Record 1 [ (2, V FZ) ])) False "record fields are traversed"
+  assert-eq (erased-admitted? (Proj 2 (V FZ))) False "projection receiver is traversed"
+  assert-eq (erased-admitted? (Ascribe Trivial (V FZ))) False "annotation occurrence is conservatively rejected"
+  assert-eq linear-rejected? True "linear admission needs its own usage proof"
+  assert-eq module-substitution-good? True "module substitution preserves binders and identities"
+  assert-eq view-good? True "simultaneous renaming preserves privacy"
+  assert-eq registration-good? True "failed registration publishes no prefix"

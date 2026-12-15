@@ -1,0 +1,338 @@
+;;; Construction.mon --- Executable adversarial programs for the Monad SSA stage
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler SSA conformance loops branches phi-dominance validation
+
+;;; Commentary:
+
+ These are COMPILER programs, not statements about dependent types.
+ Each program is small enough to calculate by hand, but collectively
+ they exercise definitions in diamonds, loop-carried values, nominal
+ constructor dispatch, undefined paths, and exact use-site dominance.
+
+ Every accepted example is sent through the COMPLETE pipeline, including
+ independent SSA verification.  A rejected example must fail; it may not
+ be counted as successful merely because the compiler runs out of fuel.
+
+ The examples deliberately keep block IDs different from their positions
+ in the block list.  Any implementation which substitutes a list offset
+ for a nominal label will fail at least one example.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.Analysis.Dataflow.Source
+import Compiler.Pass.SSA.Rename
+import Compiler.Pass.SSA.Verify
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+import Compiler.Analysis.Validate.Source
+
+module Compiler.Test.SSA.Construction where
+
+
+;;; Fixture identifiers use structural Nat values, not machine Int literals.
+
+define [id-zero :: Nat] Z
+define [id-one :: Nat] (S id-zero)
+define [id-two :: Nat] (S id-one)
+define [id-three :: Nat] (S id-two)
+define [id-four :: Nat] (S id-three)
+define [id-five :: Nat] (S id-four)
+define [id-seven :: Nat] (nat-add id-three id-four)
+define [id-eight :: Nat] (S id-seven)
+define [id-nine :: Nat] (S id-eight)
+define [id-ten :: Nat] (nat-add id-five id-five)
+define [id-eleven :: Nat] (S id-ten)
+define [id-thirteen :: Nat] (nat-add id-ten id-three)
+define [id-seventeen :: Nat] (nat-add id-ten id-seven)
+define [id-nineteen :: Nat] (nat-add id-ten id-nine)
+define [id-twenty :: Nat] (nat-add id-ten id-ten)
+define [id-thirty :: Nat] (nat-add id-ten id-twenty)
+define [id-forty :: Nat] (nat-add id-twenty id-twenty)
+define [id-fifty :: Nat] (nat-add id-ten id-forty)
+define [id-seventy-one :: Nat] (S (nat-add id-thirty id-forty))
+define [id-seventy-nine :: Nat] (nat-sub (nat-add id-forty id-forty) id-one)
+define [id-hundred :: Nat] (nat-add id-fifty id-fifty)
+define [id-two-hundred :: Nat] (nat-add id-hundred id-hundred)
+define [id-three-hundred :: Nat] (nat-add id-hundred id-two-hundred)
+define [id-four-hundred :: Nat] (nat-add id-two-hundred id-two-hundred)
+define [id-five-hundred :: Nat] (nat-add id-two-hundred id-three-hundred)
+define [id-one-thousand :: Nat] (nat-add id-five-hundred id-five-hundred)
+define [id-nine-ninety-nine :: Nat] (nat-sub id-one-thousand id-one)
+define [id-twenty-one :: Nat] (S id-twenty)
+define [id-twenty-two :: Nat] (S id-twenty-one)
+define [id-twenty-three :: Nat] (S id-twenty-two)
+define [id-twenty-four :: Nat] (S id-twenty-three)
+define [id-twenty-five :: Nat] (S id-twenty-four)
+define [id-twenty-six :: Nat] (S id-twenty-five)
+define [id-twenty-seven :: Nat] (S id-twenty-six)
+define [id-thirty-two :: Nat] (nat-add id-thirty id-two)
+
+
+;;; I. A diamond with a genuine join-point φ
+
+| b₁ branches.  b₂ produces x₇ := 11.  b₃ produces x₇ := 29.
+| b₄ reads x₇.  The correct graph requires φ₄(x₇, b₂, b₃).
+define [diamond-blocks :: List SourceBlock]
+  [ RawBlock id-ten [] (BranchOn (FromParameter id-zero) id-twenty id-thirty)
+  , RawBlock id-twenty [Assign id-seven Copy [Immediate 11]] (JumpTo id-forty)
+  , RawBlock id-thirty [Assign id-seven Copy [Immediate 29]] (JumpTo id-forty)
+  , RawBlock id-forty [] (Return (FromLocal id-seven))
+  ]
+
+define [diamond :: SourceCFG]
+  RawCFG id-ten [id-zero] diamond-blocks
+
+
+;;; II. A loop-carried mutable local
+
+| Header 200 sees values from entry 100 and backedge 300.  The header
+| therefore needs a φ even though its first execution sees the entry value.
+define [countdown-blocks :: List SourceBlock]
+  [ RawBlock id-hundred [Assign id-two Copy [Immediate 9]] (JumpTo id-two-hundred)
+  , RawBlock id-two-hundred [] (BranchOn (FromLocal id-two) id-three-hundred id-four-hundred)
+  , RawBlock id-three-hundred
+      [Assign id-two Sub [FromLocal id-two , Immediate 1]] (JumpTo id-two-hundred)
+  , RawBlock id-four-hundred [] (Return (FromLocal id-two))
+  ]
+
+define [countdown :: SourceCFG]
+  RawCFG id-hundred [] countdown-blocks
+
+
+;;; III. A nominal constructor dispatch with an explicit default
+
+| Even if an earlier phase believes that the inventory is closed, the
+| runtime compiler cannot erase the default without the kernel certificate.
+define [constructor-switch-blocks :: List SourceBlock]
+  [ RawBlock id-one []
+      (SwitchOn (FromParameter id-eight)
+        [(id-seventy-one , id-eleven) , (id-seventy-nine , id-thirteen)]
+        id-seventeen)
+  , RawBlock id-eleven [Assign id-five Copy [Immediate 3]] (JumpTo id-nineteen)
+  , RawBlock id-thirteen [Assign id-five Copy [Immediate 5]] (JumpTo id-nineteen)
+  , RawBlock id-seventeen [Assign id-five Copy [Immediate 0]] (JumpTo id-nineteen)
+  , RawBlock id-nineteen [] (Return (FromLocal id-five))
+  ]
+
+define [constructor-switch :: SourceCFG]
+  RawCFG id-one [id-eight] constructor-switch-blocks
+
+
+;;; IV. A non-φ join where the same definition dominates both paths
+
+| Every path to the return sees the version made in block 1.  A
+| conservative join φ may appear, but both incoming operands must be
+| exactly that one dominating version; it cannot invent a different value.
+define [dominated-diamond-blocks :: List SourceBlock]
+  [ RawBlock id-one [Assign id-four Copy [Immediate 10]]
+      (BranchOn (FromParameter id-zero) id-two id-three)
+  , RawBlock id-two [] (JumpTo id-four)
+  , RawBlock id-three [] (JumpTo id-four)
+  , RawBlock id-four [] (Return (FromLocal id-four))
+  ]
+
+define [dominated-diamond :: SourceCFG]
+  RawCFG id-one [id-zero] dominated-diamond-blocks
+
+
+;;; V. Reassignments within one source block
+
+| The return must use the SECOND definition of x₉, not merely any
+| register whose origin-local tag is 9 and whose block dominates the exit.
+define [shadowed-local-blocks :: List SourceBlock]
+  [ RawBlock id-eight
+      [Assign id-nine Copy [Immediate 3]
+      ,Assign id-nine Add [FromLocal id-nine , Immediate 7]
+      ,Assign id-ten Mul [FromLocal id-nine , Immediate 2]]
+      (Return (FromLocal id-ten))
+  ]
+
+define [shadowed-local :: SourceCFG]
+  RawCFG id-eight [] shadowed-local-blocks
+
+
+;;; VI. Negative source programs
+
+| A local initialized on only one path is NOT implicitly a poison value.
+define [missing-incoming-blocks :: List SourceBlock]
+  [ RawBlock id-one [] (BranchOn (FromParameter id-zero) id-two id-three)
+  , RawBlock id-two [Assign id-four Copy [Immediate 12]] (JumpTo id-four)
+  , RawBlock id-three [] (JumpTo id-four)
+  , RawBlock id-four [] (Return (FromLocal id-four))
+  ]
+
+define [missing-incoming :: SourceCFG]
+  RawCFG id-one [id-zero] missing-incoming-blocks
+
+define [missing-parameter-blocks :: List SourceBlock]
+  [RawBlock id-one [] (Return (FromParameter id-two))]
+
+define [missing-parameter :: SourceCFG]
+  RawCFG id-one [id-one] missing-parameter-blocks
+
+define [wrong-arity-blocks :: List SourceBlock]
+  [RawBlock id-one [Assign id-three Add [Immediate 7]]
+    (Return (FromLocal id-three))]
+define [wrong-arity :: SourceCFG]
+  RawCFG id-one [] wrong-arity-blocks
+
+define [unknown-successor-blocks :: List SourceBlock]
+  [RawBlock id-seven [] (JumpTo id-nine-ninety-nine)]
+define [unknown-successor :: SourceCFG]
+  RawCFG id-seven [] unknown-successor-blocks
+
+define [repeated-label-blocks :: List SourceBlock]
+  [ RawBlock id-seven [] (JumpTo id-seven)
+  , RawBlock id-seven [] (Return (Immediate 0)) ]
+define [repeated-label :: SourceCFG]
+  RawCFG id-seven [] repeated-label-blocks
+
+define [unreachable-code-blocks :: List SourceBlock]
+  [ RawBlock id-seven [] (Return (Immediate 0))
+  , RawBlock id-nineteen [] (Return (Immediate 42)) ]
+define [unreachable-code :: SourceCFG]
+  RawCFG id-seven [] unreachable-code-blocks
+
+define [repeated-constructor-label-blocks :: List SourceBlock]
+  [ RawBlock id-one []
+      (SwitchOn (FromParameter id-zero)
+        [(id-two , id-three) , (id-two , id-four)] id-five)
+  , RawBlock id-three [] (Return (Immediate 3))
+  , RawBlock id-four [] (Return (Immediate 4))
+  , RawBlock id-five [] (Return (Immediate 5)) ]
+define [repeated-constructor-label :: SourceCFG]
+  RawCFG id-one [id-zero] repeated-constructor-label-blocks
+
+
+;;; VII. Malicious SSA candidates: independent verification must reject them
+
+| Original source assigns x₉ twice; this candidate reads version 0 after
+| version 1 has already overwritten the local.  Register 0 is defined and
+| dominates the use.  A verifier checking existence/dominance ALONE would
+| accept this incorrect program.  Our exact latest-definition rule rejects.
+define [stale-shadowed-blocks :: List SSABlock]
+  [ BasicBlock id-eight []
+      [ Bind id-zero id-nine Copy [Constant 3]
+      , Bind id-one id-nine Add [Register id-zero , Constant 7]
+      , Bind id-two id-ten Mul [Register id-zero , Constant 2]
+      ]
+      (SSAReturn (Register id-two))
+  ]
+
+define [stale-shadowed :: SSACFG]
+  GraphSSA id-eight [] stale-shadowed-blocks
+
+| A nominally correct φ with a wrong predecessor operand.  A duplicated
+| register is not made valid by occupying the correct predecessor slot.
+define [stale-diamond-blocks :: List SSABlock]
+  [ BasicBlock id-ten [] [] (SSABranch (Parameter id-zero) id-twenty id-thirty)
+  , BasicBlock id-twenty []
+      [Bind id-zero id-seven Copy [Constant 11]] (SSAJump id-forty)
+  , BasicBlock id-thirty []
+      [Bind id-one id-seven Copy [Constant 29]] (SSAJump id-forty)
+  , BasicBlock id-forty
+      [Merge id-seven id-two
+        [(id-twenty , Register id-zero) , (id-thirty , Register id-zero)]]
+      []
+      (SSAReturn (Register id-two))
+  ]
+
+define [stale-diamond :: SSACFG]
+  GraphSSA id-ten [id-zero] stale-diamond-blocks
+
+| The checker must REJECT the adversarial SSA directly, independently of
+| what `construct-ssa` happens to produce for the corresponding source.
+reject-stale-ssa : Nat → Bool
+reject-stale-ssa budget =
+  check-ssa budget shadowed-local stale-shadowed
+    | Left _ = True
+    | Right _ = False
+
+reject-stale-phi : Nat → Bool
+reject-stale-phi budget =
+  check-ssa budget diamond stale-diamond
+    | Left _ = True
+    | Right _ = False
+
+
+;;; VIII. Executable conformance observations
+
+data CanaryVerdict :: Set
+  Accepted : Nat → VerifiedSSA → CanaryVerdict
+  Rejected : Nat → SSACompilationError → CanaryVerdict
+
+execute-canary : Nat → Nat → SourceCFG → CanaryVerdict
+execute-canary caseId budget program =
+  compile-to-ssa budget program
+    | Left err = Rejected caseId err
+    | Right compiled = Accepted caseId compiled
+
+positive-canaries : Nat → List CanaryVerdict
+positive-canaries budget =
+  [ execute-canary id-one budget diamond
+  , execute-canary id-two budget countdown
+  , execute-canary id-three budget constructor-switch
+  , execute-canary id-four budget dominated-diamond
+  , execute-canary id-five budget shadowed-local
+  ]
+
+negative-canaries : Nat → List CanaryVerdict
+negative-canaries budget =
+  [ execute-canary id-twenty-one budget missing-incoming
+  , execute-canary id-twenty-two budget missing-parameter
+  , execute-canary id-twenty-three budget wrong-arity
+  , execute-canary id-twenty-four budget unknown-successor
+  , execute-canary id-twenty-five budget repeated-label
+  , execute-canary id-twenty-six budget unreachable-code
+  , execute-canary id-twenty-seven budget repeated-constructor-label
+  ]
+
+count-accepted : List CanaryVerdict → Nat
+count-accepted [] = Z
+count-accepted (verdict ∷ rest) =
+  count-accepted-result (accepted-verdict? verdict) rest
+
+accepted-verdict? : CanaryVerdict → Bool
+accepted-verdict? (Accepted _ _) = True
+accepted-verdict? _ = False
+
+count-accepted-result : Bool → List CanaryVerdict → Nat
+count-accepted-result True rest = S (count-accepted rest)
+count-accepted-result False rest = count-accepted rest
+
+count-rejected : List CanaryVerdict → Nat
+count-rejected [] = Z
+count-rejected (verdict ∷ rest) =
+  count-rejected-result (rejected-verdict? verdict) rest
+
+rejected-verdict? : CanaryVerdict → Bool
+rejected-verdict? (Rejected _ _) = True
+rejected-verdict? _ = False
+
+count-rejected-result : Bool → List CanaryVerdict → Nat
+count-rejected-result True rest = S (count-rejected rest)
+count-rejected-result False rest = count-rejected rest
+
+conformance : Nat → Bool
+conformance budget =
+  _∧_ (_≡ᵇ_ (count-accepted (positive-canaries budget)) id-five)
+    (_∧_ (_≡ᵇ_ (count-rejected (negative-canaries budget)) id-seven)
+      (_∧_ (reject-stale-ssa budget) (reject-stale-phi budget)))
+
+| `conformance` is an executable assertion for a later native driver, not
+| evidence that the current host has already compiled Monad's compiler.
+| Additional machine-level tests must check emitted instructions, φ removal,
+| and the calling-convention/ABI representation of these SSA values.

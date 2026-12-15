@@ -1,0 +1,172 @@
+;;; CaseTrees.mon --- First-class, scope-safe constructor decision trees
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core case-tree coverage constructor telescope dependent-elimination
+
+;;; Commentary:
+
+ Constructor alternatives in SCExpr are functions, not unscoped strings or
+ Python callbacks. The case motive binds precisely the scrutinee; each arm
+ is a curried term in the original Γ. A decision tree is a typed mathematical
+ object used to compile those arms into ordered lookup, not a new AST for
+ expressions. Compiling a complete tree requires a checked constructor
+ inventory. A missing arm is REJECTION, never an implicit absurd branch.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Unit
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+
+module Syntax.Agda.Core.Syntax.CaseTrees where
+
+
+;;; I. Constructor identity and coverage are different observations
+
+data CaseError :: Set
+  MissingConstructor    : Nat → CaseError
+  RepeatedConstructor   : Nat → CaseError
+  ExtraneousConstructor : Nat → CaseError
+  EmptyBranchSet        : CaseError
+
+same-case-constructor-id : Nat → Nat → Bool
+same-case-constructor-id a b = a ≡ᵇ b
+
+branch-for : Nat → List (Nat, Term n) → Maybe (Term n)
+branch-for _ [] = Nothing
+branch-for id ((other, body) ∷ rest) =
+  same-case-constructor-id id other
+    | True  → Just body
+    | False → branch-for id rest
+
+branch-present : Nat → List (Nat, Term n) → Bool
+branch-present _ [] = False
+branch-present id ((other, _) ∷ rest) =
+  same-case-constructor-id id other or branch-present id rest
+
+contains-name : Nat → List Nat → Bool
+contains-name _ [] = False
+contains-name id (x ∷ xs) =
+  same-case-constructor-id id x or contains-name id xs
+
+constructor-ids : List (Nat, a) → List Nat
+constructor-ids [] = []
+constructor-ids ((id, _) ∷ rest) = id ∷ constructor-ids rest
+
+unique-branches : List (Nat, Term n) → Either CaseError (List Nat)
+unique-branches [] = Right []
+unique-branches ((id, _) ∷ rest) =
+  extend-unique-branches id (unique-branches rest)
+
+extend-unique-branches : Nat → Either CaseError (List Nat) →
+                         Either CaseError (List Nat)
+extend-unique-branches id (Right later) =
+  if contains-name id later
+    then Left (RepeatedConstructor id)
+    else Right (id ∷ later)
+extend-unique-branches _ (Left error) = Left error
+
+check-required : List Nat → List (Nat, Term n) → Either CaseError Unit
+check-required [] _ = Right ()
+check-required (id ∷ ids) branches =
+  if branch-present id branches
+    then check-required ids branches
+    else Left (MissingConstructor id)
+
+check-no-extras : List Nat → List Nat → Either CaseError Unit
+check-no-extras _ [] = Right ()
+check-no-extras allowed (id ∷ rest) =
+  if contains-name id allowed
+    then check-no-extras allowed rest
+    else Left (ExtraneousConstructor id)
+
+| A closed constructor inventory has exactly the alternatives it claims.
+| This structural check does NOT yet solve indexed unification or verify
+| the dependent expected type of each branch body.
+exact-coverage : List Nat → List (Nat, Term n) → Either CaseError Unit
+exact-coverage allowed branches =
+  unique-branches branches
+    | Left error → Left error
+    | Right names →
+        check-required allowed branches
+          | Left error → Left error
+          | Right _ → check-no-extras allowed names
+
+
+;;; II. Compiled decisions preserve the SAME constructor identifiers
+
+data Decision :: Nat → Set
+  NoDecision      : Decision n
+  TestConstructor : Nat → Term n → Decision n → Decision n
+
+compile-decisions : List (Nat, Term n) → Decision n
+compile-decisions [] = NoDecision
+compile-decisions ((id, body) ∷ rest) =
+  TestConstructor id body (compile-decisions rest)
+
+lookup-decision : Nat → Decision n → Maybe (Term n)
+lookup-decision _ NoDecision = Nothing
+lookup-decision id (TestConstructor other body rest) =
+  if same-case-constructor-id id other then Just body else lookup-decision id rest
+
+data CompleteCase :: Nat → Set
+  Complete : List Nat → List (Nat, Term n) → Decision n → CompleteCase n
+
+compile-complete : List Nat → List (Nat, Term n) →
+                   Either CaseError (CompleteCase n)
+compile-complete allowed branches =
+  exact-coverage allowed branches
+    | Left error → Left error
+    | Right _ → Right (Complete allowed branches (compile-decisions branches))
+
+execute-decision : CompleteCase n → Nat → Maybe (Term n)
+execute-decision (Complete _ _ tree) id = lookup-decision id tree
+
+
+;;; III. Preservation of nominal identity under renaming and substitution
+
+rename-decision : Ren n m → Decision n → Decision m
+rename-decision _ NoDecision = NoDecision
+rename-decision ρ (TestConstructor id body rest) =
+  TestConstructor id (rename ρ body) (rename-decision ρ rest)
+
+substitute-decision : Sub n m → Decision n → Decision m
+substitute-decision _ NoDecision = NoDecision
+substitute-decision σ (TestConstructor id body rest) =
+  TestConstructor id (reindex σ body) (substitute-decision σ rest)
+
+| No operation changes a branch's identifier or derives a typing judgment
+| from the mere success of exact-coverage.
+
+
+;;; IV. The emitted decision tree and canonical case share their branches
+
+| No interpreter-specific case AST is built by the source frontend. This
+| constructor can be consumed directly by the machine, and its CompleteCase
+| witness remembers the exact constructor inventory.
+data GeneratedCase :: Nat → Set
+  GeneratedCase : Term n → CompleteCase n → GeneratedCase n
+
+compile-generated-case : List Nat → Term n → Term (S n) →
+  List (Nat, Term n) → Either CaseError (GeneratedCase n)
+compile-generated-case constructors scrutinee motive branches =
+  exact-coverage constructors branches
+    | Left error → Left error
+    | Right _ →
+        Right
+          (GeneratedCase
+            (Case scrutinee motive branches)
+            (Complete constructors branches (compile-decisions branches)))
+
+generated-term : GeneratedCase n → Term n
+generated-term (GeneratedCase term _) = term
+
+generated-decision : GeneratedCase n → CompleteCase n
+generated-decision (GeneratedCase _ complete) = complete

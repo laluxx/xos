@@ -1,0 +1,289 @@
+;;; Translation.mon --- Independent WordLang-to-StackLang proof obligations
+
+:author Laluxx
+:version 0.10.0
+:keywords CakeML word_to_stackProof state relation code table call frame
+
+;;; Commentary:
+
+| The verifier imports neither the translation producer nor its layout
+| algorithm. It independently checks every source/target constructor,
+| every code entry, the complete FFI table, and every call-site layout.
+| The layout is required to contain exactly the saved words, sorted in
+| ascending order and assigned dense offsets starting at zero.
+| Neither a set-size equality nor an unchecked producer certificate
+| establishes preservation. Operational simulation is a separate gate.
+| This is a logical frame validation, not a theorem about real RSP.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.WordRecursive
+import Compiler.IR.StackRecursive
+import Compiler.Proof.WordToStack.Representation
+
+module Compiler.Proof.WordToStack.Translation where
+
+
+;;; I. Check the bijection between saved words and frame offsets
+
+proof-offset-successor : Nat → Nat
+proof-offset-successor n = S n
+
+
+proof-ascending? : Nat → Nat → Bool
+proof-ascending? Z Z = False
+proof-ascending? Z (S _) = True
+proof-ascending? (S _) Z = False
+proof-ascending? (S x) (S y) = proof-ascending? x y
+
+
+proof-member? : WordSlot → List WordSlot → Bool
+proof-member? _ [] = False
+proof-member? slot (word ∷ rest) =
+  nat-equal? slot word or proof-member? slot rest
+
+
+proof-no-duplicates? : List WordSlot → Bool
+proof-no-duplicates? [] = True
+proof-no-duplicates? (slot ∷ rest) =
+  not (proof-member? slot rest) and proof-no-duplicates? rest
+
+
+proof-contains-all? : List WordSlot → List WordSlot → Bool
+proof-contains-all? [] _ = True
+proof-contains-all? (slot ∷ rest) offered =
+  proof-member? slot offered and proof-contains-all? rest offered
+
+
+proof-same-words? : List WordSlot → List WordSlot → Bool
+proof-same-words? expected supplied =
+  proof-no-duplicates? supplied and
+  length expected == length supplied and
+  proof-contains-all? expected supplied and
+  proof-contains-all? supplied expected
+
+
+proof-locations-dense? : Nat → List StackLocation → Bool
+proof-locations-dense? _ [] = True
+proof-locations-dense? next (StackAt _ offset ∷ rest) =
+  nat-equal? next offset and proof-locations-dense? (S next) rest
+
+
+proof-locations-ascending? : List StackLocation → Bool
+proof-locations-ascending? [] = True
+proof-locations-ascending? [ _ ] = True
+proof-locations-ascending? (StackAt first _ ∷ StackAt second n ∷ rest) =
+  proof-ascending? first second and
+  proof-locations-ascending? (StackAt second n ∷ rest)
+
+
+proof-layout-valid? : List WordSlot → StackLayout → Bool
+proof-layout-valid? source (StackSlots count positions) =
+  proof-no-duplicates? source and
+  nat-equal? count (length positions) and
+  proof-locations-dense? 0 positions and
+  proof-locations-ascending? positions and
+  proof-same-words? source (stack-location-words positions) and
+  stack-proof-valid-call source (StackSlots count positions)
+
+
+proof-layout-empty? : StackLayout → Bool
+proof-layout-empty? layout =
+  proof-layout-valid? [] layout
+
+
+proof-layout-reachable-offset? : StackLayout → Nat → Bool
+proof-layout-reachable-offset? (StackSlots size _) offset =
+  proof-ascending? offset size
+
+
+;;; II. Verify the exact word operations and operand identities
+
+proof-int-equal? : Int → Int → Bool
+proof-int-equal? (pos x) (pos y) = nat-equal? x y
+proof-int-equal? (negsuc x) (negsuc y) = nat-equal? x y
+proof-int-equal? _ _ = False
+
+
+proof-atom-equal? : WordAtom → WordAtom → Bool
+proof-atom-equal? (WParameter a slot) (WParameter b target) =
+  nat-equal? a b and nat-equal? slot target
+proof-atom-equal? (WLocal a slot) (WLocal b target) =
+  nat-equal? a b and nat-equal? slot target
+proof-atom-equal? (WConstant a) (WConstant b) = proof-int-equal? a b
+proof-atom-equal? _ _ = False
+
+
+proof-atoms-equal? : List WordAtom → List WordAtom → Bool
+proof-atoms-equal? [] [] = True
+proof-atoms-equal? (a ∷ rest) (b ∷ others) =
+  proof-atom-equal? a b and proof-atoms-equal? rest others
+proof-atoms-equal? _ _ = False
+
+
+proof-binder-equal? : WordBinder → WordBinder → Bool
+proof-binder-equal? (WordBoundAt name slot ty)
+                    (WordBoundAt other target result) =
+  nat-equal? name other and nat-equal? slot target and
+  runtime-type=? ty result
+
+
+proof-formal-equal? : WordFormal → WordFormal → Bool
+proof-formal-equal? (WordFormalAt name slot ty)
+                    (WordFormalAt other target result) =
+  nat-equal? name other and nat-equal? slot target and
+  runtime-type=? ty result
+
+
+proof-formals-equal? : List WordFormal → List WordFormal → Bool
+proof-formals-equal? [] [] = True
+proof-formals-equal? (formal ∷ rest) (other ∷ others) =
+  proof-formal-equal? formal other and proof-formals-equal? rest others
+proof-formals-equal? _ _ = False
+
+
+proof-instruction-equal? : WordInstruction → StackInstruction → Bool
+proof-instruction-equal? (WPrimitive binder op args)
+                         (SPrimitive out other values) =
+  proof-binder-equal? binder out and operation-equal op other and
+  proof-atoms-equal? args values
+proof-instruction-equal? (WForeign binder symbol args)
+                         (SForeign out other values) =
+  proof-binder-equal? binder out and
+  primStringEquality symbol other and proof-atoms-equal? args values
+proof-instruction-equal? _ _ = False
+
+
+;;; III. Call-frame certification is source-directed
+
+proof-step-equal? : WordStep → StackStep → Bool
+proof-step-equal? (WSave owner code atoms) (SSave other label values) =
+  nat-equal? owner other and nat-equal? code label and
+  proof-atoms-equal? atoms values
+proof-step-equal? (WExecute instruction) (SExecute target) =
+  proof-instruction-equal? instruction target
+proof-step-equal? (WCall binder code owner args cutset)
+                  (SCall out label environment values layout) =
+  proof-binder-equal? binder out and
+  nat-equal? code label and nat-equal? owner environment and
+  proof-atoms-equal? args values and proof-layout-valid? cutset layout
+proof-step-equal? (WIfZero test yes no) (SIfZero target left right) =
+  proof-atom-equal? test target and
+  proof-steps-equal? yes left and proof-steps-equal? no right
+proof-step-equal? _ _ = False
+
+
+proof-steps-equal? : List WordStep → List StackStep → Bool
+proof-steps-equal? [] [] = True
+proof-steps-equal? (source ∷ rest) (target ∷ remaining) =
+  proof-step-equal? source target and
+  proof-steps-equal? rest remaining
+proof-steps-equal? _ _ = False
+
+
+proof-exit-equal? : WordExit result → StackExit other → Bool
+proof-exit-equal? (WReturn atom) (SReturn target) =
+  proof-atom-equal? atom target
+proof-exit-equal? (WTail code owner args) (STail label environment values) =
+  nat-equal? code label and nat-equal? owner environment and
+  proof-atoms-equal? args values
+proof-exit-equal? (WExitIfZero test yes no)
+                  (SExitIfZero target left right) =
+  proof-atom-equal? test target and
+  proof-exit-equal? yes left and proof-exit-equal? no right
+proof-exit-equal? _ _ = False
+
+
+;;; IV. No code-table or foreign declaration may be silently dropped
+
+proof-code-equal? : WordCode → StackCode → Bool
+proof-code-equal? (WCode id label captures args result steps exit)
+                  (SCode source target formals values out body finish) =
+  nat-equal? id source and nat-equal? label target and
+  proof-formals-equal? captures formals and
+  proof-formals-equal? args values and runtime-type=? result out and
+  proof-steps-equal? steps body and proof-exit-equal? exit finish
+
+
+proof-codes-equal? : List WordCode → List StackCode → Bool
+proof-codes-equal? [] [] = True
+proof-codes-equal? (code ∷ rest) (other ∷ remaining) =
+  proof-code-equal? code other and proof-codes-equal? rest remaining
+proof-codes-equal? _ _ = False
+
+
+proof-types-equal? : List RuntimeType → List RuntimeType → Bool
+proof-types-equal? [] [] = True
+proof-types-equal? (ty ∷ rest) (other ∷ remaining) =
+  runtime-type=? ty other and proof-types-equal? rest remaining
+proof-types-equal? _ _ = False
+
+
+proof-foreign-equal? : RuntimeForeign → RuntimeForeign → Bool
+proof-foreign-equal? (ForeignWord symbol args ty)
+                     (ForeignWord name values result) =
+  primStringEquality symbol name and proof-types-equal? args values and
+  runtime-type=? ty result
+
+
+proof-foreigns-equal? : List RuntimeForeign → List RuntimeForeign → Bool
+proof-foreigns-equal? [] [] = True
+proof-foreigns-equal? (call ∷ rest) (other ∷ remaining) =
+  proof-foreign-equal? call other and proof-foreigns-equal? rest remaining
+proof-foreigns-equal? _ _ = False
+
+
+proof-program-equal? : WordProgram → StackProgram → Bool
+proof-program-equal? (WProgram name params foreigns result codes main exit)
+                     (SProgram label formals effects out table body finish) =
+  primStringEquality name label and proof-formals-equal? params formals and
+  proof-foreigns-equal? foreigns effects and runtime-type=? result out and
+  proof-codes-equal? codes table and
+  proof-steps-equal? main body and proof-exit-equal? exit finish
+
+
+;;; V. Evidence records the exact audited pair; failure is not coerced
+
+data StackTranslationFailure :: Set
+  StackProgramMismatch : StackTranslationFailure
+
+
+data StackTranslationEvidence :: Set
+  StackTranslationAccepted : WordProgram → StackProgram → Nat →
+                             StackTranslationEvidence
+
+
+stack-evidence-source : StackTranslationEvidence → WordProgram
+stack-evidence-source (StackTranslationAccepted source _ _) = source
+
+
+stack-evidence-target : StackTranslationEvidence → StackProgram
+stack-evidence-target (StackTranslationAccepted _ target _) = target
+
+
+stack-evidence-code-count : StackTranslationEvidence → Nat
+stack-evidence-code-count (StackTranslationAccepted _ _ count) = count
+
+
+verify-stack-translation : WordProgram → StackProgram →
+                           Either StackTranslationFailure StackTranslationEvidence
+verify-stack-translation source target =
+  if proof-program-equal? source target
+  then Right (StackTranslationAccepted source target
+                (word-code-count source))
+  else Left StackProgramMismatch
+
+
+stack-translation-accepts? : WordProgram → StackProgram → Bool
+stack-translation-accepts? source target =
+  verify-stack-translation source target
+    | Left _ = False
+    | Right _ = True

@@ -1,0 +1,156 @@
+;;; Edge.mon --- Positional morphisms between lexical control-flow scopes
+
+:author   Laluxx
+:version  0.25.0
+:keywords compiler SSA substitution parallel assignment control flow
+
+;;; Commentary:
+
+ A RuntimeHIR edge is a simultaneous substitution, not a sequence of
+ assignments. If a block has formals (x,y) and an incoming edge supplies
+ (a,b), its outgoing vector (y,x,x) becomes (b,a,a). In particular, the
+ replacement for x must never itself be looked up in the substitution.
+
+ We use a finite map from destination-local names to predecessor atoms.
+ The map is partial outside the formal scope: a local in an empty block
+ has no meaning unless it is a formal. Parameters and literals are fixed
+ points. A fused block, in contrast, also has its own instruction locals;
+ these are preserved by substitution. Global uniqueness of SSA definitions
+ and lexical admission are prerequisites, checked at the public boundary.
+
+ This module implements the producer's substitution algebra. The audit
+ uses positional lookup directly, without constructing or applying this
+ map. Neither algorithm can change the type of an admitted argument.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+
+module Compiler.Analysis.Control.Edge where
+
+
+;;; I. A finite simultaneous substitution has exact arity
+
+data EdgeBinding :: Set
+  BindEdge : LocalId → RuntimeAtom → EdgeBinding
+
+
+bind-edge : List RuntimeBinder → List RuntimeAtom → Maybe (List EdgeBinding)
+bind-edge [] [] = Just []
+bind-edge (formal ∷ formals) (actual ∷ actuals) =
+  bind-edge formals actuals
+    | Nothing = Nothing
+    | Just rest = Just (BindEdge (binder-identity formal) actual ∷ rest)
+bind-edge _ _ = Nothing
+
+
+lookup-edge : LocalId → List EdgeBinding → Maybe RuntimeAtom
+lookup-edge _ [] = Nothing
+lookup-edge name (BindEdge formal actual ∷ rest) =
+  nat-equal? name formal
+    | True = Just actual
+    | False = lookup-edge name rest
+
+
+;;; II. Substitution is a single lookup, never a recursive rewrite
+
+| Strict application is used when eliminating a block with no body.
+apply-edge : List EdgeBinding → RuntimeAtom → Maybe RuntimeAtom
+apply-edge bindings (LocalAtom name) = lookup-edge name bindings
+apply-edge _ atom = Just atom
+
+
+apply-edge-vector : List EdgeBinding → List RuntimeAtom → Maybe (List RuntimeAtom)
+apply-edge-vector _ [] = Just []
+apply-edge-vector bindings (atom ∷ atoms) =
+  apply-edge bindings atom
+    | Nothing = Nothing
+    | Just actual =
+        apply-edge-vector bindings atoms
+          | Nothing = Nothing
+          | Just rest = Just (actual ∷ rest)
+
+
+compose-edge : List RuntimeBinder → List RuntimeAtom → RuntimeTarget → Maybe RuntimeTarget
+compose-edge formals actuals (HTarget destination outgoing) =
+  bind-edge formals actuals
+    | Nothing = Nothing
+    | Just bindings =
+        apply-edge-vector bindings outgoing
+          | Nothing = Nothing
+          | Just arguments = Just (HTarget destination arguments)
+
+
+;;; III. Lexical extension preserves instruction-local definitions
+
+| Fusion extends the predecessor scope with the successor's body. Its
+| globally fresh instruction names do not belong to the formal map.
+extend-atom : List EdgeBinding → RuntimeAtom → RuntimeAtom
+extend-atom bindings (LocalAtom name) =
+  lookup-edge name bindings
+    | Nothing = LocalAtom name
+    | Just actual = actual
+extend-atom _ atom = atom
+
+
+extend-vector : List EdgeBinding → List RuntimeAtom → List RuntimeAtom
+extend-vector _ [] = []
+extend-vector bindings (atom ∷ rest) =
+  extend-atom bindings atom ∷ extend-vector bindings rest
+
+
+extend-target : List EdgeBinding → RuntimeTarget → RuntimeTarget
+extend-target bindings (HTarget destination arguments) =
+  HTarget destination (extend-vector bindings arguments)
+
+
+extend-terminal : List EdgeBinding → RuntimeTerminator → RuntimeTerminator
+extend-terminal bindings (HJump target) = HJump (extend-target bindings target)
+extend-terminal bindings (HBranch test yes no) =
+  HBranch (extend-atom bindings test) (extend-target bindings yes)
+    (extend-target bindings no)
+extend-terminal bindings (HReturn atom) = HReturn (extend-atom bindings atom)
+extend-terminal _ (HTrap reason) = HTrap reason
+
+
+extend-instruction : List EdgeBinding → RuntimeInstruction → RuntimeInstruction
+extend-instruction bindings (HPrimitive binder operation arguments) =
+  HPrimitive binder operation (extend-vector bindings arguments)
+extend-instruction bindings (HCall binder symbol arguments) =
+  HCall binder symbol (extend-vector bindings arguments)
+
+
+extend-body : List EdgeBinding → List RuntimeInstruction → List RuntimeInstruction
+extend-body _ [] = []
+extend-body bindings (instruction ∷ rest) =
+  extend-instruction bindings instruction ∷ extend-body bindings rest
+
+
+;;; IV. Edge multiplicity counts arms, not merely predecessor names
+
+edge-count : BlockId → RuntimeTarget → Nat
+edge-count wanted (HTarget destination _) =
+  nat-equal? wanted destination
+    | True = 1
+    | False = 0
+
+
+terminal-edge-count : BlockId → RuntimeTerminator → Nat
+terminal-edge-count wanted (HJump target) = edge-count wanted target
+terminal-edge-count wanted (HBranch _ yes no) =
+  nat-add (edge-count wanted yes) (edge-count wanted no)
+terminal-edge-count _ _ = 0
+
+
+incoming-count : BlockId → List RuntimeBlock → Nat
+incoming-count _ [] = 0
+incoming-count wanted (block ∷ rest) =
+  nat-add (terminal-edge-count wanted (runtime-block-terminator block))
+    (incoming-count wanted rest)

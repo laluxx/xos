@@ -1,0 +1,289 @@
+;;; ConcreteSearch.mon --- Type-indexed, first-class search for admissible plans
+
+:author   Laluxx
+:version  0.1.0
+:keywords GADT exact-equality premise-telescope proof-search admissibility certification
+
+;;; Commentary:
+
+ Abstract
+
+ SymbolicSearch constructs source-level plans. This module searches at the
+ *concrete*, intrinsically indexed layer of =Derives Γ e A=. Its output is
+ =RulePlan Π Γ e A= from =Admissibility.mon=, not a dynamic plan whose
+ conclusion is a string. The search is a total structural algorithm under
+ a supplied depth budget. A result of =PlanOutOfFuel= is inconclusive.
+
+ An exact premise hit requires three constructive equality witnesses:
+ scope identity, scoped expression identity, and type identity. In
+ particular a Boolean check of an untrusted premise is never converted
+ into a cast or a =PremiseMember= witness.
+
+ Search prefers exact premises before decomposing an expression. The only
+ other results are primitive rule plans =RVariable=, =RInteger=, =RPlus=,
+ =RLambda= and =RApplication=. Application domain discovery uses the
+ existing deterministic object-language type synthesizer, then verifies
+ the candidate under the exact requested codomain.
+
+ A plan is an *open proof*: it becomes concrete =Derives= evidence only
+ when the caller supplies =PremiseEvidence Π=. The optional checked
+ evaluator executes the plan and invokes the independent ordinary
+ certificate checker. Neither a plan nor its quotation is automatically
+ promoted into Monad's ambient sealed =Proof=.
+
+ These dependent pattern refinements are compiler conformance obligations.
+ This snapshot has no production =monadc= binary; tests of the mathematical
+ contract are portable reference tests, not proof of successful compilation.
+
+;;; Navigation:
+
+  ConcreteSearch · proof search producing typed RulePlan values
+  ├─ Equality of scopes, de Bruijn positions, and scoped expressions
+  ├─ Constructive lookup in an exact premise telescope
+  ├─ Depth-bounded rule-plan synthesis
+  └─ Optional checked execution against independent certificates
+
+;;; Code:
+
+import Data.Bool
+import Data.Tuple
+import Data.Eq
+import Logic.Derivation
+import Logic.Derivation.Indexed
+import Logic.Derivation.Judgment
+import Logic.Derivation.Admissibility
+
+module Logic.Derivation.ConcreteSearch where
+  :types
+    SameScope SameMember SameExpr PlanDiscovery PlanCheck
+  :constructors
+    ScopeRefl MemberRefl ExprRefl
+    PlanFound PlanImpossible PlanOutOfFuel
+    PlanChecked PlanInvalid
+  :equality
+    decide-scope decide-member decide-expr
+  :premises
+    discover-premise
+  :search
+    discover-plan check-discovered-plan
+  :examples
+    example-concrete-plan
+  :unexported
+    lift-premise plan-from-premise discover-later discover-structural
+
+
+;;; Constructive identity witnesses
+
+;;; I. Mathematical declarations and constructors
+
+data SameScope :: Scope → Scope → Set
+  ScopeRefl : SameScope gamma gamma
+
+
+data SameMember :: (left : Member gamma ty) → (right : Member gamma ty) → Set
+  MemberRefl : SameMember position position
+
+
+data SameExpr :: (gamma : Scope) → JudgedExpr gamma → JudgedExpr gamma → Set
+  ExprRefl : SameExpr gamma expression expression
+
+
+decide-scope : (gamma : Scope) → (delta : Scope) → SameScope gamma delta?
+decide-scope Empty Empty = ScopeRefl
+decide-scope (Push ty outer) (Push other inner) =
+    decide-type ty other
+      | ReflTy ->
+        decide-scope outer inner
+          | ScopeRefl -> ScopeRefl
+          | nil -> nil
+      | nil -> nil
+decide-scope _ _ = nil
+
+
+decide-member : (gamma : Scope) → (ty : Ty) →
+                        (left : Member gamma ty) → (right : Member gamma ty) →
+                        SameMember left right?
+decide-member (Push _ _) _ Here Here = MemberRefl
+decide-member (Push _ _) _ Here (There _) = nil
+decide-member (Push _ _) _ (There _) Here = nil
+decide-member (Push _ outer) ty (There first) (There second) =
+    decide-member outer ty first second
+      | MemberRefl -> MemberRefl
+      | nil -> nil
+
+
+| These are equality *decisions* producing identity witnesses, not
+| untrusted equivalence relations used as coercions.
+define (decide-expr [gamma : Scope] [left : JudgedExpr gamma] [right : JudgedExpr gamma] -> SameExpr gamma left right?)
+  gamma (At a first) (At b second) ->
+    decide-type a b
+      | ReflTy ->
+        decide-member gamma a first second
+          | MemberRefl -> ExprRefl
+          | nil -> nil
+      | nil -> nil
+  _ (Constant a) (Constant b)
+    | a = b -> ExprRefl
+    | otherwise -> nil
+  gamma (Sum a b) (Sum c d) ->
+    decide-expr gamma a c
+      | ExprRefl ->
+        decide-expr gamma b d
+          | ExprRefl -> ExprRefl
+          | nil -> nil
+      | nil -> nil
+  gamma (Binder a first) (Binder b second) ->
+    decide-type a b
+      | ReflTy ->
+        decide-expr (Push a gamma) first second
+          | ExprRefl -> ExprRefl
+          | nil -> nil
+      | nil -> nil
+  gamma (Call f x) (Call g y) ->
+    decide-expr gamma f g
+      | ExprRefl ->
+        decide-expr gamma x y
+          | ExprRefl -> ExprRefl
+          | nil -> nil
+      | nil -> nil
+  _ _ _ -> nil
+
+
+;;; Exact premise lookup
+
+| A membership witness is constructed only after all three indices agree.
+| Every failed equality descends into the tail: the recursive alternative
+| never acquires a fabricated =ScopeRefl=, =ExprRefl= or =ReflTy=.
+discover-premise : (tel : PremiseTel) → (gamma : Scope) →
+                           (expression : JudgedExpr gamma) → (ty : Ty) →
+                           PremiseMember tel gamma expression ty?
+discover-premise NoPremises _ _ _ = nil
+discover-premise (AddPremise other candidate actual rest) gamma expression ty =
+    (match (decide-scope other gamma) with | ScopeRefl -> (match (decide-expr gamma candidate expression) with | ExprRefl -> (match (decide-type actual ty) with | ReflTy -> FirstPremise | _ -> discover-later other candidate actual rest gamma expression ty) | _ -> discover-later other candidate actual rest gamma expression ty) | _ -> discover-later other candidate actual rest gamma expression ty)
+
+
+| The sole recursive fallback transports a tail witness through the
+| dependent =LaterPremise= constructor, preserving the original telescope.
+define (discover-later [other : Scope] [candidate : JudgedExpr other] [actual : Ty] [rest : PremiseTel] [gamma : Scope] [expression : JudgedExpr gamma] [ty : Ty] -> PremiseMember (AddPremise other candidate actual rest) gamma expression ty?)
+  other candidate actual rest gamma expression ty ->
+    lift-premise other candidate actual rest gamma expression ty
+      (discover-premise rest gamma expression ty)
+
+
+lift-premise : (other : Scope) → (candidate : JudgedExpr other) →
+                       (actual : Ty) → (rest : PremiseTel) →
+                       (gamma : Scope) → (expression : JudgedExpr gamma) →
+                       (ty : Ty) → PremiseMember rest gamma expression ty? →
+                       PremiseMember (AddPremise other candidate actual rest) gamma expression ty?
+lift-premise other candidate actual rest gamma expression ty nil = nil
+lift-premise other candidate actual rest gamma expression ty older = LaterPremise older
+
+
+;;; The search result is indexed by the *same goal* as the requested plan
+
+data PlanDiscovery :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  PlanFound      : RulePlan tel gamma expression ty →
+                   PlanDiscovery tel gamma expression ty
+  PlanImpossible : PlanDiscovery tel gamma expression ty
+  PlanOutOfFuel  : PlanDiscovery tel gamma expression ty
+
+
+| Exact premise lookup precedes constructor-directed search. Exhausting the
+| depth budget is inconclusive; no failed search manufactures evidence.
+define (discover-plan [tel : PremiseTel] [gamma : Scope] [expression : JudgedExpr gamma] [ty : Ty] [fuel : Int] -> PlanDiscovery tel gamma expression ty)
+  tel gamma expression ty fuel ->
+    (if (<= fuel 0) PlanOutOfFuel
+      (plan-from-premise tel gamma expression ty fuel
+        (discover-premise tel gamma expression ty)))
+
+
+plan-from-premise : (tel : PremiseTel) → (gamma : Scope) →
+                            (expression : JudgedExpr gamma) → (ty : Ty) →
+                            Int → PremiseMember tel gamma expression ty? →
+                            PlanDiscovery tel gamma expression ty
+plan-from-premise tel gamma expression ty fuel nil =
+    discover-structural tel gamma expression ty fuel
+plan-from-premise tel gamma expression ty fuel member =
+    PlanFound (UsePremise member)
+
+
+| The expression is matched once, at the method equation. The resulting
+| constructors preserve the dependent goal index without dynamic casts.
+discover-structural : (tel : PremiseTel) → (gamma : Scope) →
+                              (expression : JudgedExpr gamma) → (ty : Ty) →
+                              Int → PlanDiscovery tel gamma expression ty
+discover-structural fuel =
+    expression
+      | At a position ->
+        decide-type a ty
+          | ReflTy -> PlanFound (RVariable a position)
+          _ -> PlanImpossible
+      | Constant n ->
+        decide-type TInt ty
+          | ReflTy -> PlanFound (RInteger n)
+          _ -> PlanImpossible
+      | Sum lhs rhs ->
+        decide-type TInt ty
+          | ReflTy ->
+            discover-plan tel gamma lhs TInt (fuel - 1)
+              | PlanFound left ->
+                discover-plan tel gamma rhs TInt (fuel - 1)
+                  | PlanFound right -> PlanFound (RPlus lhs rhs left right)
+                  | PlanOutOfFuel -> PlanOutOfFuel
+                  | PlanImpossible -> PlanImpossible
+              | PlanOutOfFuel -> PlanOutOfFuel
+              | PlanImpossible -> PlanImpossible
+          _ -> PlanImpossible
+      | Binder domain body ->
+        ty
+          | Arrow expected codomain ->
+            decide-type domain expected
+              | ReflTy ->
+                discover-plan tel (Push domain gamma) body codomain (fuel - 1)
+                  | PlanFound proof -> PlanFound (RLambda domain body codomain proof)
+                  | PlanOutOfFuel -> PlanOutOfFuel
+                  | PlanImpossible -> PlanImpossible
+              _ -> PlanImpossible
+          _ -> PlanImpossible
+      | Call function argument ->
+        synthesize gamma (fuel - 1) function
+          | Established (Arrow domain codomain) _ ->
+            decide-type codomain ty
+              | ReflTy ->
+                discover-plan tel gamma function (Arrow domain codomain) (fuel - 1)
+                  | PlanFound f ->
+                    discover-plan tel gamma argument domain (fuel - 1)
+                      | PlanFound x ->
+                        PlanFound (RApplication function argument domain codomain f x)
+                      | PlanOutOfFuel -> PlanOutOfFuel
+                      | PlanImpossible -> PlanImpossible
+                  | PlanOutOfFuel -> PlanOutOfFuel
+                  | PlanImpossible -> PlanImpossible
+              _ -> PlanImpossible
+          | NoDerivation OutOfFuel -> PlanOutOfFuel
+          _ -> PlanImpossible
+
+;;; Independently checked execution
+
+data PlanCheck :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  PlanChecked : RulePlan tel gamma expression ty →
+                Derives gamma expression ty → Derivation →
+                PlanCheck tel gamma expression ty
+  PlanInvalid : PlanCheck tel gamma expression ty
+
+
+check-discovered-plan : (tel : PremiseTel) → (gamma : Scope) →
+                               (expression : JudgedExpr gamma) → (ty : Ty) →
+                               PremiseEvidence tel → RulePlan tel gamma expression ty →
+                               PlanCheck tel gamma expression ty
+check-discovered-plan values plan =
+    checked-closed tel gamma expression ty plan values
+      | (SchemaAccepted _ _ _ witness certificate) ->
+        PlanChecked plan witness certificate
+      | SchemaInvalid -> PlanInvalid
+
+
+;;; Example: compositional proof search without an extra primitive rule
+
+example-concrete-plan : PlanDiscovery NoPremises Empty (Constant 3) TInt
+example-concrete-plan = (discover-plan NoPremises Empty (Constant 3) TInt 8)

@@ -1,0 +1,268 @@
+;;; RuntimeHIR.mon --- Independently checked typed word HIR object pipeline
+
+:author Laluxx
+:version 0.1.0
+:keywords driver self-hosting typed-HIR strict-erasure x86-64 ELF64
+
+;;; Commentary:
+
+| This is the single checked word-level compilation route from RuntimeHIR.
+| The proposal is untrusted. The independent erased SSA validator checks
+| exact names, edge arguments, terminators, call signatures, dominance and
+| reachability before the ELF writer is permitted to run. The final object
+| comes from Pass.Effects.Audit's checked encode/readback path.
+|
+| This interface makes no claim that a source Agda Core term has been
+| interpreted as the same machine operation. The kernel-anchored frontend
+| performs original-source replay and representation checking separately.
+| This division mirrors Lean 4: computational erasure and the runtime code
+| generator must not be a substitute for proof checking in the kernel.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.EffectSSA
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.Bytes
+import Compiler.Pass.Erasure.Construct
+import Compiler.Pass.Erasure.Verify
+import Compiler.Pass.Effects.Object
+import Compiler.Pass.Effects.Audit
+
+module Compiler.Driver.RuntimeHIR where
+
+
+;;; I. Error provenance remains visible to callers
+
+data RuntimeObjectError :: Set
+  RuntimeConstructionFailure : ConstructError → RuntimeObjectError
+  RuntimeIndependentAuditFailure : RuntimeAuditError → RuntimeObjectError
+  RuntimeNativeCompilationFailure : EffectCompileError → RuntimeObjectError
+
+
+;;; II. Accepted artifact carries all inspected phase witnesses
+
+data VerifiedRuntimeObject :: Set
+  RuntimeObjectAccepted : RuntimeFunction → EffectCFG →
+                          VerifiedRuntimeLowering → VerifiedEffectObject →
+                          VerifiedRuntimeObject
+
+runtime-object-source : VerifiedRuntimeObject → RuntimeFunction
+runtime-object-source (RuntimeObjectAccepted source _ _ _) = source
+
+runtime-object-graph : VerifiedRuntimeObject → EffectCFG
+runtime-object-graph (RuntimeObjectAccepted _ graph _ _) = graph
+
+runtime-object-lowering : VerifiedRuntimeObject → VerifiedRuntimeLowering
+runtime-object-lowering (RuntimeObjectAccepted _ _ proof _) = proof
+
+runtime-object-native : VerifiedRuntimeObject → VerifiedEffectObject
+runtime-object-native (RuntimeObjectAccepted _ _ _ object) = object
+
+runtime-object-bytes : VerifiedRuntimeObject → ByteVector
+runtime-object-bytes object =
+  accepted-effect-bytes (runtime-object-native object)
+
+runtime-object-symbol : VerifiedRuntimeObject → String
+runtime-object-symbol object = runtime-owner (runtime-object-source object)
+
+runtime-object-block-count : VerifiedRuntimeObject → Nat
+runtime-object-block-count object =
+  length (runtime-blocks (runtime-object-source object))
+
+runtime-object-call-count : VerifiedRuntimeObject → Nat
+runtime-object-call-count object =
+  accepted-call-count (accepted-effect-ssa (runtime-object-native object))
+
+runtime-object-length : VerifiedRuntimeObject → Nat
+runtime-object-length object = length (runtime-object-bytes object)
+
+
+;;; III. The only constructor used by the exported driver
+
+compile-runtime-object : Nat → RuntimeFunction →
+                         Either RuntimeObjectError VerifiedRuntimeObject
+compile-runtime-object fuel source =
+  propose-runtime-lowering source
+    | Left err = Left (RuntimeConstructionFailure err)
+    | Right proposal =
+        verify-runtime-lowering fuel source proposal
+          | Left err = Left (RuntimeIndependentAuditFailure err)
+          | Right evidence =
+              compile-effect-object fuel (runtime-owner source) proposal
+                | Left err = Left (RuntimeNativeCompilationFailure err)
+                | Right object =
+                    Right (RuntimeObjectAccepted source proposal evidence object)
+
+
+
+;;; IV. Exact typed-source identity for public artifact readback
+
+| The erasure intentionally drops types. Therefore erasure equality alone
+| cannot establish that a public artifact still owns the original typed
+| signatures. Compare the full typed source, including foreign contracts.
+same-runtime-parameters? : List RuntimeParameter → List RuntimeParameter → Bool
+same-runtime-parameters? [] [] = True
+same-runtime-parameters? (a ∷ as) (b ∷ bs) =
+  nat-equal? (parameter-identity a) (parameter-identity b) and
+  runtime-type=? (parameter-representation a) (parameter-representation b) and
+  same-runtime-parameters? as bs
+same-runtime-parameters? _ _ = False
+
+same-runtime-types? : List RuntimeType → List RuntimeType → Bool
+same-runtime-types? [] [] = True
+same-runtime-types? (a ∷ as) (b ∷ bs) =
+  runtime-type=? a b and same-runtime-types? as bs
+same-runtime-types? _ _ = False
+
+same-runtime-foreigns? : List RuntimeForeign → List RuntimeForeign → Bool
+same-runtime-foreigns? [] [] = True
+same-runtime-foreigns? (a ∷ as) (b ∷ bs) =
+  primStringEquality (foreign-name a) (foreign-name b) and
+  same-runtime-types? (foreign-arguments a) (foreign-arguments b) and
+  runtime-type=? (foreign-result a) (foreign-result b) and
+  same-runtime-foreigns? as bs
+same-runtime-foreigns? _ _ = False
+
+same-runtime-binder? : RuntimeBinder → RuntimeBinder → Bool
+same-runtime-binder? a b =
+  nat-equal? (binder-identity a) (binder-identity b) and
+  runtime-type=? (binder-representation a) (binder-representation b)
+
+same-runtime-binders? : List RuntimeBinder → List RuntimeBinder → Bool
+same-runtime-binders? [] [] = True
+same-runtime-binders? (a ∷ as) (b ∷ bs) =
+  same-runtime-binder? a b and same-runtime-binders? as bs
+same-runtime-binders? _ _ = False
+
+same-runtime-atom? : RuntimeAtom → RuntimeAtom → Bool
+same-runtime-atom? (LocalAtom a) (LocalAtom b) = nat-equal? a b
+same-runtime-atom? (ParamAtom a) (ParamAtom b) = nat-equal? a b
+same-runtime-atom? (LiteralAtom a) (LiteralAtom b) = integer-equal a b
+same-runtime-atom? _ _ = False
+
+same-runtime-atoms? : List RuntimeAtom → List RuntimeAtom → Bool
+same-runtime-atoms? [] [] = True
+same-runtime-atoms? (a ∷ as) (b ∷ bs) =
+  same-runtime-atom? a b and same-runtime-atoms? as bs
+same-runtime-atoms? _ _ = False
+
+same-runtime-target? : RuntimeTarget → RuntimeTarget → Bool
+same-runtime-target? (HTarget a xs) (HTarget b ys) =
+  nat-equal? a b and same-runtime-atoms? xs ys
+
+same-runtime-instruction? : RuntimeInstruction → RuntimeInstruction → Bool
+same-runtime-instruction? (HPrimitive binder op args)
+                          (HPrimitive other op2 args2) =
+  same-runtime-binder? binder other and operation-equal op op2 and
+  same-runtime-atoms? args args2
+same-runtime-instruction? (HCall binder name args)
+                          (HCall other otherName args2) =
+  same-runtime-binder? binder other and
+  primStringEquality name otherName and same-runtime-atoms? args args2
+same-runtime-instruction? _ _ = False
+
+same-runtime-instructions? : List RuntimeInstruction →
+                             List RuntimeInstruction → Bool
+same-runtime-instructions? [] [] = True
+same-runtime-instructions? (a ∷ as) (b ∷ bs) =
+  same-runtime-instruction? a b and same-runtime-instructions? as bs
+same-runtime-instructions? _ _ = False
+
+same-runtime-term? : RuntimeTerminator → RuntimeTerminator → Bool
+same-runtime-term? (HJump a) (HJump b) = same-runtime-target? a b
+same-runtime-term? (HBranch test a b) (HBranch test2 c d) =
+  same-runtime-atom? test test2 and
+  same-runtime-target? a c and same-runtime-target? b d
+same-runtime-term? (HReturn a) (HReturn b) = same-runtime-atom? a b
+same-runtime-term? (HTrap a) (HTrap b) = nat-equal? a b
+same-runtime-term? _ _ = False
+
+same-runtime-block? : RuntimeBlock → RuntimeBlock → Bool
+same-runtime-block? a b =
+  nat-equal? (runtime-block-name a) (runtime-block-name b) and
+  same-runtime-binders? (runtime-block-parameters a)
+    (runtime-block-parameters b) and
+  same-runtime-instructions? (runtime-block-instructions a)
+    (runtime-block-instructions b) and
+  same-runtime-term? (runtime-block-terminator a)
+    (runtime-block-terminator b)
+
+same-runtime-blocks? : List RuntimeBlock → List RuntimeBlock → Bool
+same-runtime-blocks? [] [] = True
+same-runtime-blocks? (a ∷ as) (b ∷ bs) =
+  same-runtime-block? a b and same-runtime-blocks? as bs
+same-runtime-blocks? _ _ = False
+
+runtime-source-identical? : RuntimeFunction → RuntimeFunction → Bool
+runtime-source-identical? a b =
+  primStringEquality (runtime-owner a) (runtime-owner b) and
+  nat-equal? (runtime-entry a) (runtime-entry b) and
+  same-runtime-parameters? (runtime-parameters a) (runtime-parameters b) and
+  same-runtime-foreigns? (runtime-foreigns a) (runtime-foreigns b) and
+  runtime-type=? (runtime-result a) (runtime-result b) and
+  same-runtime-blocks? (runtime-blocks a) (runtime-blocks b)
+
+;;; V. Exact readback of public witnesses before reusing their bytes
+
+| Public constructors mean a client can forge a VerifiedRuntimeObject value.
+| This API never trusts one: it reconstructs the entire chain and compares
+| the actual source and ELF byte vectors against the claimed data.
+|
+| This is NOT a cryptographic proof that a compiled object implements the
+| original dependent source. It is an independent check against accidental
+| or malicious wrapper substitution in the supported machine-word language.
+data RuntimeObjectReadbackError :: Set
+  RuntimeObjectRecompileFailure : RuntimeObjectError → RuntimeObjectReadbackError
+  RuntimeObjectSourceDisagrees : RuntimeObjectReadbackError
+  RuntimeObjectGraphDisagrees : RuntimeObjectReadbackError
+  RuntimeObjectBytesDisagree : RuntimeObjectReadbackError
+
+bytes-same? : ByteVector → ByteVector → Bool
+bytes-same? [] [] = True
+bytes-same? (a ∷ as) (b ∷ bs) =
+  nat-equal? a b and bytes-same? as bs
+bytes-same? _ _ = False
+
+readback-runtime-object : Nat → RuntimeFunction → VerifiedRuntimeObject →
+  Either RuntimeObjectReadbackError VerifiedRuntimeObject
+readback-runtime-object fuel source claimed =
+  compile-runtime-object fuel source
+    | Left err = Left (RuntimeObjectRecompileFailure err)
+    | Right reconstructed
+      | not (runtime-erasure-agrees? source (runtime-object-graph claimed)) =
+          Left RuntimeObjectGraphDisagrees
+      | not (runtime-source-identical? source (runtime-object-source claimed)) =
+          Left RuntimeObjectSourceDisagrees
+      | not (bytes-same? (runtime-object-bytes claimed)
+                           (runtime-object-bytes reconstructed)) =
+          Left RuntimeObjectBytesDisagree
+      | otherwise = Right reconstructed
+
+
+;;; VI. Diagnostic probes for native integration tests
+
+runtime-object-accepted? : Nat → RuntimeFunction → Bool
+runtime-object-accepted? fuel source =
+  compile-runtime-object fuel source
+    | Left _ = False
+    | Right _ = True
+
+runtime-object-rejected? : Nat → RuntimeFunction → Bool
+runtime-object-rejected? fuel source = not (runtime-object-accepted? fuel source)
+
+runtime-object-nonempty? : VerifiedRuntimeObject → Bool
+runtime-object-nonempty? object = runtime-object-length object > 0
+
+| Strict trust ledger:
+| 1. Original kernel typing is separate and mandatory in Kernel.Driver.
+| 2. EffectSSA's validator checks the entire dataflow graph.
+| 3. Native object emission checks relocation and byte-level readback.
+| 4. Foreign symbol contracts and logical-to-Word64 semantic refinement
+|    remain explicit undischarged obligations; emitting ELF is not a proof.

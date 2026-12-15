@@ -1,0 +1,237 @@
+;;; KernelLinkedAdmission.mon --- Prefix-relative certified datatype formation
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core interleaved-signatures positivity dependent-telescopes
+
+;;; Commentary:
+
+ The semantic predecessor of a declaration is not the original ordinary
+ global signature: it is the *already admitted* KernelSignature. In particular
+ an argument of a later constructor may be an instance of a closed family
+ admitted earlier, even though neither family is an ordinary definition.
+
+ The algorithm below constructs formation evidence, not a Boolean approval.
+ Every new field is formed relative to its immediately preceding telescope;
+ the earlier-family case carries a membership proof from the EXACT prefix.
+ The new family is not available among earlier families; self recursion is
+ allowed at exact family leaves and through Pi codomains whose domains
+ contain no self occurrence. Closed field sorts, including predecessor,
+ record and defined-type sorts, are bounded by the new declared universe.
+ Indexed returns, arbitrary nesting and mutual families remain unsupported.
+
+ Atomicity is inherited from KernelAdmission: failure returns no successor.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Syntax.InductiveSignature
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Rules.SignatureMembership
+import Syntax.Agda.Core.Checkers.FamilyAdmission
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelInductiveUniverseBounds
+
+module Syntax.Agda.Core.Checkers.KernelLinkedAdmission where
+
+
+;;; I. Errors name a failed obligation, never a partially staged result
+
+data LinkedFormationError :: Set
+  LinkedUniverseRejected : Nat → InductiveBoundError → LinkedFormationError
+  LinkedFieldFuel : LinkedFormationError
+  LinkedParameterized : Nat → LinkedFormationError
+  LinkedUnsafe        : Nat → LinkedFormationError
+  LinkedOpenLevel     : Nat → LinkedFormationError
+  LinkedDuplicate     : Nat → LinkedFormationError
+  LinkedOrdinaryClash : Nat → LinkedFormationError
+  LinkedPriorClash    : Nat → LinkedFormationError
+  LinkedWrongReturn   : Nat → LinkedFormationError
+  LinkedBadQuantity   : Nat → LinkedFormationError
+  LinkedFieldSort     : Nat → DerivationError → LinkedFormationError
+  LinkedBadField      : Nat → LinkedFormationError
+  LinkedFieldError    : Nat → LinkedFormationError → LinkedFormationError
+
+
+;;; II. Former-family fields are justified by the actual predecessor
+
+| The self recursive field is distinguished BEFORE global lookup. This
+| prevents accidentally accepting a fake self member from a source table.
+| For other global heads, the proof of membership is tied to the prefix;
+| an ordinary global remains valid only if it has a real sort derivation.
+check-linked-field : (fuel : Nat) →
+  (prefix : KernelSignature Σ keys) → (family : Nat) →
+  (Γ : Context n) → (A : Term n) →
+  Either LinkedFormationError (LinkedFieldFormation prefix family Γ A)
+check-linked-field Z _ _ _ (Pi _ _) = Left LinkedFieldFuel
+check-linked-field (S fuel) prefix family Γ (Pi A B) =
+  decide-no-self family A
+    | Nothing → Left (LinkedBadField family)
+    | Just absent →
+        check-linked-field fuel prefix family Γ A
+          | Left err → Left err
+          | Right domain →
+              check-linked-field fuel prefix family (Extend Γ A) B
+                | Left err → Left err
+                | Right codomain → Right (LinkedFunction absent domain codomain)
+check-linked-field fuel prefix family Γ A =
+  same-scoped A (Global family)
+    | Just refl → Right LinkedRecursive
+    | Nothing →
+        decide-no-self family A
+          | Nothing → Left (LinkedBadField family)
+          | Just absence →
+              check-linked-ordinary-or-former fuel prefix family Γ A absence
+
+check-linked-ordinary-or-former : (fuel : Nat) →
+  (prefix : KernelSignature Σ keys) → (family : Nat) →
+  (Γ : Context n) → (A : Term n) → NoSelf family A →
+  Either LinkedFormationError (LinkedFieldFormation prefix family Γ A)
+check-linked-ordinary-or-former fuel prefix family Γ
+  (Global previous) absence =
+  lookup-kernel-data prefix previous
+    | Just (FoundData older certified member) →
+        same-scoped (Global previous) (Global (family-id older))
+          | Nothing → Left (LinkedBadField family)
+          | Just refl →
+              apart-nat family (family-id older)
+                | Nothing → Left (LinkedBadField family)
+                | Just separate →
+                    Right (LinkedPredecessor older (EarlierOriginal member) separate)
+    | Nothing →
+        lookup-kernel-linked prefix previous
+          | Just (FoundLinked older certified member) →
+              same-scoped (Global previous) (Global (family-id older))
+                | Nothing → Left (LinkedBadField family)
+                | Just refl →
+                    apart-nat family (family-id older)
+                      | Nothing → Left (LinkedBadField family)
+                      | Just separate →
+                          Right (LinkedPredecessor older (EarlierLinked member) separate)
+          | Nothing → check-linked-record-or-definition fuel prefix family Γ previous absence
+check-linked-ordinary-or-former fuel prefix family Γ A absence =
+  check-linked-regular fuel prefix family Γ A absence
+
+| Original record and type-valued definition members have known sorts.
+| A definition with a function/value type is not a type merely by lookup.
+check-linked-record-or-definition : (fuel : Nat) →
+  (prefix : KernelSignature Σ keys) → (family : Nat) →
+  (Γ : Context n) → (id : Nat) → NoSelf family (Global id) →
+  Either LinkedFormationError (LinkedFieldFormation prefix family Γ (Global id))
+check-linked-record-or-definition fuel prefix family Γ id (NoOtherName apart) =
+  lookup-kernel-record prefix id
+    | Just (FoundRecord (RecordBody id mid name ctor level fields) formed member) →
+        Right (LinkedRecordType member apart)
+    | Just _ → Left (LinkedBadField family)
+    | Nothing →
+        lookup-kernel-definition prefix id
+          | Just (FoundDefinition (Define id (U ℓ) body policy) member) →
+              Right (LinkedDefinitionType member apart)
+          | Just _ → Left (LinkedBadField family)
+          | Nothing →
+              check-linked-regular fuel prefix family Γ (Global id) (NoOtherName apart)
+
+check-linked-regular : (fuel : Nat) →
+  (prefix : KernelSignature Σ keys) → (family : Nat) →
+  (Γ : Context n) → (A : Term n) → NoSelf family A →
+  Either LinkedFormationError (LinkedFieldFormation prefix family Γ A)
+check-linked-regular fuel prefix family Γ A absent =
+  sort-proof fuel (kernel-globals prefix) Γ A
+    | Left err → Left (LinkedFieldSort family err)
+    | Right (SortDone ℓ proof) → Right (LinkedOrdinary absent proof)
+
+
+;;; III. Recursion follows the ORIGINAL dependent constructor telescope
+
+| This does not flatten a telescope to a list of untyped declarations.
+| Later fields inhabit Γ, earlier-field-type, exactly as in the source.
+check-linked-constructor : (fuel : Nat) →
+  (prefix : KernelSignature Σ keys) → (family : Nat) →
+  (Γ : Context n) → (c : Constructor n) →
+  Either LinkedFormationError
+    (LinkedConstructorFormation prefix family Γ c)
+check-linked-constructor fuel prefix family Γ (Returns id name target) =
+  same-scoped target (Global family)
+    | Just refl → Right LinkedReturn
+    | Nothing → Left (LinkedWrongReturn id)
+check-linked-constructor fuel prefix family Γ (Takes p rest) =
+  parameter-quantity p
+    | Many →
+        check-linked-field fuel prefix family Γ (parameter-type p)
+          | Left err → Left (LinkedFieldError (constructor-id rest) err)
+          | Right first →
+              check-linked-constructor fuel prefix family
+                (Extend Γ (parameter-type p)) rest
+                | Left err → Left err
+                | Right tail → Right (LinkedTake first tail)
+    | _ → Left (LinkedBadQuantity (constructor-id rest))
+
+check-linked-constructors : (fuel : Nat) →
+  (prefix : KernelSignature Σ keys) → (family : Nat) →
+  (Γ : Context n) → (cs : List (Constructor n)) →
+  Either LinkedFormationError (LinkedConstructorForms prefix family Γ cs)
+check-linked-constructors _ _ _ _ [] = Right LinkedFormsNil
+check-linked-constructors fuel prefix family Γ (c ∷ cs) = do
+  head ← check-linked-constructor fuel prefix family Γ c
+  tail ← check-linked-constructors fuel prefix family Γ cs
+  Right (LinkedFormsCons head tail)
+
+
+;;; IV. Complete, intrinsically indexed formation of the new family
+
+| The universe must be closed, the declaration directly positive, and its
+| complete nominal inventory fresh BOTH in the ordinary root and the
+| already admitted inductive spine. No public operation can publish an
+| unformed tail of the constructor inventory.
+certify-linked : (fuel : Nat) →
+  (prefix : KernelSignature Σ keys) → (family : DataFamily 0) →
+  Either LinkedFormationError (LinkedClosedFormation prefix family)
+certify-linked fuel prefix (DataBind _ rest) =
+  Left (LinkedParameterized (family-id rest))
+certify-linked fuel prefix (DataBody id mid name level cs) =
+  let family = DataBody id mid name level cs
+  in stage-family family
+    | Nothing → Left (LinkedUnsafe id)
+    | Just safe →
+        closed-evidence level
+          | Nothing → Left (LinkedOpenLevel id)
+          | Just universe →
+              unique-keys (family-keys family)
+                | Nothing → Left (LinkedDuplicate id)
+                | Just unique →
+                    fresh-ordinary (kernel-globals prefix) (family-keys family)
+                      | Nothing → Left (LinkedOrdinaryClash id)
+                      | Just fresh →
+                          disjoint-keys (family-keys family) (kernel-keys prefix)
+                            | Nothing → Left (LinkedPriorClash id)
+                            | Just _ →
+                                check-linked-constructors fuel prefix id Empty cs
+                                  | Left err → Left err
+                                  | Right forms →
+                                      bound-linked-forms level forms
+                                        | Left err → Left (LinkedUniverseRejected id err)
+                                        | Right bounds →
+                                            Right (LinkedCertified universe safe
+                                              forms bounds unique fresh)
+
+| This is an OBSERVATION of a fully checked formation. Only the kernel
+| transaction may append the result to its authoritative spine.
+data LinkedAdmissionReport :: Set
+  LinkedRejected : LinkedFormationError → LinkedAdmissionReport
+  LinkedAccepted : Nat → Nat → LinkedAdmissionReport
+
+preview-linked : (fuel : Nat) →
+  (prefix : KernelSignature Σ keys) → DataFamily 0 → LinkedAdmissionReport
+preview-linked fuel prefix family =
+  certify-linked fuel prefix family
+    | Left err → LinkedRejected err
+    | Right _ → LinkedAccepted (family-id family) (length (family-keys family))

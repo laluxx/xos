@@ -1,0 +1,307 @@
+;;; Block.mon --- Checked local obligations attached to the ORIGINAL CFG
+
+:author Laluxx
+:version 0.17.0
+:keywords CFG correspondence selected blocks proof carrying translation validation
+
+;;; Commentary:
+
+| A local proof about [MOV, ADD, CMP] is useless if the emitted program
+| actually executes [MOV, SUB, CMP]. A block certificate must bind its
+| instruction sequence to the *selected NativeBlock* in the *actual
+| NativeProgram*; it must also bind the abstract block to the original
+| MachineCFG, not to a selector-generated reconstruction.
+|
+| We use three independently implemented authorities, each with a
+| different job:
+|
+|  1. CFG.Shape: original/selected inventories and terminal morphology;
+|  2. CFG.Bridge: source/target result and event correspondence;
+|  3. CFG.Universal.Microstep: every intervening small step and cost.
+|
+| The new obligation trace examines the same native body under its
+| symbolic expression denotation. The terminal is NOT a body instruction;
+| it is checked by the existing CFG semantics. Frame teardown and external
+| calls are not smuggled into this proof. Proof.mon states the remaining
+| universal implication separately, with explicit semantic hypotheses.
+|
+| A certificate is useful only when readback passes. Its constructor is
+| intentionally public for testing; it is never a proof constructor of
+| BlockCommutes or UniversalCFGStep.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.CFG.Shape
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Universal.Microstep
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Footprint
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Obligation
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Trace
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Block where
+
+
+;;; I. A block ticket retains the source, selected target and all checks
+
+data BlockDischarge :: Set
+  Discharged : Valuation → List RegisterBinding →
+               MachineCFG → NativeProgram → BlockId →
+               AbstractConfiguration → NativeConfiguration →
+               MachineBlock → NativeBlock →
+               CheckedBlockSquare → MicroSquare → LocalTrace →
+               BlockDischarge
+
+discharge-rho : BlockDischarge → Valuation
+discharge-rho (Discharged rho _ _ _ _ _ _ _ _ _ _ _) = rho
+
+discharge-bindings : BlockDischarge → List RegisterBinding
+discharge-bindings (Discharged _ bindings _ _ _ _ _ _ _ _ _ _) = bindings
+
+discharge-machine : BlockDischarge → MachineCFG
+discharge-machine (Discharged _ _ machine _ _ _ _ _ _ _ _ _) = machine
+
+discharge-native : BlockDischarge → NativeProgram
+discharge-native (Discharged _ _ _ native _ _ _ _ _ _ _ _) = native
+
+discharge-label : BlockDischarge → BlockId
+discharge-label (Discharged _ _ _ _ label _ _ _ _ _ _ _) = label
+
+discharge-source : BlockDischarge → AbstractConfiguration
+discharge-source (Discharged _ _ _ _ _ source _ _ _ _ _ _) = source
+
+discharge-target : BlockDischarge → NativeConfiguration
+discharge-target (Discharged _ _ _ _ _ _ target _ _ _ _ _) = target
+
+discharge-original-block : BlockDischarge → MachineBlock
+discharge-original-block (Discharged _ _ _ _ _ _ _ block _ _ _ _) = block
+
+discharge-selected-block : BlockDischarge → NativeBlock
+discharge-selected-block (Discharged _ _ _ _ _ _ _ _ block _ _ _) = block
+
+discharge-square : BlockDischarge → CheckedBlockSquare
+discharge-square (Discharged _ _ _ _ _ _ _ _ _ square _ _) = square
+
+discharge-micro : BlockDischarge → MicroSquare
+discharge-micro (Discharged _ _ _ _ _ _ _ _ _ _ micro _) = micro
+
+discharge-body : BlockDischarge → LocalTrace
+discharge-body (Discharged _ _ _ _ _ _ _ _ _ _ _ trace) = trace
+
+
+;;; II. Exact inventory lookup, never fallback to entry or first block
+
+data BlockFault :: Set
+  BlockNoOriginal : BlockId → BlockFault
+  BlockNoSelected : BlockId → BlockFault
+  BlockOriginalIdentifierMismatch : BlockId → BlockFault
+  BlockSelectedIdentifierMismatch : BlockId → BlockFault
+  BlockWrongOriginalPC : BlockId → BlockFault
+  BlockWrongSelectedPC : BlockId → BlockFault
+  BlockInvalidSelectedBody : BlockId → BlockFault
+  BlockMalformedFlagHistory : BlockId → OriginFault → BlockFault
+  BlockSquareFailed : BlockId → BridgeFault → BlockFault
+  BlockMicroFailed : BlockId → MicroFault → BlockFault
+  BlockLocalFailed : BlockId → TraceFault → BlockFault
+  BlockWrongReportedSquare : BlockId → BlockFault
+  BlockWrongReportedMicro : BlockId → BlockFault
+  BlockWrongReportedBody : BlockId → BlockFault
+  BlockWrongReportedSource : BlockId → BlockFault
+  BlockWrongReportedTarget : BlockId → BlockFault
+  BlockWrongReportedLabel : BlockId → BlockFault
+  BlockChangedOriginalCFG : BlockId → BlockFault
+  BlockChangedSelectedCFG : BlockId → BlockFault
+  BlockBodyNotProductive : BlockId → BlockFault
+  BlockNoTerminalEvent : BlockId → BlockFault
+  BlockUnmatchedTerminalEvent : BlockId → BlockFault
+  BlockUntrustedFrameStep : BlockId → BlockFault
+
+
+;;; III. Preserve original identities while checking local semantics
+
+check-block-discharge : Valuation → List RegisterBinding →
+                        MachineCFG → NativeProgram → BlockId →
+                        AbstractConfiguration → NativeConfiguration →
+                        Either BlockFault BlockDischarge
+check-block-discharge rho bindings machine native label source target =
+  find-machine-block label (machine-blocks machine)
+    | Nothing = Left (BlockNoOriginal label)
+    | Just original =
+        find-native-cfg-block label (native-blocks native)
+          | Nothing = Left (BlockNoSelected label)
+          | Just selected =
+              body-without-epilogue selected
+                | Nothing = Left (BlockInvalidSelectedBody label)
+                | Just body =
+                    check-block-square rho bindings original selected
+                      source target
+                      | Left fault = Left (BlockSquareFailed label fault)
+                      | Right square =
+                          check-micro-square rho bindings machine native
+                            original selected source target
+                            | Left fault = Left (BlockMicroFailed label fault)
+                            | Right micro =
+                                make-local-trace rho body
+                                  (abstract-data source) (native-data target)
+                                  | Left fault = Left (BlockLocalFailed label fault)
+                                  | Right trace =
+                                      validate-trace-frames trace
+                                        | Left fault =
+                                            Left (BlockLocalFailed label fault)
+                                        | Right checked =
+                                            Right (Discharged rho bindings
+                                              machine native label source target
+                                              original selected square micro
+                                              checked)
+
+
+;;; IV. A block with no instructions still has a target terminal step
+
+block-discharge-cost : BlockDischarge → Nat
+block-discharge-cost block = S (trace-work (discharge-body block))
+
+block-cost-positive? : BlockDischarge → Bool
+block-cost-positive? block = block-discharge-cost block > 0
+
+block-body-matches-selected? : BlockDischarge → Bool
+block-body-matches-selected? block =
+  body-without-epilogue (discharge-selected-block block)
+    | Nothing = False
+    | Just body = instructions=? body (trace-code (discharge-body block))
+
+block-concrete-terminal : BlockDischarge →
+                          Either NativeStepFault NativeBlockExit
+block-concrete-terminal block =
+  execute-native-block (discharge-selected-block block)
+    (native-data (discharge-target block))
+
+block-abstract-terminal : BlockDischarge →
+                          Either AbstractFault AbstractBlockExit
+block-abstract-terminal block =
+  execute-abstract-block (discharge-rho block)
+    (discharge-bindings block) (discharge-original-block block)
+    (abstract-data (discharge-source block))
+
+block-visible-action-agrees? : BlockDischarge → Bool
+block-visible-action-agrees? block =
+  block-concrete-terminal block
+    | Left _ = False
+    | Right (NativeBlockDone _ nativeEvent) =
+        block-abstract-terminal block
+          | Left _ = False
+          | Right (AbstractBlockDone _ sourceEvent) =
+              same-action? nativeEvent sourceEvent and
+              same-action? nativeEvent (square-event (discharge-square block)) and
+              same-action? sourceEvent (micro-square-event (discharge-micro block))
+
+block-final-configuration-agrees? : BlockDischarge → Bool
+block-final-configuration-agrees? block =
+  block-concrete-terminal block
+    | Left _ = False
+    | Right (NativeBlockDone next _) =
+        native-configuration-equal? next
+          (square-after-target (discharge-square block)) and
+        native-configuration-equal? next
+          (micro-target-after (micro-square-target (discharge-micro block)))
+
+
+;;; V. A certificate is compared to independently reconstructed witnesses
+
+block-context-equal? : BlockDischarge → BlockDischarge → Bool
+block-context-equal? claimed actual =
+  (discharge-label claimed == discharge-label actual) and
+  same-valuation? (discharge-rho claimed) (discharge-rho actual) and
+  abstract-configuration-equal? (discharge-source claimed)
+                                  (discharge-source actual) and
+  native-configuration-equal? (discharge-target claimed)
+                                (discharge-target actual) and
+  machine-block-id (discharge-original-block claimed) ==
+    machine-block-id (discharge-original-block actual) and
+  native-block-id (discharge-selected-block claimed) ==
+    native-block-id (discharge-selected-block actual)
+
+block-body-equal? : LocalTrace → LocalTrace → Bool
+block-body-equal? first second =
+  instructions=? (trace-code first) (trace-code second) and
+  machine-states-equal? (trace-symbolic-end first)
+                        (trace-symbolic-end second) and
+  concrete-state-equal? (trace-concrete-end first)
+                        (trace-concrete-end second) and
+  same-checked-locals? (trace-steps first) (trace-steps second)
+
+same-checked-locals? : List CheckedLocal → List CheckedLocal → Bool
+same-checked-locals? [] [] = True
+same-checked-locals? (a ∷ as) (b ∷ bs) =
+  same-local-record? a b and same-checked-locals? as bs
+same-checked-locals? _ _ = False
+
+reverify-block-discharge : BlockDischarge →
+                           Either BlockFault BlockDischarge
+reverify-block-discharge proposed =
+  check-block-discharge (discharge-rho proposed)
+    (discharge-bindings proposed) (discharge-machine proposed)
+    (discharge-native proposed) (discharge-label proposed)
+    (discharge-source proposed) (discharge-target proposed)
+    | Left fault = Left fault
+    | Right actual
+      | not (block-context-equal? proposed actual) =
+          Left (BlockWrongReportedSource (discharge-label proposed))
+      | not (same-square? (discharge-square proposed)
+                           (discharge-square actual)) =
+          Left (BlockWrongReportedSquare (discharge-label proposed))
+      | not (block-body-equal? (discharge-body proposed)
+                              (discharge-body actual)) =
+          Left (BlockWrongReportedBody (discharge-label proposed))
+      | not (block-body-matches-selected? actual) =
+          Left (BlockWrongReportedBody (discharge-label proposed))
+      | not (block-visible-action-agrees? actual) =
+          Left (BlockUnmatchedTerminalEvent (discharge-label proposed))
+      | not (block-cost-positive? actual) =
+          Left (BlockBodyNotProductive (discharge-label proposed))
+      | otherwise = Right actual
+
+
+;;; VI. An explicit bound on what the checked ticket means
+
+data DischargeScope :: Set
+  ConcreteSingleValuation : DischargeScope
+  SymbolicExpressionTree : DischargeScope
+  UniversalAllValuations : DischargeScope
+
+scope-of-block : BlockDischarge → DischargeScope
+scope-of-block _ = ConcreteSingleValuation
+
+block-is-universal? : BlockDischarge → Bool
+block-is-universal? _ = False
+
+block-micro-work : BlockDischarge → Nat
+block-micro-work block =
+  target-micro-count (micro-square-target (discharge-micro block))
+
+block-micro-positive? : BlockDischarge → Bool
+block-micro-positive? block = block-micro-work block > 0
+
+block-ticket-consistent? : BlockDischarge → Bool
+block-ticket-consistent? block =
+  reverify-block-discharge block
+    | Left _ = False
+    | Right checked =
+        block-micro-positive? checked and
+        block-final-configuration-agrees? checked and
+        trace-every-step-refines? (discharge-body checked) and
+        trace-every-step-progresses? (discharge-body checked)
+
+;;; End of Block.mon

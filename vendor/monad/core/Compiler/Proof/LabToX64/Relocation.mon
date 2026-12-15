@@ -1,0 +1,130 @@
+;;; Relocation.mon --- Independent relative-displacement checking
+
+:author Laluxx
+:version 0.12.0
+:keywords CakeML lab_to_target signed-rel32 relocation correctness
+
+;;; Commentary:
+
+| Each accepted PC-relative transfer has a four-byte displacement field,
+| a separately resolved destination, and an independently recomputed
+| relative offset. This checker does not import the layout producer.
+| Rejecting overlapping patches and unplaced addresses is essential:
+| the same byte sequence must not serve two incompatible label claims.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Compiler.IR.LabRecursive
+import Compiler.IR.NativeLab
+import Compiler.X64.Object.Bytes
+
+module Compiler.Proof.LabToX64.Relocation where
+
+
+native-patch-kind-equal? : LinkKind → LinkKind → Bool
+native-patch-kind-equal? Jump32 Jump32 = True
+native-patch-kind-equal? ConditionalZero32 ConditionalZero32 = True
+native-patch-kind-equal? DirectCall32 DirectCall32 = True
+native-patch-kind-equal? TailJump32 TailJump32 = True
+native-patch-kind-equal? _ _ = False
+
+
+native-expected-link-code : LinkKind → ByteVector
+native-expected-link-code Jump32 = [233]
+native-expected-link-code ConditionalZero32 = [15 , 132]
+native-expected-link-code DirectCall32 = [232]
+native-expected-link-code TailJump32 = [233]
+
+
+native-displacement-correct? : ByteVector → Nat → Nat → Bool
+native-displacement-correct? bytes site target =
+  i32 (signed-difference target (site + 4))
+    | Left _ = False
+    | Right expected =
+        read-range site 4 bytes
+          | Left _ = False
+          | Right actual = byte-vector=? actual expected
+
+
+native-patch-opcode-correct? : ByteVector → NativePatch → Bool
+native-patch-opcode-correct? bytes (ResolvedLink site _ _ kind) =
+  native-expected-link-code kind
+    | [233] =
+        read-range (site - 1) 1 bytes
+          | Left _ = False
+          | Right actual = byte-vector=? actual [233]
+    | [232] =
+        read-range (site - 1) 1 bytes
+          | Left _ = False
+          | Right actual = byte-vector=? actual [232]
+    | [15 , 132] =
+        read-range (site - 2) 2 bytes
+          | Left _ = False
+          | Right actual = byte-vector=? actual [15 , 132]
+    | _ = False
+
+
+native-patches-overlap? : Nat → Nat → Bool
+native-patches-overlap? first second =
+  first < second + 4 and second < first + 4
+
+
+native-patch-disjoint? : NativePatch → List NativePatch → Bool
+native-patch-disjoint? _ [] = True
+native-patch-disjoint? head (other ∷ rest) =
+  not (native-patches-overlap? (native-patch-offset head)
+    (native-patch-offset other)) and native-patch-disjoint? head rest
+
+
+native-patches-disjoint? : List NativePatch → Bool
+native-patches-disjoint? [] = True
+native-patches-disjoint? (head ∷ rest) =
+  native-patch-disjoint? head rest and native-patches-disjoint? rest
+
+
+native-patch-valid? : NativeImage → NativePatch → Bool
+native-patch-valid? image patch =
+  native-lookup-position (native-patch-target patch)
+    (native-image-positions image)
+    | Nothing = False
+    | Just offset =
+        nat-equal? offset (native-patch-address patch) and
+        native-displacement-correct? (native-image-bytes image)
+          (native-patch-offset patch) offset and
+        native-patch-opcode-correct? (native-image-bytes image) patch
+
+
+native-patches-valid? : NativeImage → List NativePatch → Bool
+native-patches-valid? _ [] = True
+native-patches-valid? image (head ∷ rest) =
+  native-patch-valid? image head and native-patches-valid? image rest
+
+
+native-relocation-audit? : NativeImage → Bool
+native-relocation-audit? image =
+  native-patches-disjoint? (native-image-patches image) and
+  native-patches-valid? image (native-image-patches image)
+
+
+;;; II. Indexed witnesses specify the intended proof relation
+
+data NativePCRelative :: Nat → Nat → Set
+  NativePCZero : NativePCRelative origin origin
+  NativePCForward : NativePCRelative origin target →
+                    NativePCRelative origin (S target)
+
+
+data NativeDisplacementWitness :: Nat → Nat → Set
+  DisplacementForward : (source target : Nat) →
+                        NativePCRelative source target →
+                        NativeDisplacementWitness source target
+
+
+native-target-within-text? : NativeImage → NativePatch → Bool
+native-target-within-text? image patch =
+  native-patch-address patch < native-image-size image

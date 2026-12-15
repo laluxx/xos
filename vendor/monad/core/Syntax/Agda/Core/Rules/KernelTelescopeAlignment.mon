@@ -1,0 +1,238 @@
+;;; KernelTelescopeAlignment.mon --- Proof-indexed alignment of dependent telescopes
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-context telescope conversion proof-relevant
+
+;;; Commentary:
+
+ An alignment compares TWO genuinely dependent context extensions over the
+ same checked prefix. At every position both proposed domain types have to
+ be convertible within EACH existing context. Each new context must also
+ be independently valid. This is deliberately stronger than merely
+ comparing the printed types of the new declarations.
+
+ The syntax is intrinsically scoped: an entry after j binders has scope n+j,
+ not n. No flat list, external parser, synthetic term AST, unchecked cast,
+ or nominal lookup is involved. A successful alignment is a certificate of
+ TWO parallel sequences of kernel checks, NOT a theorem that the resulting
+ contexts are judgmentally equal. Transport of arbitrary inhabitants across
+ contexts still requires a proper typed substitution and its preservation
+ lemma. This distinction is essential for intensional dependent type theory.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelDomainTransport
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelDefinitionalEquality
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+
+module Syntax.Agda.Core.Rules.KernelTelescopeAlignment where
+
+
+;;; I. Scoped parallel telescope requests
+
+| A tail depends on ALL the domains preceding it. Snoc permits access to
+| both complete prefixes without attempting to flatten variable scopes.
+| The second index is the scope of the final context, not a phantom count.
+data KernelRawTelescope :: Nat → Nat → Set
+  RawTelescopeDone : KernelRawTelescope n n
+  RawTelescopeStep : KernelRawTelescope n m →
+                     (A D : Term m) → KernelRawTelescope n (S m)
+
+raw-telescope-length : KernelRawTelescope n m → Nat
+raw-telescope-length RawTelescopeDone = Z
+raw-telescope-length (RawTelescopeStep prefix _ _) =
+  S (raw-telescope-length prefix)
+
+raw-left-context : Context n → KernelRawTelescope n m → Context m
+raw-left-context Γ RawTelescopeDone = Γ
+raw-left-context Γ (RawTelescopeStep prefix A _) =
+  Extend (raw-left-context Γ prefix) A
+
+raw-right-context : Context n → KernelRawTelescope n m → Context m
+raw-right-context Γ RawTelescopeDone = Γ
+raw-right-context Γ (RawTelescopeStep prefix _ D) =
+  Extend (raw-right-context Γ prefix) D
+
+| The two scopes agree BY CONSTRUCTION. This is not a context equality.
+raw-left-length : (Γ : Context n) → (raw : KernelRawTelescope n m) → Nat
+raw-left-length Γ raw = context-length (raw-left-context Γ raw)
+
+raw-right-length : (Γ : Context n) → (raw : KernelRawTelescope n m) → Nat
+raw-right-length Γ raw = context-length (raw-right-context Γ raw)
+
+
+;;; II. Certificates preserve both original context indices
+
+| At each step we replay judgmental equality under the entire left prefix
+| AND under the entire right prefix. This does not convert an Id proof into
+| equality and cannot use conversion at an unvalidated context.
+|
+|     K;ΓL ⊢ A ≡ D : U ℓL      K;ΓR ⊢ A ≡ D : U ℓR
+|     K ⊢ ΓL,A context         K ⊢ ΓR,D context
+|     ------------------------------------------------
+|              K ⊢ (ΓL,A) ⇆ (ΓR,D) aligned
+|
+| Both checks explicitly see ALL preceding binders, including their
+| potentially different source and target types.
+data KernelAlignedTelescope ::
+  KernelSignature Σ keys → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) → Set
+  TelescopeAlignedDone :
+    KernelValidContext kernel Γ →
+    KernelAlignedTelescope kernel Γ RawTelescopeDone
+
+  TelescopeAlignedStep :
+    (prefix : KernelAlignedTelescope kernel Γ raw) →
+    KernelDomainBridge kernel (raw-left-context Γ raw) A D →
+    KernelDomainBridge kernel (raw-right-context Γ raw) A D →
+    KernelValidContext kernel (Extend (raw-left-context Γ raw) A) →
+    KernelValidContext kernel (Extend (raw-right-context Γ raw) D) →
+    KernelAlignedTelescope kernel Γ (RawTelescopeStep raw A D)
+
+
+;;; III. Certified endpoint context projections
+
+| These are projections of original evidence; they are NOT postulated
+| weakening or fabricated substitution lemmas.
+alignment-left-context :
+  KernelAlignedTelescope kernel Γ raw →
+  KernelValidContext kernel (raw-left-context Γ raw)
+alignment-left-context (TelescopeAlignedDone valid) = valid
+alignment-left-context (TelescopeAlignedStep _ _ _ valid _) = valid
+
+alignment-right-context :
+  KernelAlignedTelescope kernel Γ raw →
+  KernelValidContext kernel (raw-right-context Γ raw)
+alignment-right-context (TelescopeAlignedDone valid) = valid
+alignment-right-context (TelescopeAlignedStep _ _ _ _ valid) = valid
+
+alignment-depth : KernelAlignedTelescope kernel Γ raw → Nat
+alignment-depth (TelescopeAlignedDone _) = Z
+alignment-depth (TelescopeAlignedStep prefix _ _ _ _) =
+  S (alignment-depth prefix)
+
+| The last pair is exposed only as a proof in the ORIGINAL relevant prefix.
+| There is no rule that projects it into an arbitrary unrelated context.
+data LastAlignment :: KernelSignature Σ keys →
+                      Context m → Context m → Set
+  LastAligned : (A D : Term m) →
+    KernelDomainBridge kernel left A D →
+    KernelDomainBridge kernel right A D →
+    LastAlignment kernel left right
+
+alignment-last :
+  KernelAlignedTelescope kernel Γ (RawTelescopeStep raw A D) →
+  LastAlignment kernel (raw-left-context Γ raw) (raw-right-context Γ raw)
+alignment-last (TelescopeAlignedStep _ left right _ _) =
+  LastAligned A D left right
+
+
+;;; IV. Compatible terminal families without an unproved context cast
+
+| A family B and its candidate C must be well-formed and definitionally
+| convertible in BOTH final contexts. No premise is borrowed from a
+| different context. The two typed equality proofs remain separate.
+|
+|     K;ΓL ⊢ B ≡ C : U k     K;ΓR ⊢ B ≡ C : U k
+|     ------------------------------------------------
+|               aligned-family ΓL ΓR B C
+|
+| An existing binder-elaboration phase can consume these certificates
+| without claiming they implement arbitrary cross-context conversion.
+data KernelTelescopeFamily ::
+  KernelSignature Σ keys → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) → Term m → Term m → Set
+  TelescopeFamily :
+    (alignment : KernelAlignedTelescope kernel Γ raw) →
+    (level : Level) →
+    CheckedKernelDefinition kernel (raw-left-context Γ raw) B C (U level) →
+    CheckedKernelDefinition kernel (raw-right-context Γ raw) B C (U level) →
+    KernelTelescopeFamily kernel Γ raw B C
+
+family-left-conversion :
+  KernelTelescopeFamily kernel Γ raw B C →
+  KernelConverts kernel (raw-left-context Γ raw) B C
+family-left-conversion (TelescopeFamily _ _ proof _) =
+  checked-definition-conversion proof
+
+family-right-conversion :
+  KernelTelescopeFamily kernel Γ raw B C →
+  KernelConverts kernel (raw-right-context Γ raw) B C
+family-right-conversion (TelescopeFamily _ _ _ proof) =
+  checked-definition-conversion proof
+
+family-left-source :
+  (family : KernelTelescopeFamily kernel Γ raw B C) →
+  KernelHasType kernel (raw-left-context Γ raw) B
+    (U (family-sort-level family))
+family-left-source (TelescopeFamily _ _ proof _) =
+  checked-definition-source proof
+
+family-right-target :
+  (family : KernelTelescopeFamily kernel Γ raw B C) →
+  KernelHasType kernel (raw-right-context Γ raw) C
+    (U (family-sort-level family))
+family-right-target (TelescopeFamily _ _ _ proof) =
+  checked-definition-target proof
+
+family-sort-level : KernelTelescopeFamily kernel Γ raw B C → Level
+family-sort-level (TelescopeFamily _ level _ _) = level
+
+
+;;; V. Terminal term judgments at one common type on each side
+
+| This is the term counterpart of the family certificate. Both contexts
+| independently form T, and both independently compare t and u at T.
+| It is intentionally NOT a cross-context subject-reduction certificate.
+data KernelTelescopeTerm ::
+  KernelSignature Σ keys → Context n →
+  (raw : KernelRawTelescope n m) →
+  (T t u : Term m) → Set
+  TelescopeTerm :
+    KernelAlignedTelescope kernel Γ raw →
+    (level : Level) →
+    KernelHasType kernel (raw-left-context Γ raw) T (U level) →
+    KernelHasType kernel (raw-right-context Γ raw) T (U level) →
+    CheckedKernelDefinition kernel (raw-left-context Γ raw) t u T →
+    CheckedKernelDefinition kernel (raw-right-context Γ raw) t u T →
+    KernelTelescopeTerm kernel Γ raw T t u
+
+term-left-conversion :
+  KernelTelescopeTerm kernel Γ raw T t u →
+  KernelConverts kernel (raw-left-context Γ raw) t u
+term-left-conversion (TelescopeTerm _ _ _ _ proof _) =
+  checked-definition-conversion proof
+
+term-right-conversion :
+  KernelTelescopeTerm kernel Γ raw T t u →
+  KernelConverts kernel (raw-right-context Γ raw) t u
+term-right-conversion (TelescopeTerm _ _ _ _ _ proof) =
+  checked-definition-conversion proof
+
+term-left-typing :
+  KernelTelescopeTerm kernel Γ raw T t u →
+  KernelHasType kernel (raw-left-context Γ raw) t T
+term-left-typing (TelescopeTerm _ _ _ _ proof _) =
+  checked-definition-source proof
+
+term-right-typing :
+  KernelTelescopeTerm kernel Γ raw T t u →
+  KernelHasType kernel (raw-right-context Γ raw) u T
+term-right-typing (TelescopeTerm _ _ _ _ _ proof) =
+  checked-definition-target proof
+
+
+;;; VI. Explicit exclusions from the trusted interface
+
+| No inhabitant of KernelAlignedTelescope is a TypedContextMap.
+| No inhabitant of KernelTelescopeFamily is a KernelConverts judgment
+| between different contexts. No inhabitant of KernelTelescopeTerm
+| asserts a conversion of source and target CONTEXTS.
+| The future transport theorem must supply a genuine typed substitution,
+| proof of its substitution equations, and independent rechecking.

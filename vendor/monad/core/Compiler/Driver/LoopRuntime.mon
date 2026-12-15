@@ -1,0 +1,114 @@
+;;; LoopRuntime.mon --- A separate canonicalizing tier in native runtime compilation
+
+:author   Laluxx
+:version  0.28.0
+:keywords compiler driver loop normalization checked stage composition native lowering
+
+;;; Commentary:
+
+ A canonical loop boundary is a resource for a subsequent transformation,
+ not necessarily a profitable final machine-code shape. Expose the
+ prepared representation separately from the ordinary optimizer. Clients
+ can inspect or transform it before calling the existing native backend.
+ This prevents the reducing schedule from repeatedly deleting freshly
+ synthesized adapters.
+
+ The optional compile route first runs the reducing schedule, then the
+ preparatory phase, then native lowering. The two resource budgets are
+ distinct. The route refuses to advertise canonical loops when preparation
+ reports an unsupported region or exhausts its budget. No public artifact
+ constructor is changed in the existing runtime drivers.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Driver.OptimizedRuntime
+import Compiler.Pass.Optimize.Schedule
+import Compiler.Pass.Loop.Prepare
+
+module Compiler.Driver.LoopRuntime where
+
+
+data PreparedRuntimeError :: Set
+  PreparedOptimizationFailed : OptimizedRuntimeError → PreparedRuntimeError
+  PreparedCanonicalizationFailed : PreparationError → PreparedRuntimeError
+  PreparedBoundaryIncomplete : PreparationStop → PreparedRuntimeError
+  PreparedBackendFailed : RuntimeObjectError → PreparedRuntimeError
+
+
+data PreparedRuntime :: Set
+  RuntimeLoopsPrepared : CheckedSchedule → LoopPreparation → PreparedRuntime
+
+
+prepared-runtime-source : PreparedRuntime → RuntimeFunction
+prepared-runtime-source (RuntimeLoopsPrepared _ preparation) = preparation-function preparation
+
+
+;;; I. Run reduction before canonicalization, never the reverse
+
+
+prepare-runtime : Nat → Nat → Nat → RuntimeFunction → Either PreparedRuntimeError PreparedRuntime
+prepare-runtime fuel rounds budget original =
+  optimize-runtime-schedule fuel rounds original
+    | Left failure = Left (PreparedOptimizationFailed failure)
+    | Right schedule =
+        prepare-loops fuel budget (schedule-target schedule)
+          | Left failure = Left (PreparedCanonicalizationFailed failure)
+          | Right preparation = publish-prepared-runtime schedule preparation
+
+
+publish-prepared-runtime : CheckedSchedule → LoopPreparation →
+                           Either PreparedRuntimeError PreparedRuntime
+publish-prepared-runtime schedule preparation =
+  preparation-stop preparation
+    | PreparationReady = Right (RuntimeLoopsPrepared schedule preparation)
+    | stop = Left (PreparedBoundaryIncomplete stop)
+
+
+data PreparedRuntimeObject :: Set
+  PreparedRuntimeAccepted : PreparedRuntime → VerifiedRuntimeObject → PreparedRuntimeObject
+
+
+;;; II. The native driver admits and erases the actual final representation
+
+
+compile-prepared-runtime : Nat → Nat → Nat → RuntimeFunction →
+                           Either PreparedRuntimeError PreparedRuntimeObject
+compile-prepared-runtime fuel rounds budget original =
+  prepare-runtime fuel rounds budget original
+    | Left failure = Left failure
+    | Right prepared =
+        compile-runtime-object fuel (prepared-runtime-source prepared)
+          | Left failure = Left (PreparedBackendFailed failure)
+          | Right native = Right (PreparedRuntimeAccepted prepared native)
+
+
+;;; III. Reconstruct both stages before trusting an external native artifact
+
+data PreparedReadbackError :: Set
+  PreparedReconstructionFailed : PreparedRuntimeError → PreparedReadbackError
+  PreparedHistoryDisagrees : PreparedReadbackError
+  PreparedNativeDisagrees : RuntimeObjectReadbackError → PreparedReadbackError
+
+
+prepared-runtime-identical? : PreparedRuntime → PreparedRuntime → Bool
+prepared-runtime-identical? (RuntimeLoopsPrepared a x) (RuntimeLoopsPrepared b y) =
+  same-schedule? a b and preparation-identical? x y
+
+
+readback-prepared-runtime : Nat → Nat → Nat → RuntimeFunction → PreparedRuntimeObject →
+                            Either PreparedReadbackError PreparedRuntimeObject
+readback-prepared-runtime fuel rounds budget original (PreparedRuntimeAccepted claimed native) =
+  prepare-runtime fuel rounds budget original
+    | Left failure = Left (PreparedReconstructionFailed failure)
+    | Right rebuilt =
+        prepared-runtime-identical? rebuilt claimed
+          | False = Left PreparedHistoryDisagrees
+          | True =
+              readback-runtime-object fuel (prepared-runtime-source rebuilt) native
+                | Left failure = Left (PreparedNativeDisagrees failure)
+                | Right object = Right (PreparedRuntimeAccepted rebuilt object)

@@ -1,0 +1,335 @@
+;;; Registry.mon --- Validate the primitive representation world once
+
+:author Laluxx
+:version 0.11.0
+:keywords compiler nominal identity Core global ABI closed-world validation
+
+;;; Commentary:
+
+ A World is untrusted source data. This validator rejects ambiguous global
+ ownership, unsupported primitive operations, aliasing of externally linked
+ names, typed literal inconsistencies, malformed ABI assumptions, and
+ incompatible primitive classes. It creates a CheckedWorld as an artifact of
+ these *finite checks* only. It is not a proof of the host axioms.
+
+ Every public code-producing route calls check-world on the original raw
+ declarations. A supplied CheckedWorld constructor or serialized digest
+ never bypasses validation. The relation is conservative: syntactic equality
+ of a Core type to one registered Global id is required. Definitional
+ conversion, algebraic equality and implicit numeric casts are not guessed.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Rules.Conversion
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Frontend.Kernel.Representation.World
+
+module Compiler.Frontend.Kernel.Representation.Registry where
+
+
+;;; I. Precise, structural failure conditions
+
+data RegistryError :: Set
+  EmptyWordWorld : RegistryError
+  DuplicateWordGlobal : Nat → RegistryError
+  DuplicatePrimitiveGlobal : Nat → RegistryError
+  DuplicatePrimitiveOperation : Operation → RegistryError
+  DuplicateForeignName : String → RegistryError
+  DuplicateForeignGlobal : Nat → RegistryError
+  CollisionWithWordType : Nat → RegistryError
+  CollisionWithPrimitive : Nat → RegistryError
+  DuplicateLiteral : Int → RuntimeType → RegistryError
+  UnsupportedPrimitiveOperation : Operation → RegistryError
+  IllTypedLiteral : Int → RuntimeType → RegistryError
+  LiteralOutOfRange : Int → RuntimeType → RegistryError
+  SourceWordNotGlobal : RegistryError
+  UnknownSourceWord : Nat → RegistryError
+  WrongWordRepresentation : RuntimeType → RuntimeType → RegistryError
+  WrongResultRepresentation : RuntimeType → RegistryError
+
+
+;;; II. Independent membership and uniqueness checks
+
+contains-word-id? : Nat → List WordBridge → Bool
+contains-word-id? _ [] = False
+contains-word-id? id (head ∷ rest) =
+  id == word-bridge-id head or contains-word-id? id rest
+
+contains-primitive-id? : Nat → List PrimitiveBridge → Bool
+contains-primitive-id? _ [] = False
+contains-primitive-id? id (head ∷ rest) =
+  id == primitive-bridge-id head or contains-primitive-id? id rest
+
+contains-primitive-operation? : Operation → List PrimitiveBridge → Bool
+contains-primitive-operation? _ [] = False
+contains-primitive-operation? operation (head ∷ rest) =
+  operation-equal operation (primitive-bridge-operation head) or
+  contains-primitive-operation? operation rest
+
+contains-foreign-name? : String → List (ForeignBridge n) → Bool
+contains-foreign-name? _ [] = False
+contains-foreign-name? name (head ∷ rest) =
+  primStringEquality name (foreign-bridge-name head) or
+  contains-foreign-name? name rest
+
+contains-foreign-id? : Nat → List (ForeignBridge n) → Bool
+contains-foreign-id? _ [] = False
+contains-foreign-id? id (head ∷ rest) =
+  id == foreign-bridge-id head or contains-foreign-id? id rest
+
+contains-literal-key? : Int → RuntimeType → List (LiteralBridge n) → Bool
+contains-literal-key? _ _ [] = False
+contains-literal-key? number typ (head ∷ rest) =
+  (number == literal-bridge-value head and
+   runtime-type=? typ (literal-bridge-runtime head)) or
+  contains-literal-key? number typ rest
+
+unique-word-ids : List WordBridge → Either RegistryError ()
+unique-word-ids [] = Right ()
+unique-word-ids (head ∷ rest)
+  | contains-word-id? (word-bridge-id head) rest ->
+      Left (DuplicateWordGlobal (word-bridge-id head))
+unique-word-ids (_ ∷ rest) = unique-word-ids rest
+
+unique-primitive-ids : List PrimitiveBridge → Either RegistryError ()
+unique-primitive-ids [] = Right ()
+unique-primitive-ids (head ∷ rest)
+  | contains-primitive-id? (primitive-bridge-id head) rest ->
+      Left (DuplicatePrimitiveGlobal (primitive-bridge-id head))
+unique-primitive-ids (_ ∷ rest) = unique-primitive-ids rest
+
+unique-primitive-operations : List PrimitiveBridge → Either RegistryError ()
+unique-primitive-operations [] = Right ()
+unique-primitive-operations (head ∷ rest)
+  | contains-primitive-operation? (primitive-bridge-operation head) rest ->
+      Left (DuplicatePrimitiveOperation (primitive-bridge-operation head))
+unique-primitive-operations (_ ∷ rest) = unique-primitive-operations rest
+
+unique-foreign-names : List (ForeignBridge n) → Either RegistryError ()
+unique-foreign-names [] = Right ()
+unique-foreign-names (head ∷ rest)
+  | contains-foreign-name? (foreign-bridge-name head) rest ->
+      Left (DuplicateForeignName (foreign-bridge-name head))
+unique-foreign-names (_ ∷ rest) = unique-foreign-names rest
+
+unique-foreign-ids : List (ForeignBridge n) → Either RegistryError ()
+unique-foreign-ids [] = Right ()
+unique-foreign-ids (head ∷ rest)
+  | contains-foreign-id? (foreign-bridge-id head) rest ->
+      Left (DuplicateForeignGlobal (foreign-bridge-id head))
+unique-foreign-ids (_ ∷ rest) = unique-foreign-ids rest
+
+unique-literals : List (LiteralBridge n) → Either RegistryError ()
+unique-literals [] = Right ()
+unique-literals (head ∷ rest)
+  | contains-literal-key? (literal-bridge-value head)
+                          (literal-bridge-runtime head) rest ->
+      Left (DuplicateLiteral (literal-bridge-value head)
+                             (literal-bridge-runtime head))
+unique-literals (_ ∷ rest) = unique-literals rest
+
+
+;;; III. Every global head has exactly one kind of ownership
+
+primitive-word-collisions : List WordBridge → List PrimitiveBridge →
+                            Either RegistryError ()
+primitive-word-collisions _ [] = Right ()
+primitive-word-collisions words (head ∷ rest)
+  | contains-word-id? (primitive-bridge-id head) words ->
+      Left (CollisionWithWordType (primitive-bridge-id head))
+primitive-word-collisions words (_ ∷ rest) =
+  primitive-word-collisions words rest
+
+foreign-word-collisions : List WordBridge → List (ForeignBridge n) →
+                          Either RegistryError ()
+foreign-word-collisions _ [] = Right ()
+foreign-word-collisions words (head ∷ rest)
+  | contains-word-id? (foreign-bridge-id head) words ->
+      Left (CollisionWithWordType (foreign-bridge-id head))
+foreign-word-collisions words (_ ∷ rest) =
+  foreign-word-collisions words rest
+
+foreign-primitive-collisions : List PrimitiveBridge →
+  List (ForeignBridge n) → Either RegistryError ()
+foreign-primitive-collisions _ [] = Right ()
+foreign-primitive-collisions primitives (head ∷ rest)
+  | contains-primitive-id? (foreign-bridge-id head) primitives ->
+      Left (CollisionWithPrimitive (foreign-bridge-id head))
+foreign-primitive-collisions primitives (_ ∷ rest) =
+  foreign-primitive-collisions primitives rest
+
+
+;;; IV. Primitive capability is reused, not redefined
+
+| No native instruction can be manufactured for an unsupported Operation.
+| Capability comes from the canonical HIR primitive signatures, not an
+| assembler-specific ad hoc Boolean. Copy is permitted for each word class.
+primitive-bridge-supported? : Operation → Bool
+primitive-bridge-supported? operation =
+  supported-at Signed64 operation or
+  supported-at Unsigned64 operation or
+  supported-at Boolean64 operation or
+  supported-at Pointer64 operation
+
+supported-at : RuntimeType → Operation → Bool
+supported-at typ operation =
+  primitive-signature typ operation
+    | Nothing = False
+    | Just _ = True
+
+check-primitive-coverage : List PrimitiveBridge → Either RegistryError ()
+check-primitive-coverage [] = Right ()
+check-primitive-coverage (head ∷ rest)
+  | not (primitive-bridge-supported? (primitive-bridge-operation head)) ->
+      Left (UnsupportedPrimitiveOperation (primitive-bridge-operation head))
+check-primitive-coverage (_ ∷ rest) = check-primitive-coverage rest
+
+
+;;; V. Literal axioms must at least preserve the runtime ABI domain
+
+| Checking the number's range is not checking its Core denotation.
+| The latter remains an explicit foreign axiom about literal registration.
+check-literal-bridge : List WordBridge → LiteralBridge n →
+                       Either RegistryError ()
+check-literal-bridge words (LiteralBridgeEntry number typ anchor) =
+  check-literal-as 0 typ number
+    | Left _ = Left (LiteralOutOfRange number typ)
+    | Right _ =
+        check-source-word words (anchor-type anchor) typ
+          | Left _ = Left (IllTypedLiteral number typ)
+          | Right _ = Right ()
+
+check-literal-bridges : List WordBridge → List (LiteralBridge n) →
+                        Either RegistryError ()
+check-literal-bridges _ [] = Right ()
+check-literal-bridges words (head ∷ rest) =
+  check-literal-bridge words head
+    | Left err = Left err
+    | Right _ = check-literal-bridges words rest
+
+
+;;; VI. A single exact type-to-representation decision
+
+check-source-word : List WordBridge → Term n → RuntimeType →
+                    Either RegistryError WordBridge
+check-source-word words (Global id) expected =
+  find-word-bridge id words
+    | Nothing = Left (UnknownSourceWord id)
+    | Just bridge =
+        if runtime-type=? (word-bridge-runtime bridge) expected
+        then Right bridge
+        else Left (WrongWordRepresentation expected
+                        (word-bridge-runtime bridge))
+check-source-word _ _ _ = Left SourceWordNotGlobal
+
+check-world-type : RepresentationWorld n → Term n → RuntimeType →
+                   Either RegistryError WordBridge
+check-world-type world typ expected =
+  check-source-word (world-words world) typ expected
+
+check-world-result : RepresentationWorld n → RuntimeType →
+                     Either RegistryError WordBridge
+check-world-result world expected =
+  check-world-type world (world-result-type world) expected
+    | Left _ = Left (WrongResultRepresentation expected)
+    | Right bridge = Right bridge
+
+
+;;; VII. CheckedWorld contains no source-level typing authority
+
+data CheckedWorld :: Nat → Set
+  WorldChecked : RepresentationWorld n → CheckedWorld n
+
+checked-world-source : CheckedWorld n → RepresentationWorld n
+checked-world-source (WorldChecked world) = world
+
+checked-world-assumptions : CheckedWorld n → Nat
+checked-world-assumptions (WorldChecked world) =
+  world-assumption-count world
+
+check-world : RepresentationWorld n → Either RegistryError (CheckedWorld n)
+check-world world
+  | length (world-words world) == 0 -> Left EmptyWordWorld
+check-world world =
+  unique-word-ids (world-words world)
+    | Left err = Left err
+    | Right _ =
+        unique-primitive-ids (world-primitives world)
+          | Left err = Left err
+          | Right _ =
+              unique-primitive-operations (world-primitives world)
+                | Left err = Left err
+                | Right _ =
+                    unique-foreign-names (world-foreigns world)
+                      | Left err = Left err
+                      | Right _ =
+                          unique-foreign-ids (world-foreigns world)
+                            | Left err = Left err
+                            | Right _ =
+                                unique-literals (world-literals world)
+                                  | Left err = Left err
+                                  | Right _ =
+                                      check-world-disjoint world
+
+check-world-disjoint : RepresentationWorld n →
+                       Either RegistryError (CheckedWorld n)
+check-world-disjoint world =
+  primitive-word-collisions (world-words world) (world-primitives world)
+    | Left err = Left err
+    | Right _ =
+        foreign-word-collisions (world-words world) (world-foreigns world)
+          | Left err = Left err
+          | Right _ =
+              foreign-primitive-collisions (world-primitives world)
+                                           (world-foreigns world)
+                | Left err = Left err
+                | Right _ =
+                    check-primitive-coverage (world-primitives world)
+                      | Left err = Left err
+                      | Right _ =
+                          check-literal-bridges (world-words world)
+                                                (world-literals world)
+                            | Left err = Left err
+                            | Right _ = Right (WorldChecked world)
+
+
+;;; VIII. Registry observations, never admission evidence
+
+world-registers? : RepresentationWorld n → Bool
+world-registers? world =
+  check-world world
+    | Left _ = False
+    | Right _ = True
+
+world-rejects? : RepresentationWorld n → Bool
+world-rejects? world = not (world-registers? world)
+
+world-explains-word? : RepresentationWorld n → Term n →
+                       RuntimeType → Bool
+world-explains-word? world typ expected =
+  check-world-type world typ expected
+    | Left _ = False
+    | Right _ = True
+
+world-counts-preserved? : CheckedWorld n → Bool
+world-counts-preserved? checked =
+  checked-world-assumptions checked ==
+  world-assumption-count (checked-world-source checked)
+
+;;; IX. Crucial limitation
+
+| Treating Bridge (nominal id) SignedWrap64 as a mathematical proof would
+| be unsound. A compiler integration may assume that id has the corresponding
+| ABI/operation semantics, but an actual source-to-bits refinement proof must
+| relate its interpreter to the word operations. The registry only checks
+| well-formedness and exact nominal identity. This is a conditional guarantee.

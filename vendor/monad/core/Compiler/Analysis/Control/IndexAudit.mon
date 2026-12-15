@@ -1,0 +1,131 @@
+;;; IndexAudit.mon --- Extensional verification of a control-flow incidence table
+
+:author   Laluxx
+:version  0.26.0
+:keywords compiler adjacency certificates source provenance independent checking
+
+;;; Commentary:
+
+ The producer groups transfer occurrences by destination. A consumer
+ may receive an arbitrary table through a public constructor, however,
+ so table membership cannot establish that an occurrence really exists.
+
+ For each row labelled t, reconstruct the ordered sequence of original
+ transfers whose destination is t. Compare source, arm and full argument
+ vector. Require strictly ordered row labels and nonempty rows. Finally
+ compare the total number of represented occurrences with the number
+ of transfers in the original syntax.
+
+ Soundness sketch: row equality establishes inclusion in the original
+ multiset of occurrences; strict ordering makes the row domains disjoint.
+ Their cardinalities sum to the original cardinality, so no occurrence
+ can be missing. This reasoning depends on occurrences, not on unique
+ predecessor labels. It applies even to malformed graphs with parallel
+ edges, although it does not establish graph admission or target typing.
+
+ The checker never calls the producer's grouping or lookup algorithm.
+ The cost is intentionally O(V E) in the worst case; it is used at
+ externally supplied snapshot boundaries, not on every indexed lookup.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Analysis.Control.Index
+
+module Compiler.Analysis.Control.IndexAudit where
+
+
+;;; I. Reconstruct one inverse image directly from the original syntax
+
+select-occurrence : BlockId → BlockId → TransferArm → RuntimeTarget →
+                    List TransferOccurrence
+select-occurrence wanted owner arm target =
+  nat-equal? wanted (runtime-target-name target)
+    | True = [Occurrence owner arm target]
+    | False = []
+
+
+scan-terminal-into : BlockId → BlockId → RuntimeTerminator → List TransferOccurrence
+scan-terminal-into wanted owner (HJump target) =
+  select-occurrence wanted owner JumpArm target
+scan-terminal-into wanted owner (HBranch _ yes no) =
+  _++_ (select-occurrence wanted owner TrueArm yes)
+    (select-occurrence wanted owner FalseArm no)
+scan-terminal-into _ _ _ = []
+
+
+scan-original-into : BlockId → List RuntimeBlock → List TransferOccurrence
+scan-original-into _ [] = []
+scan-original-into wanted (HBlock owner _ _ terminal ∷ rest) =
+  _++_ (scan-terminal-into wanted owner terminal) (scan-original-into wanted rest)
+
+
+;;; II. Check every field rather than comparing only predecessor sets
+
+arm-agrees? : TransferArm → TransferArm → Bool
+arm-agrees? JumpArm JumpArm = True
+arm-agrees? TrueArm TrueArm = True
+arm-agrees? FalseArm FalseArm = True
+arm-agrees? _ _ = False
+
+
+occurrence-agrees? : TransferOccurrence → TransferOccurrence → Bool
+occurrence-agrees? (Occurrence owner arm target) (Occurrence other label proposed) =
+  nat-equal? owner other and arm-agrees? arm label and same-runtime-target? target proposed
+
+
+occurrences-agree? : List TransferOccurrence → List TransferOccurrence → Bool
+occurrences-agree? [] [] = True
+occurrences-agree? (a ∷ as) (b ∷ bs) = occurrence-agrees? a b and occurrences-agree? as bs
+occurrences-agree? _ _ = False
+
+
+row-agrees? : List RuntimeBlock → IncidenceRow → Bool
+row-agrees? _ (IncomingRow _ []) = False
+row-agrees? blocks (IncomingRow target edges) =
+  occurrences-agree? (scan-original-into target blocks) edges
+
+
+rows-after? : List RuntimeBlock → BlockId → List IncidenceRow → Bool
+rows-after? _ _ [] = True
+rows-after? blocks previous (IncomingRow target edges ∷ rest) =
+  (previous < target) and row-agrees? blocks (IncomingRow target edges) and
+  rows-after? blocks target rest
+
+
+rows-agree? : List RuntimeBlock → List IncidenceRow → Bool
+rows-agree? _ [] = True
+rows-agree? blocks (IncomingRow target edges ∷ rest) =
+  row-agrees? blocks (IncomingRow target edges) and rows-after? blocks target rest
+
+
+;;; III. Cardinality closes the coverage obligation
+
+terminal-cardinality : RuntimeTerminator → Nat
+terminal-cardinality (HJump _) = 1
+terminal-cardinality (HBranch _ _ _) = 2
+terminal-cardinality _ = 0
+
+
+original-cardinality : List RuntimeBlock → Nat
+original-cardinality [] = 0
+original-cardinality (HBlock _ _ _ terminal ∷ rest) =
+  nat-add (terminal-cardinality terminal) (original-cardinality rest)
+
+
+proposed-cardinality : List IncidenceRow → Nat
+proposed-cardinality [] = 0
+proposed-cardinality (IncomingRow _ edges ∷ rest) =
+  nat-add (length edges) (proposed-cardinality rest)
+
+
+index-agrees? : RuntimeFunction → ControlIndex → Bool
+index-agrees? source (IndexedControl rows) =
+  rows-agree? (runtime-blocks source) rows and
+  nat-equal? (original-cardinality (runtime-blocks source)) (proposed-cardinality rows)

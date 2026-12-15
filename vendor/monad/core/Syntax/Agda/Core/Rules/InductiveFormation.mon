@@ -1,0 +1,262 @@
+;;; InductiveFormation.mon --- A proof-relevant first-class inductive telescope
+
+:author Laluxx
+:version 0.2.0
+:keywords agda-core self-host inductive-formation positivity constructor-telescope
+
+;;; Commentary:
+
+ An inductive declaration is NOT an ordinary transparent definition.  Its
+ constructor introduction rules depend on a separate inductive signature.
+ A family first proves a well-formed parameter telescope, strictly positive
+ fields, and a constructor return headed by that family.  For the executable
+ *closed unindexed* fragment we insist that every result is the literal
+ family head, rather than pretending to solve arbitrary GADT index equations.
+
+ No inhabitant of an unchecked AST is converted to HasType or Converts.
+ Field rules are indexed by the original constructor and binders.  This is a
+ new formation judgment of the SAME canonical Term/Context calculus, not a
+ second term language.  General indexed rules remain explicit obligations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Maybe
+import Builtin.List
+import Builtin.Unit
+import Data.Either
+import Data.Maybe
+import Logic.Derivation.ContextMorphisms
+import Logic.Derivation.ScopedKernel
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Rules.InductiveFormation where
+
+
+;;; I. Well-formed constructor fields in the inductive extension
+
+| A regular field has a sort derivation under the preceding fields. A
+| direct recursive field instead uses the *family introduction rule*;
+| it cannot be typed as an ordinary Global in the preceding signature.
+| No assumption that a raw Signature already contains the family is made.
+data FieldFormation :: Signature k → Nat → Context n → Term n → Set
+  FunctionField : (domainLevel : Level) →
+    NoSelf family A → HasType Σ Γ A (U domainLevel) →
+    FieldFormation Σ family (Extend Γ A) B →
+    FieldFormation Σ family Γ (Pi A B)
+  RegularField   : (fieldLevel : Level) →
+                   NoSelf family A → HasType Σ Γ A (U fieldLevel) →
+                   FieldFormation Σ family Γ A
+  RecursiveField : FieldFormation Σ family Γ (Global family)
+
+| A closed unindexed family has a unique canonical result head. This is
+| intentionally stricter than simply asking for FamilyHead, which accepts
+| arbitrary index applications without a checked index telescope.
+data ReturnFormation :: Nat → Term n → Set
+  ReturnsFamily : ReturnFormation family (Global family)
+
+| The formation proof follows the same dependent telescope as Constructor.
+| In particular, later field types live under ALL preceding field binders.
+data ConstructorFormation :: Signature k → Nat → Context n → Constructor n → Set
+  FormReturn : ReturnFormation family result →
+               ConstructorFormation Σ family Γ (Returns id name result)
+  FormTake   : (parameter : Parameter n) →
+               FieldFormation Σ family Γ (parameter-type parameter) →
+               ConstructorFormation Σ family
+                 (Extend Γ (parameter-type parameter)) tail →
+               ConstructorFormation Σ family Γ (Takes parameter tail)
+
+| The constructor *inventory* is closed: it is not reconstructed from
+| strings after formation. Its members remain the original constructors.
+data ConstructorFormations :: Signature k → Nat → Context n → List (Constructor n) → Set
+  FormsNil  : ConstructorFormations Σ family Γ []
+  FormsCons : (constructor : Constructor n) →
+              ConstructorFormation Σ family Γ constructor →
+              ConstructorFormations Σ family Γ cs →
+              ConstructorFormations Σ family Γ (constructor ∷ cs)
+
+
+;;; II. Total checking of the conservative inductive formation fragment
+
+data FormationError :: Set
+  FieldFormationFuel       : FormationError
+  FieldNotPositive         : FormationError
+  FieldNotWellSorted       : DerivationError → FormationError
+  WrongConstructorHead     : FormationError
+  UnsupportedIndices       : FormationError
+  UnsupportedParameters    : FormationError
+  IncompleteConstructor    : FormationError
+  UnsupportedFieldQuantity : FormationError
+
+| Recursive leaves are the exact closed family head. Functional recursion
+| checks a family-free domain and recurses under its precise binder. Applied
+| indexed heads still need another admission path. Mandatory universe bounds
+| are reconstructed from these proofs by InductiveUniverseBounds.
+check-field-formation : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                        (family : Nat) → (Γ : Context n) → (A : Term n) →
+                        Either FormationError (FieldFormation Σ family Γ A)
+check-field-formation Z _ _ _ (Pi _ _) = Left FieldFormationFuel
+check-field-formation (S fuel) valid family Γ (Pi domain codomain) =
+  decide-no-self family domain
+    | Nothing → Left FieldNotPositive
+    | Just absent →
+        sort-proof fuel valid Γ domain
+          | Left err → Left (FieldNotWellSorted err)
+          | Right (SortDone ℓ typed) →
+              check-field-formation fuel valid family
+                (Extend Γ domain) codomain
+                | Left err → Left err
+                | Right rest → Right (FunctionField ℓ absent typed rest)
+check-field-formation fuel valid family Γ field_type =
+  same-scoped field_type (Global family)
+    | Just refl → Right RecursiveField
+    | Nothing →
+        decide-no-self family field_type
+          | Nothing → Left FieldNotPositive
+          | Just absence →
+              sort-proof fuel valid Γ field_type
+                | Left err → Left (FieldNotWellSorted err)
+                | Right (SortDone ℓ witness) →
+                    Right (RegularField ℓ absence witness)
+
+| Every successful check constructs a proof indexed by the precise source
+| constructor, not a tuple of arbitrarily supplied fields and types.
+check-constructor-formation : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                              (family : Nat) → (Γ : Context n) →
+                              (c : Constructor n) →
+                              Either FormationError
+                                (ConstructorFormation Σ family Γ c)
+check-constructor-formation fuel valid family Γ (Returns id name target) =
+  same-scoped target (Global family)
+    | Just refl → Right (FormReturn ReturnsFamily)
+    | Nothing → Left WrongConstructorHead
+check-constructor-formation fuel valid family Γ (Takes parameter tail) =
+  parameter-quantity parameter
+    | Many →
+        check-field-formation fuel valid family Γ (parameter-type parameter)
+          | Left err → Left err
+          | Right formed →
+              check-constructor-formation fuel valid family
+                (Extend Γ (parameter-type parameter)) tail
+                  | Left err → Left err
+                  | Right remaining →
+                      Right (FormTake parameter formed remaining)
+    | _ → Left UnsupportedFieldQuantity
+
+check-constructor-formations : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                               (family : Nat) → (Γ : Context n) →
+                               (cs : List (Constructor n)) →
+                               Either FormationError
+                                 (ConstructorFormations Σ family Γ cs)
+check-constructor-formations _ _ _ _ [] = Right FormsNil
+check-constructor-formations fuel valid family Γ (c ∷ rest) =
+  check-constructor-formation fuel valid family Γ c
+    | Left err → Left err
+    | Right first →
+        check-constructor-formations fuel valid family Γ rest
+          | Left err → Left err
+          | Right more → Right (FormsCons c first more)
+
+
+;;; III. A telescope of parameters is a genuine dependent context
+
+| The general parameterized family is checked independently of its body.
+| Its first-class value may be applied without inventing a new family ID.
+data ParameterFormation :: Signature k → Context n → DataFamily n → Set
+  ParametersDone : ParameterFormation Σ Γ
+                     (DataBody id moduleId name level constructors)
+  ParametersBind : HasType Σ Γ (parameter-type p) (U ℓ) →
+                   ParameterFormation Σ (Extend Γ (parameter-type p)) rest →
+                   ParameterFormation Σ Γ (DataBind p rest)
+
+check-parameter-formation : (fuel : Nat) → (valid : CheckedSignature Σ) →
+                            (Γ : Context n) → (family : DataFamily n) →
+                            Either FormationError (ParameterFormation Σ Γ family)
+check-parameter-formation _ _ _ (DataBody _ _ _ _ _) = Right ParametersDone
+check-parameter-formation fuel valid Γ (DataBind p rest) =
+  sort-proof fuel valid Γ (parameter-type p)
+    | Left err → Left (FieldNotWellSorted err)
+    | Right (SortDone ℓ proof) →
+        check-parameter-formation fuel valid
+          (Extend Γ (parameter-type p)) rest
+            | Left err → Left err
+            | Right nested → Right (ParametersBind proof nested)
+
+
+;;; IV. Full indexed-family obligations are explicit, not fabricated
+
+| A parameter and index telescope have distinct roles. Indices may vary
+| among constructor return types; parameters are fixed by application.
+| This representation will be consumed by Cycle 74's typed index unifier.
+data IndexTelescope :: Nat → Set
+  IndicesEnd  : IndexTelescope n
+  IndicesBind : Parameter n → IndexTelescope (S n) → IndexTelescope n
+
+index-count : IndexTelescope n → Nat
+index-count IndicesEnd = Z
+index-count (IndicesBind _ rest) = S (index-count rest)
+
+rename-indices : Ren n m → IndexTelescope n → IndexTelescope m
+rename-indices _ IndicesEnd = IndicesEnd
+rename-indices ρ (IndicesBind p rest) =
+  IndicesBind (rename-parameter ρ p)
+              (rename-indices (lift-renaming ρ) rest)
+
+substitute-indices : Sub n m → IndexTelescope n → IndexTelescope m
+substitute-indices _ IndicesEnd = IndicesEnd
+substitute-indices σ (IndicesBind p rest) =
+  IndicesBind (substitute-parameter σ p)
+              (substitute-indices (lift σ) rest)
+
+| Indexed families require proof-producing index argument checking and
+| equality transport under constructor fields. We do not grant it simply
+| because two raw index terms happen to normalize to similar syntax.
+data IndexedFormationObligation :: Signature k → DataFamily n → Set
+  IndexedObligation : ParameterFormation Σ Γ family →
+                      (indices : IndexTelescope n) →
+                      IndexedFormationObligation Σ family
+
+| The current executable fragment is intentionally non-indexed. It still
+| supports structural recursion on the family itself; recursive constructors
+| must NOT be rejected merely because the family is not in ordinary Σ.
+
+
+;;; V. Executable shape checks for dependent index spines
+
+| Arity alone never establishes that an index is well typed. This GADT
+| preserves the precise original telescope and supplied index list.
+data IndexShape :: IndexTelescope n → List (Term n) → Set
+  ShapeEnd  : IndexShape IndicesEnd []
+  ShapeBind : IndexShape (substitute-indices (single n x) rest) xs →
+              IndexShape (IndicesBind p rest) (x ∷ xs)
+
+data IndexShapeError :: Set
+  IndexShapeShort : IndexShapeError
+  IndexShapeLong  : IndexShapeError
+
+check-index-shape : (Δ : IndexTelescope n) → (xs : List (Term n)) →
+                    Either IndexShapeError (IndexShape Δ xs)
+check-index-shape IndicesEnd [] = Right ShapeEnd
+check-index-shape IndicesEnd (_ ∷ _) = Left IndexShapeLong
+check-index-shape (IndicesBind _ _) [] = Left IndexShapeShort
+check-index-shape (IndicesBind p rest) (x ∷ xs) =
+  check-index-shape (substitute-indices (single n x) rest) xs
+    | Left err → Left err
+    | Right rest-proof → Right (ShapeBind rest-proof)
+
+| The full type of an indexed family is a Π telescope ending in a universe.
+| This is structural syntax formation only, not a proof of sort derivability.
+index-family-type : IndexTelescope n → Term n → Term n
+index-family-type IndicesEnd result = result
+index-family-type (IndicesBind p rest) result =
+  Pi (parameter-type p)
+    (index-family-type rest (weaken n result))

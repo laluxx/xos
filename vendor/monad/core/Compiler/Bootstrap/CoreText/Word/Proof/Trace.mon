@@ -1,0 +1,269 @@
+;;; Trace.mon --- Source-derived call-stack trace validator for Unit programs
+:author Laluxx
+:version 0.21.0
+:keywords compiler operational-semantics callstack simulation closed-world
+
+;;; Commentary:
+|
+| A bounded successful RuntimeHIR evaluation is easier to fake than a
+| source-derived call stack. This checker reads the sequence of ClosedEvent
+| observations from Cycle 17 independently of the RuntimeHIR evaluator.
+| It uses original source functions, their static call order, and the Unit
+| logical relation. It rejects events with inconsistent owner, nesting,
+| return value, ABI, block number, or an unconsumed source call occurrence.
+|
+| Every activation has one entry block (zero), one entry VisitedBlock event,
+| and a finite source-directed sequence of HCall occurrences. Each callee
+| must finish and yield related word zero before its caller can proceed.
+| Execution failure or exhausted fuel is not a valid completed trace.
+
+;;; Code:
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Bootstrap.Interface
+import Compiler.Bootstrap.ObjectLink
+import Compiler.Bootstrap.Execution.Model
+import Compiler.Bootstrap.Execution.World
+import Compiler.Bootstrap.Execution.Step
+import Compiler.Bootstrap.Execution.Trace
+import Compiler.Semantics.Word.Canonical
+import Compiler.Bootstrap.CoreText.Word.Model
+import Compiler.Bootstrap.CoreText.Word.Audit
+
+module Compiler.Bootstrap.CoreText.Word.Proof.Trace where
+
+
+;;; I. Source-derived trace frames make unconsumed calls observable
+
+record UnitTraceFrame : Set where
+  constructor UnitFrame
+  field
+    owner         : String
+    pending-calls : List String
+    visited-entry : Bool
+
+record UnitTraceState : Set where
+  constructor TraceState
+  field
+    active        : UnitTraceFrame
+    suspended     : List UnitTraceFrame
+    event-count   : Nat
+    call-count    : Nat
+    returned      : Bool
+
+record UnitTraceSummary : Set where
+  constructor UnitTrace
+  field
+    entry         : String
+    entered-calls : Nat
+    total-events  : Nat
+    final-word    : Int
+
+
+data UnitTraceError :: Set
+  TraceSourceRejected : UnitWordError → UnitTraceError
+  TraceUnknownOwner : String → UnitTraceError
+  TraceUnexpectedEvent : String → UnitTraceError
+  TraceWrongCall : String → String → UnitTraceError
+  TraceWrongDepth : String → Nat → Nat → UnitTraceError
+  TraceWrongResult : String → UnitTraceError
+  TraceBadArguments : String → UnitTraceError
+  TraceIncompleteFrame : String → UnitTraceError
+  TraceUnexpectedExit : String → UnitTraceError
+  TraceClosedExecutionFailed : ClosedExecutionError → UnitTraceError
+  TraceFuelNotCompleted : UnitTraceError
+
+
+;;; II. Only canonical zero-valued Signed64 inputs represent source Unit
+
+unit-typed-word? : TypedWord → Bool
+unit-typed-word? word =
+  runtime-type=? (typed-kind word) Signed64 and
+  word-equal? (typed-bits word) word-zero
+
+unit-typed-words? : List TypedWord → Bool
+unit-typed-words? [] = True
+unit-typed-words? (first ∷ rest) =
+  unit-typed-word? first and unit-typed-words? rest
+
+unit-trace-owner-equal? : String → UnitTraceFrame → Bool
+unit-trace-owner-equal? name frame =
+  primStringEquality name (UnitTraceFrame.owner frame)
+
+unit-frame-from-source : String → UnitWordProgram →
+  Either UnitTraceError UnitTraceFrame
+unit-frame-from-source name source =
+  find-unit name (manifest-units (UnitWordProgram.runtime-manifest source))
+    | Nothing = Left (TraceUnknownOwner name)
+    | Just function = Right
+        (UnitFrame name (source-function-calls (unit-source function)) False)
+
+
+;;; III. Entering a source call consumes exactly one pending HCall
+
+unit-enter-event : UnitWordProgram → UnitTraceState →
+  String → String → Nat → List TypedWord →
+  Either UnitTraceError UnitTraceState
+unit-enter-event source (TraceState active suspended events calls returned)
+  caller callee depth arguments =
+  if returned or not (unit-trace-owner-equal? caller active and
+                      UnitTraceFrame.visited-entry active)
+  then Left (TraceUnexpectedEvent caller)
+  else UnitTraceFrame.pending-calls active
+    | [] = Left (TraceWrongCall caller callee)
+    | expected ∷ remaining =
+        if not (primStringEquality expected callee)
+        then Left (TraceWrongCall expected callee)
+        else if not (depth == S (length suspended))
+             then Left (TraceWrongDepth callee (S (length suspended)) depth)
+             else if not (unit-typed-words? arguments)
+                  then Left (TraceBadArguments callee)
+                  else unit-frame-from-source callee source
+                    | Left error = Left error
+                    | Right calleeFrame =
+                        find-unit callee (manifest-units
+                          (UnitWordProgram.runtime-manifest source))
+                          | Nothing = Left (TraceUnknownOwner callee)
+                          | Just provider =
+                              if not (length (unit-parameters provider) ==
+                                      length arguments)
+                              then Left (TraceBadArguments callee)
+                              else let callerFrame =
+                                   UnitFrame caller remaining True in
+                                   Right (TraceState calleeFrame
+                                     (callerFrame ∷ suspended)
+                                     (S events) (S calls) False)
+
+
+;;; IV. Return checks the callee, caller, stack depth, and machine word
+
+unit-return-event : UnitTraceState → String → String → Nat → TypedWord →
+  Either UnitTraceError UnitTraceState
+unit-return-event (TraceState active suspended events calls done)
+  caller callee depth value =
+  if done or not (unit-trace-owner-equal? callee active and
+                  UnitTraceFrame.visited-entry active and
+                  unit-typed-word? value)
+  then Left (TraceWrongResult callee)
+  else if not (length (UnitTraceFrame.pending-calls active) == 0)
+       then Left (TraceIncompleteFrame callee)
+       else suspended
+         | [] = Left (TraceWrongDepth callee 1 depth)
+         | parent ∷ older =
+             if not (unit-trace-owner-equal? caller parent)
+             then Left (TraceWrongCall (UnitTraceFrame.owner parent) caller)
+             else if not (depth == length older)
+                  then Left (TraceWrongDepth callee (length older) depth)
+                  else Right (TraceState parent older (S events) calls False)
+
+
+;;; V. The restricted fragment has exactly one visited basic block
+
+unit-visit-event : UnitTraceState → String → Nat → Nat →
+  Either UnitTraceError UnitTraceState
+unit-visit-event (TraceState active suspended events calls done)
+  owner block depth =
+  if done or not (unit-trace-owner-equal? owner active)
+  then Left (TraceUnexpectedEvent owner)
+  else if not (block == 0 and depth == length suspended)
+       then Left (TraceWrongDepth owner (length suspended) depth)
+       else if UnitTraceFrame.visited-entry active
+            then Left (TraceUnexpectedEvent owner)
+            else Right (TraceState
+              (UnitFrame owner (UnitTraceFrame.pending-calls active) True)
+              suspended (S events) calls False)
+
+
+;;; VI. A complete normal exit must occur at the top-level frame
+
+unit-finish-event : UnitTraceState → String → TypedWord →
+  Either UnitTraceError UnitTraceState
+unit-finish-event (TraceState active suspended events calls done)
+  owner value =
+  if done or not (unit-trace-owner-equal? owner active and
+                  unit-typed-word? value and
+                  UnitTraceFrame.visited-entry active)
+  then Left (TraceWrongResult owner)
+  else if not (length suspended == 0 and
+               length (UnitTraceFrame.pending-calls active) == 0)
+       then Left (TraceIncompleteFrame owner)
+       else Right (TraceState active [] (S events) calls True)
+
+
+;;; VII. The trace validator does not evaluate or synthesize target events
+
+unit-consume-event : UnitWordProgram → UnitTraceState → ClosedEvent →
+  Either UnitTraceError UnitTraceState
+unit-consume-event source state (EnteredFunction caller callee depth args) =
+  unit-enter-event source state caller callee depth args
+unit-consume-event _ state (ReturnedFunction caller callee depth word) =
+  unit-return-event state caller callee depth word
+unit-consume-event _ state (VisitedBlock owner block depth) =
+  unit-visit-event state owner block depth
+unit-consume-event _ state (FinishedFunction owner word) =
+  unit-finish-event state owner word
+unit-consume-event _ _ (TrappedFunction owner _) =
+  Left (TraceUnexpectedExit owner)
+
+unit-consume-events : UnitWordProgram → UnitTraceState → List ClosedEvent →
+  Either UnitTraceError UnitTraceState
+unit-consume-events _ state [] = Right state
+unit-consume-events source state (first ∷ rest) =
+  unit-consume-event source state first
+    | Left error = Left error
+    | Right after = unit-consume-events source after rest
+
+
+;;; VIII. Result cannot be obtained from a prefix, trap, or absent finish
+
+verify-unit-trace : UnitWordProgram → String → ClosedOutcome →
+  Either UnitTraceError UnitTraceSummary
+verify-unit-trace source entry (ClosedTrapped _ _ _) =
+  Left (TraceUnexpectedExit entry)
+verify-unit-trace source entry (ClosedReturned word events steps) =
+  unit-frame-from-source entry source
+    | Left error = Left error
+    | Right initial =
+        unit-consume-events source (TraceState initial [] 0 0 False) events
+          | Left error = Left error
+          | Right result =
+              if not (UnitTraceState.returned result and
+                      unit-typed-word? word and
+                      UnitTraceState.event-count result == length events)
+              then Left TraceFuelNotCompleted
+              else Right (UnitTrace entry
+                     (UnitTraceState.call-count result)
+                     (UnitTraceState.event-count result) 0)
+
+
+;;; IX. Run through the actual closed-world interpreter, then check its trace
+
+observe-and-verify-unit-trace : Nat → Nat → UnitWordProgram → String →
+  Either UnitTraceError UnitTraceSummary
+observe-and-verify-unit-trace coreFuel runtimeFuel source entry =
+  check-word-program coreFuel source
+    | Left error = Left (TraceSourceRejected error)
+    | Right _ =
+        execute-closed-entry runtimeFuel
+          (UnitWordProgram.runtime-manifest source) entry
+          | Left error = Left (TraceClosedExecutionFailed error)
+          | Right outcome =
+              replay-closed-entry runtimeFuel
+                (UnitWordProgram.runtime-manifest source) entry outcome
+                | Left error = Left (TraceClosedExecutionFailed error)
+                | Right replayed = verify-unit-trace source entry replayed
+
+
+;;; X. A trace certificate is a checked finite execution, not bisimulation
+|
+| Proving all source reductions are simulated by x86 transitions requires
+| an induction/coinduction argument over all potential source computations.
+| This deterministic finite trace is useful as a test oracle and an
+| auditable link between static call occurrences and executed call events;
+| it does not discharge general semantic preservation.

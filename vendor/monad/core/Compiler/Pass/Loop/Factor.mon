@@ -1,0 +1,141 @@
+;;; Factor.mon --- Constructing typed adapters without changing original computations
+
+:author   Laluxx
+:version  0.28.0
+:keywords compiler edge splitting block arguments freshness SSA construction
+
+;;; Commentary:
+
+ The producer implements a push-forward of a family of incoming argument
+ vectors. It leaves their evaluation in the original lexical scope and
+ redirects their destinations. The adapter's binders reproduce the
+ destination telescope, and its jump forwards each binder exactly once,
+ in positional order. Duplicate input values and heterogeneous types
+ remain legal; the adapter neither sorts nor deduplicates arguments.
+
+ Block and local identifiers occupy distinct nominal namespaces. We choose
+ one greater than the maximum used identifier in each namespace, then
+ allocate consecutive fresh locals. The search does not allocate an array
+ indexed by the maximum label. Arithmetic on very large identifiers may
+ still be expensive in a unary implementation of Nat.
+
+ The proposal is not authoritative. The independent verifier inspects
+ freshness, signature, body identity, edge selection and the adapter
+ relation directly, without calling these construction functions.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Pass.Loop.Contract
+
+module Compiler.Pass.Loop.Factor where
+
+
+;;; I. Allocate in disjoint nominal namespaces
+
+
+next-label : Nat → Nat → Nat
+next-label current used =
+  (used < current)
+    | True = current
+    | False = S used
+
+
+fresh-block-label : Nat → List RuntimeBlock → BlockId
+fresh-block-label current [] = current
+fresh-block-label current (block ∷ rest) =
+  fresh-block-label (next-label current (runtime-block-name block)) rest
+
+
+fresh-local-label : Nat → List RuntimeBinder → LocalId
+fresh-local-label current [] = current
+fresh-local-label current (binder ∷ rest) =
+  fresh-local-label (next-label current (binder-identity binder)) rest
+
+
+fresh-telescope : LocalId → List RuntimeBinder → List RuntimeBinder
+fresh-telescope _ [] = []
+fresh-telescope name (binder ∷ rest) =
+  RuntimeBind name (binder-representation binder) ∷
+  fresh-telescope (S name) rest
+
+
+forward-telescope : List RuntimeBinder → List RuntimeAtom
+forward-telescope [] = []
+forward-telescope (binder ∷ rest) =
+  LocalAtom (binder-identity binder) ∷ forward-telescope rest
+
+
+;;; II. Redirect only the chosen occurrences; never alter their payload
+
+
+factor-target : BlockId → BlockId → RuntimeTarget → RuntimeTarget
+factor-target destination adapter (HTarget target arguments) =
+  nat-equal? destination target
+    | True = HTarget adapter arguments
+    | False = HTarget target arguments
+
+
+factor-terminal : BlockId → BlockId → RuntimeTerminator → RuntimeTerminator
+factor-terminal destination adapter (HJump target) =
+  HJump (factor-target destination adapter target)
+factor-terminal destination adapter (HBranch test yes no) =
+  HBranch test (factor-target destination adapter yes)
+    (factor-target destination adapter no)
+factor-terminal _ _ terminal = terminal
+
+
+factor-block : BlockId → List BlockId → BlockId → RuntimeBlock → RuntimeBlock
+factor-block destination owners adapter (HBlock name formals body terminal) =
+  _∈?_ name owners
+    | True = HBlock name formals body (factor-terminal destination adapter terminal)
+    | False = HBlock name formals body terminal
+
+
+factor-blocks : BlockId → List BlockId → BlockId → List RuntimeBlock → List RuntimeBlock
+factor-blocks _ _ _ [] = []
+factor-blocks destination owners adapter (block ∷ rest) =
+  factor-block destination owners adapter block ∷
+  factor-blocks destination owners adapter rest
+
+
+;;; III. Materialize a single silent adapter at the end of the inventory
+
+
+append-adapter : RuntimeFunction → BlockId → List BlockId → BlockId →
+                 List RuntimeBinder → RuntimeFunction
+append-adapter (HFunction name entry parameters foreigns result blocks)
+  destination owners adapter formals =
+    HFunction name entry parameters foreigns result
+      (_++_ (factor-blocks destination owners adapter blocks)
+        [HBlock adapter formals [] (HJump (HTarget destination (forward-telescope formals)))])
+
+
+propose-factor : RuntimeFunction → BlockId → List BlockId → Maybe BoundaryProposal
+propose-factor source destination owners =
+  find-runtime-block destination (runtime-blocks source)
+    | Nothing = Nothing
+    | Just target =
+        Just (construct-factor source destination owners target)
+
+
+construct-factor : RuntimeFunction → BlockId → List BlockId → RuntimeBlock → BoundaryProposal
+construct-factor source destination owners target =
+  construct-at source destination owners
+    (fresh-block-label 0 (runtime-blocks source))
+    (fresh-telescope (fresh-local-label 0 (runtime-all-binders (runtime-blocks source)))
+      (runtime-block-parameters target))
+
+
+construct-at : RuntimeFunction → BlockId → List BlockId → BlockId →
+               List RuntimeBinder → BoundaryProposal
+construct-at source destination owners adapter formals =
+  BoundaryCandidate (FactorEdges destination owners adapter)
+    (append-adapter source destination owners adapter formals)

@@ -1,0 +1,149 @@
+;;; Representation.mon --- Independent word-frame/array-layout relation
+
+:author Laluxx
+:version 0.10.0
+:keywords CakeML word_to_stackProof frame relation identity permutation
+
+;;; Commentary:
+
+| No dependency on Compiler.Pass.WordToStack.Layout or its sorter.
+| A candidate layout is valid iff every live word has exactly one cell,
+| ordered increasingly, and each cell has the number of smaller live words
+| as its offset. This defines a bijection between the original finite live
+| cutset and a dense interval [0, length cutset). The caller's return binder
+| is not part of this relation; it is installed only on return.
+|
+| The relation is executable and finite. It is not a proof that pointer
+| bitmaps, moving GC, concrete stack pointer arithmetic or an ABI are safe.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.WordRecursive
+import Compiler.IR.StackRecursive
+
+module Compiler.Proof.WordToStack.Representation where
+
+
+;;; I. Independent strict order and finite membership
+
+stack-proof-less : Nat → Nat → Bool
+stack-proof-less Z Z = False
+stack-proof-less Z (S _) = True
+stack-proof-less (S _) Z = False
+stack-proof-less (S a) (S b) = stack-proof-less a b
+
+
+stack-proof-has : WordSlot → List WordSlot → Bool
+stack-proof-has _ [] = False
+stack-proof-has slot (x ∷ xs) =
+  nat-equal? slot x or stack-proof-has slot xs
+
+
+stack-proof-unique : List WordSlot → Bool
+stack-proof-unique [] = True
+stack-proof-unique (x ∷ xs) =
+  not (stack-proof-has x xs) and stack-proof-unique xs
+
+
+stack-proof-below : WordSlot → List WordSlot → Nat
+stack-proof-below _ [] = 0
+stack-proof-below slot (x ∷ xs) =
+  if stack-proof-less x slot
+  then S (stack-proof-below slot xs)
+  else stack-proof-below slot xs
+
+
+stack-proof-exactly : List WordSlot → List WordSlot → Bool
+stack-proof-exactly [] [] = True
+stack-proof-exactly (first ∷ rest) target =
+  stack-proof-has first target and
+  stack-proof-exactly rest (stack-proof-without first target)
+stack-proof-exactly _ _ = False
+
+
+stack-proof-without : WordSlot → List WordSlot → List WordSlot
+stack-proof-without _ [] = []
+stack-proof-without word (first ∷ rest) =
+  if nat-equal? word first then rest
+  else first ∷ stack-proof-without word rest
+
+
+;;; II. Dense offsets are determined by the source, not the candidate
+
+stack-proof-locations : List WordSlot → Nat →
+                        List StackLocation → Bool
+stack-proof-locations _ _ [] = True
+stack-proof-locations cutset index (StackAt word offset ∷ rest) =
+  stack-proof-has word cutset and
+  nat-equal? index offset and
+  nat-equal? offset (stack-proof-below word cutset) and
+  stack-proof-locations cutset (S index) rest
+
+
+stack-proof-layout : List WordSlot → StackLayout → Bool
+stack-proof-layout cutset (StackSlots count entries) =
+  stack-proof-unique cutset and
+  nat-equal? count (length cutset) and
+  nat-equal? count (length entries) and
+  stack-proof-exactly cutset (stack-location-words entries) and
+  stack-proof-locations cutset 0 entries
+
+
+stack-proof-size : List WordSlot → StackLayout → Bool
+stack-proof-size source layout =
+  stack-proof-layout source layout and
+  nat-equal? (stack-layout-size layout) (length source)
+
+
+stack-proof-offset : WordSlot → StackLayout → Maybe StackOffset
+stack-proof-offset _ (StackSlots _ []) = Nothing
+stack-proof-offset slot (StackSlots capacity (StackAt word index ∷ rest)) =
+  if nat-equal? slot word then Just index
+  else stack-proof-offset slot (StackSlots capacity rest)
+
+
+stack-proof-indexed? : WordSlot → List WordSlot → StackLayout → Bool
+stack-proof-indexed? slot source layout =
+  stack-proof-indexed-present? (stack-proof-has slot source)
+    (stack-proof-offset slot layout) (stack-proof-below slot source)
+
+stack-proof-indexed-present? : Bool → Maybe StackOffset → Nat → Bool
+stack-proof-indexed-present? False _ _ = True
+stack-proof-indexed-present? True offset expected =
+  stack-proof-indexed-location offset expected
+
+stack-proof-indexed-location : Maybe StackOffset → Nat → Bool
+stack-proof-indexed-location Nothing _ = False
+stack-proof-indexed-location (Just index) expected =
+  nat-equal? index expected
+
+
+;;; III. Frame relation is invariant under source cutset permutation
+
+stack-proof-source-order-independent : List WordSlot →
+                                       List WordSlot → StackLayout → Bool
+stack-proof-source-order-independent first second layout =
+  stack-proof-exactly first second and
+  stack-proof-layout first layout and stack-proof-layout second layout
+
+
+stack-proof-no-reserved : StackLayout → Bool
+stack-proof-no-reserved (StackSlots _ entries) =
+  stack-proof-entries-unreserved entries
+
+
+stack-proof-entries-unreserved : List StackLocation → Bool
+stack-proof-entries-unreserved [] = True
+stack-proof-entries-unreserved (StackAt slot _ ∷ rest) =
+  not (nat-equal? slot 0) and not (nat-equal? slot 1) and
+  stack-proof-entries-unreserved rest
+
+
+stack-proof-valid-call : List WordSlot → StackLayout → Bool
+stack-proof-valid-call cutset layout =
+  stack-proof-layout cutset layout and stack-proof-no-reserved layout

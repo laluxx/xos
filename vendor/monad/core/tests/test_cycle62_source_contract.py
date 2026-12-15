@@ -1,0 +1,35 @@
+"""Non-authoritative source contracts: native global reuse and explicit limits."""
+from pathlib import Path
+import unittest
+P=Path(__file__).resolve().parent.parent
+K=(P/'Syntax/Agda/native/independent_kernel.cpp').read_text()
+S=(P/'Syntax/Agda/native/session_signature_kernel.cpp').read_text()
+M=(P/'Syntax/Agda/GlobalReferences.mon').read_text()
+D=(P/'docs/Cycle62-Agda-Global-Dependency-Contract.org').read_text()
+class Contract(unittest.TestCase):
+    def test_01_global_node(self):self.assertIn('{"Global",{"origin"}}',K)
+    def test_02_owned_table(self):self.assertIn('static const KernelGlobals* active_globals',K)
+    def test_03_refuse_unbound_global(self):self.assertIn('global reference requires a native-owned signature',K)
+    def test_04_no_frontend_type(self):self.assertIn('return resolve_global(txt(child(t,"origin"))).type',K)
+    def test_05_owned_policy(self):self.assertIn('global.transparent?norm(global.body,n):t',K)
+    def test_06_scoped_closure(self):self.assertIn('close_global_type(const Context& ctx',S)
+    def test_07_dependent_binders(self):self.assertIn('close_global_body(const Context& ctx',S)
+    def test_08_atomic_staging(self):self.assertIn('KernelGlobals staged_globals=session.globals',S)
+    def test_09_native_recheck(self):self.assertIn('check(m.ctx,body,ty);',S)
+    def test_10_dependency_scan(self):self.assertIn('collect_global_dependencies(entry.body,dependencies)',S)
+    def test_11_dependencies_precede_admission(self):self.assertLess(S.index('collect_global_dependencies(entry.body,dependencies)'),S.index('globals.emplace(entry.origin'))
+    def test_12_review_before_commit(self):self.assertLess(S.index('admit_into(staged,staged_globals,d);'),S.index('session.signature.swap(staged);'))
+    def test_13_global_commit_before_revision(self):self.assertLess(S.index('session.globals.swap(staged_globals);'),S.index('++session.revision;'))
+    def test_14_read_only_dag(self):self.assertIn('SESSION_GLOBAL_DAG_NOT_MONADC',S)
+    def test_15_no_trust_token(self):self.assertNotIn('MONADC_ACCEPTED',S)
+    def test_16_math_scope(self):self.assertIn('SCExpr',M) if 'SCExpr' in M else self.assertIn('de Bruijn',M)
+    def test_17_terminating_fragment(self):self.assertIn('no recursion or induction',M)
+    def test_18_core_reuse(self):self.assertIn('Logic.Derivation.ContextMorphisms',M)
+    def test_19_native_not_monadc(self):self.assertIn('NO production',M) if 'NO production' in M else self.assertIn('no production monadc',M)
+    def test_20_explicit_future(self):self.assertIn('Cycle 63',D)
+    def test_21_actual_agda_candidate(self):self.assertTrue((P/'proofs/Cycle62/TopologicalAdmission.agda').exists())
+    def test_22_research(self):self.assertIn('agda-core',D)
+    def test_23_no_postulates(self):self.assertNotIn('postulate', (P/'proofs/Cycle62/TopologicalAdmission.agda').read_text())
+    def test_24_global_closed_type(self):self.assertIn('Π Δ . T',D)
+
+if __name__=='__main__':unittest.main()

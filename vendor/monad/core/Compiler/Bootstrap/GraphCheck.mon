@@ -1,0 +1,196 @@
+;;; GraphCheck.mon --- Independent recursive-call dependency and cycle witness
+
+:author Laluxx
+:version 0.14.0
+:keywords CakeML self-hosting dependency cycle witness graph reachability
+
+;;; Commentary:
+
+| The stable scheduler returns its remaining blocked nodes on failure, but
+| those nodes do not necessarily all belong to one strongly connected
+| component. This module computes an actual path with a repeated vertex
+| and separately checks EACH edge against the source-derived link graph.
+| Such a witness is more precise than mislabeling every blocked unit cyclic.
+|
+| Recursive compilation of full Monad needs SCC-aware lowering and direct
+| intra-SCC symbol management. The present DAG rule is deliberately a
+| restriction, and its explicit witness tells the next cycle where it is.
+| This is executable bounded DFS, not an inductive proof of all cycles.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.Bootstrap.Interface
+import Compiler.Bootstrap.Resolve
+
+module Compiler.Bootstrap.GraphCheck where
+
+
+;;; I. Source-indexed concrete path, with its own validation
+
+data ImportCycle :: Set
+  RepeatedImportPath : List String → ImportCycle
+
+
+cycle-path : ImportCycle → List String
+cycle-path (RepeatedImportPath path) = path
+
+
+last-path-name : List String → Maybe String
+last-path-name [] = Nothing
+last-path-name (module-name ∷ []) = Just module-name
+last-path-name (_ ∷ rest) = last-path-name rest
+
+
+path-except-last : List String → List String
+path-except-last [] = []
+path-except-last (_ ∷ []) = []
+path-except-last (module-name ∷ rest) =
+  module-name ∷ path-except-last rest
+
+
+path-repeats-end? : List String → Bool
+path-repeats-end? path =
+  last-path-name path
+    | Nothing = False
+    | Just last = name-member? last (path-except-last path)
+
+
+is-internal-edge? : List ResolvedImport → String → String → Bool
+is-internal-edge? [] _ _ = False
+is-internal-edge? (InternalLink caller provider _ ∷ rest) from target =
+  (primStringEquality caller from and primStringEquality provider target) or
+  is-internal-edge? rest from target
+is-internal-edge? (HostLink _ _ _ ∷ rest) from target =
+  is-internal-edge? rest from target
+
+
+all-path-edges? : List ResolvedImport → List String → Bool
+all-path-edges? _ [] = True
+all-path-edges? edges (from ∷ rest) =
+  all-path-edges-after-first edges from rest
+
+all-path-edges-after-first : List ResolvedImport → String →
+                             List String → Bool
+all-path-edges-after-first _ _ [] = True
+all-path-edges-after-first edges from (to ∷ rest) =
+  is-internal-edge? edges from to and
+  all-path-edges? edges (to ∷ rest)
+
+
+cycle-witness-valid? : ResolvedBootstrap → ImportCycle → Bool
+cycle-witness-valid? resolved (RepeatedImportPath path) =
+  path-repeats-end? path and
+  all-path-edges? (resolved-links resolved) path
+
+
+;;; II. Fuel-bounded DFS reports a real repeated path, never a guess
+
+visit-dependencies : Nat → ResolvedBootstrap → List String →
+                     List String → Maybe ImportCycle
+visit-dependencies _ _ [] _ = Nothing
+visit-dependencies fuel resolved (neighbor ∷ others) ancestors =
+  visit-import fuel resolved neighbor ancestors
+    | Just cycle = Just cycle
+    | Nothing = visit-dependencies fuel resolved others ancestors
+
+
+visit-import : Nat → ResolvedBootstrap → String → List String →
+               Maybe ImportCycle
+visit-import Z _ _ _ = Nothing
+visit-import (S fuel) resolved module-name ancestors =
+  if name-member? module-name ancestors
+  then Just (RepeatedImportPath (_++_ ancestors [module-name]))
+  else visit-dependencies fuel resolved
+         (internal-dependencies module-name (resolved-links resolved))
+         (_++_ ancestors [module-name])
+
+
+scan-cycles : Nat → ResolvedBootstrap → List BootstrapUnit →
+              Maybe ImportCycle
+scan-cycles _ _ [] = Nothing
+scan-cycles fuel resolved (unit ∷ rest) =
+  visit-import fuel resolved (unit-name unit) []
+    | Just cycle = Just cycle
+    | Nothing = scan-cycles fuel resolved rest
+
+
+find-import-cycle : ResolvedBootstrap → Maybe ImportCycle
+find-import-cycle resolved =
+  scan-cycles (S (length (manifest-units (resolved-original resolved))))
+    resolved (manifest-units (resolved-original resolved))
+
+
+;;; III. A separate soundness check for the machine-produced witness
+
+checked-import-cycle : ResolvedBootstrap → Maybe ImportCycle
+checked-import-cycle resolved =
+  find-import-cycle resolved
+    | Nothing = Nothing
+    | Just cycle =
+        if cycle-witness-valid? resolved cycle
+        then Just cycle
+        else Nothing
+
+
+;;; IV. Reachability closure records transitive, not merely direct imports
+
+new-dependencies : List String → List String → List String
+new-dependencies [] _ = []
+new-dependencies (dep ∷ rest) seen =
+  if name-member? dep seen
+  then new-dependencies rest seen
+  else dep ∷ new-dependencies rest (dep ∷ seen)
+
+
+insert-unseen : List String → List String → List String
+insert-unseen [] known = known
+insert-unseen (module-name ∷ rest) known =
+  if name-member? module-name known
+  then insert-unseen rest known
+  else insert-unseen rest (module-name ∷ known)
+
+
+reachable-imports : Nat → ResolvedBootstrap → List String →
+                    List String → List String
+reachable-imports Z _ _ seen = seen
+reachable-imports (S fuel) _ [] seen = seen
+reachable-imports (S fuel) resolved (current ∷ pending) seen =
+  if name-member? current seen
+  then reachable-imports fuel resolved pending seen
+  else reachable-imports fuel resolved
+         (_++_ pending
+            (internal-dependencies current (resolved-links resolved)))
+         (current ∷ seen)
+
+
+transitive-import-owners : ResolvedBootstrap → BootstrapUnit → List String
+transitive-import-owners resolved unit =
+  reachable-imports
+    (S ((length (manifest-units (resolved-original resolved)) + 1) *
+         (length (resolved-links resolved) + 1)))
+    resolved (dependencies-of resolved unit) []
+
+
+;;; V. Cycle diagnostics have a source-visible concrete witness
+
+data GraphDiagnostic :: Set
+  AcyclicGraph : GraphDiagnostic
+  CycleFound : ImportCycle → GraphDiagnostic
+  GraphCannotResolve : BootstrapResolutionError → GraphDiagnostic
+
+
+diagnose-bootstrap-graph : BootstrapManifest → GraphDiagnostic
+diagnose-bootstrap-graph manifest =
+  resolve-bootstrap manifest
+    | Left err = GraphCannotResolve err
+    | Right resolved =
+        checked-import-cycle resolved
+          | Nothing = AcyclicGraph
+          | Just cycle = CycleFound cycle

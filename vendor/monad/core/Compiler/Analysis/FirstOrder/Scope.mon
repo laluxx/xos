@@ -1,0 +1,235 @@
+;;; Scope.mon --- Independent checking of first-order environment ownership
+
+:author Laluxx
+:version 0.4.0
+:keywords first-order closure representation typed environments validation
+
+;;; Commentary:
+
+| This module checks the intermediate representation as if it were supplied
+| by an adversary. It does not import the producer or accept private proof
+| constructors as trusted. Every layout matches a code declaration, and
+| every environment record has precisely the declared typed slots.
+|
+| Calls use a previously defined environment and explicitly name its code.
+| Hence neither a forged code pointer nor an environment of another type
+| can silently change the target. There is no raw pointer arithmetic.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.IR.FirstOrder
+import Compiler.Analysis.Closure.Scope
+import Compiler.Analysis.Validate.RuntimeHIR
+
+module Compiler.Analysis.FirstOrder.Scope where
+
+
+;;; I. Shape validation from declaration-derived type sequences
+
+expected-field-offset-valid? : Nat → RuntimeType → EnvironmentField → Bool
+expected-field-offset-valid? position typ (EnvField index offset actual) = and (nat-equal? index position) (and (nat-equal? offset (nat-mul 8 position)) (runtime-type=? typ actual))
+
+expected-field-offsets? : Nat → List RuntimeType →
+                          List EnvironmentField → Bool
+expected-field-offsets? _ [] [] = True
+expected-field-offsets? position (typ ∷ rest) (field ∷ others) =
+  and (expected-field-offset-valid? position typ field) (expected-field-offsets? (S position) rest others)
+expected-field-offsets? _ _ _ = False
+
+first-types-identical? : List RuntimeType → List RuntimeType → Bool
+first-types-identical? [] [] = True
+first-types-identical? (a ∷ rest) (b ∷ others) =
+  runtime-type=? a b and first-types-identical? rest others
+first-types-identical? _ _ = False
+
+first-code-layout-valid? : FirstOrderCode → EnvironmentLayout → Bool
+first-code-layout-valid? code layout =
+  nat-equal? (first-code-id code) (layout-owner layout) and
+  expected-field-offsets? 0
+    (closure-formal-representations (first-code-captures code))
+    (layout-fields layout) and
+  first-types-identical?
+    (closure-formal-representations (first-code-arguments code))
+    (layout-arguments layout) and
+  runtime-type=? (first-code-result code) (layout-result layout)
+
+first-declaration-valid? : List RuntimeForeign → FirstOrderCode → Bool
+first-declaration-valid? foreigns code =
+  closure-parameters-unique? (first-code-formals code) and
+  closure-binders-unique? (runtime-instruction-binders (first-code-body code)) and
+  runtime-instructions-valid? (first-code-formals code) foreigns []
+    (first-code-body code) and
+  runtime-atom-has-type?
+    (first-code-formals code)
+    (runtime-instruction-binders (first-code-body code))
+    (first-code-result code) (first-code-return code)
+
+all-first-declarations-valid? : List RuntimeForeign →
+                                List FirstOrderCode → Bool
+all-first-declarations-valid? _ [] = True
+all-first-declarations-valid? foreigns (code ∷ rest) =
+  first-declaration-valid? foreigns code and
+  all-first-declarations-valid? foreigns rest
+
+layouts-cover-declarations? : List FirstOrderCode →
+                              List EnvironmentLayout → Bool
+layouts-cover-declarations? [] [] = True
+layouts-cover-declarations? (code ∷ rest) (layout ∷ others) =
+  first-code-layout-valid? code layout and
+  layouts-cover-declarations? rest others
+layouts-cover-declarations? _ _ = False
+
+
+;;; II. Typed environment records and exact call-target evidence
+
+data FirstOrderScope :: Set
+  FirstScope : List RuntimeBinder → List FirstOrderEnvironment →
+               FirstOrderScope
+
+first-scope-locals : FirstOrderScope → List RuntimeBinder
+first-scope-locals (FirstScope locals _) = locals
+
+first-scope-environments : FirstOrderScope → List FirstOrderEnvironment
+first-scope-environments (FirstScope _ environments) = environments
+
+append-scope-local : RuntimeBinder → FirstOrderScope → FirstOrderScope
+append-scope-local binder (FirstScope locals environments) =
+  FirstScope (binder ∷ locals) environments
+
+append-scope-environment : FirstOrderEnvironment → FirstOrderScope →
+                           FirstOrderScope
+append-scope-environment environment (FirstScope locals environments) =
+  FirstScope locals (environment ∷ environments)
+
+first-environment-valid? : FirstOrderProgram → FirstOrderScope →
+                           FirstOrderEnvironment → Bool
+first-environment-valid? program scope environment =
+  find-layout (environment-code environment) (first-layouts program)
+    | Nothing = False
+    | Just layout =
+        runtime-atoms-have-types?
+          (first-parameters program) (first-scope-locals scope)
+          (layout-capture-types layout) (environment-values environment)
+
+first-call-layout-valid? : FirstOrderProgram → FirstOrderScope → RuntimeBinder → List RuntimeAtom → Maybe EnvironmentLayout → Bool
+first-call-layout-valid? _ _ _ _ Nothing = False
+first-call-layout-valid? program scope binder arguments (Just layout) =
+  runtime-type=? (binder-representation binder) (layout-result layout) and
+  runtime-atoms-have-types?
+    (first-parameters program) (first-scope-locals scope)
+    (layout-arguments layout) arguments
+
+first-call-code-valid? : Bool → FirstOrderProgram → FirstOrderScope → RuntimeBinder → CodeId → List RuntimeAtom → FirstOrderEnvironment → Bool
+first-call-code-valid? False _ _ _ _ _ _ = False
+first-call-code-valid? True program scope binder target-code arguments environment =
+  first-call-layout-valid? program scope binder arguments
+    (find-layout target-code (first-layouts program))
+
+first-call-environment-valid? : FirstOrderProgram → FirstOrderScope → RuntimeBinder → CodeId → List RuntimeAtom → Maybe FirstOrderEnvironment → Bool
+first-call-environment-valid? _ _ _ _ _ Nothing = False
+first-call-environment-valid? program scope binder target-code arguments (Just environment) =
+    first-call-code-valid?
+      (nat-equal? target-code (environment-code environment))
+      program scope binder target-code arguments environment
+
+first-call-valid? : FirstOrderProgram → FirstOrderScope → RuntimeBinder → CodeId → ClosureId → List RuntimeAtom → Bool
+first-call-valid? program scope binder target-code closure arguments = first-call-environment-valid? program scope binder target-code arguments (find-environment closure (first-scope-environments scope))
+
+
+environment-step-result : Bool → FirstOrderScope → FirstOrderEnvironment → Maybe FirstOrderScope
+environment-step-result False _ _ = Nothing
+environment-step-result True scope environment = Just (append-scope-environment environment scope)
+
+instruction-step-result : Bool → FirstOrderScope → FirstOrderStep → Maybe FirstOrderScope
+instruction-step-result False _ _ = Nothing
+instruction-step-result True scope (ExecuteWord instruction) = Just (append-scope-local (runtime-instruction-binder instruction) scope)
+instruction-step-result True _ _ = Nothing
+
+call-step-result : Bool → FirstOrderScope → RuntimeBinder → Maybe FirstOrderScope
+call-step-result False _ _ = Nothing
+call-step-result True scope binder = Just (append-scope-local binder scope)
+
+
+first-step-valid : FirstOrderProgram → FirstOrderScope → FirstOrderStep → Maybe FirstOrderScope
+first-step-valid program scope (DeclareEnvironment environment) =
+  environment-step-result
+    (first-environment-valid? program scope environment) scope environment
+first-step-valid program scope (ExecuteWord instruction) =
+  instruction-step-result
+    (runtime-instruction-valid?
+      (first-parameters program) (first-foreigns program)
+      (first-scope-locals scope) instruction)
+    scope (ExecuteWord instruction)
+first-step-valid program scope (InvokeFirstOrder binder code closure arguments) =
+  call-step-result
+    (first-call-valid? program scope binder code closure arguments)
+    scope binder
+
+first-steps-valid : FirstOrderProgram → FirstOrderScope →
+                    List FirstOrderStep → Maybe FirstOrderScope
+first-steps-valid _ scope [] = Just scope
+first-steps-valid program scope (step ∷ rest) =
+  first-step-valid program scope step
+    | Nothing = Nothing
+    | Just next = first-steps-valid program next rest
+
+
+;;; III. Full standalone first-order admission checks
+
+first-static-valid? : FirstOrderProgram → Bool
+first-static-valid? program =
+  closure-parameters-unique? (first-parameters program) and
+  runtime-foreign-names-unique? (first-foreigns program) and
+  closure-names-unique? (first-code-ids (first-codes program)) and
+  closure-names-unique? (layout-ids (first-layouts program)) and
+  closure-names-unique? (first-step-environment-ids (first-steps program)) and
+  closure-binders-unique? (first-step-binders (first-steps program)) and
+  layouts-cover-declarations? (first-codes program) (first-layouts program) and
+  all-first-declarations-valid? (first-foreigns program) (first-codes program)
+
+first-computation-valid? : FirstOrderProgram → Bool
+first-computation-valid? program =
+  first-steps-valid program (FirstScope [] []) (first-steps program)
+    | Nothing = False
+    | Just scope =
+        runtime-atom-has-type?
+          (first-parameters program) (first-scope-locals scope)
+          (first-result program) (first-return program)
+
+first-program-valid? : FirstOrderProgram → Bool
+first-program-valid? program =
+  first-static-valid? program and first-computation-valid? program
+
+
+data FirstOrderValidationError :: Set
+  InvalidFirstOrderLayout : FirstOrderValidationError
+  InvalidFirstOrderComputation : FirstOrderValidationError
+
+data ScopedFirstOrder :: Set
+  FirstOrderChecked : FirstOrderProgram → ScopedFirstOrder
+
+scoped-first-program : ScopedFirstOrder → FirstOrderProgram
+scoped-first-program (FirstOrderChecked program) = program
+
+admit-first-order : FirstOrderProgram →
+                    Either FirstOrderValidationError ScopedFirstOrder
+admit-first-order program
+  | not (first-static-valid? program) = Left InvalidFirstOrderLayout
+  | not (first-computation-valid? program) =
+      Left InvalidFirstOrderComputation
+  | otherwise = Right (FirstOrderChecked program)
+
+first-order-accepts? : FirstOrderProgram → Bool
+first-order-accepts? program = first-program-valid? program
+
+first-order-rejects? : FirstOrderProgram → Bool
+first-order-rejects? program = not (first-program-valid? program)

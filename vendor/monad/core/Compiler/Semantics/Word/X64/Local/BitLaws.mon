@@ -1,0 +1,178 @@
+;;; BitLaws.mon --- Finite circuit-vs-word correspondence evidence
+
+:author Laluxx
+:version 0.1.0
+:keywords bitvector ripple-carry circuit validation arithmetic proof boundary
+
+;;; Commentary:
+
+| The canonical Word64 evaluator uses modular Nat arithmetic. Circuit.mon
+| implements a separate 64-wire ripple-carry and multiply network. This
+| module compares BOTH evaluators at a named operation and supplied inputs.
+| It checks all eight one-bit full-adder cases, and exposes exact output
+| wire and canonical word readback for the checked samples.
+|
+| This is useful for translation validation and detecting implementation
+| drift, but a finite sweep does not prove a quantified 2^64-word theorem.
+| Any future kernel theorem must use inductive bitvector/radix lemmas, not a
+| boolean canary as an unchecked inference rule.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Support.Bytes
+
+module Compiler.Semantics.Word.X64.Local.BitLaws where
+
+
+;;; I. The 1-bit base is exhaustively checked
+
+full-adder-row? : Wire → Wire → Wire → Bool
+full-adder-row? a b carry =
+  full-adder a b carry
+    | Carried result next =
+        result == remainder-of (divide-positive (a + b + carry) 2) and
+        next == quotient-of (divide-positive (a + b + carry) 2)
+
+all-adder-rows? : Bool
+all-adder-rows? =
+  full-adder-row? 0 0 0 and
+  full-adder-row? 0 0 1 and
+  full-adder-row? 0 1 0 and
+  full-adder-row? 0 1 1 and
+  full-adder-row? 1 0 0 and
+  full-adder-row? 1 0 1 and
+  full-adder-row? 1 1 0 and
+  full-adder-row? 1 1 1
+
+bitvector-input-admitted? : List Word64 → Bool
+bitvector-input-admitted? [] = True
+bitvector-input-admitted? (word ∷ rest) =
+  word-in-range? word and bitvector-input-admitted? rest
+
+
+;;; II. Independent replay of TWO mathematical implementations
+
+data BitLawFault :: Set
+  BitInputNotCanonical : BitLawFault
+  BitUnsupportedOperation : Operation → BitLawFault
+  BitCircuitFailed : CircuitFault → BitLawFault
+  BitCircuitDisagrees : Operation → BitLawFault
+  BitAdderBaseFailed : BitLawFault
+  BitClaimedOperationMismatch : BitLawFault
+  BitClaimedArgumentsMismatch : BitLawFault
+  BitClaimedResultMismatch : BitLawFault
+
+data MatchedCircuit :: Set
+  CircuitMatchesWord : Operation → List Word64 → Word64 → Word64 →
+                       MatchedCircuit
+
+circuit-evidence-operation : MatchedCircuit → Operation
+circuit-evidence-operation (CircuitMatchesWord operation _ _ _) = operation
+
+circuit-evidence-arguments : MatchedCircuit → List Word64
+circuit-evidence-arguments (CircuitMatchesWord _ arguments _ _) = arguments
+
+circuit-evidence-canonical : MatchedCircuit → Word64
+circuit-evidence-canonical (CircuitMatchesWord _ _ canonical _) = canonical
+
+circuit-evidence-wires : MatchedCircuit → Word64
+circuit-evidence-wires (CircuitMatchesWord _ _ _ wires) = wires
+
+check-circuit-agreement : Operation → List Word64 →
+                          Either BitLawFault MatchedCircuit
+check-circuit-agreement operation arguments
+  | not (bitvector-input-admitted? arguments) = Left BitInputNotCanonical
+  | not all-adder-rows? = Left BitAdderBaseFailed
+  | otherwise =
+      evaluate-primitive-bits operation arguments
+        | Nothing = Left (BitUnsupportedOperation operation)
+        | Just canonical =
+            run-circuit operation arguments
+              | Left fault = Left (BitCircuitFailed fault)
+              | Right wires
+                | word-equal? canonical wires =
+                    Right (CircuitMatchesWord operation arguments canonical wires)
+                | otherwise = Left (BitCircuitDisagrees operation)
+
+
+;;; III. Recheck the EXACT proposal, not an output-only checksum
+
+readback-circuit-agreement : MatchedCircuit →
+                             Either BitLawFault MatchedCircuit
+readback-circuit-agreement (CircuitMatchesWord op args canonical wires) =
+  check-circuit-agreement op args
+    | Left fault = Left fault
+    | Right replay
+      | not (word-equal? canonical (circuit-evidence-canonical replay)) =
+          Left BitClaimedResultMismatch
+      | not (word-equal? wires (circuit-evidence-wires replay)) =
+          Left BitClaimedResultMismatch
+      | otherwise = Right replay
+
+bit-circuit-accepts? : Operation → List Word64 → Bool
+bit-circuit-accepts? op args =
+  check-circuit-agreement op args
+    | Left _ = False
+    | Right _ = True
+
+
+;;; IV. Typed algebra cases, separate from the all-word theorem
+
+check-add-pair : Word64 → Word64 → Bool
+check-add-pair a b = bit-circuit-accepts? Add [a , b]
+
+check-sub-pair : Word64 → Word64 → Bool
+check-sub-pair a b = bit-circuit-accepts? Sub [a , b]
+
+check-mul-pair : Word64 → Word64 → Bool
+check-mul-pair a b = bit-circuit-accepts? Mul [a , b]
+
+check-and-pair : Word64 → Word64 → Bool
+check-and-pair a b = bit-circuit-accepts? BitAnd [a , b]
+
+check-or-pair : Word64 → Word64 → Bool
+check-or-pair a b = bit-circuit-accepts? BitOr [a , b]
+
+check-xor-pair : Word64 → Word64 → Bool
+check-xor-pair a b = bit-circuit-accepts? BitXor [a , b]
+
+check-signed-comparison : Word64 → Word64 → Bool
+check-signed-comparison a b =
+  bit-circuit-accepts? Less [a , b] and
+  bit-circuit-accepts? Equal [a , b]
+
+check-negate : Word64 → Bool
+check-negate a = bit-circuit-accepts? Negate [a]
+
+
+;;; V. Closed finite corner cases useful for the native acceptance runner
+
+bit-zero-laws? : Bool
+bit-zero-laws? =
+  check-add-pair word-zero word-zero and
+  check-sub-pair word-zero word-zero and
+  check-mul-pair word-zero word-all-ones and
+  check-and-pair word-zero word-all-ones and
+  check-or-pair word-zero word-zero and
+  check-xor-pair word-zero word-zero and
+  check-negate word-zero
+
+bit-boundary-laws? : Bool
+bit-boundary-laws? =
+  check-add-pair word-all-ones word-one and
+  check-sub-pair word-zero word-one and
+  check-mul-pair word-all-ones word-all-ones and
+  check-xor-pair word-all-ones word-all-ones and
+  check-signed-comparison word-all-ones word-one
+
+| The type MatchedCircuit intentionally lacks any constructor carrying
+| a universal proposition. Proof of the all-input simulation theorem is
+| a separate research milestone, not a side effect of this checker.

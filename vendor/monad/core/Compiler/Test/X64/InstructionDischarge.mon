@@ -1,0 +1,395 @@
+;;; InstructionDischarge.mon --- Adversarial Cycle 17 compiler proof canaries
+
+:author Laluxx
+:version 0.17.0
+:keywords regression canaries instruction semantics frame proofs CFG discharge
+
+;;; Commentary:
+
+| Every canary is a Monad value intended for native test execution. It is
+| deliberately NOT counted as an executed assertion when monadc is absent.
+| The positive tests cover actual Word64 values and symbolic expressions;
+| negative tests mutate instructions, flags, machine states, costs, and
+| arbitrary claimed witnesses. The source/target pair is reconstructed
+| from the existing interpreters and never from a handcrafted alternative
+| machine semantics.
+|
+| A particularly important negative case changes the comparison result's
+| high 56 bits after SETcc. A value-only test of the low byte would accept
+| the forgery; the independently checked ISA footprint must reject it.
+|
+| Likewise, a sample of 100,000 correct ALU steps remains exactly that:
+| a sample. These tests do not construct UniversalInstruction or
+| UniversalCFGStep. Those require dependent proof terms with universal
+| operational premises, as specified by Discharge.Proof.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Footprint
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Obligation
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Trace
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Block
+
+module Compiler.Test.X64.InstructionDischarge where
+
+
+;;; I. Exact concrete representation of a closed symbolic entry state
+
+trial-rho : Valuation
+trial-rho = InterpretAtoms [] [] [] []
+
+trial-symbolic : MachineState
+trial-symbolic =
+  NativeState
+    [ (RAX , ConstantWord 2)
+    , (RDX , ConstantWord 3)
+    , (R10 , ConstantWord 0)
+    , (R11 , ConstantWord 17)
+    ]
+    [(LocalWord 0 , ConstantWord 9)] FlagsUnavailable
+
+trial-concrete : Either DenotationError ConcreteState
+trial-concrete = denote-state trial-rho trial-symbolic
+
+trial-code : List Instruction
+trial-code =
+  [ Move64 R10 (FromGPR RAX)
+  , Add64 R10 (FromGPR RDX)
+  , Move64ToMemory (LocalWord 0) R10
+  , Move64 R11 (FromMemory (LocalWord 0))
+  , Compare64 R11 (FromSigned32 8)
+  , MoveImmediate64 RAX 0
+  , SetLowByte IfSignedLess RAX
+  , Test64 R10 R10
+  ]
+
+trial-trace : Either TraceFault LocalTrace
+trial-trace =
+  trial-concrete
+    | Left _ = Left TraceWrongInitial
+    | Right concrete = make-local-trace trial-rho trial-code
+        trial-symbolic concrete
+
+
+;;; II. The necessary flag provenance automaton
+
+accepts-flags-through-move : Bool
+accepts-flags-through-move =
+  check-body-origin
+    [Compare64 RAX (FromGPR RDX), MoveImmediate64 R10 0,
+     SetLowByte IfSignedLess R10]
+    (JumpBlock 7) OriginUnknown
+    | Right _ = True
+    | Left _ = False
+
+rejects-flags-after-add : Bool
+rejects-flags-after-add =
+  check-body-origin
+    [Compare64 RAX (FromGPR RDX), Add64 R10 (FromGPR RDX),
+     SetLowByte IfSignedLess R10]
+    (JumpBlock 7) OriginUnknown
+    | Left _ = True
+    | Right _ = False
+
+rejects-branch-after-compare : Bool
+rejects-branch-after-compare =
+  check-body-origin [Compare64 RAX (FromGPR RDX)]
+    (BranchNonzero 3 9) OriginUnknown
+    | Left _ = True
+    | Right _ = False
+
+accepts-branch-after-test : Bool
+accepts-branch-after-test =
+  check-body-origin [Test64 RAX RAX]
+    (BranchNonzero 3 9) OriginUnknown
+    | Right OriginTest = True
+    | _ = False
+
+rejects-setnonzero-as-bool : Bool
+rejects-setnonzero-as-bool =
+  check-body-origin [Test64 RAX RAX, SetLowByte IfNonzero R10]
+    (JumpBlock 1) OriginUnknown
+    | Left _ = True
+    | Right _ = False
+
+rejects-unguarded-frame-steps : Bool
+rejects-unguarded-frame-steps =
+  check-body-origin [PushFramePointer, MoveImmediate64 RAX 0]
+    ReturnWord OriginUnknown
+    | Left _ = True
+    | Right _ = False
+
+
+;;; III. Local interpreter and circuit must both agree
+
+accepted-first-move : Bool
+accepted-first-move =
+  trial-concrete
+    | Left _ = False
+    | Right concrete =
+        check-local trial-rho (Move64 R10 (FromGPR RAX))
+          trial-symbolic concrete
+          | Left _ = False
+          | Right step =
+              local-is-checked? step and
+              local-concrete-progress? step and
+              local-symbolic-progress? step and
+              local-word-refinement? step
+
+accepted-word-circuit : Bool
+accepted-word-circuit =
+  trial-concrete
+    | Left _ = False
+    | Right concrete =
+        check-local trial-rho (Add64 R10 (FromGPR RDX))
+          trial-symbolic concrete
+          | Left _ = False
+          | Right step = local-is-checked? step
+
+rejects-immediate-imul-form : Bool
+rejects-immediate-imul-form =
+  trial-concrete
+    | Left _ = True
+    | Right concrete =
+        check-local trial-rho (Multiply64 R10 (FromSigned32 7))
+          trial-symbolic concrete
+          | Left _ = True
+          | Right _ = False
+
+rejects-invalid-immediate : Bool
+rejects-invalid-immediate =
+  trial-concrete
+    | Left _ = True
+    | Right concrete =
+        check-local trial-rho (Move64 R10 (FromSigned32 3000000000))
+          trial-symbolic concrete
+          | Left _ = True
+          | Right _ = False
+
+rejects-local-frame-pseudo : Bool
+rejects-local-frame-pseudo =
+  trial-concrete
+    | Left _ = True
+    | Right concrete =
+        check-local trial-rho ReleaseFrame trial-symbolic concrete
+          | Left _ = True
+          | Right _ = False
+
+
+;;; IV. Forged claimed arithmetic, write-sets and flags are rejected
+
+forge-target-data : CheckedLocal → CheckedLocal
+forge-target-data (LocalSquare rho instruction s c s' d expected profile f g) =
+  LocalSquare rho instruction s c s'
+    (MachineWords
+      (replace-concrete-register R10 word-all-ones (concrete-registers d))
+      (concrete-memory d) (concrete-flags d))
+    expected profile f g
+
+forge-expected-profile : CheckedLocal → CheckedLocal
+forge-expected-profile
+  (LocalSquare rho instruction s c s' d expected profile f g) =
+    LocalSquare rho instruction s c s' d expected
+      (BodyEffect [] [] [] [] LeavesFlags) f g
+
+forge-after-flags : CheckedLocal → CheckedLocal
+forge-after-flags (LocalSquare rho instruction s c s' d expected profile f g) =
+  LocalSquare rho instruction s c s'
+    (MachineWords (concrete-registers d) (concrete-memory d)
+      (comparison-flags word-zero word-zero))
+    expected profile f g
+
+rejects-forged-output : Bool
+rejects-forged-output =
+  trial-concrete
+    | Left _ = False
+    | Right concrete =
+        check-local trial-rho (Add64 R10 (FromGPR RDX))
+          trial-symbolic concrete
+          | Left _ = False
+          | Right step =
+              reverify-local (forge-target-data step)
+                | Left _ = True
+                | Right _ = False
+
+rejects-forged-profile : Bool
+rejects-forged-profile =
+  trial-concrete
+    | Left _ = False
+    | Right concrete =
+        check-local trial-rho (Add64 R10 (FromGPR RDX))
+          trial-symbolic concrete
+          | Left _ = False
+          | Right step =
+              reverify-local (forge-expected-profile step)
+                | Left _ = True
+                | Right _ = False
+
+rejects-forged-flags : Bool
+rejects-forged-flags =
+  trial-concrete
+    | Left _ = False
+    | Right concrete =
+        check-local trial-rho (Add64 R10 (FromGPR RDX))
+          trial-symbolic concrete
+          | Left _ = False
+          | Right step =
+              reverify-local (forge-after-flags step)
+                | Left _ = True
+                | Right _ = False
+
+
+;;; V. Whole-body replay validates exact intermediate configurations
+
+accepts-complete-trace : Bool
+accepts-complete-trace =
+  trial-trace
+    | Left _ = False
+    | Right trace =
+        verify-local-trace trace
+          | Left _ = False
+          | Right checked =
+              trace-final-state-agrees? checked and
+              trace-every-step-refines? checked and
+              trace-every-step-progresses? checked and
+              trace-work checked == length trial-code
+
+accepts-frame-replay : Bool
+accepts-frame-replay =
+  trial-trace
+    | Left _ = False
+    | Right trace =
+        validate-trace-frames trace
+          | Left _ = False
+          | Right _ = True
+
+forge-trace-end : LocalTrace → LocalTrace
+forge-trace-end (TraceWitness rho code s c steps _ target) =
+  TraceWitness rho code s c steps s target
+
+forge-trace-code : LocalTrace → LocalTrace
+forge-trace-code (TraceWitness rho code s c steps x y) =
+  TraceWitness rho (MoveImmediate64 RAX 11 ∷ code) s c steps x y
+
+forge-trace-steps : LocalTrace → LocalTrace
+forge-trace-steps (TraceWitness rho code s c _ x y) =
+  TraceWitness rho code s c [] x y
+
+rejects-forged-trace-end : Bool
+rejects-forged-trace-end =
+  trial-trace
+    | Left _ = False
+    | Right trace =
+        verify-local-trace (forge-trace-end trace)
+          | Left _ = True
+          | Right _ = False
+
+rejects-reordered-trace : Bool
+rejects-reordered-trace =
+  trial-trace
+    | Left _ = False
+    | Right trace =
+        verify-local-trace (forge-trace-code trace)
+          | Left _ = True
+          | Right _ = False
+
+rejects-missing-witnesses : Bool
+rejects-missing-witnesses =
+  trial-trace
+    | Left _ = False
+    | Right trace =
+        verify-local-trace (forge-trace-steps trace)
+          | Left _ = True
+          | Right _ = False
+
+
+;;; VI. Exact old CFG, no counterfeit machine syntax
+
+trap-symbolic : MachineState
+trap-symbolic = NativeState [] [] FlagsUnavailable
+
+trap-concrete : ConcreteState
+trap-concrete = MachineWords [] [] UntrackedFlags
+
+trap-frame : FramePlan
+trap-frame = NativeFrame 0 [] 0
+
+trap-original : MachineCFG
+trap-original = AllocatedCFG 7 [] 0
+  [AllocatedBlock 7 [] [] (MachineTrap 81)]
+
+trap-selected : NativeProgram
+trap-selected = NativeCFG 7 [] trap-frame []
+  [NativeBasicBlock 7 [] [] (RaiseTrap 81)]
+
+trap-discharge : Either BlockFault BlockDischarge
+trap-discharge =
+  check-block-discharge trial-rho [] trap-original trap-selected 7
+    (abstract-initial trap-original trap-symbolic)
+    (native-initial trap-selected trap-concrete)
+
+accepts-exact-trap-block : Bool
+accepts-exact-trap-block =
+  trap-discharge
+    | Left _ = False
+    | Right block =
+        block-ticket-consistent? block and
+        block-cost-positive? block and
+        trace-work (discharge-body block) == 0
+
+rejects-wrong-trap-reason : Bool
+rejects-wrong-trap-reason =
+  check-block-discharge trial-rho [] trap-original
+    (NativeCFG 7 [] trap-frame []
+      [NativeBasicBlock 7 [] [] (RaiseTrap 82)]) 7
+    (abstract-initial trap-original trap-symbolic)
+    (NativeAt (AtNative 7 0) trap-concrete)
+    | Left _ = True
+    | Right _ = False
+
+rejects-wrong-nominal-target : Bool
+rejects-wrong-nominal-target =
+  check-block-discharge trial-rho [] trap-original trap-selected 9
+    (abstract-initial trap-original trap-symbolic)
+    (native-initial trap-selected trap-concrete)
+    | Left _ = True
+    | Right _ = False
+
+
+;;; VII. Aggregate canary is for native test harnesses, not proof promotion
+
+cycle17-canaries : Bool
+cycle17-canaries =
+  accepts-flags-through-move and
+  rejects-flags-after-add and
+  rejects-branch-after-compare and
+  accepts-branch-after-test and
+  rejects-setnonzero-as-bool and
+  rejects-unguarded-frame-steps and
+  accepted-first-move and accepted-word-circuit and
+  rejects-immediate-imul-form and rejects-invalid-immediate and
+  rejects-local-frame-pseudo and rejects-forged-output and
+  rejects-forged-profile and rejects-forged-flags and
+  accepts-complete-trace and accepts-frame-replay and
+  rejects-forged-trace-end and rejects-reordered-trace and
+  rejects-missing-witnesses and accepts-exact-trap-block and
+  rejects-wrong-trap-reason and rejects-wrong-nominal-target
+
+;;; End of InstructionDischarge.mon

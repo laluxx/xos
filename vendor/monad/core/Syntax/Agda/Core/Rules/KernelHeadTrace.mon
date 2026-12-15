@@ -1,0 +1,131 @@
+;;; KernelHeadTrace.mon --- An intrinsically typed β/ι trace calculus
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core subject-reduction typed-reduction equality
+
+;;; Commentary:
+
+ β and ι are distinct introduction/elimination computation rules, but
+ they belong to ONE definitional equality judgment. This calculus exposes
+ a finite, proof-relevant interface to their head reductions. A trace
+ cannot change type, signature, context or its intermediate endpoints.
+
+       K ; Γ ⊢ t₀ : A
+       K ; Γ ⊢ t₀ ↦ t₁ : A     ...     K ; Γ ⊢ tₖ₋₁ ↦ tₖ : A
+       ---------------------------------------------------
+                        K ; Γ ⊢ t₀ ≡ tₖ
+
+ The tags in HeadInstruction are untrusted requests to reconstruct a
+ particular rule, not proofs. A derivation can be built only from the
+ original kernel's NativeBetaCertificate or NativeIotaCertificate.
+
+ This is a small-step, head-only calculus: it deliberately does not infer
+ reduction under a binder, evaluation to normal form or confluence.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Checkers.KernelSpineBetaReplay
+import Syntax.Agda.Core.Checkers.KernelNativeIotaReplay
+
+module Syntax.Agda.Core.Rules.KernelHeadTrace where
+
+
+;;; I. Small trusted vocabulary, large trusted premises
+
+data HeadInstruction :: Set
+  ReduceBeta : HeadInstruction
+  ReduceIota : HeadInstruction
+
+| No constructor accepts a source tag, untyped reduct or Boolean result.
+data KernelTypedHeadStep :: KernelSignature Σ keys → Context n →
+                            Term n → Term n → Term n → HeadInstruction → Set
+  HeadBeta : NativeSpineBetaCertificate kernel Γ source target A →
+             KernelTypedHeadStep kernel Γ source target A ReduceBeta
+  HeadIota : NativeIotaCertificate kernel Γ source target A →
+             KernelTypedHeadStep kernel Γ source target A ReduceIota
+
+head-step-source : KernelTypedHeadStep kernel Γ source target A instruction →
+                   KernelHasType kernel Γ source A
+head-step-source (HeadBeta proof) = spine-beta-source-typing proof
+head-step-source (HeadIota (NativeIotaCertified _ _ _ source _ _)) = source
+
+head-step-target : KernelTypedHeadStep kernel Γ source target A instruction →
+                   KernelHasType kernel Γ target A
+head-step-target (HeadBeta proof) = spine-beta-target-typing proof
+head-step-target (HeadIota (NativeIotaCertified _ _ _ _ target _)) = target
+
+head-step-equality : KernelTypedHeadStep kernel Γ source target A instruction →
+                     KernelConverts kernel Γ source target
+head-step-equality (HeadBeta proof) = spine-beta-conversion proof
+head-step-equality (HeadIota proof) = native-iota-conversion proof
+
+
+;;; II. The instruction list determines an exact dependent chain
+
+data KernelTypedHeadSteps :: KernelSignature Σ keys → Context n →
+                             Term n → Term n →
+                             List HeadInstruction → Term n → Set
+  HeadDone : KernelHasType kernel Γ source A →
+             KernelTypedHeadSteps kernel Γ source A [] source
+
+  HeadTakeBeta :
+    NativeSpineBetaCertificate kernel Γ source middle A →
+    KernelTypedHeadSteps kernel Γ middle A rest target →
+    KernelTypedHeadSteps kernel Γ source A (ReduceBeta ∷ rest) target
+
+  HeadTakeIota :
+    NativeIotaCertificate kernel Γ source middle A →
+    KernelTypedHeadSteps kernel Γ middle A rest target →
+    KernelTypedHeadSteps kernel Γ source A (ReduceIota ∷ rest) target
+
+| These projections are defined by recursion on the ORIGINAL proof tree.
+| No caller can splice proofs with different intermediate expressions.
+head-trace-target-typing :
+  KernelTypedHeadSteps kernel Γ source A steps target →
+  KernelHasType kernel Γ target A
+head-trace-target-typing (HeadDone typed) = typed
+head-trace-target-typing (HeadTakeBeta _ rest) = head-trace-target-typing rest
+head-trace-target-typing (HeadTakeIota _ rest) = head-trace-target-typing rest
+
+head-trace-equality :
+  KernelTypedHeadSteps kernel Γ source A steps target →
+  KernelConverts kernel Γ source target
+head-trace-equality (HeadDone _) = KCOrdinary ConvRefl
+head-trace-equality (HeadTakeBeta first rest) =
+  KCTransitive (spine-beta-conversion first) (head-trace-equality rest)
+head-trace-equality (HeadTakeIota first rest) =
+  KCTransitive (native-iota-conversion first) (head-trace-equality rest)
+
+
+;;; III. Exact transcript: source, type, instructions, target
+
+data CheckedHeadTrace :: KernelSignature Σ keys → Context n →
+                         List HeadInstruction → Term n → Term n → Term n → Set
+  HeadTraceAccepted :
+    KernelHasType kernel Γ source A →
+    KernelTypedHeadSteps kernel Γ source A instructions target →
+    CheckedHeadTrace kernel Γ instructions source target A
+
+head-trace-source : CheckedHeadTrace kernel Γ instructions source target A →
+                    KernelHasType kernel Γ source A
+head-trace-source (HeadTraceAccepted typed _) = typed
+
+head-trace-target : CheckedHeadTrace kernel Γ instructions source target A →
+                    KernelHasType kernel Γ target A
+head-trace-target (HeadTraceAccepted _ proof) = head-trace-target-typing proof
+
+head-trace-conversion : CheckedHeadTrace kernel Γ instructions source target A →
+                        KernelConverts kernel Γ source target
+head-trace-conversion (HeadTraceAccepted _ proof) = head-trace-equality proof
+
+head-instruction-count : List HeadInstruction → Nat
+head-instruction-count [] = Z
+head-instruction-count (_ ∷ rest) = S (head-instruction-count rest)

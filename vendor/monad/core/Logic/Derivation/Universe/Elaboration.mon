@@ -1,0 +1,461 @@
+;;; Elaboration.mon --- Closing dependent syntax under solved universe levels
+
+:author   Laluxx
+:version  0.1.0
+:keywords dependent syntax universe polymorphism elaboration rollback closure
+
+;;; Commentary:
+
+  Solving constraints is not yet elaborating a term.  The final assigned
+  levels must be substituted into EVERY universe annotation, including
+  Π and Σ domains, identity families, J motives and annotated pairs.
+
+  This module traverses the existing DCExpr, preserving the exact source
+  binder names and terms.  It does not invent a second dependent AST.
+  The result is a rigid-level SOURCE candidate; the independently trusted
+  dependent kernel must still check its scope, types, reduction and axioms.
+
+  Defaulting an unconstrained meta to zero is a compiler policy, not a
+  theorem.  The default policy here is NoDefaulting; callers that request
+  explicit defaulting receive a recorded GeneratedConstraint for each
+  newly introduced flexible universe hole.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Logic.Derivation.DependentCore
+import Logic.Derivation.LevelConstraints
+import Logic.Derivation.Universe.Polynomial
+import Logic.Derivation.Universe.Constraints
+import Logic.Derivation.Universe.Solver
+
+module Logic.Derivation.Universe.Elaboration where
+
+
+;;; I. A source obligation contains both constraints and dependent syntax
+
+data LevelPolicy :: Set
+  RequireExplicitConstraints : LevelPolicy
+  DefaultUnconstrainedToZero : LevelPolicy
+
+
+data SourceRole :: Set
+  ExpectedType : SourceRole
+  InferredType : SourceRole
+  DeclaredBody : SourceRole
+  GeneratedTerm : SourceRole
+  DependentMotive : SourceRole
+
+
+data SourceCandidate :: Set
+  Source : Nat → SourceRole → DCExpr → SourceCandidate
+
+
+data ClosedCandidate :: Set
+  ClosedSource : Nat → SourceRole → DCExpr → ClosedCandidate
+
+
+data CloseError :: Set
+  UnsolvedLevel : Nat → CloseError
+  MalformedLevelAnnotation : AlgebraError → CloseError
+  IllformedSourceLevel : CloseError
+  InvalidLevelCandidate : CloseError
+  NoLevelFuel : CloseError
+
+
+source-id : SourceCandidate → Nat
+source-id (Source id _ _) = id
+
+
+source-term : SourceCandidate → DCExpr
+source-term (Source _ _ expr) = expr
+
+
+closed-term : ClosedCandidate → DCExpr
+closed-term (ClosedSource _ _ expr) = expr
+
+
+;;; II. Universe-hole support across the complete dependent grammar
+
+level-metas : DCLevel → List Nat
+level-metas DCZero = []
+level-metas (DCParameter _) = []
+level-metas (DCMeta id) = [id]
+level-metas (DCSuccessor ℓ) = level-metas ℓ
+level-metas (DCMaximum ℓ κ) = merge-nats (level-metas ℓ) (level-metas κ)
+
+
+| The J motive has TWO binders, but universe annotations are substitution
+| independent of the term-variable names.  We nevertheless recurse into
+| every syntactic argument so hidden universe metas cannot escape.
+expression-metas : DCExpr → List Nat
+expression-metas (DCVar _) = []
+expression-metas (DCSort ℓ) = level-metas ℓ
+expression-metas (DCPi _ A B) = merge-nats (expression-metas A) (expression-metas B)
+expression-metas (DCLambda _ A body) =
+  merge-nats (expression-metas A) (expression-metas body)
+expression-metas (DCApply f a) = merge-nats (expression-metas f) (expression-metas a)
+expression-metas (DCSigma _ A B) =
+  merge-nats (expression-metas A) (expression-metas B)
+expression-metas (DCPair a b T) =
+  merge-nats (expression-metas a)
+    (merge-nats (expression-metas b) (expression-metas T))
+expression-metas (DCFirst pair) = expression-metas pair
+expression-metas (DCSecond pair) = expression-metas pair
+expression-metas DCUnit = []
+expression-metas DCStar = []
+expression-metas (DCIdentity A x y) =
+  merge-nats (expression-metas A)
+    (merge-nats (expression-metas x) (expression-metas y))
+expression-metas (DCReflexivity A x) =
+  merge-nats (expression-metas A) (expression-metas x)
+expression-metas (DCJ A a y p C d b q) =
+  merge-nats (expression-metas A)
+    (merge-nats (expression-metas a)
+      (merge-nats (expression-metas C)
+        (merge-nats (expression-metas d)
+          (merge-nats (expression-metas b) (expression-metas q)))))
+expression-metas (DCLet _ A value body) =
+  merge-nats (expression-metas A)
+    (merge-nats (expression-metas value) (expression-metas body))
+expression-metas (DCAnnotation expr A) =
+  merge-nats (expression-metas expr) (expression-metas A)
+
+
+candidate-metas : SourceCandidate → List Nat
+candidate-metas (Source _ _ expr) = expression-metas expr
+
+
+all-candidate-metas : List SourceCandidate → List Nat
+all-candidate-metas [] = []
+all-candidate-metas (x :: xs) =
+  merge-nats (candidate-metas x) (all-candidate-metas xs)
+
+
+;;; III. Exact closing of one level
+
+| A solution may include more metas than a particular term uses.  However,
+| every meta actually occurring in an annotation must be bound to a rigid
+| polynomial, and the output must be accepted by the OLD rigid normalizer.
+close-level : List GroundBinding → DCLevel → Either CloseError DCLevel
+close-level env level =
+  polynomial-of level
+    | Left err = Left (MalformedLevelAnnotation err)
+    | Right p → resolve-polynomial env p
+        | Left (MissingPredecessor id) = Left (UnsolvedLevel id)
+        | Left (UnknownFlexible id) = Left (UnsolvedLevel id)
+        | Left _ = Left InvalidLevelCandidate
+        | Right rigid =
+            if not (closed-rigid? rigid)
+              then Left InvalidLevelCandidate
+              else normalize-rigid? (reify rigid)
+                | nil = Left IllformedSourceLevel
+                | _ = Right (reify rigid)
+
+
+| A named level is a rigid parameter, not an unification metavariable.
+| Unknown rigid parameter names are checked separately by the scope of
+| the source declaration; no substitution silently introduces them.
+close-expected : List GroundBinding → DCLevel → Either CloseError DCLevel
+close-expected = close-level
+
+
+;;; IV. Total recursive closing of ordinary dependent syntax
+
+close-expression : List GroundBinding → DCExpr → Either CloseError DCExpr
+close-expression _ (DCVar x) = Right (DCVar x)
+close-expression env (DCSort ℓ) =
+  close-level env ℓ
+    | Left err = Left err
+    | Right level = Right (DCSort level)
+close-expression env (DCPi x A B) =
+  close-expression env A
+    | Left err = Left err
+    | Right domain → close-expression env B
+        | Left err = Left err
+        | Right codomain = Right (DCPi x domain codomain)
+close-expression env (DCLambda x A body) =
+  close-expression env A
+    | Left err = Left err
+    | Right domain → close-expression env body
+        | Left err = Left err
+        | Right result = Right (DCLambda x domain result)
+close-expression env (DCApply f a) =
+  close-expression env f
+    | Left err = Left err
+    | Right function → close-expression env a
+        | Left err = Left err
+        | Right argument = Right (DCApply function argument)
+close-expression env (DCSigma x A B) =
+  close-expression env A
+    | Left err = Left err
+    | Right domain → close-expression env B
+        | Left err = Left err
+        | Right codomain = Right (DCSigma x domain codomain)
+close-expression env (DCPair a b T) =
+  close-expression env T
+    | Left err = Left err
+    | Right type → close-expression env a
+        | Left err = Left err
+        | Right fst → close-expression env b
+            | Left err = Left err
+            | Right snd = Right (DCPair fst snd type)
+close-expression env (DCFirst pair) =
+  close-expression env pair
+    | Left err = Left err
+    | Right closed = Right (DCFirst closed)
+close-expression env (DCSecond pair) =
+  close-expression env pair
+    | Left err = Left err
+    | Right closed = Right (DCSecond closed)
+close-expression _ DCUnit = Right DCUnit
+close-expression _ DCStar = Right DCStar
+close-expression env (DCIdentity A x y) =
+  close-expression env A
+    | Left err = Left err
+    | Right family → close-expression env x
+        | Left err = Left err
+        | Right first → close-expression env y
+            | Left err = Left err
+            | Right second = Right (DCIdentity family first second)
+close-expression env (DCReflexivity A x) =
+  close-expression env A
+    | Left err = Left err
+    | Right family → close-expression env x
+        | Left err = Left err
+        | Right witness = Right (DCReflexivity family witness)
+close-expression env (DCJ A a y p motive d b q) =
+  close-expression env A
+    | Left err = Left err
+    | Right family → close-expression env a
+        | Left err = Left err
+        | Right initial → close-expression env motive
+            | Left err = Left err
+            | Right branch → close-expression env d
+                | Left err = Left err
+                | Right base → close-expression env b
+                    | Left err = Left err
+                    | Right endpoint → close-expression env q
+                        | Left err = Left err
+                        | Right path =
+                            Right (DCJ family initial y p branch base endpoint path)
+close-expression env (DCLet x A value body) =
+  close-expression env A
+    | Left err = Left err
+    | Right type → close-expression env value
+        | Left err = Left err
+        | Right term → close-expression env body
+            | Left err = Left err
+            | Right result = Right (DCLet x type term result)
+close-expression env (DCAnnotation expr A) =
+  close-expression env expr
+    | Left err = Left err
+    | Right term → close-expression env A
+        | Left err = Left err
+        | Right type = Right (DCAnnotation term type)
+
+
+;;; V. Closed-source batch, preserving original source IDs and roles
+
+close-candidate : GroundEnvironment → SourceCandidate →
+                  Either CloseError ClosedCandidate
+close-candidate (Ground env) (Source id role expression) =
+  close-expression env expression
+    | Left err = Left err
+    | Right closed = Right (ClosedSource id role closed)
+
+
+close-candidates : GroundEnvironment → List SourceCandidate →
+                   Either CloseError (List ClosedCandidate)
+close-candidates _ [] = Right []
+close-candidates env (x :: xs) =
+  close-candidate env x
+    | Left err = Left err
+    | Right head → close-candidates env xs
+        | Left err = Left err
+        | Right tail = Right (head :: tail)
+
+
+all-closed? : List ClosedCandidate → Bool
+all-closed? [] = True
+all-closed? (ClosedSource _ _ expr :: rest) =
+  empty? (expression-metas expr) and all-closed? rest
+
+
+;;; VI. Explicit defaulting policy for unsolved, unmentioned metas
+
+| A meta appearing in the source but not in the constraint ledger is NOT
+| automatically a solved universe.  DefaultToZero creates a visible
+| generated constraint; NoDefaulting reports a blocker.
+input-metas : List SourcedConstraint → Either CompileError (List Nat)
+input-metas input =
+  compile-batch input
+    | Left err = Left err
+    | Right (Compiled ids _ _) = Right ids
+
+
+unconstrained-source-metas : List SourcedConstraint → List SourceCandidate →
+                             Either CompileError (List Nat)
+unconstrained-source-metas input source =
+  input-metas input
+    | Left err = Left err
+    | Right ids = Right (filter (λ id → not (contains? id ids))
+                                    (all-candidate-metas source))
+
+
+default-one : Nat → SourcedConstraint
+default-one id = Stated (GeneratedConstraint id)
+                           (BelowLevel DCZero (DCMeta id))
+
+
+prepare-ledger : LevelPolicy → List SourcedConstraint →
+                 List SourceCandidate →
+                 Either CompileError (List SourcedConstraint, List Nat)
+prepare-ledger policy input source =
+  unconstrained-source-metas input source
+    | Left err = Left err
+    | Right missing =
+        case-default policy input missing
+
+
+case-default : LevelPolicy → List SourcedConstraint → List Nat →
+               Either CompileError (List SourcedConstraint, List Nat)
+case-default RequireExplicitConstraints input missing = Right (input, missing)
+case-default DefaultUnconstrainedToZero input missing =
+  Right (input ++ map default-one missing, [])
+
+
+;;; VII. Complete typed *source-level* elaboration request
+
+data SourceElaborationError :: Set
+  UnknownSourceMetas : List Nat → SourceElaborationError
+  ConstraintCompilationFailed : CompileError → SourceElaborationError
+  ConstraintSolverBlocked : UniverseBlocker → SourceElaborationError
+  ConstraintRigidImpossible : UniverseImpossibility → SourceElaborationError
+  CannotCloseSource : Nat → CloseError → SourceElaborationError
+  SourceBatchInvalid : SourceElaborationError
+
+
+data SourceElaboration :: Set
+  SourceElaborated : GroundEnvironment →
+                     List SourcedConstraint →
+                     List ClosedCandidate →
+                     SourceElaboration
+
+
+elaboration-constraints : SourceElaboration → List SourcedConstraint
+elaboration-constraints (SourceElaborated _ ledger _) = ledger
+
+
+close-with-origin : GroundEnvironment → List SourceCandidate →
+                    Either SourceElaborationError (List ClosedCandidate)
+close-with-origin _ [] = Right []
+close-with-origin env (candidate :: rest) =
+  close-candidate env candidate
+    | Left err = Left (CannotCloseSource (source-id candidate) err)
+    | Right head → close-with-origin env rest
+        | Left err = Left err
+        | Right tail = Right (head :: tail)
+
+
+elaborate-source : Nat → LevelPolicy → List SourcedConstraint →
+                   List SourceCandidate →
+                   Either SourceElaborationError SourceElaboration
+elaborate-source fuel policy input source =
+  prepare-ledger policy input source
+    | Left err = Left (ConstraintCompilationFailed err)
+    | Right (ledger, missing) =
+        if not (empty? missing)
+          then Left (UnknownSourceMetas missing)
+          else solve-universes fuel ledger
+            | UniversesBlocked err = Left (ConstraintSolverBlocked err)
+            | UniversesImpossible err = Left (ConstraintRigidImpossible err)
+            | UniversesAccepted env _ _ → close-with-origin env source
+                | Left err = Left err
+                | Right closed =
+                    if all-closed? closed
+                      then Right (SourceElaborated env ledger closed)
+                      else Left SourceBatchInvalid
+
+
+;;; VIII. Independent recheck of the exact returned candidate batch
+
+| This pass does not trust the solver's cached observations.  It replays
+| the full constraint ledger using the returned assignment and recloses
+| every original expression from scratch, comparing the result to the
+| purported output.  The dependent KERNEL must still typecheck the result.
+recheck-elaboration : Nat → List SourceCandidate → SourceElaboration → Bool
+recheck-elaboration fuel source (SourceElaborated env ledger closed) =
+  recheck-candidate fuel ledger env
+    | UniversesAccepted _ _ _ =
+        close-with-origin env source
+          | Left _ = False
+          | Right rebuilt = closed-candidates-same? rebuilt closed
+    | _ = False
+
+
+| Comparison here is a syntactic audit, not a term-conversion theorem.
+closed-candidates-same? : List ClosedCandidate → List ClosedCandidate → Bool
+closed-candidates-same? [] [] = True
+closed-candidates-same? [] (_ :: _) = False
+closed-candidates-same? (_ :: _) [] = False
+closed-candidates-same? (ClosedSource i r a :: xs)
+                        (ClosedSource j s b :: ys) =
+  i == j and same-role? r s and same-dcexpr? a b and
+  closed-candidates-same? xs ys
+
+
+same-role? : SourceRole → SourceRole → Bool
+same-role? ExpectedType ExpectedType = True
+same-role? InferredType InferredType = True
+same-role? DeclaredBody DeclaredBody = True
+same-role? GeneratedTerm GeneratedTerm = True
+same-role? DependentMotive DependentMotive = True
+same-role? _ _ = False
+
+
+| Alpha-equivalence and definitional equality are deliberately not used
+| here: the audit is about whether raw closing reproduced exactly the
+| source candidate already returned by the elaborator.
+same-level-syntax? : DCLevel → DCLevel → Bool
+same-level-syntax? DCZero DCZero = True
+same-level-syntax? (DCParameter x) (DCParameter y) = x == y
+same-level-syntax? (DCMeta x) (DCMeta y) = x == y
+same-level-syntax? (DCSuccessor x) (DCSuccessor y) = same-level-syntax? x y
+same-level-syntax? (DCMaximum x y) (DCMaximum u v) =
+  same-level-syntax? x u and same-level-syntax? y v
+same-level-syntax? _ _ = False
+
+
+same-dcexpr? : DCExpr → DCExpr → Bool
+same-dcexpr? (DCVar x) (DCVar y) = x == y
+same-dcexpr? (DCSort ℓ) (DCSort κ) = same-level-syntax? ℓ κ
+same-dcexpr? (DCPi x A B) (DCPi y C D) =
+  x == y and same-dcexpr? A C and same-dcexpr? B D
+same-dcexpr? (DCLambda x A b) (DCLambda y C d) =
+  x == y and same-dcexpr? A C and same-dcexpr? b d
+same-dcexpr? (DCApply f a) (DCApply g b) =
+  same-dcexpr? f g and same-dcexpr? a b
+same-dcexpr? (DCSigma x A B) (DCSigma y C D) =
+  x == y and same-dcexpr? A C and same-dcexpr? B D
+same-dcexpr? (DCPair a b T) (DCPair c d U) =
+  same-dcexpr? a c and same-dcexpr? b d and same-dcexpr? T U
+same-dcexpr? (DCFirst a) (DCFirst b) = same-dcexpr? a b
+same-dcexpr? (DCSecond a) (DCSecond b) = same-dcexpr? a b
+same-dcexpr? DCUnit DCUnit = True
+same-dcexpr? DCStar DCStar = True
+same-dcexpr? (DCIdentity A x y) (DCIdentity B u v) =
+  same-dcexpr? A B and same-dcexpr? x u and same-dcexpr? y v
+same-dcexpr? (DCReflexivity A x) (DCReflexivity B y) =
+  same-dcexpr? A B and same-dcexpr? x y
+same-dcexpr? (DCJ A a y p C d b q) (DCJ B c z r D e f s) =
+  same-dcexpr? A B and same-dcexpr? a c and y == z and p == r and
+  same-dcexpr? C D and same-dcexpr? d e and
+  same-dcexpr? b f and same-dcexpr? q s
+same-dcexpr? (DCLet x A a b) (DCLet y B c d) =
+  x == y and same-dcexpr? A B and same-dcexpr? a c and same-dcexpr? b d
+same-dcexpr? (DCAnnotation a A) (DCAnnotation b B) =
+  same-dcexpr? a b and same-dcexpr? A B
+same-dcexpr? _ _ = False

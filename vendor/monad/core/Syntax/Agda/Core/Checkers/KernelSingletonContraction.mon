@@ -1,0 +1,158 @@
+;;; KernelSingletonContraction.mon --- Reconstruct a J-certified solution equivalence
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core checker without-K proof-relevant-unification
+
+;;; Commentary:
+
+  The caller supplies raw A, t, dependent continuation C, and a candidate
+  base at C[t,refl]. All judgments, actual original maps, the structural
+  retained-variable inverse, the J path, and the transported result are
+  rechecked in the SAME immutable KernelSignature.
+
+  This checker deliberately does not inspect a supplied proof receipt.
+  It cannot delete p : Id t t by itself, cannot infer impossibility from
+  a failed equation, and cannot grant a coverage certificate.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Equality
+import Data.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelTypedSubstitutions
+import Syntax.Agda.Core.Rules.KernelSingletonContraction
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelTypedSubstitutionChecking
+
+module Syntax.Agda.Core.Checkers.KernelSingletonContraction where
+
+
+;;; I. Fail-closed diagnostics retain the first failed obligation
+
+data SingletonError :: Set
+  SingletonFuelExhausted : SingletonError
+  SingletonCarrierRejected : NativeCheckError → SingletonError
+  SingletonSolutionRejected : NativeCheckError → SingletonError
+  SingletonOriginalContextRejected : NativeCheckError → SingletonError
+  SingletonSourceShapeRejected : SingletonError
+  SingletonCollapseMapRejected : TypedMapError → SingletonError
+  SingletonExpandMapRejected : TypedMapError → SingletonError
+  SingletonRetainedLawRejected : SingletonError
+  SingletonRetainedMapRejected : TypedMapError → SingletonError
+  SingletonJRejected : NativeCheckError → SingletonError
+  SingletonGoalRejected : NativeCheckError → SingletonError
+  SingletonBaseRejected : NativeCheckError → SingletonError
+  SingletonTransportRejected : NativeCheckError → SingletonError
+
+
+;;; II. Original structural substitution equality, not convertibility
+
+| Every image, INCLUDING the dependent images, is inspected with the
+| original constructive SCExpr equality. A refl witness is produced only
+| when the entire substitution grammar agrees. It is not a kernel rule.
+same-raw-substitution : (σ : Sub n m) → (τ : Sub n m) → Maybe (σ ≡ τ)
+same-raw-substitution CMEmptySubstitution CMEmptySubstitution = Just refl
+same-raw-substitution (CMConsSubstitution x xs) (CMConsSubstitution y ys) =
+  same-scoped x y
+    | Nothing → Nothing
+    | Just refl →
+        same-raw-substitution xs ys
+          | Nothing → Nothing
+          | Just refl → Just refl
+
+
+| The request may explicitly supply a candidate source telescope. Structural
+| comparison produces contextual identity, NEVER a conversion shortcut.
+| A fixed loop p : Id t t, a reversed path, or a swapped/nonadjacent
+| binder cannot be identified with Γ,x:A,p:Id x t by this operation.
+same-raw-context : (Γ : Context n) → (Δ : Context n) → Maybe (Γ ≡ Δ)
+same-raw-context Empty Empty = Just refl
+same-raw-context (Extend Γ A) (Extend Δ B) =
+  same-raw-context Γ Δ
+    | Nothing → Nothing
+    | Just refl →
+        same-scoped A B
+          | Nothing → Nothing
+          | Just refl → Just refl
+
+
+;;; III. Check the exact original maps, then the J law, then transport
+
+check-singleton-contraction : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (A t : Term n) → (C : Term (S (S n))) → (base : Term n) →
+  Either SingletonError (KernelSingletonContraction kernel Γ A t C base)
+check-singleton-contraction Z _ _ _ _ _ _ = Left SingletonFuelExhausted
+check-singleton-contraction (S fuel) kernel Γ A t C base =
+  check-native-context fuel kernel Γ
+    | Left err → Left (SingletonOriginalContextRejected err)
+    | Right valid →
+        native-sort fuel kernel Γ valid A
+          | Left err → Left (SingletonCarrierRejected err)
+          | Right (SortInKernel ℓ formed) →
+              check-native fuel kernel Γ valid t A
+                | Left err → Left (SingletonSolutionRejected err)
+                | Right (NativeDone solved) →
+                    let sourceΓ = singleton-source Γ A t
+                    in check-native-context fuel kernel sourceΓ
+                      | Left err → Left (SingletonOriginalContextRejected err)
+                      | Right source-valid →
+                          check-typed-map fuel kernel sourceΓ Γ (singleton-collapse n A t)
+                            | Left err → Left (SingletonCollapseMapRejected err)
+                            | Right collapse-proof →
+                                check-typed-map fuel kernel Γ sourceΓ (singleton-expand n)
+                                  | Left err → Left (SingletonExpandMapRejected err)
+                                  | Right expansion-proof →
+                                      same-raw-substitution
+                                        (singleton-retained-composite n A t) (identity n)
+                                        | Nothing → Left SingletonRetainedLawRejected
+                                        | Just inverse →
+                                            check-typed-map fuel kernel Γ Γ
+                                              (singleton-retained-composite n A t)
+                                              | Left err → Left (SingletonRetainedMapRejected err)
+                                              | Right retained-proof →
+                                                  check-native fuel kernel sourceΓ source-valid
+                                                    (singleton-J-witness n A t)
+                                                    (singleton-law n A t)
+                                                    | Left err → Left (SingletonJRejected err)
+                                                    | Right (NativeDone j-proof) →
+                                                        native-sort fuel kernel sourceΓ source-valid C
+                                                          | Left err → Left (SingletonGoalRejected err)
+                                                          | Right (SortInKernel κ goal-proof) →
+                                                              check-native fuel kernel Γ valid base
+                                                                (reindex (singleton-collapse n A t) C)
+                                                                | Left err → Left (SingletonBaseRejected err)
+                                                                | Right (NativeDone base-proof) →
+                                                                    check-native fuel kernel sourceΓ source-valid
+                                                                      (singleton-transport n A t C base) C
+                                                                      | Left err → Left (SingletonTransportRejected err)
+                                                                      | Right (NativeDone transport-proof) →
+                                                                          Right (SingletonContractionChecked
+                                                                            formed solved collapse-proof expansion-proof
+                                                                            inverse retained-proof j-proof goal-proof
+                                                                            base-proof transport-proof)
+
+;;; IV. Public shape gate for proposed source telescopes
+
+check-supplied-singleton-source : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (proposed : Context (S (S n))) → (A t : Term n) →
+  (C : Term (S (S n))) → (base : Term n) →
+  Either SingletonError (KernelSingletonContraction kernel Γ A t C base)
+check-supplied-singleton-source fuel kernel Γ proposed A t C base =
+  same-raw-context proposed (singleton-source Γ A t)
+    | Nothing → Left SingletonSourceShapeRejected
+    | Just refl → check-singleton-contraction fuel kernel Γ A t C base
+
+;;; Source-shape checking does not grant the invalid proposal a typing
+;;; derivation. A matching proposal is still rechecked from its original
+;;; context, maps, J evidence and exact dependent continuation.
+
+;;; KernelSingletonContraction.mon ends here

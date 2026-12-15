@@ -1,0 +1,313 @@
+;;; ClosureCycle03.mon --- Native-source regression canaries for closure calls
+
+:author Laluxx
+:version 0.3.0
+:keywords CakeML ClosLang lexical capture fresh alpha rename effect audit
+
+;;; Commentary:
+
+| These are executable Monad Boolean canaries. Python regressions only
+| inspect their source and run their own reference models: until monadc
+| builds and executes these declarations there is NO native test verdict.
+| The counterexamples challenge capture timing, per-invocation fresh names,
+| foreign call multiplicity, forging source operands, lexical scope,
+| unique word binders and closure identity. All examples use the exact
+| existing word semantics, not a fabricated closure ABI.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.Analysis.Closure.Scope
+import Compiler.Pass.Closure.Convert
+import Compiler.Pass.Closure.Audit
+import Compiler.Driver.Closure
+
+module Compiler.Test.ClosureCycle03 where
+
+
+;;; I. One lifted code declaration with an effect and a captured argument
+
+clock-code : ClosureCode
+clock-code =
+  CCode 40
+    [RuntimeParam 10 Signed64]
+    [RuntimeParam 11 Signed64]
+    Signed64
+    [ HCall (RuntimeBind 20 Signed64) "clock" [ParamAtom 10]
+    , HPrimitive (RuntimeBind 21 Signed64) Add
+        [ParamAtom 10, ParamAtom 11]
+    , HPrimitive (RuntimeBind 22 Signed64) Add
+        [LocalAtom 21, LocalAtom 20]
+    ]
+    (LocalAtom 22)
+
+| Capture the value 5; call the closure twice, on two different arguments.
+| Each invocation must emit its own clock call, never reuse the first one.
+clock-source : ClosureProgram
+clock-source =
+  CProgram "cycle03_clock" []
+    [ForeignWord "clock" [Signed64] Signed64] Signed64
+    [clock-code]
+    [ SPrimitive (RuntimeBind 1 Signed64) Copy [LiteralAtom (pos 5)]
+    , SClosure 70 40 [LocalAtom 1]
+    , SPrimitive (RuntimeBind 2 Signed64) Copy [LiteralAtom (pos 7)]
+    , SInvoke (RuntimeBind 3 Signed64) 70 [LocalAtom 2]
+    , SInvoke (RuntimeBind 4 Signed64) 70 [LiteralAtom (pos 9)]
+    , SPrimitive (RuntimeBind 5 Signed64) Add
+        [LocalAtom 3, LocalAtom 4]
+    ]
+    (LocalAtom 5)
+
+
+;;; II. The fully spelled out expansion, with fresh IDs 6..11
+
+clock-expected : RuntimeFunction
+clock-expected =
+  HFunction "cycle03_clock" 0 []
+    [ForeignWord "clock" [Signed64] Signed64] Signed64
+    [ HBlock 0 []
+      [ HPrimitive (RuntimeBind 1 Signed64) Copy [LiteralAtom (pos 5)]
+      , HPrimitive (RuntimeBind 2 Signed64) Copy [LiteralAtom (pos 7)]
+      , HCall (RuntimeBind 6 Signed64) "clock" [LocalAtom 1]
+      , HPrimitive (RuntimeBind 7 Signed64) Add
+          [LocalAtom 1, LocalAtom 2]
+      , HPrimitive (RuntimeBind 8 Signed64) Add
+          [LocalAtom 7, LocalAtom 6]
+      , HPrimitive (RuntimeBind 3 Signed64) Copy [LocalAtom 8]
+      , HCall (RuntimeBind 9 Signed64) "clock" [LocalAtom 1]
+      , HPrimitive (RuntimeBind 10 Signed64) Add
+          [LocalAtom 1, LiteralAtom (pos 9)]
+      , HPrimitive (RuntimeBind 11 Signed64) Add
+          [LocalAtom 10, LocalAtom 9]
+      , HPrimitive (RuntimeBind 4 Signed64) Copy [LocalAtom 11]
+      , HPrimitive (RuntimeBind 5 Signed64) Add
+          [LocalAtom 3, LocalAtom 4]
+      ]
+      (HReturn (LocalAtom 5)) ]
+
+clock-source-accepted? : Bool
+clock-source-accepted? = closure-program-valid? clock-source
+
+clock-lowered-exact? : Bool
+clock-lowered-exact? =
+  propose-closure-conversion clock-source
+    | Left _ = False
+    | Right proposed =
+        closure-conversion-accepted? clock-source clock-expected and
+        closure-conversion-accepted? clock-source
+          (conversion-candidate proposed)
+
+clock-deterministically-fresh? : Bool
+clock-deterministically-fresh? =
+  initial-fresh clock-source == 6 and
+  audit-initial-fresh clock-source == 6
+
+clock-nonempty-native-object? : Bool
+clock-nonempty-native-object? =
+  compile-closure-object 96 clock-source
+    | Left _ = False
+    | Right object = closure-object-length object > 0
+
+
+;;; III. Reject altered captured values, call count and fresh identities
+
+clock-capture-forgery : RuntimeFunction
+clock-capture-forgery =
+  HFunction "cycle03_clock" 0 []
+    [ForeignWord "clock" [Signed64] Signed64] Signed64
+    [ HBlock 0 []
+      [ HPrimitive (RuntimeBind 1 Signed64) Copy [LiteralAtom (pos 5)]
+      , HPrimitive (RuntimeBind 2 Signed64) Copy [LiteralAtom (pos 7)]
+      , HCall (RuntimeBind 6 Signed64) "clock" [LocalAtom 2]
+      , HPrimitive (RuntimeBind 7 Signed64) Add
+          [LocalAtom 1, LocalAtom 2]
+      , HPrimitive (RuntimeBind 8 Signed64) Add
+          [LocalAtom 7, LocalAtom 6]
+      , HPrimitive (RuntimeBind 3 Signed64) Copy [LocalAtom 8]
+      , HCall (RuntimeBind 9 Signed64) "clock" [LocalAtom 1]
+      , HPrimitive (RuntimeBind 10 Signed64) Add
+          [LocalAtom 1, LiteralAtom (pos 9)]
+      , HPrimitive (RuntimeBind 11 Signed64) Add
+          [LocalAtom 10, LocalAtom 9]
+      , HPrimitive (RuntimeBind 4 Signed64) Copy [LocalAtom 11]
+      , HPrimitive (RuntimeBind 5 Signed64) Add
+          [LocalAtom 3, LocalAtom 4]
+      ]
+      (HReturn (LocalAtom 5)) ]
+
+clock-capture-forgery-rejected? : Bool
+clock-capture-forgery-rejected? =
+  closure-conversion-rejected? clock-source clock-capture-forgery
+
+clock-reordered-effect : RuntimeFunction
+clock-reordered-effect =
+  HFunction "cycle03_clock" 0 []
+    [ForeignWord "clock" [Signed64] Signed64] Signed64
+    [ HBlock 0 []
+      [ HPrimitive (RuntimeBind 1 Signed64) Copy [LiteralAtom (pos 5)]
+      , HPrimitive (RuntimeBind 2 Signed64) Copy [LiteralAtom (pos 7)]
+      , HPrimitive (RuntimeBind 7 Signed64) Add
+          [LocalAtom 1, LocalAtom 2]
+      , HCall (RuntimeBind 6 Signed64) "clock" [LocalAtom 1]
+      , HPrimitive (RuntimeBind 8 Signed64) Add
+          [LocalAtom 7, LocalAtom 6]
+      , HPrimitive (RuntimeBind 3 Signed64) Copy [LocalAtom 8]
+      , HCall (RuntimeBind 9 Signed64) "clock" [LocalAtom 1]
+      , HPrimitive (RuntimeBind 10 Signed64) Add
+          [LocalAtom 1, LiteralAtom (pos 9)]
+      , HPrimitive (RuntimeBind 11 Signed64) Add
+          [LocalAtom 10, LocalAtom 9]
+      , HPrimitive (RuntimeBind 4 Signed64) Copy [LocalAtom 11]
+      , HPrimitive (RuntimeBind 5 Signed64) Add
+          [LocalAtom 3, LocalAtom 4]
+      ]
+      (HReturn (LocalAtom 5)) ]
+
+clock-effect-order-rejected? : Bool
+clock-effect-order-rejected? =
+  closure-conversion-rejected? clock-source clock-reordered-effect
+
+
+;;; IV. Reject references before binding and unknown closure identities
+
+forward-capture-source : ClosureProgram
+forward-capture-source =
+  CProgram "forward_capture" [] [] Signed64 [clock-code]
+    [SClosure 1 40 [LocalAtom 99]] (LiteralAtom (pos 0))
+
+unknown-closure-source : ClosureProgram
+unknown-closure-source =
+  CProgram "unknown_closure" [] [] Signed64 [clock-code]
+    [SInvoke (RuntimeBind 1 Signed64) 999 [LiteralAtom (pos 5)]]
+    (LocalAtom 1)
+
+unsupported-operation-source : ClosureProgram
+unsupported-operation-source =
+  CProgram "unsupported_op" [] [] Signed64 []
+    [SPrimitive (RuntimeBind 1 Signed64) Quot
+      [LiteralAtom (pos 9), LiteralAtom (pos 3)]] (LocalAtom 1)
+
+forward-capture-rejected? : Bool
+forward-capture-rejected? =
+  closure-program-rejects? forward-capture-source
+
+unknown-closure-rejected? : Bool
+unknown-closure-rejected? =
+  closure-program-rejects? unknown-closure-source
+
+unsupported-operation-rejected? : Bool
+unsupported-operation-rejected? =
+  closure-program-rejects? unsupported-operation-source
+
+
+;;; V. No accidental new runtime representation is claimed
+
+closure-accepts-simple-constant? : Bool
+closure-accepts-simple-constant? =
+  closure-program-valid?
+    (CProgram "constant" [] [] Signed64 [] [] (LiteralAtom (pos 7)))
+
+closure-zero-call-count? : Bool
+closure-zero-call-count? =
+  closure-all-call-count
+    (CProgram "constant" [] [] Signed64 [] [] (LiteralAtom (pos 7))) == 0
+
+closure-two-call-count? : Bool
+closure-two-call-count? = closure-all-call-count clock-source == 2
+
+
+;;; VI. Explicit budget, lexical duplication and representation rejection
+
+clock-expansion-budget-exact? : Bool
+clock-expansion-budget-exact? =
+  closure-expanded-instruction-budget clock-source == 11
+
+duplicate-closure-source : ClosureProgram
+duplicate-closure-source =
+  CProgram "duplicate_closure" [] [] Signed64
+    [CCode 1 [] [] Signed64 [] (LiteralAtom (pos 3))]
+    [SClosure 80 1 [], SClosure 80 1 []]
+    (LiteralAtom (pos 0))
+
+duplicate-local-source : ClosureProgram
+duplicate-local-source =
+  CProgram "duplicate_local" [] [] Signed64 []
+    [ SPrimitive (RuntimeBind 7 Signed64) Copy [LiteralAtom (pos 1)]
+    , SPrimitive (RuntimeBind 7 Signed64) Copy [LiteralAtom (pos 2)]
+    ]
+    (LocalAtom 7)
+
+invalid-pointer-source : ClosureProgram
+invalid-pointer-source =
+  CProgram "bad_pointer" [] [] Pointer64 []
+    [SPrimitive (RuntimeBind 7 Pointer64) Copy [LiteralAtom (pos 42)]]
+    (LocalAtom 7)
+
+missing-foreign-source : ClosureProgram
+missing-foreign-source =
+  CProgram "bad_ffi" [] [] Signed64 []
+    [SForeign (RuntimeBind 1 Signed64) "missing_ffi"
+      [LiteralAtom (pos 0)]]
+    (LocalAtom 1)
+
+duplicate-closure-rejected? : Bool
+duplicate-closure-rejected? =
+  closure-program-rejects? duplicate-closure-source
+
+duplicate-local-rejected? : Bool
+duplicate-local-rejected? =
+  closure-program-rejects? duplicate-local-source
+
+invalid-pointer-rejected? : Bool
+invalid-pointer-rejected? =
+  closure-program-rejects? invalid-pointer-source
+
+missing-foreign-rejected? : Bool
+missing-foreign-rejected? =
+  closure-program-rejects? missing-foreign-source
+
+
+tests
+  :closure-conversion:
+  assert-eq clock-source-accepted? True
+    "valid closure source passes independent scope validation"
+  assert-eq clock-lowered-exact? True
+    "conversion preserves capture timing and both foreign calls"
+  assert-eq clock-deterministically-fresh? True
+    "fresh local identities agree with the independent audit"
+  assert-eq clock-nonempty-native-object? True
+    "accepted closure source produces nonempty native output"
+  assert-eq clock-capture-forgery-rejected? True
+    "conversion rejects a changed captured operand"
+  assert-eq clock-effect-order-rejected? True
+    "conversion rejects reordered effectful calls"
+  assert-eq forward-capture-rejected? True
+    "closure construction rejects an unbound captured local"
+  assert-eq unknown-closure-rejected? True
+    "invocation rejects an unknown closure identity"
+  assert-eq unsupported-operation-rejected? True
+    "conversion rejects an unsupported primitive"
+  assert-eq closure-accepts-simple-constant? True
+    "a closed constant closure program remains valid"
+  assert-eq closure-zero-call-count? True
+    "a program with no invocations has zero calls"
+  assert-eq closure-two-call-count? True
+    "closure call count includes each invocation"
+  assert-eq clock-expansion-budget-exact? True
+    "expanded instruction budget includes both code bodies"
+  assert-eq duplicate-closure-rejected? True
+    "duplicate closure identities are rejected"
+  assert-eq duplicate-local-rejected? True
+    "duplicate local binders are rejected"
+  assert-eq invalid-pointer-rejected? True
+    "pointer-valued integer literal is rejected"
+  assert-eq missing-foreign-rejected? True
+    "undeclared foreign call is rejected"
+  :closure-conversion:

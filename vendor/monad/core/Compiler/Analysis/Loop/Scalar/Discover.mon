@@ -1,0 +1,247 @@
+;;; Discover.mon --- Finite propagation of affine facts through lexical SSA
+
+:author   Laluxx
+:version  0.30.0
+:keywords compiler scalar evolution dataflow all predecessor agreement
+
+;;; Commentary:
+
+| Cut the recurrence edges at the header. Within an iteration the
+| seed denotes a fixed, arbitrary word x. A parameter is known only
+| if every incoming occurrence supplies the same affine form. Unknown
+| operands, conflicting paths and unsupported primitives do not produce
+| rows. The analysis is intentionally incomplete on cyclic dependencies.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Control.Index
+import Compiler.Analysis.Control.Edge
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Queries
+import Compiler.Semantics.Word.Canonical
+import Compiler.Analysis.Loop.Scalar.Expression
+import Compiler.Analysis.Loop.Scalar.Normalise
+import Compiler.Analysis.Loop.Scalar.Recurrence
+import Compiler.Analysis.Loop.Scalar.Certificate
+
+module Compiler.Analysis.Loop.Scalar.Discover where
+
+
+;;; Edge transport
+
+| Read a formal in the destination telescope using the actual vector.
+| The lookup is simultaneous; it never substitutes an actual twice.
+edge-form : AffineFacts → LocalId → List RuntimeBinder → RuntimeTarget → Maybe AffineForm
+edge-form facts name formals target =
+  bind-edge formals (runtime-target-arguments target)
+    | Nothing = Nothing
+    | Just bindings =
+        lookup-edge name bindings
+          | Nothing = Nothing
+          | Just atom = affine-atom facts atom
+
+
+| Intersect information from all occurrences, not just predecessor labels.
+| The accumulated form must be independently established on every arm.
+common-form : AffineFacts → LocalId → List RuntimeBinder → List TransferOccurrence →
+              AffineForm → Maybe AffineForm
+common-form _ _ _ [] expected = Just expected
+common-form facts name formals (edge ∷ rest) expected =
+  edge-form facts name formals (occurrence-target edge)
+    | Nothing = Nothing
+    | Just actual =
+        affine-equal? actual expected
+          | True  = common-form facts name formals rest expected
+          | False = Nothing
+
+
+incoming-form : AffineFacts → LocalId → List RuntimeBinder →
+                List TransferOccurrence → Maybe AffineForm
+incoming-form _ _ _ [] = Nothing
+incoming-form facts name formals (edge ∷ rest) =
+  edge-form facts name formals (occurrence-target edge)
+    | Nothing = Nothing
+    | Just form = common-form facts name formals rest form
+
+
+| A nonheader block in a natural loop has no external entry. Check
+| this explicitly before using facts expressed relative to the seed.
+all-internal? : NaturalLoop → List TransferOccurrence → Bool
+all-internal? _ [] = True
+all-internal? row (edge ∷ rest) =
+  _∈?_ (occurrence-source edge) (loop-members row) and all-internal? row rest
+
+
+parameter-form : NaturalLoop → AffineFacts → LocalId → List RuntimeBinder →
+                 List TransferOccurrence → Maybe AffineForm
+parameter-form row facts name formals edges =
+  all-internal? row edges
+    | True  = incoming-form facts name formals edges
+    | False = Nothing
+
+
+;;; Propagation of a single immutable revision
+
+| Use only signed ring parameters. Boolean and pointer words do not
+| acquire a ring interpretation from their physical size.
+propagate-parameters : NaturalLoop → List RuntimeBinder → List TransferOccurrence →
+                       List RuntimeBinder → AffineFacts → AffineFacts
+propagate-parameters _ _ _ [] facts = facts
+propagate-parameters row formals edges (RuntimeBind name Signed64 ∷ rest) facts =
+  propagate-parameters row formals edges rest
+    (insert-affine name (parameter-form row facts name formals edges) facts)
+propagate-parameters row formals edges (_ ∷ rest) facts =
+  propagate-parameters row formals edges rest facts
+
+
+instruction-form : AffineFacts → RuntimeInstruction → Maybe AffineForm
+instruction-form facts (HPrimitive binder op operands) =
+  affine-operands facts operands
+    | Nothing = Nothing
+    | Just forms = normalise-primitive (binder-representation binder) op forms
+instruction-form _ (HCall _ _ _) = Nothing
+
+
+| Lexical order matters: each body definition may depend on the
+| immediately preceding definition, but never on a later one.
+propagate-body : List RuntimeInstruction → AffineFacts → AffineFacts
+propagate-body [] facts = facts
+propagate-body (instruction ∷ rest) facts =
+  propagate-body rest (insert-affine (binder-identity (runtime-instruction-binder instruction))
+    (instruction-form facts instruction) facts)
+
+
+propagate-block : ControlIndex → NaturalLoop → RuntimeBlock → AffineFacts → AffineFacts
+propagate-block index row (HBlock name formals body _) facts =
+  nat-equal? name (loop-header row)
+    | True  = propagate-body body facts
+    | False = propagate-body body
+        (propagate-parameters row formals (indexed-incoming name index) formals facts)
+
+
+propagate-sweep : ControlIndex → NaturalLoop → List RuntimeBlock → AffineFacts → AffineFacts
+propagate-sweep _ _ [] facts = facts
+propagate-sweep index row (block ∷ rest) facts =
+  _∈?_ (runtime-block-name block) (loop-members row)
+    | True  = propagate-sweep index row rest (propagate-block index row block facts)
+    | False = propagate-sweep index row rest facts
+
+
+| Each strict sweep adds at least one previously absent local. Since no
+| fact can change, P+1 sweeps suffice, where P is the binder inventory.
+| Returning a partial table at zero fuel is sound, but less informative.
+propagate-affine : Nat → ControlIndex → NaturalLoop → List RuntimeBlock →
+                   AffineFacts → AffineFacts
+propagate-affine Z _ _ _ facts = facts
+propagate-affine (S fuel) index row blocks facts =
+  continue-affine fuel index row blocks facts (propagate-sweep index row blocks facts)
+
+
+continue-affine : Nat → ControlIndex → NaturalLoop → List RuntimeBlock →
+                  AffineFacts → AffineFacts → AffineFacts
+continue-affine fuel index row blocks old new =
+  nat-equal? (length old) (length new)
+    | True  = new
+    | False = propagate-affine fuel index row blocks new
+
+
+;;; From a one-iteration relation to an additive recurrence
+
+internal-transfers : NaturalLoop → List TransferOccurrence → List TransferOccurrence
+internal-transfers _ [] = []
+internal-transfers row (edge ∷ rest) =
+  _∈?_ (occurrence-source edge) (loop-members row)
+    | True  = edge ∷ internal-transfers row rest
+    | False = internal-transfers row rest
+
+
+| All latches must give the SAME translation of the seed. In particular,
+| x -> 2*x, x -> c, and branches with unequal strides are not AddRec.
+recurrence-stride : NaturalLoop → ControlIndex → AffineFacts → LocalId →
+                    List RuntimeBinder → Maybe Word64
+recurrence-stride row index facts seed formals =
+  incoming-form facts seed formals
+    (internal-transfers row (indexed-incoming (loop-header row) index))
+    | Nothing   = Nothing
+    | Just form = translation-view form
+
+
+| The initial actual is not looked up in the iteration-local fact map.
+| It belongs to the preheader's environment, which is a different scope.
+initial-actual : BlockId → LocalId → List RuntimeBinder → RuntimeTerminator → Maybe RuntimeAtom
+initial-actual header seed formals (HJump (HTarget destination actuals)) =
+  nat-equal? header destination
+    | False = Nothing
+    | True =
+        bind-edge formals actuals
+          | Nothing = Nothing
+          | Just bindings = lookup-edge seed bindings
+initial-actual _ _ _ _ = Nothing
+
+
+build-witness : RuntimeFunction → NaturalLoop → ControlIndex → BlockId → LocalId →
+                List RuntimeBinder → RuntimeAtom → Maybe ScalarCertificate
+build-witness source row index preheader seed formals initial =
+  finish-witness row index preheader seed formals initial
+    (propagate-affine (S (length (runtime-all-binders (runtime-blocks source))))
+      index row (runtime-blocks source) [AffineAt seed variable-form])
+
+
+finish-witness : NaturalLoop → ControlIndex → BlockId → LocalId → List RuntimeBinder →
+                 RuntimeAtom → AffineFacts → Maybe ScalarCertificate
+finish-witness row index preheader seed formals initial facts =
+  recurrence-stride row index facts seed formals
+    | Nothing = Nothing
+    | Just stride = Just (ScalarWitness (loop-header row) preheader seed (AddRec initial stride) facts)
+
+
+seed-witness : RuntimeFunction → NaturalLoop → ControlIndex → RuntimeBlock →
+               List RuntimeBinder → RuntimeBinder → Maybe ScalarCertificate
+seed-witness source row index preheader formals (RuntimeBind seed Signed64) =
+  initial-actual (loop-header row) seed formals (runtime-block-terminator preheader)
+    | Nothing = Nothing
+    | Just initial = build-witness source row index (runtime-block-name preheader) seed formals initial
+seed-witness _ _ _ _ _ _ = Nothing
+
+
+collect-seeds : RuntimeFunction → NaturalLoop → ControlIndex → RuntimeBlock →
+                List RuntimeBinder → List RuntimeBinder → List ScalarCertificate
+collect-seeds _ _ _ _ _ [] = []
+collect-seeds source row index preheader formals (seed ∷ rest) =
+  seed-witness source row index preheader formals seed
+    | Nothing = collect-seeds source row index preheader formals rest
+    | Just witness = witness ∷ collect-seeds source row index preheader formals rest
+
+
+| Preconditions: the source has typed admission and row belongs to its
+| audited loop forest. A missing preheader is an unsupported case, not
+| a malformed source program. Audit checks any resulting public witness.
+discover-region : RuntimeFunction → ControlIndex → NaturalLoop → List ScalarCertificate
+discover-region source index row =
+  loop-preheader source row
+    | Nothing = []
+    | Just preheader = discover-boundary source index row
+        (find-runtime-block preheader (runtime-blocks source))
+        (find-runtime-block (loop-header row) (runtime-blocks source))
+
+
+discover-boundary : RuntimeFunction → ControlIndex → NaturalLoop → Maybe RuntimeBlock →
+                    Maybe RuntimeBlock → List ScalarCertificate
+discover-boundary source index row (Just preheader) (Just header) =
+  collect-seeds source row index preheader (runtime-block-parameters header)
+    (runtime-block-parameters header)
+discover-boundary _ _ _ _ _ = []
+
+
+discover-recurrences : RuntimeFunction → ControlIndex → List NaturalLoop → List ScalarCertificate
+discover-recurrences _ _ [] = []
+discover-recurrences source index (row ∷ rest) =
+  _++_ (discover-region source index row) (discover-recurrences source index rest)

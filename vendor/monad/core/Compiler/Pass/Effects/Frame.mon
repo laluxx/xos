@@ -1,0 +1,384 @@
+;;; Frame.mon --- A disjoint stack ownership model for first-class calls
+
+:author   Laluxx
+:version  0.6.0
+:keywords compiler frames stack slot phi snapshots sysv64
+
+;;; Commentary:
+
+ Register allocation across unknown foreign effects is deceptively subtle:
+ every caller-saved register can be destroyed, including the source of the
+ next SSA instruction. This first end-to-end executable slice selects a
+ deliberately conservative allocation: every SSA definition has a unique
+ persistent stack home, and scratch registers are transient. No live SSA
+ value can accidentally reside in a clobbered caller-saved register.
+
+ The representation is not an assertion that this allocation is optimal.
+ It is an initial, correct baseline that consumes *actual* call definitions
+ and can later be replaced by interference coloring with caller-save and
+ fixed-register constraints. Unlike a fabricated MOV-to-zero call marker,
+ a call result is stored immediately from RAX to its nominated SSA home.
+
+ All indices are allocated densely even when nominal SSA value IDs have
+ arbitrary gaps. Parameter snapshots, phi edge-transfer temporaries, call
+ argument snapshots and the outgoing argument area are distinct regions.
+ A mandatory 16-byte frame alignment ensures outgoing argument zero is
+ physically at RSP + 0 when CALL executes.
+
+ Each region is separately sized using original graph properties. The
+ outgoing area is placed at the bottom of the frame after alignment, not
+ at an arbitrary word offset. The seventh argument is at current RSP,
+ and the callee sees it at incoming [RSP + 8].
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.CFG
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.IR.EffectSSA
+import Compiler.Pass.Effects.Verify
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Pass.Effects.Frame where
+
+
+;;; I. Value homes are nominal associations, not nominal slot numbers
+
+data EffectHome :: Set
+  EffectValueAt : ValueId → SlotId → EffectHome
+
+home-value : EffectHome → ValueId
+home-value (EffectValueAt id _) = id
+
+home-word : EffectHome → SlotId
+home-word (EffectValueAt _ slot) = slot
+
+find-effect-home : ValueId → List EffectHome → Maybe SlotId
+find-effect-home _ [] = Nothing
+find-effect-home id (EffectValueAt value slot ∷ rest) =
+  (if (nat-equal? id value)
+      (Just slot)
+      (find-effect-home id rest))
+
+make-effect-homes : SlotId → List ValueId → List EffectHome
+make-effect-homes _ [] = []
+make-effect-homes slot (id ∷ rest) =
+  (∷ (EffectValueAt id slot) (make-effect-homes (S slot) rest))
+
+value-home-slots : List EffectHome → List SlotId
+value-home-slots [] = []
+value-home-slots (head ∷ rest) =
+  (∷ (home-word head) (value-home-slots rest))
+
+value-home-ids : List EffectHome → List ValueId
+value-home-ids [] = []
+value-home-ids (head ∷ rest) =
+  (∷ (home-value head) (value-home-ids rest))
+
+
+;;; II. Frame accounting and explicit reserved regions
+
+data EffectFrame :: Set
+  StackFrame : FramePlan → List EffectHome →
+               Nat → Nat → Nat → Nat → Nat → EffectFrame
+
+| frame, value associations, start of phi temporary region,
+| phi capacity, start of call snapshot region, snapshot capacity,
+| count of outgoing argument slots. The outgoing region begins at
+| aligned-frame-slots - outgoing-count.
+
+effect-frame-plan : EffectFrame → FramePlan
+effect-frame-plan (StackFrame plan _ _ _ _ _ _) = plan
+
+effect-frame-homes : EffectFrame → List EffectHome
+effect-frame-homes (StackFrame _ homes _ _ _ _ _) = homes
+
+effect-phi-start : EffectFrame → SlotId
+effect-phi-start (StackFrame _ _ start _ _ _ _) = start
+
+effect-phi-capacity : EffectFrame → Nat
+effect-phi-capacity (StackFrame _ _ _ count _ _ _) = count
+
+effect-snapshot-start : EffectFrame → SlotId
+effect-snapshot-start (StackFrame _ _ _ _ start _ _) = start
+
+effect-snapshot-capacity : EffectFrame → Nat
+effect-snapshot-capacity (StackFrame _ _ _ _ _ count _) = count
+
+effect-outgoing-count : EffectFrame → Nat
+effect-outgoing-count (StackFrame _ _ _ _ _ _ count) = count
+
+effect-frame-slots : EffectFrame → Nat
+effect-frame-slots frame =
+  frame-spills (effect-frame-plan frame)
+
+effect-outgoing-start : EffectFrame → SlotId
+effect-outgoing-start frame =
+  nat-sub (effect-frame-slots frame) (effect-outgoing-count frame)
+
+
+;;; III. Distinguishable planning failures
+
+data EffectFrameError :: Set
+  FrameTooWide : Nat → EffectFrameError
+  UnknownValueHome : ValueId → EffectFrameError
+  UnknownParameterHome : ParamId → EffectFrameError
+  MissingPhiTemporary : Nat → EffectFrameError
+  MissingCallSnapshot : Nat → EffectFrameError
+  MissingOutgoingArgument : Nat → EffectFrameError
+  OverlappingFrameRegions : EffectFrameError
+  InvalidFrameAlignment : Nat → EffectFrameError
+  UnsafeFrameDisplacement : Nat → EffectFrameError
+  ImpossibleIncomingParameter : ParamId → EffectFrameError
+
+
+;;; IV. Bound every region by a graph-derived maximum
+
+max-nat : Nat → Nat → Nat
+max-nat a b
+  | nat-less? a b -> b
+max-nat a _ = a
+
+max-phi-blocks : List EffectBlock → Nat
+max-phi-blocks [] = 0
+max-phi-blocks (block ∷ rest) =
+  max-nat (length (effect-phis block)) (max-phi-blocks rest)
+
+max-arity-instructions : List EffectInstruction → Nat
+max-arity-instructions [] = 0
+max-arity-instructions (Invoke _ _ args ∷ rest) =
+  max-nat (length args) (max-arity-instructions rest)
+max-arity-instructions (_ ∷ rest) = max-arity-instructions rest
+
+max-arity-blocks : List EffectBlock → Nat
+max-arity-blocks [] = 0
+max-arity-blocks (block ∷ rest) =
+  max-nat (max-arity-instructions (effect-instructions block))
+          (max-arity-blocks rest)
+
+outgoing-argument-count : Nat → Nat
+outgoing-argument-count arity
+  | nat-less? 6 arity -> nat-sub arity 6
+outgoing-argument-count _ = 0
+
+frame-slot-count-even : Nat → Nat
+frame-slot-count-even count
+  | even-slot-count? count -> count
+frame-slot-count-even count = S count
+
+parameter-homes-after : Nat → List ParamId → List ParameterHome
+parameter-homes-after _ [] = []
+parameter-homes-after index (name ∷ rest) =
+  (∷ (ParameterInFrame name index)
+     (parameter-homes-after (S index) rest))
+
+frame-for-effects : VerifiedEffects → Either EffectFrameError EffectFrame
+frame-for-effects verified =
+  let graph = verified-effects-source verified in
+  let valueCount = length (all-declarations (effect-blocks graph)) in
+  let paramCount = length (effect-parameters graph) in
+  let phiCount = max-phi-blocks (effect-blocks graph) in
+  let argsCount = max-arity-blocks (effect-blocks graph) in
+  let outgoing = outgoing-argument-count argsCount in
+  let phiStart = nat-add valueCount paramCount in
+  let snapshotsStart = nat-add phiStart phiCount in
+  let rawTotal =
+        nat-add (nat-add snapshotsStart argsCount) outgoing in
+  let total = frame-slot-count-even rawTotal in
+  if frame-bytes-exceeds-limit? (nat-mul total 8)
+  then Left (FrameTooWide (nat-mul total 8))
+  else Right (StackFrame
+    (NativeFrame total
+      (parameter-homes-after valueCount (effect-parameters graph))
+      (nat-mul total 8))
+    (make-effect-homes 0
+      (declaration-ids (all-declarations (effect-blocks graph))))
+    phiStart phiCount snapshotsStart argsCount outgoing)
+
+
+;;; V. Accessors enforce all range obligations in one place
+
+value-slot : EffectFrame → ValueId → Either EffectFrameError SlotId
+value-slot frame value =
+  find-effect-home value (effect-frame-homes frame)
+    | Nothing = Left (UnknownValueHome value)
+    | Just slot = Right slot
+
+phi-scratch-slot : EffectFrame → Nat → Either EffectFrameError SlotId
+phi-scratch-slot frame index
+  | nat-less? index (effect-phi-capacity frame) =
+      Right (nat-add (effect-phi-start frame) index)
+phi-scratch-slot _ index = Left (MissingPhiTemporary index)
+
+argument-snapshot-slot : EffectFrame → Nat →
+                         Either EffectFrameError SlotId
+argument-snapshot-slot frame index
+  | nat-less? index (effect-snapshot-capacity frame) =
+      Right (nat-add (effect-snapshot-start frame) index)
+argument-snapshot-slot _ index = Left (MissingCallSnapshot index)
+
+outgoing-word-slot : EffectFrame → Nat → Either EffectFrameError SlotId
+outgoing-word-slot frame index
+  | nat-less? index (effect-outgoing-count frame) =
+      Right (nat-sub (nat-sub (effect-frame-slots frame) 1) index)
+outgoing-word-slot _ index = Left (MissingOutgoingArgument index)
+
+parameter-slot : EffectFrame → ParamId →
+                 Either EffectFrameError SlotId
+parameter-slot frame name =
+  find-parameter name (frame-parameters (effect-frame-plan frame))
+    | Nothing = Left (UnknownParameterHome name)
+    | Just (ParameterInFrame _ slot) = Right slot
+
+value-address : EffectFrame → ValueId →
+                Either EffectFrameError Memory
+value-address frame name =
+  value-slot frame name
+    | Left err = Left err
+    | Right slot = Right (LocalWord slot)
+
+parameter-address : EffectFrame → ParamId →
+                    Either EffectFrameError Memory
+parameter-address frame name =
+  parameter-slot frame name
+    | Left err = Left err
+    | Right _ = Right (ParameterWord name)
+
+
+;;; VI. Executable interval-disjointness and alignment checks
+
+frame-phi-end : EffectFrame → Nat
+frame-phi-end frame =
+  nat-add (effect-phi-start frame) (effect-phi-capacity frame)
+
+frame-snap-end : EffectFrame → Nat
+frame-snap-end frame =
+  nat-add (effect-snapshot-start frame) (effect-snapshot-capacity frame)
+
+frame-regions-disjoint? : EffectFrame → Bool
+frame-regions-disjoint? frame =
+  and
+    (nat-leq?
+      (nat-add (length (effect-frame-homes frame))
+        (length (frame-parameters (effect-frame-plan frame))))
+      (effect-phi-start frame))
+    (and (nat-leq? (frame-phi-end frame) (effect-snapshot-start frame))
+      (and (nat-leq? (frame-snap-end frame) (effect-outgoing-start frame))
+        (and (nat-equal?
+                (nat-add (effect-outgoing-start frame)
+                  (effect-outgoing-count frame))
+                (effect-frame-slots frame))
+          (and (nat-equal?
+                  (frame-bytes (effect-frame-plan frame))
+                  (nat-mul (effect-frame-slots frame) 8))
+            (even-slot-count? (effect-frame-slots frame))))))
+
+frame-register-memory-disjoint? : EffectFrame → Bool
+frame-register-memory-disjoint? frame =
+  not (has-duplicate-slot (value-home-slots (effect-frame-homes frame)))
+
+has-duplicate-slot : List SlotId → Bool
+has-duplicate-slot [] = False
+has-duplicate-slot (slot ∷ rest) =
+  slot-member? slot rest or has-duplicate-slot rest
+
+slot-member? : SlotId → List SlotId → Bool
+slot-member? _ [] = False
+slot-member? wanted (head ∷ rest) =
+  nat-equal? wanted head or slot-member? wanted rest
+
+validate-effect-frame : EffectFrame → Either EffectFrameError EffectFrame
+validate-effect-frame frame
+  | not (frame-regions-disjoint? frame) -> Left OverlappingFrameRegions
+  | not (frame-register-memory-disjoint? frame) -> Left OverlappingFrameRegions
+  | not (even-slot-count? (effect-frame-slots frame)) ->
+      Left (InvalidFrameAlignment (frame-bytes (effect-frame-plan frame)))
+  | frame-bytes-exceeds-limit? (frame-bytes (effect-frame-plan frame)) ->
+      Left (UnsafeFrameDisplacement (frame-bytes (effect-frame-plan frame)))
+  | otherwise -> Right frame
+
+
+;;; VII. Initial parameter preservation precedes all user effects
+
+capture-one-parameter : EffectFrame → Nat → ParamId →
+                        Either EffectFrameError (List Instruction)
+capture-one-parameter frame index name =
+  parameter-slot frame name
+    | Left err = Left err
+    | Right _ =
+        incoming-at index
+          | IncomingRegister register ->
+              Right [Move64ToMemory (ParameterWord name) register]
+          | IncomingStack offset ->
+              Right [Move64 R11 (FromMemory (IncomingArgument offset)) ,
+                     Move64ToMemory (ParameterWord name) R11]
+
+capture-effect-parameters : EffectFrame → Nat → List ParamId →
+                            Either EffectFrameError (List Instruction)
+capture-effect-parameters _ _ [] = Right []
+capture-effect-parameters frame index (name ∷ rest) =
+  capture-one-parameter frame index name
+    | Left err = Left err
+    | Right first =
+        capture-effect-parameters frame (S index) rest
+          | Left err = Left err
+          | Right tail = Right (first ++ tail)
+
+make-effect-prologue : EffectFrame → List ParamId →
+                       Either EffectFrameError (List Instruction)
+make-effect-prologue frame params =
+  capture-effect-parameters frame 0 params
+    | Left err = Left err
+    | Right captures =
+        Right ([ PushFramePointer , SetFramePointer ,
+                 ReserveFrame (frame-bytes (effect-frame-plan frame)) ] ++
+               captures)
+
+
+;;; VIII. Postconditions for future coloring and frame refactoring
+
+frame-snapshot-disjoint-value? : EffectFrame → Bool
+frame-snapshot-disjoint-value? frame =
+  all-value-below (effect-snapshot-start frame) (effect-frame-homes frame)
+
+all-value-below : Nat → List EffectHome → Bool
+all-value-below _ [] = True
+all-value-below bound (home ∷ rest) =
+  nat-less? (home-word home) bound and all-value-below bound rest
+
+frame-parameter-disjoint-value? : EffectFrame → Bool
+frame-parameter-disjoint-value? frame =
+  all-parameter-above (length (effect-frame-homes frame))
+    (frame-parameters (effect-frame-plan frame))
+
+all-parameter-above : Nat → List ParameterHome → Bool
+all-parameter-above _ [] = True
+all-parameter-above lower (ParameterInFrame _ index ∷ rest) =
+  nat-leq? lower index and all-parameter-above lower rest
+
+frame-abi-alignment? : EffectFrame → Bool
+frame-abi-alignment? frame =
+  even-slot-count? (effect-frame-slots frame) and
+  nat-equal? (frame-bytes (effect-frame-plan frame))
+    (nat-mul (effect-frame-slots frame) 8)
+
+frame-can-snapshot? : EffectFrame → Nat → Bool
+frame-can-snapshot? frame count =
+  count <= effect-snapshot-capacity frame
+
+frame-can-transfer-phis? : EffectFrame → Nat → Bool
+frame-can-transfer-phis? frame count =
+  count <= effect-phi-capacity frame

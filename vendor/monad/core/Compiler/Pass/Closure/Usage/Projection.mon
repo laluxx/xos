@@ -1,0 +1,164 @@
+;;; Projection.mon --- Positional strengthening of closure telescopes
+
+:author   Laluxx
+:version  0.34.0
+:keywords compiler functional arity projection lexical environments
+
+;;; Commentary:
+
+ Projection is a simultaneous restriction of a telescope and its actual
+ vector. In contrast to a de Bruijn substitution, nominal identities need
+ no renumbering. Arity is checked even at discarded positions: truncating
+ a zip would allow ill-formed source to disappear during optimization.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+import Compiler.Analysis.Closure.Scope
+import Compiler.Pass.Closure.Usage.Demand
+
+module Compiler.Pass.Closure.Usage.Projection where
+
+
+| Exact projection is polymorphic over the elements of the telescope.
+| The same mask acts on typed formals and on their positional actuals.
+project-slots : {A : Set} → List Bool → List A → Maybe (List A)
+project-slots [] [] = Just []
+project-slots (keep ∷ mask) (a ∷ as) =
+  project-slots mask as
+    | Nothing = Nothing
+    | Just rest = Just (if keep then a ∷ rest else rest)
+project-slots _ _ = Nothing
+
+
+record CodeProjection : Set where
+  constructor ProjectCode
+  field
+    capture-mask   : List Bool
+    argument-mask  : List Bool
+    projected-code : ClosureCode
+
+
+| The body slice determines both masks. Do not project the code's return
+| atom: its original identity must remain available in the restricted body.
+project-code : ClosureCode → Maybe CodeProjection
+project-code code =
+  slice-code code
+    | SliceBody demand body =
+        project-code-with code body
+          (formal-mask (demanded-formals demand) (code-captures code))
+          (formal-mask (demanded-formals demand) (code-arguments code))
+
+
+project-code-with : ClosureCode → List RuntimeInstruction →
+                    List Bool → List Bool → Maybe CodeProjection
+project-code-with code body captures arguments =
+  project-slots captures (code-captures code)
+    | Nothing = Nothing
+    | Just cs =
+        project-slots arguments (code-arguments code)
+          | Nothing = Nothing
+          | Just args = Just (ProjectCode captures arguments
+              (CCode (code-id code) cs args (code-result code) body (code-return code)))
+
+
+project-codes : List ClosureCode → Maybe (List CodeProjection)
+project-codes [] = Just []
+project-codes (code ∷ codes) =
+  project-code code
+    | Nothing = Nothing
+    | Just entry =
+        project-codes codes
+          | Nothing = Nothing
+          | Just rest = Just (entry ∷ rest)
+
+
+projection-definitions : List CodeProjection → List ClosureCode
+projection-definitions [] = []
+projection-definitions (entry ∷ rest) = projected-code entry ∷ projection-definitions rest
+
+
+find-projection : CodeId → List CodeProjection → Maybe CodeProjection
+find-projection _ [] = Nothing
+find-projection name (entry ∷ rest) =
+  nat-equal? name (code-id (projected-code entry))
+    | True  = Just entry
+    | False = find-projection name rest
+
+
+| Only the code identity is needed to resolve an invocation's mask.
+| Captured values remain in the source steps; do not re-evaluate them.
+data ClosureLabel :: Set
+  LabelOf : ClosureId → CodeId → ClosureLabel
+
+
+find-label : ClosureId → List ClosureLabel → Maybe CodeId
+find-label _ [] = Nothing
+find-label name (LabelOf owner code ∷ rest) =
+  nat-equal? name owner
+    | True  = Just code
+    | False = find-label name rest
+
+
+| Preserve every caller instruction and invocation. In particular the
+| production of an unused actual can still trap or call a foreign symbol.
+project-steps : List CodeProjection → List ClosureLabel → List ClosureStep →
+                Maybe (List ClosureStep)
+project-steps _ _ [] = Just []
+project-steps plans labels (SClosure owner code actuals ∷ rest) =
+  find-projection code plans
+    | Nothing = Nothing
+    | Just plan =
+        project-slots (capture-mask plan) actuals
+          | Nothing = Nothing
+          | Just values = project-cons (SClosure owner code values)
+              (project-steps plans (LabelOf owner code ∷ labels) rest)
+project-steps plans labels (SInvoke binder owner actuals ∷ rest) =
+  find-label owner labels
+    | Nothing = Nothing
+    | Just code =
+        find-projection code plans
+          | Nothing = Nothing
+          | Just plan =
+              project-slots (argument-mask plan) actuals
+                | Nothing = Nothing
+                | Just values = project-cons (SInvoke binder owner values)
+                    (project-steps plans labels rest)
+project-steps plans labels (step ∷ rest) =
+  project-cons step (project-steps plans labels rest)
+
+
+project-cons : ClosureStep → Maybe (List ClosureStep) → Maybe (List ClosureStep)
+project-cons _ Nothing = Nothing
+project-cons step (Just rest) = Just (step ∷ rest)
+
+
+data UsageProjectionError :: Set
+  UsageOriginalRejected : UsageProjectionError
+  UsageProjectionFailed : UsageProjectionError
+
+
+| Validate the complete source before any dead body or actual disappears.
+| Candidate admission and semantic auditing belong to the separate checker.
+propose-usage-projection : ClosureProgram → Either UsageProjectionError ClosureProgram
+propose-usage-projection source =
+  closure-program-valid? source
+    | False = Left UsageOriginalRejected
+    | True  =
+        project-codes (closure-definitions source)
+          | Nothing = Left UsageProjectionFailed
+          | Just plans =
+              project-steps plans [] (closure-steps source)
+                | Nothing = Left UsageProjectionFailed
+                | Just steps = Right (CProgram
+                    (closure-owner source) (closure-parameters source)
+                    (closure-foreigns source) (closure-result source)
+                    (projection-definitions plans) steps (closure-return source))

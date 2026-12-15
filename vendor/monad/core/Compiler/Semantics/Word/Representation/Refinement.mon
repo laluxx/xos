@@ -1,0 +1,274 @@
+;;; Refinement.mon --- Explicit 64-wire to canonical Word64 simulation boundary
+
+:author Laluxx
+:version 0.21.0
+:keywords compiler simulation bitvector arithmetic proof-carrying lowering
+
+;;; Commentary:
+
+| This is the actual compiler-theory connection from Cycle 20:
+|  (1) the original quotient-defined word-bits-little;
+|  (2) the existing 64-wire ripple-carry implementation;
+|  (3) the existing canonical modular Word64 addition;
+|  (4) the original quotient-defined word-from-bits.
+|
+| Proof-carrying `ProvedAddition` can ONLY be constructed from the exact
+| endpoint equality. Concrete `CheckedAddition` is a separate type; it
+| cannot be passed to a theorem requiring ProvedAddition. This protects
+| compiler admission from confusing translation validation with theorem
+| elaboration.
+|
+| The underlying equation is x+y=s+2^64*c (Cycle 20). To conclude
+| s=(x+y)%2^64, one must ALSO establish the representation equations,
+| s<2^64, the modulus identity, and Euclidean uniqueness. Nothing here
+| assumes those gaps away.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.AdderInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.RippleComplete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.EncodingBridge
+import Compiler.Semantics.Word.Representation.Bits
+import Compiler.Semantics.Word.Representation.Reconstruction
+import Compiler.Semantics.Word.Representation.NormalForm
+
+module Compiler.Semantics.Word.Representation.Refinement where
+
+
+;;; I. Exact mathematical goal, with no approximate binary relation
+
+addition-refines : (left right : Word64) → Set
+addition-refines left right =
+  word-from-bits (add-wires (wires-of left) (wires-of right)) ≡
+    add-word left right
+
+||| The only constructor of this theorem-bearing type requires the
+||| actual equality proof at its exact Word64 endpoints.
+data ProvedAddition (left right : Word64) :: Set
+  ProvenSameWord : addition-refines left right →
+                   ProvedAddition left right
+
+addition-proof : {left right : Word64} →
+  ProvedAddition left right → addition-refines left right
+addition-proof (ProvenSameWord proof) = proof
+
+||| Accepted compilers may transport exactly this target equality.
+refinement-target : {left right : Word64} →
+  ProvedAddition left right →
+  word-from-bits (add-wires (wires-of left) (wires-of right)) ≡
+    add-word left right
+refinement-target = addition-proof
+
+||| This identity is closed for a fixed trivial program, unlike the
+||| universal lemma for every possible pair of 64-bit values.
+zero-addition-proof : add-word word-zero word-zero ≡ word-zero
+zero-addition-proof = refl
+
+
+;;; II. The component proofs have separate, non-interchangeable types
+
+data InputInterpretation (word : Word64) :: Set
+  InputValue : value-little (wires-of word) ≡ word-unsigned word →
+               InputInterpretation word
+
+input-interpretation : {word : Word64} → InputInterpretation word →
+  value-little (wires-of word) ≡ word-unsigned word
+input-interpretation (InputValue proof) = proof
+
+||| The bitvector radix is mathematically 2^64; the modulus is the
+||| compiler-owned power-256 8. Their relationship must be evidenced.
+data ModulusInterpretation :: Set
+  SameModulus : radix-two 64 ≡ word-modulus → ModulusInterpretation
+
+modulus-equality : ModulusInterpretation → radix-two 64 ≡ word-modulus
+modulus-equality (SameModulus proof) = proof
+
+||| The result bits must be the original circuit output. An unrelated
+||| 64-element list cannot inhabit this indexed proposition.
+data ResultInterpretation (left right : Word64) :: Set
+  ResultValue :
+    value-little (add-wires (wires-of left) (wires-of right)) ≡
+      word-unsigned (word-from-bits
+        (add-wires (wires-of left) (wires-of right))) →
+    ResultInterpretation left right
+
+result-interpretation : {left right : Word64} →
+  ResultInterpretation left right →
+  value-little (add-wires (wires-of left) (wires-of right)) ≡
+    word-unsigned (word-from-bits
+      (add-wires (wires-of left) (wires-of right)))
+result-interpretation (ResultValue proof) = proof
+
+||| Carry evidence must reference the actual original 64-wire trace.
+data CarryInterpretation (left right : Word64) :: Set
+  ValidCarry :
+    AdderSpine 0 (wires-of left) (wires-of right) →
+    CarryInterpretation left right
+
+carry-induction : {left right : Word64} →
+  CarryInterpretation left right →
+  ripple-equation 0 (wires-of left) (wires-of right)
+carry-induction {left} {right} (ValidCarry spine) =
+  ripple-induction 0 (wires-of left) (wires-of right) spine
+
+||| This bundle captures every missing logical endpoint, not an unsound
+||| conversion from a valid concrete observation to a universal theorem.
+data Word64Bridge (left right : Word64) :: Set
+  AssembledBridge :
+    InputInterpretation left → InputInterpretation right →
+    CarryInterpretation left right → ModulusInterpretation →
+    ResultInterpretation left right →
+    addition-refines left right → Word64Bridge left right
+
+bridge-preservation : {left right : Word64} →
+  Word64Bridge left right → ProvedAddition left right
+bridge-preservation (AssembledBridge _ _ _ _ _ proof) =
+  ProvenSameWord proof
+
+||| The final equality cannot be dropped merely because some checks passed.
+
+
+;;; III. Concrete validation reuses Cycle 20's independent adder readback
+
+data RefinementFault :: Set
+  LeftWordInvalid : Nat → RefinementFault
+  RightWordInvalid : Nat → RefinementFault
+  BitDecompositionInvalid : RefinementFault
+  CircuitExecutionInvalid : RefinementFault
+  IncorrectArithmeticWord : RefinementFault
+  RemainderNormalFormInvalid : RefinementFault
+  CorruptRefinementCertificate : RefinementFault
+  ResultBitsDoNotDecode : RefinementFault
+  CarryOutsideBinaryDomain : Nat → RefinementFault
+
+data CheckedAddition :: Set
+  CheckedWordAddition : Word64 → Word64 → Wires → Wires →
+    Wires → Wire → Word64 → CheckedAddition
+
+checked-left : CheckedAddition → Word64
+checked-left (CheckedWordAddition left _ _ _ _ _ _) = left
+
+checked-right : CheckedAddition → Word64
+checked-right (CheckedWordAddition _ right _ _ _ _ _) = right
+
+checked-result : CheckedAddition → Word64
+checked-result (CheckedWordAddition _ _ _ _ _ _ result) = result
+
+checked-sum-bits : CheckedAddition → Wires
+checked-sum-bits (CheckedWordAddition _ _ _ _ bits _ _) = bits
+
+checked-carry : CheckedAddition → Wire
+checked-carry (CheckedWordAddition _ _ _ _ _ carry _) = carry
+
+||| Concrete readback exercises four algorithmically independent views:
+||| Nat modulo, bitwise circuit, quotient chains, and the original fold.
+check-word-refinement : Word64 → Word64 →
+  Either RefinementFault CheckedAddition
+check-word-refinement left right
+  | not (word-in-range? left) -> Left (LeftWordInvalid (word-magnitude left))
+check-word-refinement left right
+  | not (word-in-range? right) -> Left (RightWordInvalid (word-magnitude right))
+check-word-refinement left right =
+  check-word-decomposition left
+    | Left _ = Left BitDecompositionInvalid
+    | Right leftBits =
+        check-word-decomposition right
+          | Left _ = Left BitDecompositionInvalid
+          | Right rightBits =
+              add-wires-with-carry 0 (checked-decomposition-bits leftBits)
+                (checked-decomposition-bits rightBits)
+                | Added resultBits carry
+                  | length resultBits /= 64 or not (wires-valid? resultBits)  ->
+                      Left CircuitExecutionInvalid
+                  | not (wire-valid? carry)  ->
+                      Left (CarryOutsideBinaryDomain carry)
+                  | otherwise ->
+                      check-reconstruct resultBits
+                        | Left _ = Left ResultBitsDoNotDecode
+                        | Right reconstruction =
+                            check-word-residue
+                              (word-unsigned left + word-unsigned right)
+                              | Left _ = Left RemainderNormalFormInvalid
+                              | Right residue
+                                | not (readback-word-residue residue)  ->
+                                    Left RemainderNormalFormInvalid
+                                | value-little resultBits + word-modulus * carry
+                                    /= word-unsigned left + word-unsigned right =
+                                    Left IncorrectArithmeticWord
+                                | not (word-equal? (reconstructed-word reconstruction)
+                                             (residue-word residue)) =
+                                    Left IncorrectArithmeticWord
+                                | otherwise ->
+                                    Right (CheckedWordAddition left right
+                                      (checked-decomposition-bits leftBits)
+                                      (checked-decomposition-bits rightBits)
+                                      resultBits carry (residue-word residue))
+
+
+;;; IV. Certificate readback is independent of the construction path
+
+readback-word-refinement : CheckedAddition → Bool
+readback-word-refinement
+  (CheckedWordAddition left right xs ys resultBits carry result) =
+  word-in-range? left and word-in-range? right and
+  wires-equal? xs (wires-of left) and
+  wires-equal? ys (wires-of right) and
+  length xs == 64 and length ys == 64 and
+  wires-equal? resultBits (add-wires xs ys) and
+  carry == final-carry (add-wires-with-carry 0 xs ys) and
+  wires-valid? resultBits and wire-valid? carry and
+  value-little xs == word-unsigned left and
+  value-little ys == word-unsigned right and
+  value-little resultBits + word-modulus * carry ==
+    word-unsigned left + word-unsigned right and
+  word-equal? (word-from-bits resultBits) result and
+  word-equal? result (add-word left right) and
+  remainder-of (divide-positive
+    (word-unsigned left + word-unsigned right) word-modulus) ==
+    word-unsigned result
+
+||| An accepted concrete instance can be exercised by the compiler's
+||| test oracle. It is NOT a replacement for ProvedAddition in a theorem.
+validate-addition-readback : CheckedAddition →
+  Either RefinementFault CheckedAddition
+validate-addition-readback witness
+  | readback-word-refinement witness = Right witness
+validate-addition-readback _ = Left CorruptRefinementCertificate
+
+
+;;; V. Preserve compiler's exact type boundary
+
+||| This conditional identity-typed result is compositional: any later
+||| compiler theorem may use it only by constructing Word64Bridge first.
+||| No optimizations are admitted from CheckedAddition alone.
+use-certified-addition : {left right : Word64} →
+  Word64Bridge left right →
+  word-from-bits (add-wires (wires-of left) (wires-of right)) ≡
+  add-word left right
+use-certified-addition bridge =
+  refinement-target (bridge-preservation bridge)
+
+||| A concrete accepted result may be used for *this input* in validation
+||| but carries no universal quantifier over arbitrary source programs.
+validated-result : CheckedAddition → Word64
+validated-result = checked-result
+
+;;; VI. Remaining theorem targets
+
+| A mathematical derivation of addition-refines from the five preceding
+| bridge components needs (a) uniqueness of Euclidean quotient/remainder
+| and (b) the explicit equality radix-two 64 = word-modulus. The current
+| Word64Bridge constructor takes the final equality as a premise. This is
+| deliberately NOT presented as a discharged universal proof. Closing it
+| requires the next constructive semiring and order development, then
+| acceptance by the actual Monad kernel.

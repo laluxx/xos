@@ -1,0 +1,245 @@
+;;; Source.mon --- Original source-graph validation and reachability
+
+:author   Laluxx
+:version  0.7.0
+:keywords compiler canonical source-of-truth
+
+;;; Commentary:
+
+ This module is the unique owner of its compiler abstractions.
+ Cross-phase clients import the declaration instead of reproducing a
+ structural lookalike. No implicit source-level typing is inferred.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.CFG
+import Compiler.Support.NatSet
+
+module Compiler.Analysis.Validate.Source where
+
+;;; V. Graph verification before any SSA names are allocated
+
+data GraphError :: Set
+  NoBlocks             : GraphError
+  MissingEntry         : BlockId → GraphError
+  DuplicateBlock       : BlockId → GraphError
+  DuplicateParameter   : ParamId → GraphError
+  UnknownTarget        : BlockId → BlockId → GraphError
+  DuplicateSwitchCase  : BlockId → ConId → GraphError
+  OperationArity       : BlockId → LocalId → Nat → Nat → GraphError
+  UnknownParameter     : BlockId → ParamId → GraphError
+  UnreachableBlock     : BlockId → GraphError
+  GraphBudgetExhausted : GraphError
+
+verify-switch : BlockId → SourceTerminator → Either GraphError ()
+verify-switch block terminal =
+  first-repeated (switch-identifiers terminal)
+    | Just id = Left (DuplicateSwitchCase block id)
+    | Nothing = Right ()
+
+verify-targets : BlockId → List BlockId → List BlockId →
+                 Either GraphError ()
+verify-targets _ _ [] = Right ()
+verify-targets source available (target ∷ targets) =
+  verify-target-membership source available target targets
+    (_∈?_ target available)
+
+verify-target-membership : BlockId → List BlockId → BlockId → List BlockId →
+                           Bool → Either GraphError ()
+verify-target-membership source available _ targets True =
+  verify-targets source available targets
+verify-target-membership source _ target _ False =
+  Left (UnknownTarget source target)
+
+verify-parameter-use : BlockId → List ParamId → List ParamId →
+                       Either GraphError ()
+verify-parameter-use _ _ [] = Right ()
+verify-parameter-use block known (x ∷ xs) =
+  verify-parameter-membership block known x xs (_∈?_ x known)
+
+verify-parameter-membership : BlockId → List ParamId → ParamId → List ParamId →
+                             Bool → Either GraphError ()
+verify-parameter-membership block known _ rest True =
+  verify-parameter-use block known rest
+verify-parameter-membership block _ parameter _ False =
+  Left (UnknownParameter block parameter)
+
+verify-instructions : BlockId → List ParamId → List SourceInstruction →
+                      Either GraphError ()
+verify-instructions _ _ [] = Right ()
+verify-instructions block parameters (instruction ∷ rest) =
+  verify-instruction-arity block parameters
+    (instruction-local-def instruction)
+    (instruction-operation instruction)
+    (instruction-operands instruction)
+    rest
+    (_≡ᵇ_ (length (instruction-operands instruction))
+         (operation-arity (instruction-operation instruction)))
+
+verify-instruction-arity : BlockId → List ParamId → LocalId → Operation →
+                           List SourceOperand → List SourceInstruction →
+                           Bool → Either GraphError ()
+verify-instruction-arity block parameters target opcode args rest True =
+  verify-instruction-parameters block parameters rest
+    (verify-parameter-use block parameters (source-operands-params args))
+verify-instruction-arity block _ target opcode args _ False =
+  Left (OperationArity block target (operation-arity opcode) (length args))
+
+verify-instruction-parameters : BlockId → List ParamId → List SourceInstruction →
+                               Either GraphError () → Either GraphError ()
+verify-instruction-parameters _ _ _ (Left err) = Left err
+verify-instruction-parameters block parameters rest (Right _) =
+  verify-instructions block parameters rest
+
+verify-blocks : List BlockId → List ParamId → List SourceBlock →
+                Either GraphError ()
+verify-blocks _ _ [] = Right ()
+verify-blocks names parameters (block ∷ blocks) =
+  verify-block names parameters block blocks
+
+verify-block : List BlockId → List ParamId → SourceBlock → List SourceBlock →
+               Either GraphError ()
+verify-block names parameters block blocks =
+  verify-instructions (block-name block) parameters (block-instructions block)
+    | Left err = Left err
+    | Right _ =
+        verify-parameter-use (block-name block) parameters
+          (terminator-params (block-terminator block))
+          | Left err = Left err
+          | Right _ =
+              verify-targets (block-name block) names
+                (successors (block-terminator block))
+                | Left err = Left err
+                | Right _ =
+                    verify-switch (block-name block) (block-terminator block)
+                      | Left err = Left err
+                      | Right _ = verify-blocks names parameters blocks
+
+reachable-step : List SourceBlock → List BlockId → List BlockId
+reachable-step blocks seen =
+  visit-reachable blocks seen seen
+
+visit-reachable : List SourceBlock → List BlockId → List BlockId → List BlockId
+visit-reachable _ accumulated [] = accumulated
+visit-reachable blocks accumulated (id ∷ rest) =
+  find-block id blocks
+    | Nothing = visit-reachable blocks accumulated rest
+    | Just block =
+        visit-reachable blocks
+          (_∪_ accumulated
+            (canonicalⁿ (successors (block-terminator block))))
+          rest
+
+| Reachability uses a bounded fixed point, not recursive graph traversal;
+| graph cycles therefore cannot cause a host-language stack overflow.
+reachability : Nat → List SourceBlock → List BlockId →
+               Either GraphError (List BlockId)
+reachability Z _ _ = Left GraphBudgetExhausted
+reachability (S fuel) blocks known =
+  reachability-step fuel blocks known (reachable-step blocks known)
+
+reachability-step : Nat → List SourceBlock → List BlockId → List BlockId →
+                    Either GraphError (List BlockId)
+reachability-step fuel blocks known next =
+  reachability-fixed-point fuel blocks known next (set=? next known)
+
+reachability-fixed-point : Nat → List SourceBlock → List BlockId →
+                           List BlockId → Bool →
+                           Either GraphError (List BlockId)
+reachability-fixed-point _ _ known _ True = Right known
+reachability-fixed-point fuel blocks _ next False =
+  reachability fuel blocks next
+
+check-reachability : List BlockId → List BlockId → Either GraphError ()
+check-reachability [] _ = Right ()
+check-reachability (id ∷ rest) seen =
+  check-reachability-member id rest seen (_∈?_ id seen)
+
+check-reachability-member : BlockId → List BlockId → List BlockId → Bool →
+                           Either GraphError ()
+check-reachability-member _ rest seen True = check-reachability rest seen
+check-reachability-member id _ _ False = Left (UnreachableBlock id)
+
+data CheckedGraph :: Set
+  GraphReady : SourceCFG → List BlockId → CheckedGraph
+
+check-graph : Nat → SourceCFG → Either GraphError CheckedGraph
+check-graph fuel graph =
+  check-graph-names fuel
+    (source-cfg-entry graph)
+    (source-cfg-parameters graph)
+    (source-cfg-blocks graph)
+    (all-block-names (source-cfg-blocks graph))
+
+check-graph-names : Nat → BlockId → List ParamId → List SourceBlock →
+                    List BlockId → Either GraphError CheckedGraph
+check-graph-names _ _ _ _ [] = Left NoBlocks
+check-graph-names fuel entry parameters blocks names =
+  check-graph-block-duplicates fuel entry parameters blocks names
+    (first-repeated names)
+
+check-graph-block-duplicates : Nat → BlockId → List ParamId →
+                               List SourceBlock → List BlockId →
+                               Maybe BlockId → Either GraphError CheckedGraph
+check-graph-block-duplicates _ _ _ _ _ (Just id) =
+  Left (DuplicateBlock id)
+check-graph-block-duplicates fuel entry parameters blocks names Nothing =
+  check-graph-parameter-duplicates fuel entry parameters blocks names
+    (first-repeated parameters)
+
+check-graph-parameter-duplicates : Nat → BlockId → List ParamId →
+                                   List SourceBlock → List BlockId →
+                                   Maybe ParamId →
+                                   Either GraphError CheckedGraph
+check-graph-parameter-duplicates _ _ _ _ _ (Just id) =
+  Left (DuplicateParameter id)
+check-graph-parameter-duplicates fuel entry parameters blocks names Nothing =
+  check-graph-entry fuel entry parameters blocks names
+    (_∈?_ entry names)
+
+check-graph-entry : Nat → BlockId → List ParamId → List SourceBlock →
+                    List BlockId → Bool → Either GraphError CheckedGraph
+check-graph-entry _ entry _ _ _ False = Left (MissingEntry entry)
+check-graph-entry fuel entry parameters blocks names True =
+  check-graph-validation fuel entry parameters blocks names
+    (verify-blocks names parameters blocks)
+
+check-graph-validation : Nat → BlockId → List ParamId → List SourceBlock →
+                         List BlockId → Either GraphError () →
+                         Either GraphError CheckedGraph
+check-graph-validation _ _ _ _ _ (Left err) = Left err
+check-graph-validation fuel entry parameters blocks names (Right _) =
+  check-graph-reachability fuel entry parameters blocks names
+    (reachability fuel blocks [entry])
+
+check-graph-reachability : Nat → BlockId → List ParamId → List SourceBlock →
+                           List BlockId → Either GraphError (List BlockId) →
+                           Either GraphError CheckedGraph
+check-graph-reachability _ _ _ _ _ (Left err) = Left err
+check-graph-reachability _ entry parameters blocks names (Right seen) =
+  check-graph-reachable-names entry parameters blocks names seen
+    (check-reachability names seen)
+
+check-graph-reachable-names : BlockId → List ParamId → List SourceBlock →
+                              List BlockId → List BlockId →
+                              Either GraphError () →
+                              Either GraphError CheckedGraph
+check-graph-reachable-names _ _ _ _ _ (Left err) = Left err
+check-graph-reachable-names entry parameters blocks names _ (Right _) =
+  Right (GraphReady (RawCFG entry parameters blocks) (canonicalⁿ names))
+
+;;; VI. Invariants passed to the next compiler stage
+
+| Every RawBlock is reachable from the unique entry, every branch target
+| resolves, and every switch constructor label occurs at most once.  The
+| SSA builder additionally requires defined-before-use semantics; checking
+| graph shape alone must never pretend to establish that stronger property.
+| The checked graph remains a COMPILER artifact, not kernel typing evidence.

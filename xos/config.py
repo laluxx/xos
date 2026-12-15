@@ -1,0 +1,58 @@
+"""Small shared configuration, with no mutable host configuration inputs."""
+import json
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+COLORS = {"background", "surface", "foreground", "muted", "accent",
+          "secondary", "warning", "error"}
+
+
+def validate_manifest(data):
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        raise ValueError("unsupported manifest schema")
+    if not re.fullmatch(r"[A-Z][A-Z0-9]{1,15}", data.get("name", "")):
+        raise ValueError("invalid manifest name")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", data.get("version", "")):
+        raise ValueError("version must be major.minor.patch")
+    if data.get("system") not in {"x86_64-linux"}:
+        raise ValueError("supported system is x86_64-linux")
+    packages = data.get("packages")
+    if not isinstance(packages, list) or not packages:
+        raise ValueError("manifest needs packages")
+    seen = set()
+    for package in packages:
+        if not isinstance(package, dict):
+            raise ValueError("invalid package record")
+        attr = package.get("nix", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", attr):
+            raise ValueError(f"invalid Nix attribute: {attr!r}")
+        if attr in seen:
+            raise ValueError(f"duplicate package: {attr}")
+        if not package.get("role"):
+            raise ValueError(f"package needs role: {attr}")
+        seen.add(attr)
+    theme = data.get("theme", {})
+    if set(theme) != COLORS:
+        raise ValueError("manifest needs the complete theme")
+    for color in theme.values():
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            raise ValueError("theme colors must be #RRGGBB")
+    return data
+
+
+def load_manifest(root=ROOT):
+    try:
+        return validate_manifest(json.loads((root / "xos.json").read_text()))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot read manifest: {error}") from error
+
+
+def render(text, values):
+    values = {**values, **{key + "_hex": value.lstrip("#") for key, value in values.items()}}
+    def replace(match):
+        key = match.group(1)
+        if key not in values:
+            raise ValueError(f"missing template value: {key}")
+        return values[key]
+    return re.sub(r"@([a-z][a-z0-9_]*)@", replace, text)

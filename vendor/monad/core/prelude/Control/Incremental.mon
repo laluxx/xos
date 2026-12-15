@@ -1,0 +1,197 @@
+;;; Incremental.mon --- Dependency-aware lazy computations
+
+:author   Monad Core
+:version  0.2.0
+:keywords incremental lazy cache dependency invalidation
+
+;;; Commentary:
+
+ IncrementalCell is an opaque persistent node in a pure computation graph.
+ Input nodes carry caller-owned semantic revisions. Mapped and combined nodes
+ retain a tagged operation key and exact dependency fingerprints. Rebuilding a
+ node with its previous value compares that metadata directly; a match returns
+ the prior lazy node without rebuilding a fingerprint or suspension. A miss
+ constructs a length-delimited String fingerprint and new suspension.
+ Invalidation propagates through arbitrarily deep graphs without callers
+ inventing derived revision numbers or relying on hash collision probabilities.
+
+ Input revisions identify meaning, not values: producers must advance them
+ whenever an input changes. Operation keys identify stable computations and
+ must change if the function's meaning changes. This module does not infer
+ equality, track effects, or watch external resources. Observe IO outside
+ `delay`, then refresh the corresponding input cell.
+
+;;; Code:
+
+import Control.Lazy
+import Data.String
+import Data.Bool
+
+module Control.Incremental
+  [IncrementalCell
+   incremental-cell incremental-result incremental-same-revision?
+   incremental-refresh incremental-map incremental-zip-with]
+
+
+layout IncrementalCell
+  [revision      :: String]
+  [result        :: Lazy a]
+  | Private tags: 0 input, 1 map, 2 zip.
+  [kind          :: Int]
+  [operation     :: Int]
+  [left-revision :: String]
+  [right-revision :: String]
+
+
+define incremental-segment :: String -> String
+  value -> ((show (byte-length value)) ++ (":" ++ value))
+
+
+define incremental-input-revision :: Int -> String
+  revision -> ("I" ++ (incremental-segment (show revision)))
+
+
+define incremental-map-revision :: Int -> String -> String
+  key source ->
+    ("M" ++
+      ((incremental-segment (show key)) ++ (incremental-segment source)))
+
+
+define incremental-zip-revision :: Int -> String -> String -> String
+  key left right ->
+    ("Z" ++
+      ((incremental-segment (show key)) ++
+        ((incremental-segment left) ++ (incremental-segment right))))
+
+
+define incremental-cell :: Int -> (() -> a) -> IncrementalCell a
+  :doc "Create a shared lazy input node with producer-owned semantic revision REVISION."
+  revision compute ->
+    IncrementalCell
+      (incremental-input-revision revision)
+      (delay (compute ()))
+      0
+      revision
+      ""
+      ""
+
+
+define incremental-same-revision? :: IncrementalCell a -> IncrementalCell b -> Bool
+  :doc "Compare exact dependency fingerprints without forcing either cell's value."
+  left right -> left.revision = right.revision
+
+
+define incremental-result :: IncrementalCell a -> Lazy a
+  :doc "Return the cell's suspended result; force it only when the value is demanded."
+  cell -> cell.result
+
+
+define incremental-map-lazy :: (a -> b) -> Lazy a -> Lazy b
+  f source -> delay (f (force source))
+
+
+define incremental-zip-lazy :: (a -> b -> c) -> Lazy a -> Lazy b -> Lazy c
+  f left right -> delay (f (force left) (force right))
+
+
+define incremental-refresh :: Int -> (() -> a) -> IncrementalCell a -> IncrementalCell a
+  :doc "Reuse OLD when REVISION is unchanged; otherwise create a new lazy input node."
+  revision compute old
+    | (and? (= old.kind 0) (= old.operation revision)) -> old
+    | otherwise ->
+        IncrementalCell
+          (incremental-input-revision revision)
+          (delay (compute ()))
+          0
+          revision
+          ""
+          ""
+
+
+| Map a stable operation key over SOURCE, reusing PREVIOUS when its dependency
+| fingerprint matches.
+define incremental-map :: Int -> (a -> b) -> IncrementalCell a -> IncrementalCell b -> IncrementalCell b
+  key f source previous ->
+    (if (and? (= previous.kind 1)
+          (and? (= previous.operation key)
+            (= previous.left-revision source.revision)))
+      previous
+      (IncrementalCell
+        (incremental-map-revision key source.revision)
+        (incremental-map-lazy f source.result)
+        1
+        key
+        source.revision
+        ""))
+
+
+| Combine LEFT and RIGHT under stable operation KEY, reusing PREVIOUS only
+| when both dependency fingerprints match.
+define incremental-zip-with :: Int -> (a -> b -> c) -> IncrementalCell a -> IncrementalCell b -> IncrementalCell c -> IncrementalCell c
+  key f left right previous ->
+    (if (and? (= previous.kind 2)
+          (and? (= previous.operation key)
+            (and? (= previous.left-revision left.revision)
+              (= previous.right-revision right.revision))))
+      previous
+      (IncrementalCell
+        (incremental-zip-revision key left.revision right.revision)
+        (incremental-zip-lazy f left.result right.result)
+        2
+        key
+        left.revision
+        right.revision))
+
+
+tests
+  :input-reuse-and-invalidation:
+  define incremental-test-original (incremental-cell 3 (lambda (_) 40))
+  define incremental-test-reused (incremental-refresh 3 (lambda (_) 99) incremental-test-original)
+  define incremental-test-updated (incremental-refresh 4 (lambda (_) 42) incremental-test-original)
+  assert-eq (incremental-same-revision? incremental-test-original incremental-test-reused) True "same input revision reuses the input node"
+  assert-eq (force (incremental-result incremental-test-reused)) 40 "same input revision retains the original lazy value"
+  assert-eq (incremental-same-revision? incremental-test-original incremental-test-updated) False "changed input revision invalidates the input node"
+  assert-eq (force (incremental-result incremental-test-updated)) 42 "changed input revision evaluates the new lazy value"
+  :input-reuse-and-invalidation:
+
+  :mapped-dependencies:
+  define incremental-test-map-empty (incremental-cell 0 (lambda (_) 0))
+  define incremental-test-mapped (incremental-map 10 (lambda (value) (value + 2)) incremental-test-original incremental-test-map-empty)
+  define incremental-test-mapped-same (incremental-map 10 (lambda (value) (value + 200)) incremental-test-reused incremental-test-mapped)
+  define incremental-test-mapped-updated (incremental-map 10 (lambda (value) (value + 2)) incremental-test-updated incremental-test-mapped)
+  define incremental-test-mapped-key-changed (incremental-map 11 (lambda (value) (value + 3)) incremental-test-original incremental-test-mapped)
+  assert-eq (incremental-same-revision? incremental-test-mapped incremental-test-mapped-same) True "unchanged mapping dependency reuses its node"
+  assert-eq (force (incremental-result incremental-test-mapped-same)) 42 "mapping reuse preserves the prior lazy result"
+  assert-eq (incremental-same-revision? incremental-test-mapped incremental-test-mapped-updated) False "changed source invalidates mapped node"
+  assert-eq (force (incremental-result incremental-test-mapped-updated)) 44 "mapped node recomputes from changed source"
+  assert-eq (incremental-same-revision? incremental-test-mapped incremental-test-mapped-key-changed) False "changed operation key invalidates mapped node"
+  assert-eq (force (incremental-result incremental-test-mapped-key-changed)) 43 "changed mapping key computes with the new operation"
+  :mapped-dependencies:
+
+  :combined-dependencies:
+  define incremental-test-right (incremental-cell 5 (lambda (_) 2))
+  define incremental-test-right-updated (incremental-refresh 6 (lambda (_) 5) incremental-test-right)
+  define incremental-test-zip-empty (incremental-cell 0 (lambda (_) 0))
+  define incremental-test-zipped (incremental-zip-with 20 (lambda (left right) (left + right)) incremental-test-original incremental-test-right incremental-test-zip-empty)
+  define incremental-test-zipped-same (incremental-zip-with 20 (lambda (left right) (left + right)) incremental-test-reused incremental-test-right incremental-test-zipped)
+  define incremental-test-zipped-left-changed (incremental-zip-with 20 (lambda (left right) (left + right)) incremental-test-updated incremental-test-right incremental-test-zipped)
+  define incremental-test-zipped-right-changed (incremental-zip-with 20 (lambda (left right) (left + right)) incremental-test-original incremental-test-right-updated incremental-test-zipped)
+  define incremental-test-zipped-key-changed (incremental-zip-with 21 (lambda (left right) (left * right)) incremental-test-original incremental-test-right incremental-test-zipped)
+  assert-eq (incremental-same-revision? incremental-test-zipped incremental-test-zipped-same) True "unchanged dependency pair reuses combined node"
+  assert-eq (force (incremental-result incremental-test-zipped)) 42 "combined node computes from both inputs"
+  assert-eq (incremental-same-revision? incremental-test-zipped incremental-test-zipped-left-changed) False "changed left dependency invalidates combined node"
+  assert-eq (force (incremental-result incremental-test-zipped-left-changed)) 44 "combined node recomputes after left change"
+  assert-eq (incremental-same-revision? incremental-test-zipped incremental-test-right-changed) False "changed right dependency invalidates combined node"
+  assert-eq (force (incremental-result incremental-test-zipped-right-changed)) 45 "combined node recomputes after right change"
+  assert-eq (incremental-same-revision? incremental-test-zipped incremental-test-zipped-key-changed) False "changed operation key invalidates combined node"
+  assert-eq (force (incremental-result incremental-test-zipped-key-changed)) 80 "changed combined operation computes its result"
+  :combined-dependencies:
+
+  :nested-propagation:
+  define incremental-test-nested (incremental-map 30 (lambda (value) (value * 2)) incremental-test-mapped incremental-test-map-empty)
+  define incremental-test-nested-same (incremental-map 30 (lambda (value) (value * 2)) incremental-test-mapped-same incremental-test-nested)
+  define incremental-test-nested-updated (incremental-map 30 (lambda (value) (value * 2)) incremental-test-mapped-updated incremental-test-nested)
+  assert-eq (incremental-same-revision? incremental-test-nested incremental-test-nested-same) True "unchanged nested dependency reuses deep node"
+  assert-eq (incremental-same-revision? incremental-test-nested incremental-test-nested-updated) False "source invalidation propagates through nested nodes"
+  assert-eq (force (incremental-result incremental-test-nested-updated)) 88 "nested node recomputes after propagated invalidation"
+  :nested-propagation:

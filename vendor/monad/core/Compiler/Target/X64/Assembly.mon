@@ -1,0 +1,331 @@
+;;; Assembly.mon --- Render independently accepted AMD64 instructions as GNU assembly
+
+:author   Laluxx
+:version  0.3.0
+:keywords compiler x86-64 assembly text-emission relocations sysv
+
+;;; Commentary:
+
+ The final step of this compiler cycle emits an assembler-consumable text
+ representation, not an ELF executable and not unchecked machine bytes.
+ The emitter accepts only `VerifiedNative` from the independent native
+ checker.  Its output uses the GNU assembler's Intel syntax, 64-bit operand
+ widths, nominal block labels, RBP-relative word addressing and no
+ fallthrough assumptions.
+
+ Emitting an explicit jump to the entry block is essential: the source CFG
+ preserves a nominal entry identifier but does NOT promise that the entry
+ block occurs first in the block-list enumeration.  Without that jump the
+ first block of assembler text would execute even when it was unreachable
+ from the real entry.
+
+ The first six parameters have already been copied to immutable local
+ frame homes by the verified prologue.  A seventh or later parameter is
+ loaded from [rbp+16+8*k] before capture.  Negative local displacements
+ and positive incoming displacements are never confused.  The frame-plan
+ validator imposes the disp32 bound; the renderer rechecks every address.
+
+ This is deliberately a TEXT emission path.  The next self-hosting vertical
+ should introduce relocatable machine bytes and an ELF writer, and check
+ the encoding against this typed ISA rather than treating disassembly as
+ proof of source semantics.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Select
+import Compiler.Target.X64.Verify
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Target.X64.Assembly where
+
+
+;;; I. Full-width and low-byte architectural register names
+
+show-gpr : GPR → String
+show-gpr RAX = "rax"
+show-gpr RCX = "rcx"
+show-gpr RDX = "rdx"
+show-gpr RBX = "rbx"
+show-gpr RSP = "rsp"
+show-gpr RBP = "rbp"
+show-gpr RSI = "rsi"
+show-gpr RDI = "rdi"
+show-gpr R8 = "r8"
+show-gpr R9 = "r9"
+show-gpr R10 = "r10"
+show-gpr R11 = "r11"
+show-gpr R12 = "r12"
+show-gpr R13 = "r13"
+show-gpr R14 = "r14"
+show-gpr R15 = "r15"
+
+show-low-byte : GPR → String
+show-low-byte RAX = "al"
+show-low-byte RCX = "cl"
+show-low-byte RDX = "dl"
+show-low-byte RBX = "bl"
+show-low-byte RSP = "spl"
+show-low-byte RBP = "bpl"
+show-low-byte RSI = "sil"
+show-low-byte RDI = "dil"
+show-low-byte R8 = "r8b"
+show-low-byte R9 = "r9b"
+show-low-byte R10 = "r10b"
+show-low-byte R11 = "r11b"
+show-low-byte R12 = "r12b"
+show-low-byte R13 = "r13b"
+show-low-byte R14 = "r14b"
+show-low-byte R15 = "r15b"
+
+show-constant : Int → String
+show-constant integer = primShowInteger integer
+
+show-natural : Nat → String
+show-natural n = primShowNat n
+
+show-block : BlockId → String
+show-block block = ".Lmonad_block_" ++ show-natural block
+
+show-function : BlockId → String
+show-function block = "monad_native_" ++ show-natural block
+
+
+;;; II. Memory references with checked frame ownership
+
+data EmissionError :: Set
+  BadLocalSlot : SlotId → EmissionError
+  BadParameterHome : ParamId → EmissionError
+  BadIncomingStackOffset : Nat → EmissionError
+  OutOfRangeDisplacement : Nat → EmissionError
+  UnrepresentableAssemblyImmediate : Int → EmissionError
+  IllegalAssemblyInstruction : EmissionError
+  IllegalAssemblyCondition : EmissionError
+  MissingNativeEntryLabel : BlockId → EmissionError
+  MalformedNativeBlock : BlockId → EmissionError
+
+| Maximum positive displacement is 2^31-1.  Every word location is aligned.
+fits-positive-disp32? : Nat → Bool
+fits-positive-disp32? displacement = displacement < 2147483648
+
+valid-incoming-address? : Nat → Bool
+valid-incoming-address? offset =
+  (offset >= 16) and fits-positive-disp32? offset
+
+| LocalWord and ParameterWord are negative offsets.  We reject out-of-frame
+| addresses even if a GNU assembler would accept their textual expression.
+show-parameter-memory : Nat → Either EmissionError String
+show-parameter-memory offset =
+  fits-positive-disp32? offset
+    | True = Right ("qword ptr [rbp - " ++ show-natural offset ++ "]")
+    | False = Left (OutOfRangeDisplacement offset)
+
+show-memory : FramePlan → Memory → Either EmissionError String
+show-memory frame (LocalWord slot)
+  | not (slot < frame-spills frame) -> Left (BadLocalSlot slot)
+  | fits-positive-disp32? (stack-byte-offset slot) ->
+      Right ("qword ptr [rbp - " ++ show-natural (stack-byte-offset slot) ++ "]")
+show-memory _ (LocalWord slot) = Left (OutOfRangeDisplacement (stack-byte-offset slot))
+show-memory frame (ParameterWord parameter) =
+  parameter-byte-offset frame parameter
+    | Nothing = Left (BadParameterHome parameter)
+    | Just offset = show-parameter-memory offset
+show-memory _ (IncomingArgument offset)
+  | valid-incoming-address? offset ->
+      Right ("qword ptr [rbp + " ++ show-natural offset ++ "]")
+show-memory _ (IncomingArgument offset) = Left (BadIncomingStackOffset offset)
+
+
+;;; III. Render immediate, register and memory operand classes
+
+show-word-source : FramePlan → WordSource → Either EmissionError String
+show-word-source _ (FromGPR register) = Right (show-gpr register)
+show-word-source frame (FromMemory address) = show-memory frame address
+show-word-source _ (FromSigned32 constant)
+  | fits-signed32? constant -> Right (show-constant constant)
+show-word-source _ (FromSigned32 constant) =
+  Left (UnrepresentableAssemblyImmediate constant)
+
+show-binary-instruction : String → FramePlan → GPR → WordSource →
+                          Either EmissionError String
+show-binary-instruction opcode frame destination source =
+  show-word-source frame source
+    | Left err = Left err
+    | Right rhs = Right ("    " ++ opcode ++ " " ++
+                          show-gpr destination ++ ", " ++ rhs ++ "\n")
+
+
+;;; IV. One instruction, no unchecked string interpolation
+
+show-instruction : FramePlan → Instruction → Either EmissionError String
+show-instruction _ PushFramePointer = Right "    push rbp\n"
+show-instruction _ SetFramePointer = Right "    mov rbp, rsp\n"
+show-instruction _ (ReserveFrame bytes) =
+  Right ("    sub rsp, " ++ show-natural bytes ++ "\n")
+show-instruction _ ReleaseFrame = Right "    leave\n"
+show-instruction frame (Move64 destination source) =
+  show-binary-instruction "mov" frame destination source
+show-instruction frame (Move64ToMemory target register) =
+  show-memory frame target
+    | Left err = Left err
+    | Right memory =
+        Right ("    mov " ++ memory ++ ", " ++ show-gpr register ++ "\n")
+show-instruction _ (MoveImmediate64 destination constant)
+  | fits-signed64? constant ->
+      Right ("    movabs " ++ show-gpr destination ++ ", " ++
+             show-constant constant ++ "\n")
+show-instruction _ (MoveImmediate64 _ constant) =
+  Left (UnrepresentableAssemblyImmediate constant)
+show-instruction frame (Add64 destination source) =
+  show-binary-instruction "add" frame destination source
+show-instruction frame (Sub64 destination source) =
+  show-binary-instruction "sub" frame destination source
+show-instruction _ (Multiply64 _ (FromSigned32 _)) =
+  Left IllegalAssemblyInstruction
+show-instruction frame (Multiply64 destination source) =
+  show-binary-instruction "imul" frame destination source
+show-instruction frame (And64 destination source) =
+  show-binary-instruction "and" frame destination source
+show-instruction frame (Or64 destination source) =
+  show-binary-instruction "or" frame destination source
+show-instruction frame (Xor64 destination source) =
+  show-binary-instruction "xor" frame destination source
+show-instruction _ (Neg64 destination) =
+  Right ("    neg " ++ show-gpr destination ++ "\n")
+show-instruction frame (Compare64 register source) =
+  show-binary-instruction "cmp" frame register source
+show-instruction _ (Test64 a b) =
+  Right ("    test " ++ show-gpr a ++ ", " ++ show-gpr b ++ "\n")
+show-instruction _ (SetLowByte IfEqual register) =
+  Right ("    sete " ++ show-low-byte register ++ "\n")
+show-instruction _ (SetLowByte IfSignedLess register) =
+  Right ("    setl " ++ show-low-byte register ++ "\n")
+show-instruction _ (SetLowByte IfNonzero _) = Left IllegalAssemblyCondition
+
+show-instructions : FramePlan → List Instruction →
+                    Either EmissionError String
+show-instructions _ [] = Right ""
+show-instructions frame (instruction ∷ rest) =
+  show-instruction frame instruction
+    | Left err = Left err
+    | Right head =
+        show-instructions frame rest
+          | Left err = Left err
+          | Right tail = Right (head ++ tail)
+
+
+;;; V. Exact control flow: no implicit fallthrough after a block
+
+show-terminal : Terminal → String
+show-terminal (JumpBlock destination) =
+  "    jmp " ++ show-block destination ++ "\n"
+show-terminal (BranchNonzero yes no) =
+  "    jne " ++ show-block yes ++ "\n" ++
+  "    jmp " ++ show-block no ++ "\n"
+show-terminal ReturnWord = "    ret\n"
+show-terminal (RaiseTrap _) = "    ud2\n"
+
+show-fragments : FramePlan → List (List Instruction) →
+                 Either EmissionError String
+show-fragments _ [] = Right ""
+show-fragments frame (fragment ∷ rest) =
+  show-instructions frame fragment
+    | Left err = Left err
+    | Right head =
+        show-fragments frame rest
+          | Left err = Left err
+          | Right tail = Right (head ++ tail)
+
+show-native-block : FramePlan → NativeBlock →
+                    Either EmissionError String
+show-native-block frame (NativeBasicBlock name fragments prep terminal) =
+  show-fragments frame fragments
+    | Left err = Left err
+    | Right body =
+        show-instructions frame prep
+          | Left err = Left err
+          | Right beforeTerm =
+              Right (show-block name ++ ":\n" ++
+                body ++ beforeTerm ++ show-terminal terminal)
+
+show-native-blocks : FramePlan → List NativeBlock →
+                     Either EmissionError String
+show-native-blocks _ [] = Right ""
+show-native-blocks frame (block ∷ rest) =
+  show-native-block frame block
+    | Left err = Left err
+    | Right head =
+        show-native-blocks frame rest
+          | Left err = Left err
+          | Right tail = Right (head ++ tail)
+
+
+;;; VI. Generate a complete assembler-visible leaf function
+
+show-native-program : VerifiedNative → Either EmissionError String
+show-native-program verified =
+  accepted-native verified
+    | NativeCFG entry params frame prologue blocks =
+        _∈?_ entry (native-block-names blocks)
+          | False = Left (MissingNativeEntryLabel entry)
+          | True =
+              show-instructions frame prologue
+                | Left err = Left err
+                | Right entryCode =
+                    show-native-blocks frame blocks
+                      | Left err = Left err
+                      | Right body =
+                          show-function entry
+                            | symbol =
+                                Right (
+                                  ".intel_syntax noprefix\n" ++
+                                  ".text\n" ++
+                                  ".globl " ++ symbol ++ "\n" ++
+                                  ".type " ++ symbol ++ ", @function\n" ++
+                                  symbol ++ ":\n" ++
+                                  entryCode ++
+                                  "    jmp " ++ show-block entry ++ "\n" ++
+                                  body ++
+                                  ".size " ++ symbol ++ ", .-" ++ symbol ++ "\n")
+
+
+;;; VII. Fully checked source-to-assembler pipeline
+
+data AssemblyCompilationFailure :: Set
+  AssemblyCompilerRejected : NativeCompilationFailure → AssemblyCompilationFailure
+  AssemblyRenderRejected : EmissionError → AssemblyCompilationFailure
+
+data AcceptedAssembly :: Set
+  AssemblyAccepted : VerifiedNative → String → AcceptedAssembly
+
+assembly-text : AcceptedAssembly → String
+assembly-text (AssemblyAccepted _ text) = text
+
+assembly-native-certificate : AcceptedAssembly → VerifiedNative
+assembly-native-certificate (AssemblyAccepted certificate _) = certificate
+
+compile-to-assembly : Nat → RegisterBank → List RegisterBinding → SourceCFG →
+                      Either AssemblyCompilationFailure AcceptedAssembly
+compile-to-assembly fuel bank bindings source =
+  compile-to-native fuel bank bindings source
+    | Left err = Left (AssemblyCompilerRejected err)
+    | Right verified =
+        show-native-program verified
+          | Left err = Left (AssemblyRenderRejected err)
+          | Right text = Right (AssemblyAccepted verified text)

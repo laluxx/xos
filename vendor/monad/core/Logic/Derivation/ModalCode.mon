@@ -1,0 +1,226 @@
+;;; ModalCode.mon --- Two-layer contextual modality and total typed evaluation
+
+:author   Laluxx
+:version  0.1.0
+:keywords layered modal type theory contextual quotation evaluation typed code
+
+;;; Commentary:
+
+ Layer 0 is an intrinsically typed, total object language. Layer 1 may
+ inspect, compose, splice and execute its code. Quotation does NOT evaluate
+ the body, and no object-level variable may escape its typed telescope.
+
+ Primary research:
+ Jason Z. S. Hu and Brigitte Pientka, "Layered Modal Type Theory:
+ Where Meta-programming Meets Intensional Analysis", ESOP 2024.
+ https://doi.org/10.1007/978-3-031-57262-3_3
+ https://hustmphrrr.github.io/asset/papers/esop24.pdf
+ Expanded: "A Layered Approach to Intensional Analysis in Type Theory",
+ TOPLAS 46(4), 2024 / published January 2025, DOI 10.1145/3707203.
+
+ A contextual box □[Γ ⊢ A] denotes code OPEN in Γ, not an opaque Term.
+ eval is given a TYPE and explicit ENVIRONMENT by its signature. It is
+ pure and total ONLY for this terminating typed fragment. It does not run
+ arbitrary Builtin.Reflection.Term, arbitrary IO, TC, HIR, or proof objects.
+
+ The source is a normative compiler target, not proof that monadc currently
+ accepts the Unicode notation, implicit parameters or dependent equations.
+
+;;; Navigation:
+
+  ModalCode · intrinsically typed contextual modal foundation
+  ├─ MCType and MCContext                 object types and telescopes
+  ├─ MCVar                                typed, in-scope variables
+  ├─ ModalCode Γ A                        layer-0 typed syntax
+  ├─ MCSub Γ Δ                            simultaneous typed substitutions
+  ├─ □[Γ ⊢ A]                             layer-1 contextual quotation
+  └─ eval : □[Γ ⊢ A] → Env Γ → ⟦ A ⟧   pure, type-preserving execution
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Unit
+import Builtin.Sigma
+
+module Logic.Derivation.ModalCode where
+
+
+;;; I. Object types and typing contexts
+
+| Set here is Monad's PREDICATIVE universe. ℕ and 𝟙 below are object types,
+| not judgments that the runtime host language's Nat/Unit inhabit Set₀.
+
+data MCType :: Set
+  ℕ   : MCType
+  𝟙   : MCType
+  _⇒_ : MCType → MCType → MCType
+
+
+data MCContext :: Set
+  ∅   : MCContext
+  _▻_ : MCContext → MCType → MCContext
+
+
+⟦_⟧ᵀ : MCType → Set
+⟦ ℕ ⟧ᵀ     = Nat
+⟦ 𝟙 ⟧ᵀ     = ⊤
+⟦ A ⇒ B ⟧ᵀ = ⟦ A ⟧ᵀ → ⟦ B ⟧ᵀ
+
+
+Env : MCContext → Set
+Env ∅       = ⊤
+Env (Γ ▻ A) = Σ (Env Γ) (λ _ → ⟦ A ⟧ᵀ)
+
+
+;;; II. Typed variables, never arbitrary Nat indices
+
+data MCVar :: MCContext → MCType → Set
+  vz : MCVar (Γ ▻ A) A
+  vs : MCVar Γ A → MCVar (Γ ▻ B) A
+
+
+lookup-env : MCVar Γ A → Env Γ → ⟦ A ⟧ᵀ
+lookup-env vz     (_ , value) = value
+lookup-env (vs i) (ρ , _)      = lookup-env i ρ
+
+
+;;; III. Intrinsically typed object-language terms (layer 0)
+
+data ModalCode :: MCContext → MCType → Set
+  var  : MCVar Γ A → ModalCode Γ A
+  nat  : Nat → ModalCode Γ ℕ
+  unit : ModalCode Γ 𝟙
+  _⊕_  : ModalCode Γ ℕ → ModalCode Γ ℕ → ModalCode Γ ℕ
+  lam  : ModalCode (Γ ▻ A) B → ModalCode Γ (A ⇒ B)
+  _·_  : ModalCode Γ (A ⇒ B) → ModalCode Γ A → ModalCode Γ B
+
+
+| Total structural evaluation, including closure construction under λ.
+| This evaluator consumes *typed layer-0 data*, not reflected raw syntax.
+eval-code : ModalCode Γ A → Env Γ → ⟦ A ⟧ᵀ
+eval-code (var i)   ρ = lookup-env i ρ
+eval-code (nat n)   _ = n
+eval-code unit      _ = tt
+eval-code (x ⊕ y)   ρ = eval-code x ρ + eval-code y ρ
+eval-code (lam body) ρ = λ x → eval-code body (ρ , x)
+eval-code (f · x)   ρ = (eval-code f ρ) (eval-code x ρ)
+
+
+;;; IV. Structural renaming and simultaneous typed substitution
+
+| Composition direction follows mathematical substitution: Δ ⊢ t : A,
+| Γ ⊢ σ : Δ  entails  Γ ⊢ t[σ] : A.
+
+MCRenaming : MCContext → MCContext → Set
+MCRenaming Γ Δ = ∀ {A} → MCVar Δ A → MCVar Γ A
+
+
+lift-renaming : MCRenaming Γ Δ → MCRenaming (Γ ▻ B) (Δ ▻ B)
+lift-renaming ρ vz     = vz
+lift-renaming ρ (vs i) = vs (ρ i)
+
+
+rename : MCRenaming Γ Δ → ModalCode Δ A → ModalCode Γ A
+rename ρ (var i)    = var (ρ i)
+rename ρ (nat n)    = nat n
+rename ρ unit       = unit
+rename ρ (x ⊕ y)    = rename ρ x ⊕ rename ρ y
+rename ρ (lam body) = lam (rename (lift-renaming ρ) body)
+rename ρ (f · x)    = rename ρ f · rename ρ x
+
+
+data MCSub :: MCContext → MCContext → Set
+  ε   : MCSub Γ ∅
+  _,_ : MCSub Γ Δ → ModalCode Γ A → MCSub Γ (Δ ▻ A)
+
+
+lookup-sub : MCVar Δ A → MCSub Γ Δ → ModalCode Γ A
+lookup-sub vz     (_ , t) = t
+lookup-sub (vs i) (σ , _) = lookup-sub i σ
+
+
+weaken : ModalCode Γ A → ModalCode (Γ ▻ B) A
+weaken t = rename vs t
+
+
+weaken-sub : MCSub Γ Δ → MCSub (Γ ▻ B) Δ
+weaken-sub ε       = ε
+weaken-sub (σ , t) = weaken-sub σ , weaken t
+
+
+lift-sub : MCSub Γ Δ → MCSub (Γ ▻ A) (Δ ▻ A)
+lift-sub σ = weaken-sub σ , var vz
+
+
+substitute : ModalCode Δ A → MCSub Γ Δ → ModalCode Γ A
+substitute (var i)    σ = lookup-sub i σ
+substitute (nat n)    σ = nat n
+substitute unit       σ = unit
+substitute (x ⊕ y)    σ = substitute x σ ⊕ substitute y σ
+substitute (lam body) σ = lam (substitute body (lift-sub σ))
+substitute (f · x)    σ = substitute f σ · substitute x σ
+
+
+interpret-sub : MCSub Γ Δ → Env Γ → Env Δ
+interpret-sub ε       _ = tt
+interpret-sub (σ , t) ρ = interpret-sub σ ρ , eval-code t ρ
+
+
+;;; V. The contextual necessity modality (layer 1)
+
+| A boxed value carries *typed syntax* rather than executing at quotation.
+| No arbitrary reflected Term or unresolved Meta has a Boxed constructor.
+
+data Boxed 4 □[_⊢_] :: MCContext → MCType → Set
+  box : ModalCode Γ A → □[ Γ ⊢ A ]
+
+
+quote : ModalCode Γ A → □[ Γ ⊢ A ]
+quote t = box t
+
+
+| Splicing uses an EXPLICIT, well-typed substitution. In particular,
+| quotation of open code never captures an ambient variable implicitly.
+splice : □[ Δ ⊢ A ] → MCSub Γ Δ → □[ Γ ⊢ A ]
+splice (box t) σ = box (substitute t σ)
+
+
+| The central typed evaluation operation. This is NOT TC.unquoteTC,
+| and this is NOT the compiler's general unsafe #eval interface.
+eval : □[ Γ ⊢ A ] → Env Γ → ⟦ A ⟧ᵀ
+eval (box t) ρ = eval-code t ρ
+
+
+eval-closed : □[ ∅ ⊢ A ] → ⟦ A ⟧ᵀ
+eval-closed q = eval q tt
+
+
+;;; VI. Intensional inspection is syntactic, not an implicit evaluator
+
+data CodeHead :: Set
+  HVar  : CodeHead
+  HNat  : CodeHead
+  HUnit : CodeHead
+  HAdd  : CodeHead
+  HLam  : CodeHead
+  HApp  : CodeHead
+
+
+head-code : □[ Γ ⊢ A ] → CodeHead
+head-code (box (var _)) = HVar
+head-code (box (nat _)) = HNat
+head-code (box unit)    = HUnit
+head-code (box (_ ⊕ _)) = HAdd
+head-code (box (lam _)) = HLam
+head-code (box (_ · _)) = HApp
+
+
+;;; VII. Trusted boundary
+
+| Builtin.Reflection.TC is compiler-owned, phase-indexed, transactional.
+| There is NO coercion: Reflection.Term → □[Γ ⊢ A], TC A → A,
+| IO A → TC A, Bool → equality proof, or CodeHead → theorem certificate.
+| Later cycles will specify checked quote/unquote, preservation proofs,
+| context-polymorphic staging, and a kernel acceptance gate separately.
+
+;;; End:

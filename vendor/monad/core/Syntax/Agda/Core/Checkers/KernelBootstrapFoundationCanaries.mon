@@ -1,0 +1,287 @@
+;;; KernelBootstrapFoundationCanaries.mon --- First native closed-syntax canaries
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core bootstrapping conformance scoped-substitution honest-negative-tests
+
+;;; Commentary:
+
+ A small native executable is more valuable than a Boolean claiming that
+ an uncompiled, 151-module kernel already executes.  These requests exercise
+ the existing canonical Term and substitution calculus at exactly the point
+ where the compiler needs dependent syntax and GADT constructors.
+
+ Each positive case carries an ACTUAL equality/derivation certificate.  A
+ negative case is accepted only for the *specified* mismatch, never because
+ evaluation ran out of fuel, a module was missing, or native compilation
+ failed.  Cases are finite; the compiler host may enumerate all verdicts.
+
+ This is the foundation phase only: it proves no type-formation statement,
+ and its acceptance must not be used to certify arbitrary KernelHasType.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Bool
+import Data.Fin
+import Logic.Derivation.ContextMorphisms
+import Syntax.Agda.Core.Checkers.KernelFusionMapsChecking
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Checkers.KernelBootstrapFoundation
+
+module Syntax.Agda.Core.Checkers.KernelBootstrapFoundationCanaries where
+
+
+;;; I. Expected mismatches are distinguished from missing execution
+
+data FoundationExpectation :: Set
+  MustCertify : FoundationExpectation
+  MustRejectScoped : FoundationExpectation
+  MustRejectImage : Nat → FoundationExpectation
+
+same-foundation-number : Nat → Nat → Bool
+same-foundation-number Z Z = True
+same-foundation-number (S x) (S y) = same-foundation-number x y
+same-foundation-number _ _ = False
+
+expected-foundation-error : FoundationExpectation → FoundationError → Bool
+expected-foundation-error MustRejectScoped DifferentScopedTerms = True
+expected-foundation-error (MustRejectImage index)
+  (DifferentSubstitutionImage (DifferentImage actual)) =
+  same-foundation-number index actual
+expected-foundation-error _ _ = False
+
+| There is no constructor that turns a failed check into a certificate.
+| Positive acceptance retains the exact indexed proof object.
+data FoundationVerdict :: Set
+  CertifiedFoundation : (number : Nat) → (goal : FoundationGoal) →
+    FoundationCertificate goal → FoundationVerdict
+  ProperFoundationRejection : Nat → FoundationError → FoundationVerdict
+  FailedFoundation : Nat → FoundationVerdict
+
+foundation-verdict-good? : FoundationVerdict → Bool
+foundation-verdict-good? (CertifiedFoundation _ _ _) = True
+foundation-verdict-good? (ProperFoundationRejection _ _) = True
+foundation-verdict-good? (FailedFoundation _) = False
+
+foundation-verdict-number : FoundationVerdict → Nat
+foundation-verdict-number (CertifiedFoundation number _ _) = number
+foundation-verdict-number (ProperFoundationRejection number _) = number
+foundation-verdict-number (FailedFoundation number) = number
+
+data FoundationCase :: Set
+  FoundationCaseOf : Nat → FoundationExpectation → FoundationGoal → FoundationCase
+
+check-foundation-case : Nat → FoundationCase → FoundationVerdict
+check-foundation-case fuel (FoundationCaseOf number expected goal) =
+  check-foundation fuel goal
+    | Right certificate →
+        expected
+          | MustCertify → CertifiedFoundation number goal certificate
+          | _ → FailedFoundation number
+    | Left error →
+        expected
+          | MustCertify → FailedFoundation number
+          | _ →
+              expected-foundation-error expected error
+                | True → ProperFoundationRejection number error
+                | False → FailedFoundation number
+
+run-foundation-cases : Nat → List FoundationCase → List FoundationVerdict
+run-foundation-cases _ [] = []
+run-foundation-cases fuel (test ∷ tests) =
+  check-foundation-case fuel test ∷ run-foundation-cases fuel tests
+
+foundation-all-good? : List FoundationVerdict → Bool
+foundation-all-good? [] = True
+foundation-all-good? (first ∷ rest) =
+  foundation-verdict-good? first and foundation-all-good? rest
+
+foundation-count : List FoundationVerdict → Nat
+foundation-count [] = Z
+foundation-count (_ ∷ rest) = S (foundation-count rest)
+
+
+;;; II. Canonical terms and substitutions (not a second syntax)
+
+shade : Term 0
+shade = Global 10201
+
+dark : Term 0
+dark = Global 10202
+
+annotated-identity : Term 0
+annotated-identity = Lam shade (V FZ)
+
+unary-redex : Term 0
+unary-redex = App annotated-identity dark
+
+| A genuinely dependent Σ over an open variable, not a flat product.
+dependent-sigma : Term 1
+dependent-sigma = Sigma (V FZ)
+  (Equal (weaken 1 (V FZ)) (V FZ) (V FZ))
+
+| The motive of J lives under TWO binders.  Confusing lift σ with lift² σ
+| changes the meaning of the variables and is caught by structural fusion.
+dependent-J : Term 1
+dependent-J = ElimJ shade (V FZ)
+  (Equal shade (V (FS (FS FZ))) (V FZ))
+  (Refl shade (V FZ)) (V FZ) (V FZ)
+
+| Constructor argument and case branch nominal identities are preserved.
+closed-constructor : Term 0
+closed-constructor = Con 10203 [shade, dark]
+
+open-case : Term 1
+open-case = Case (V FZ) (Equal shade (V FZ) (V FZ))
+  [(10203, V FZ), (10204, App (V FZ) (V FZ))]
+
+closed-record : Term 0
+closed-record = Record 10205 [(10206, dark), (10207, shade)]
+
+σ : Sub 1 0
+σ = CMConsSubstitution shade CMEmptySubstitution
+
+σ-other : Sub 1 0
+σ-other = CMConsSubstitution dark CMEmptySubstitution
+
+τ : Sub 0 0
+τ = CMEmptySubstitution
+
+σ-double : Sub 2 0
+σ-double = CMConsSubstitution shade
+  (CMConsSubstitution dark CMEmptySubstitution)
+
+σ-double-wrong-tail : Sub 2 0
+σ-double-wrong-tail = CMConsSubstitution shade
+  (CMConsSubstitution shade CMEmptySubstitution)
+
+σ-two-to-one : Sub 2 1
+σ-two-to-one = CMConsSubstitution (V FZ)
+  (CMConsSubstitution (V FZ) CMEmptySubstitution)
+
+
+;;; III. Constructive term equality and exact negative cases
+
+foundation-equality-cases : List FoundationCase
+foundation-equality-cases =
+  [ FoundationCaseOf 10201 MustCertify (CompareScoped 0 shade shade)
+  , FoundationCaseOf 10202 MustCertify (CompareScoped 0 unary-redex unary-redex)
+  , FoundationCaseOf 10203 MustCertify (CompareScoped 1 dependent-sigma dependent-sigma)
+  , FoundationCaseOf 10204 MustCertify (CompareScoped 1 dependent-J dependent-J)
+  , FoundationCaseOf 10205 MustCertify (CompareScoped 0 closed-constructor closed-constructor)
+  , FoundationCaseOf 10206 MustCertify (CompareScoped 1 open-case open-case)
+  , FoundationCaseOf 10207 MustCertify (CompareScoped 0 closed-record closed-record)
+  , FoundationCaseOf 10208 MustRejectScoped (CompareScoped 0 shade dark)
+  , FoundationCaseOf 10209 MustRejectScoped (CompareScoped 0
+      (Con 10203 [shade]) (Con 10204 [shade]))
+  , FoundationCaseOf 10210 MustRejectScoped (CompareScoped 0
+      (Record 10205 [(10206, shade)]) (Record 10205 [(10206, dark)]))
+  , FoundationCaseOf 10211 MustRejectScoped (CompareScoped 0
+      (App annotated-identity shade) (App annotated-identity dark))
+  ]
+
+
+;;; IV. Pointwise equality, nested binder lifting and substitution fusion
+
+foundation-map-cases : List FoundationCase
+foundation-map-cases =
+  [ FoundationCaseOf 10212 MustCertify (CompareMaps 1 0 σ σ)
+  , FoundationCaseOf 10213 MustCertify (CompareMaps 2 0 σ-double σ-double)
+  , FoundationCaseOf 10214 (MustRejectImage 0) (CompareMaps 1 0 σ σ-other)
+  , FoundationCaseOf 10215 (MustRejectImage 1)
+      (CompareMaps 2 0 σ-double σ-double-wrong-tail)
+  , FoundationCaseOf 10216 MustCertify (CheckBinderSquares 1 0 0 σ τ)
+  , FoundationCaseOf 10217 MustCertify
+      (CheckBinderSquares 2 1 0 σ-two-to-one σ)
+  , FoundationCaseOf 10218 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ (V FZ))
+  , FoundationCaseOf 10219 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ dependent-sigma)
+  , FoundationCaseOf 10220 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ dependent-J)
+  , FoundationCaseOf 10221 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ open-case)
+  , FoundationCaseOf 10222 MustCertify
+      (CheckStructuralFusion 0 0 0 τ τ closed-constructor)
+  , FoundationCaseOf 10223 MustCertify
+      (CheckStructuralFusion 0 0 0 τ τ closed-record)
+  , FoundationCaseOf 10224 MustCertify
+      (CheckStructuralFusion 2 1 0 σ-two-to-one σ (V (FS FZ)))
+  ]
+
+
+;;; V. Coverage of the remaining SCExpr eliminators and dependent binders
+
+| These are deliberately not ordinary λ-only tests.  Each expression uses
+| the canonical SCExpr constructor and the SAME structural checker.
+open-pair : Term 1
+open-pair = Pair (V FZ) (V FZ) dependent-sigma
+
+open-let : Term 1
+open-let = Let shade (V FZ) (V FZ)
+
+open-record : Term 1
+open-record = Record 10205 [(10206, V FZ), (10207, V FZ)]
+
+open-projection : Term 1
+open-projection = Proj 10206 open-record
+
+open-ascription : Term 1
+open-ascription = Ascribe (V FZ) shade
+
+open-reflexivity : Term 1
+open-reflexivity = Refl shade (V FZ)
+
+foundation-other-syntax-cases : List FoundationCase
+foundation-other-syntax-cases =
+  [ FoundationCaseOf 10225 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ open-pair)
+  , FoundationCaseOf 10226 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ open-let)
+  , FoundationCaseOf 10227 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ open-record)
+  , FoundationCaseOf 10228 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ open-projection)
+  , FoundationCaseOf 10229 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ open-ascription)
+  , FoundationCaseOf 10230 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ open-reflexivity)
+  , FoundationCaseOf 10231 MustCertify
+      (CompareScoped 1 open-pair open-pair)
+  , FoundationCaseOf 10232 MustRejectScoped
+      (CompareScoped 1 open-ascription open-reflexivity)
+  , FoundationCaseOf 10233 MustRejectScoped
+      (CompareScoped 1 open-projection open-record)
+  , FoundationCaseOf 10234 MustRejectScoped
+      (CompareScoped 1 (Case (V FZ) (V FZ) [(10203, V FZ)])
+        (Case (V FZ) (V FZ) [(10204, V FZ)]))
+  , FoundationCaseOf 10235 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ (First open-pair))
+  , FoundationCaseOf 10236 MustCertify
+      (CheckStructuralFusion 1 0 0 σ τ (Second open-pair))
+  ]
+
+
+;;; VI. An actual Monad-produced native verdict (not a claimed result)
+
+foundation-canaries : List FoundationCase
+foundation-canaries = foundation-equality-cases ++ foundation-map-cases ++
+  foundation-other-syntax-cases
+
+foundation-budget : Nat
+foundation-budget = 512
+
+foundation-verdicts : List FoundationVerdict
+foundation-verdicts = run-foundation-cases foundation-budget foundation-canaries
+
+foundation-accepted? : Bool
+foundation-accepted? = foundation-all-good? foundation-verdicts
+
+foundation-observed-count : Nat
+foundation-observed-count = foundation-count foundation-verdicts
+
+| The native runner MUST evaluate the verdicts above, print their case IDs,
+| and report the actual total.  Source-level tests cannot issue a pass token.

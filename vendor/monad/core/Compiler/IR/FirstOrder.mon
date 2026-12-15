@@ -1,0 +1,283 @@
+;;; FirstOrder.mon --- Explicit closure environments and first-order code labels
+
+:author Laluxx
+:version 0.4.0
+:keywords CakeML ClosLang BVL closure conversion first-order layouts
+
+;;; Commentary:
+
+| This language is the representation boundary between ClosureLang and
+| RuntimeHIR. A runtime word and a closure environment have different names.
+| Every closure allocation has a statically known code label and an immutable
+| positional environment; an invocation carries its resolved code label.
+|
+| Fields are *logical* eight-byte words, not an invented heap layout. They
+| have no pointer interpretation, lifetime, allocation or garbage-collector
+| operation in this cycle. Consequently the accepted subset is nonescaping.
+| No unverified indirect call is lowered to a direct machine call.
+|
+| This stage is intentionally analogous to the closure-free first-order BVL
+| boundary in CakeML, without asserting its HOL4 compiler-correctness theorem.
+| Code declarations retain typed formals and effect-ordered ANF instructions.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Closure
+
+module Compiler.IR.FirstOrder where
+
+
+;;; I. Typed logical environment slots
+
+data EnvironmentField :: Set
+  EnvField : Nat → Nat → RuntimeType → EnvironmentField
+
+field-position : EnvironmentField → Nat
+field-position (EnvField position _ _) = position
+
+field-byte-offset : EnvironmentField → Nat
+field-byte-offset (EnvField _ offset _) = offset
+
+field-representation : EnvironmentField → RuntimeType
+field-representation (EnvField _ _ typ) = typ
+
+data EnvironmentLayout :: Set
+  Layout : CodeId → (List EnvironmentField) → (List RuntimeType) →
+           RuntimeType → EnvironmentLayout
+
+layout-owner : EnvironmentLayout → CodeId
+layout-owner (Layout owner _ _ _) = owner
+
+layout-fields : EnvironmentLayout → List EnvironmentField
+layout-fields (Layout _ fields _ _) = fields
+
+layout-arguments : EnvironmentLayout → List RuntimeType
+layout-arguments (Layout _ _ arguments _) = arguments
+
+layout-result : EnvironmentLayout → RuntimeType
+layout-result (Layout _ _ _ result) = result
+
+layout-slot-count : EnvironmentLayout → Nat
+layout-slot-count layout = length (layout-fields layout)
+
+layout-size-bytes : EnvironmentLayout → Nat
+layout-size-bytes layout = nat-mul 8 (layout-slot-count layout)
+
+layout-arity : EnvironmentLayout → Nat
+layout-arity layout = length (layout-arguments layout)
+
+layout-capture-types : EnvironmentLayout → List RuntimeType
+layout-capture-types (Layout _ fields _ _) = field-types fields
+
+field-types : List EnvironmentField → List RuntimeType
+field-types [] = []
+field-types (field ∷ rest) =
+  field-representation field ∷ field-types rest
+
+| All offsets are determined from the declaration, with no target padding:
+| all supported values occupy exactly one logical Word64 slot.
+fields-from-types : Nat → List RuntimeType → List EnvironmentField
+fields-from-types _ [] = []
+fields-from-types index (typ ∷ rest) =
+  (EnvField index (nat-mul 8 index) typ) ∷
+    (fields-from-types (S index) rest)
+
+layout-from-code : ClosureCode → EnvironmentLayout
+layout-from-code code =
+  Layout (code-id code)
+    (fields-from-types 0 (closure-formal-representations (code-captures code)))
+    (closure-formal-representations (code-arguments code))
+    (code-result code)
+
+closure-formal-representations : List RuntimeParameter → List RuntimeType
+closure-formal-representations [] = []
+closure-formal-representations (parameter ∷ rest) =
+  parameter-representation parameter ∷ closure-formal-representations rest
+
+
+;;; II. Lifted first-order declarations retain concrete parameter identities
+
+| Capture parameters are ordered before ordinary call arguments. They are
+| separate typed lists so an optimizer cannot silently treat the environment
+| as an ordinary caller-supplied argument tuple.
+data FirstOrderCode :: Set
+  LiftedCode : CodeId → List RuntimeParameter → List RuntimeParameter →
+               RuntimeType → List RuntimeInstruction → RuntimeAtom →
+               FirstOrderCode
+
+first-code-id : FirstOrderCode → CodeId
+first-code-id (LiftedCode id _ _ _ _ _) = id
+
+first-code-captures : FirstOrderCode → List RuntimeParameter
+first-code-captures (LiftedCode _ captures _ _ _ _) = captures
+
+first-code-arguments : FirstOrderCode → List RuntimeParameter
+first-code-arguments (LiftedCode _ _ arguments _ _ _) = arguments
+
+first-code-result : FirstOrderCode → RuntimeType
+first-code-result (LiftedCode _ _ _ result _ _) = result
+
+first-code-body : FirstOrderCode → List RuntimeInstruction
+first-code-body (LiftedCode _ _ _ _ body _) = body
+
+first-code-return : FirstOrderCode → RuntimeAtom
+first-code-return (LiftedCode _ _ _ _ _ atom) = atom
+
+first-code-formals : FirstOrderCode → List RuntimeParameter
+first-code-formals code =
+  _++_ (first-code-captures code) (first-code-arguments code)
+
+find-first-code : CodeId → List FirstOrderCode → Maybe FirstOrderCode
+find-first-code _ [] = Nothing
+find-first-code wanted (code ∷ rest)
+  | nat-equal? wanted (first-code-id code) = Just code
+  | otherwise = find-first-code wanted rest
+
+find-layout : CodeId → List EnvironmentLayout → Maybe EnvironmentLayout
+find-layout _ [] = Nothing
+find-layout wanted (candidate ∷ rest)
+  | nat-equal? wanted (layout-owner candidate) = Just candidate
+  | otherwise = find-layout wanted rest
+
+first-code-ids : List FirstOrderCode → List CodeId
+first-code-ids [] = []
+first-code-ids (code ∷ rest) = first-code-id code ∷ first-code-ids rest
+
+layout-ids : List EnvironmentLayout → List CodeId
+layout-ids [] = []
+layout-ids (candidate ∷ rest) =
+  layout-owner candidate ∷ layout-ids rest
+
+
+;;; III. Closure construction becomes an explicitly typed environment record
+
+| There is no heap allocation: MakeEnvironment establishes an immutable
+| logical record whose identity belongs to a separate ClosureId namespace.
+| Calls name the code label *and* the captured record; the validator checks
+| that the code labels agree rather than trusting either field.
+data FirstOrderEnvironment :: Set
+  MakeEnvironment : ClosureId → CodeId → List RuntimeAtom →
+                    FirstOrderEnvironment
+
+environment-id : FirstOrderEnvironment → ClosureId
+environment-id (MakeEnvironment id _ _) = id
+
+environment-code : FirstOrderEnvironment → CodeId
+environment-code (MakeEnvironment _ code _) = code
+
+environment-values : FirstOrderEnvironment → List RuntimeAtom
+environment-values (MakeEnvironment _ _ values) = values
+
+data FirstOrderStep :: Set
+  DeclareEnvironment : FirstOrderEnvironment → FirstOrderStep
+  ExecuteWord : RuntimeInstruction → FirstOrderStep
+  InvokeFirstOrder : RuntimeBinder → CodeId → ClosureId →
+                     List RuntimeAtom → FirstOrderStep
+
+first-step-binder : FirstOrderStep → Maybe RuntimeBinder
+first-step-binder (DeclareEnvironment _) = Nothing
+first-step-binder (ExecuteWord instruction) =
+  Just (runtime-instruction-binder instruction)
+first-step-binder (InvokeFirstOrder binder _ _ _) = Just binder
+
+first-step-environment : FirstOrderStep → Maybe FirstOrderEnvironment
+first-step-environment (DeclareEnvironment environment) = Just environment
+first-step-environment _ = Nothing
+
+first-step-uses : FirstOrderStep → List RuntimeAtom
+first-step-uses (DeclareEnvironment environment) =
+  environment-values environment
+first-step-uses (ExecuteWord instruction) =
+  runtime-instruction-operands instruction
+first-step-uses (InvokeFirstOrder _ _ _ arguments) = arguments
+
+first-step-binders : List FirstOrderStep → List RuntimeBinder
+first-step-binders [] = []
+first-step-binders (step ∷ rest) =
+  first-step-binder step
+    | Nothing = first-step-binders rest
+    | Just binder = binder ∷ first-step-binders rest
+
+first-step-environment-ids : List FirstOrderStep → List ClosureId
+first-step-environment-ids [] = []
+first-step-environment-ids (step ∷ rest) =
+  first-step-environment step
+    | Nothing = first-step-environment-ids rest
+    | Just environment =
+        environment-id environment ∷ first-step-environment-ids rest
+
+find-environment : ClosureId → List FirstOrderEnvironment →
+                   Maybe FirstOrderEnvironment
+find-environment _ [] = Nothing
+find-environment wanted (environment ∷ rest)
+  | nat-equal? wanted (environment-id environment) = Just environment
+  | otherwise = find-environment wanted rest
+
+
+;;; IV. An honest first-order phase, independent of machine pointer ABI
+
+data FirstOrderProgram :: Set
+  FirstOrderFunction : String → List RuntimeParameter →
+                       List RuntimeForeign → RuntimeType →
+                       List EnvironmentLayout → List FirstOrderCode →
+                       List FirstOrderStep → RuntimeAtom → FirstOrderProgram
+
+first-owner : FirstOrderProgram → String
+first-owner (FirstOrderFunction owner _ _ _ _ _ _ _) = owner
+
+first-parameters : FirstOrderProgram → List RuntimeParameter
+first-parameters (FirstOrderFunction _ parameters _ _ _ _ _ _) = parameters
+
+first-foreigns : FirstOrderProgram → List RuntimeForeign
+first-foreigns (FirstOrderFunction _ _ foreigns _ _ _ _ _) = foreigns
+
+first-result : FirstOrderProgram → RuntimeType
+first-result (FirstOrderFunction _ _ _ result _ _ _ _) = result
+
+first-layouts : FirstOrderProgram → List EnvironmentLayout
+first-layouts (FirstOrderFunction _ _ _ _ layouts _ _ _) = layouts
+
+first-codes : FirstOrderProgram → List FirstOrderCode
+first-codes (FirstOrderFunction _ _ _ _ _ codes _ _) = codes
+
+first-steps : FirstOrderProgram → List FirstOrderStep
+first-steps (FirstOrderFunction _ _ _ _ _ _ steps _) = steps
+
+first-return : FirstOrderProgram → RuntimeAtom
+first-return (FirstOrderFunction _ _ _ _ _ _ _ returned) = returned
+
+first-environment-count : FirstOrderProgram → Nat
+first-environment-count program =
+  length (first-step-environment-ids (first-steps program))
+
+first-call-count : List FirstOrderStep → Nat
+first-call-count [] = 0
+first-call-count (step ∷ rest) = first-call-count-step step rest
+
+first-call-count-step : FirstOrderStep → List FirstOrderStep → Nat
+first-call-count-step (InvokeFirstOrder _ _ _ _) rest =
+  S (first-call-count rest)
+first-call-count-step _ rest = first-call-count rest
+
+first-program-call-count : FirstOrderProgram → Nat
+first-program-call-count program = first-call-count (first-steps program)
+
+first-instruction-count : List FirstOrderStep → Nat
+first-instruction-count [] = 0
+first-instruction-count (step ∷ rest) =
+  first-instruction-count-step step rest
+
+first-instruction-count-step : FirstOrderStep → List FirstOrderStep → Nat
+first-instruction-count-step (ExecuteWord _) rest =
+  S (first-instruction-count rest)
+first-instruction-count-step _ rest = first-instruction-count rest

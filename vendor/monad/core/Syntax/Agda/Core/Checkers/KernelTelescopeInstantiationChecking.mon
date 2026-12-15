@@ -1,0 +1,191 @@
+;;; KernelTelescopeInstantiationChecking.mon --- Recheck actual dependent arguments
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-environment simultaneous-substitution replay
+
+;;; Commentary:
+
+ This is a second vertical slice over the Cycle 102 telescope alignment:
+ runtime/compiler work can provide raw arguments, and the Monad kernel
+ validates each argument at its exact simultaneously instantiated type.
+ Both environments are independent; neither inherits a typing result
+ from the other. Terminal terms are compared only after substitution
+ puts both sides in the SAME original context.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelTelescopeAlignment
+import Syntax.Agda.Core.Rules.KernelTelescopeInstantiation
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelTelescopeAlignmentChecking
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+
+module Syntax.Agda.Core.Checkers.KernelTelescopeInstantiationChecking where
+
+
+;;; I. Errors track argument positions and proof origins
+
+data EnvironmentError :: Set
+  EnvironmentAlignmentRejected : TelescopeAlignmentError → EnvironmentError
+  EnvironmentBaseRejected : NativeCheckError → EnvironmentError
+  EnvironmentLeftValueRejected : Nat → NativeCheckError → EnvironmentError
+  EnvironmentRightValueRejected : Nat → NativeCheckError → EnvironmentError
+
+
+;;; II. Typed induction follows the identical two spine shapes
+
+| As the source and argument spines have the SAME indexed scope m, the
+| recursion cannot encounter a mismatched number of binder positions.
+| The expression used as an expected type is not guessed: it is produced
+| by the canonical reindex function on the verified prefix substitution.
+check-environment-with :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → KernelValidContext kernel Γ →
+  (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  KernelAlignedTelescope kernel Γ raw →
+  Either EnvironmentError (KernelTelescopeEnvironment kernel Γ raw values)
+check-environment-with _ _ Γ validΓ
+    RawTelescopeDone RawEnvironmentDone (TelescopeAlignedDone _) =
+  Right (EnvironmentDone validΓ)
+check-environment-with fuel kernel Γ validΓ
+    (RawTelescopeStep prefix A D) (RawEnvironmentStep previous x y) aligned =
+  aligned
+    | TelescopeAlignedStep accepted _ _ _ _ →
+        check-environment-with fuel kernel Γ validΓ prefix previous accepted
+          | Left err → Left err
+          | Right verified →
+              check-environment-step fuel kernel Γ validΓ
+                prefix previous A D x y aligned verified
+
+
+;;; III. Preserve the ORIGINAL aligned proof through the recursive check
+
+| Keep the complete aligned witness as an argument while recursing into its
+| prefix. Reassembling a certificate from new evidence would be redundant
+| and could accidentally lose the original context index.
+check-environment-step :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → KernelValidContext kernel Γ →
+  (prefix : KernelRawTelescope n m) →
+  (previous : KernelRawEnvironment n m) →
+  (A D : Term m) → (x y : Term n) →
+  (aligned : KernelAlignedTelescope kernel Γ
+    (RawTelescopeStep prefix A D)) →
+  KernelTelescopeEnvironment kernel Γ prefix previous →
+  Either EnvironmentError
+    (KernelTelescopeEnvironment kernel Γ
+      (RawTelescopeStep prefix A D) (RawEnvironmentStep previous x y))
+check-environment-step fuel kernel Γ validΓ prefix previous A D x y
+    aligned verified =
+  check-native fuel kernel Γ validΓ x
+    (reindex (left-environment-sub previous) A)
+    | Left err → Left (EnvironmentLeftValueRejected
+        (environment-depth previous) err)
+    | Right (NativeDone left) →
+        check-native fuel kernel Γ validΓ y
+          (reindex (right-environment-sub previous) D)
+          | Left err → Left (EnvironmentRightValueRejected
+              (environment-depth previous) err)
+          | Right (NativeDone right) →
+              Right (EnvironmentStep verified aligned left right)
+
+
+;;; IV. Public entrypoint admits no untrusted prior typing evidence
+
+check-telescope-environment :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  Either EnvironmentError (KernelTelescopeEnvironment kernel Γ raw values)
+check-telescope-environment comparisonFuel headBudget checkFuel
+    kernel Γ raw values =
+  check-telescope-alignment comparisonFuel headBudget checkFuel kernel Γ raw
+    | Left err → Left (EnvironmentAlignmentRejected err)
+    | Right aligned →
+        check-native-context checkFuel kernel Γ
+          | Left err → Left (EnvironmentBaseRejected err)
+          | Right validΓ →
+              check-environment-with checkFuel kernel Γ validΓ
+                raw values aligned
+
+
+;;; V. Independently replay a terminal family after substitution
+
+data InstantiationError :: Set
+  InstantiationEnvironmentRejected : EnvironmentError → InstantiationError
+  InstantiationSourceNotAType : NativeCheckError → InstantiationError
+  InstantiationFamilyNotConvertible : DefinitionError → InstantiationError
+  InstantiationTypesNotConvertible : DefinitionError → InstantiationError
+  InstantiationTermsNotConvertible : DefinitionError → InstantiationError
+
+check-instantiated-family-with :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  KernelTelescopeEnvironment kernel Γ raw values →
+  (B C : Term m) →
+  Either InstantiationError
+    (KernelInstantiatedFamily kernel Γ raw values B C)
+check-instantiated-family-with comparisonFuel headBudget checkFuel
+    kernel Γ raw values verified B C =
+  check-native-context checkFuel kernel Γ
+    | Left err → Left (InstantiationSourceNotAType err)
+    | Right validΓ →
+        native-sort checkFuel kernel Γ validΓ
+          (instantiate-left values B)
+          | Left err → Left (InstantiationSourceNotAType err)
+          | Right (SortInKernel level _) →
+              check-kernel-definitional comparisonFuel headBudget checkFuel
+                kernel Γ (instantiate-left values B)
+                  (instantiate-right values C) (U level)
+                | Left err → Left (InstantiationFamilyNotConvertible err)
+                | Right checked →
+                    Right (InstantiatedFamily verified level checked)
+
+check-instantiated-term-with :
+  (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (raw : KernelRawTelescope n m) →
+  (values : KernelRawEnvironment n m) →
+  KernelTelescopeEnvironment kernel Γ raw values →
+  (T t u : Term m) →
+  Either InstantiationError
+    (KernelInstantiatedTerm kernel Γ raw values T t u)
+check-instantiated-term-with comparisonFuel headBudget checkFuel
+    kernel Γ raw values verified T t u =
+  check-native-context checkFuel kernel Γ
+    | Left err → Left (InstantiationSourceNotAType err)
+    | Right validΓ →
+        native-sort checkFuel kernel Γ validΓ (instantiate-left values T)
+          | Left err → Left (InstantiationSourceNotAType err)
+          | Right (SortInKernel level _) →
+              check-kernel-definitional comparisonFuel headBudget checkFuel
+                kernel Γ (instantiate-left values T)
+                  (instantiate-right values T) (U level)
+                | Left err → Left (InstantiationTypesNotConvertible err)
+                | Right types →
+                    check-kernel-definitional comparisonFuel headBudget
+                      checkFuel kernel Γ (instantiate-left values t)
+                        (instantiate-right values u)
+                        (instantiate-left values T)
+                      | Left err → Left (InstantiationTermsNotConvertible err)
+                      | Right terms →
+                          Right (InstantiatedTerm verified level types terms)
+
+
+;;; VI. Closed programs should call these via the atomic worklist
+
+| An environment is proof-carrying, but still does not imply the general
+| substitution lemma. Each requested instance is checked at its actual
+| type in the original context. Source and target substitutions are never
+| silently identified with one another.

@@ -1,0 +1,280 @@
+;;; MachineAudit.mon --- Independent machine-code/ABI admission from bytes
+
+:author Laluxx
+:version 0.13.0
+:keywords CakeML target_state_rel decoded x86 instruction graph
+
+;;; Commentary:
+
+| This gate never imports LabToX64.Encode, Layout, or the compiler driver.
+| It parses the installed image and checks that every decoded frame-home
+| access fits the corresponding physical stack allocation. It rejects
+| injected prologues, calls to interior basic blocks, and control-flow
+| transfers into the middle of instructions. NativeImage's source-directed
+| byte auditor remains a separately required precondition in the driver.
+| The present gate is a finite, decidable ABI/decoder obligation; it is
+| NOT a universal simulation of all possible x86-64 executions.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Compiler.IR.LabRecursive
+import Compiler.IR.NativeLab
+import Compiler.IR.X64Execution
+import Compiler.X64.Object.Bytes
+import Compiler.Proof.LabToX64.Decode
+
+module Compiler.Proof.LabToX64.MachineAudit where
+
+
+;;; I. A physical RBP-negative home fits exactly one allocated frame
+
+x64-displacement-in-frame? : Int → Nat → Bool
+x64-displacement-in-frame? (pos _) _ = False
+x64-displacement-in-frame? (negsuc magnitude) frame =
+  let offset = S magnitude in
+  offset <= frame and
+  nat-equal? (remainder-8 offset) 0 and
+  offset >= 8
+
+
+remainder-8 : Nat → Nat
+remainder-8 number =
+  divide-natural number 8
+    | Left _ = 1
+    | Right divided = remainder-of divided
+
+
+x64-instruction-frame-safe? : X64Instruction → Nat → Bool
+x64-instruction-frame-safe? (DecodedAt _ _ (X64LoadHome _ disp)) frame =
+  x64-displacement-in-frame? disp frame
+x64-instruction-frame-safe? (DecodedAt _ _ (X64StoreHome disp)) frame =
+  x64-displacement-in-frame? disp frame
+x64-instruction-frame-safe? (DecodedAt _ _ (X64Reserve size)) frame =
+  nat-equal? size frame
+x64-instruction-frame-safe? _ _ = True
+
+
+x64-instructions-frame-safe? : List X64Instruction → Nat → Bool
+x64-instructions-frame-safe? [] _ = True
+x64-instructions-frame-safe? (head ∷ rest) frame =
+  x64-instruction-frame-safe? head frame and
+  x64-instructions-frame-safe? rest frame
+
+
+;;; II. Only the first block in a section may contain a native prologue
+
+x64-instruction-is-prologue? : X64Instruction → Bool
+x64-instruction-is-prologue? (DecodedAt _ _ X64PushRBP) = True
+x64-instruction-is-prologue? (DecodedAt _ _ X64SetRBP) = True
+x64-instruction-is-prologue? (DecodedAt _ _ (X64Reserve _)) = True
+x64-instruction-is-prologue? _ = False
+
+
+x64-has-prologue? : List X64Instruction → Bool
+x64-has-prologue? [] = False
+x64-has-prologue? (head ∷ rest) =
+  x64-instruction-is-prologue? head or x64-has-prologue? rest
+
+
+x64-valid-entry-prologue? : Nat → List X64Instruction → Bool
+x64-valid-entry-prologue? frame
+  (DecodedAt _ 1 X64PushRBP ∷
+   DecodedAt _ 3 X64SetRBP ∷
+   DecodedAt _ 7 (X64Reserve size) ∷ rest) =
+  nat-equal? frame size and
+  x64-valid-body-prologue-free? rest
+x64-valid-entry-prologue? _ _ = False
+
+
+x64-valid-body-prologue-free? : List X64Instruction → Bool
+x64-valid-body-prologue-free? [] = True
+x64-valid-body-prologue-free? (head ∷ rest) =
+  not (x64-instruction-is-prologue? head) and
+  x64-valid-body-prologue-free? rest
+
+
+;;; III. A decoded block has exactly one terminal transfer
+
+x64-instruction-terminal? : X64Instruction → Bool
+x64-instruction-terminal? (DecodedAt _ _ (X64Jump _)) = True
+x64-instruction-terminal? (DecodedAt _ _ X64Ret) = True
+x64-instruction-terminal? _ = False
+
+
+x64-block-has-terminal? : List X64Instruction → Bool
+x64-block-has-terminal? [] = False
+x64-block-has-terminal? [last] = x64-instruction-terminal? last
+x64-block-has-terminal? (_ ∷ rest) = x64-block-has-terminal? rest
+
+
+x64-block-transfers-safe? : List X64Instruction → Bool
+x64-block-transfers-safe? [] = False
+x64-block-transfers-safe? [last] = x64-instruction-terminal? last
+x64-block-transfers-safe? (head ∷ rest) =
+  not (x64-instruction-terminal? head) and
+  x64-block-transfers-safe? rest
+
+
+;;; IV. Decode every physical block independently of its asserted size
+
+x64-audit-block : NativeImage → NativeBlock → Nat → Bool
+x64-audit-block image block frame =
+  native-lookup-position (native-block-address block)
+    (native-image-positions image)
+    | Nothing = False
+    | Just start =
+        x64-decode-span start
+          (fragment-length (native-block-fragment block))
+          (native-image-bytes image)
+          | Nothing = False
+          | Just instructions =
+              x64-instructions-frame-safe? instructions frame and
+              x64-block-transfers-safe? instructions
+
+
+x64-audit-blocks : NativeImage → List NativeBlock → Nat → Bool
+x64-audit-blocks _ [] _ = True
+x64-audit-blocks image (head ∷ rest) frame =
+  x64-audit-block image head frame and
+  x64-audit-blocks image rest frame
+
+
+x64-entry-prologue : NativeImage → NativeSection → Bool
+x64-entry-prologue image section =
+  native-lookup-position (native-section-entry section)
+    (native-image-positions image)
+    | Nothing = False
+    | Just at =
+        x64-decode-span at
+          (x64-entry-block-length (native-section-entry section)
+            (native-section-blocks section))
+          (native-image-bytes image)
+          | Nothing = False
+          | Just instructions =
+              x64-valid-entry-prologue? (native-section-frame section)
+                instructions
+
+
+x64-entry-block-length : LabAddress → List NativeBlock → Nat
+x64-entry-block-length _ [] = 0
+x64-entry-block-length address (head ∷ rest)
+  | lab-address-equal? address (native-block-address head) =
+      fragment-length (native-block-fragment head)
+  | otherwise = x64-entry-block-length address rest
+
+
+x64-nonentry-prologues-free? : NativeImage → LabAddress →
+                              List NativeBlock → Bool
+x64-nonentry-prologues-free? _ _ [] = True
+x64-nonentry-prologues-free? image entry (head ∷ rest)
+  | lab-address-equal? entry (native-block-address head) =
+      x64-nonentry-prologues-free? image entry rest
+  | otherwise =
+      native-lookup-position (native-block-address head)
+        (native-image-positions image)
+        | Nothing = False
+        | Just start =
+            x64-decode-span start
+              (fragment-length (native-block-fragment head))
+              (native-image-bytes image)
+              | Nothing = False
+              | Just instructions =
+                  not (x64-has-prologue? instructions) and
+                  x64-nonentry-prologues-free? image entry rest
+
+
+x64-audit-section : NativeImage → NativeSection → Bool
+x64-audit-section image section =
+  x64-audit-blocks image (native-section-blocks section)
+    (native-section-frame section) and
+  x64-entry-prologue image section and
+  x64-nonentry-prologues-free? image (native-section-entry section)
+    (native-section-blocks section)
+
+
+x64-audit-sections : NativeImage → List NativeSection → Bool
+x64-audit-sections _ [] = True
+x64-audit-sections image (head ∷ rest) =
+  x64-audit-section image head and x64-audit-sections image rest
+
+
+;;; V. Jumps can target blocks, but calls target FUNCTION ENTRIES only
+
+x64-physical-block-entry? : Nat → NativeImage → Bool
+x64-physical-block-entry? pc image =
+  x64-any-position-at? pc (native-image-positions image)
+
+
+x64-any-position-at? : Nat → List NativePosition → Bool
+x64-any-position-at? _ [] = False
+x64-any-position-at? at (PlacedBlock _ start _ ∷ rest) =
+  nat-equal? at start or x64-any-position-at? at rest
+
+
+x64-function-entry-at? : Nat → NativeImage → List NativeSection → Bool
+x64-function-entry-at? _ _ [] = False
+x64-function-entry-at? address image (section ∷ rest) =
+  native-section-kind section
+    | MainSection = x64-function-entry-at? address image rest
+    | FunctionSection _ =
+        native-lookup-position (native-section-entry section)
+          (native-image-positions image)
+          | Nothing = False
+          | Just at =
+              nat-equal? at address or
+              x64-function-entry-at? address image rest
+
+
+x64-machine-target-safe? : X64Instruction → NativeImage →
+                           List NativeSection → Bool
+x64-machine-target-safe? (DecodedAt _ _ (X64Call _)) _ _ = True
+x64-machine-target-safe? instruction image sections =
+  instruction-op instruction
+    | X64Jump _ = x64-machine-block-target? instruction image
+    | X64JumpZero _ = x64-machine-block-target? instruction image
+    | _ = True
+
+
+x64-machine-block-target? : X64Instruction → NativeImage → Bool
+x64-machine-block-target? instruction image =
+  x64-rip-target instruction
+    | Nothing = False
+    | Just target = x64-physical-block-entry? target image
+
+
+x64-machine-call-safe? : X64Instruction → NativeImage →
+                         List NativeSection → Bool
+x64-machine-call-safe? instruction image sections =
+  instruction-op instruction
+    | X64Call _ =
+        x64-rip-target instruction
+          | Nothing = False
+          | Just target = x64-function-entry-at? target image sections
+    | _ = True
+
+
+x64-machine-branches-safe? : List X64Instruction → NativeImage →
+                             List NativeSection → Bool
+x64-machine-branches-safe? [] _ _ = True
+x64-machine-branches-safe? (head ∷ rest) image sections =
+  x64-machine-call-safe? head image sections and
+  x64-machine-target-safe? head image sections and
+  x64-machine-branches-safe? rest image sections
+
+
+;;; VI. Driver-facing finite admission; never a universal theorem
+
+x64-machine-image-audit? : NativeProgram → NativeImage → Bool
+x64-machine-image-audit? selected image =
+  x64-decode-image image
+    | Nothing = False
+    | Just instructions =
+        x64-image-decoded? image and
+        x64-audit-sections image (native-program-sections selected) and
+        x64-machine-branches-safe? instructions image
+          (native-program-sections selected)

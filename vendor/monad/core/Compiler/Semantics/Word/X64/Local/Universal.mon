@@ -1,0 +1,199 @@
+;;; Universal.mon --- Conditional, proof-relevant native trace refinement
+
+:author Laluxx
+:version 0.1.0
+:keywords constructive simulation parametricity native trace kernel proofs
+
+;;; Commentary:
+
+| A checked concrete execution is NOT enough to prove an all-state
+| instruction theorem. A universal step must consume the symbolic step
+| equation and a Refines witness for ANY input, and produce an exact
+| concrete step equation plus a successor Refines witness. These premises
+| are independent of a particular test valuation.
+|
+| The following induction is the standard forward simulation theorem:
+| if every instruction has a universal local simulation and a symbolic
+| execution exists, then a related concrete execution exists with the
+| same instruction list and an exactly related final state.
+|
+| This mirrors Agda's proof-relevant typed core and Lean 4's small trusted
+| kernel: the induction is unconditional ONLY GIVEN a UniversalProgram.
+| There are intentionally no default/axiom/postulate instances for ALU,
+| SETcc, memory writes, target ABI or source-to-instruction selection.
+| Compiler-produced finite tickets never create UniversalStep values.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Equality
+import Data.Either
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.Proof
+
+module Compiler.Semantics.Word.X64.Local.Universal where
+
+
+;;; I. An exact, proof-relevant local commuting square
+
+data StepCompletion (rho : Valuation) (instruction : Instruction)
+                    (S M : MachineState) (C : ConcreteState) :: Set
+  StepFinished : (D : ConcreteState) →
+    concrete-step instruction C ≡ Right D →
+    Refines rho M D →
+    StepCompletion rho instruction S M C
+
+step-completion-state :
+  {rho : Valuation} {instruction : Instruction}
+  {S M : MachineState} {C : ConcreteState} →
+  StepCompletion rho instruction S M C → ConcreteState
+step-completion-state (StepFinished final _ _) = final
+
+step-completion-related :
+  {rho : Valuation} {instruction : Instruction}
+  {S M : MachineState} {C : ConcreteState} →
+  (completion : StepCompletion rho instruction S M C) →
+  Refines rho M (step-completion-state completion)
+step-completion-related (StepFinished _ _ related) = related
+
+step-completion-execution :
+  {rho : Valuation} {instruction : Instruction}
+  {S M : MachineState} {C : ConcreteState} →
+  (completion : StepCompletion rho instruction S M C) →
+  concrete-step instruction C ≡ Right (step-completion-state completion)
+step-completion-execution (StepFinished _ proof _) = proof
+
+
+;;; II. A universal step is a function from exact symbolic premises
+
+data UniversalStep (instruction : Instruction) :: Set
+  EveryRelatedState :
+    ((rho : Valuation) →
+     (S : MachineState) →
+     (C : ConcreteState) →
+     Refines rho S C →
+     (M : MachineState) →
+     step-native instruction S ≡ Right M →
+     StepCompletion rho instruction S M C) →
+    UniversalStep instruction
+
+| Elimination requires a real relatedness witness and exact native step.
+universal-step :
+  {instruction : Instruction} → UniversalStep instruction →
+  (rho : Valuation) → (S : MachineState) → (C : ConcreteState) →
+  (M : MachineState) → Refines rho S C →
+  step-native instruction S ≡ Right M →
+  StepCompletion rho instruction S M C
+universal-step (EveryRelatedState law) rho S C M related executed =
+  law rho S C related M executed
+
+
+;;; III. A list of universal local premises, not a list of booleans
+
+data UniversalProgram :: List Instruction → Set
+  UniversalNil : UniversalProgram []
+  UniversalCons : {instruction : Instruction} {rest : List Instruction} →
+    UniversalStep instruction → UniversalProgram rest →
+    UniversalProgram (instruction ∷ rest)
+
+universal-append :
+  {xs ys : List Instruction} →
+  UniversalProgram xs → UniversalProgram ys → UniversalProgram (xs ++ ys)
+universal-append UniversalNil tail = tail
+universal-append (UniversalCons head rest) tail =
+  UniversalCons head (universal-append rest tail)
+
+
+;;; IV. Native execution has equality premises for each exact step
+
+data SymbolicExecution :: List Instruction → MachineState →
+                          MachineState → Set
+  SymbolicDone : {S : MachineState} → SymbolicExecution [] S S
+  SymbolicNext : {instruction : Instruction} {rest : List Instruction}
+                 {S M T : MachineState} →
+    step-native instruction S ≡ Right M →
+    SymbolicExecution rest M T →
+    SymbolicExecution (instruction ∷ rest) S T
+
+symbolic-append :
+  {xs ys : List Instruction} {S M T : MachineState} →
+  SymbolicExecution xs S M → SymbolicExecution ys M T →
+  SymbolicExecution (xs ++ ys) S T
+symbolic-append SymbolicDone tail = tail
+symbolic-append (SymbolicNext head rest) tail =
+  SymbolicNext head (symbolic-append rest tail)
+
+
+;;; V. The compositional universal simulation proof
+
+data CompletedExecution (rho : Valuation) (code : List Instruction)
+   (S T : MachineState) (C : ConcreteState) :: Set
+  Completed : (D : ConcreteState) →
+    CoupledTrace rho code S C T D →
+    CompletedExecution rho code S T C
+
+completed-final-state :
+  {rho : Valuation} {code : List Instruction}
+  {S T : MachineState} {C : ConcreteState} →
+  CompletedExecution rho code S T C → ConcreteState
+completed-final-state (Completed final _) = final
+
+completed-final-denotation :
+  {rho : Valuation} {code : List Instruction}
+  {S T : MachineState} {C : ConcreteState} →
+  (result : CompletedExecution rho code S T C) →
+  Refines rho T (completed-final-state result)
+completed-final-denotation (Completed _ path) = coupled-final-related path
+
+derive-universal :
+  {rho : Valuation} {code : List Instruction}
+  {S T : MachineState} {C : ConcreteState} →
+  Refines rho S C → UniversalProgram code →
+  SymbolicExecution code S T →
+  CompletedExecution rho code S T C
+derive-universal related UniversalNil SymbolicDone =
+  Completed _ (CoupledDone related)
+derive-universal related (UniversalCons law tail) (SymbolicNext step rest) =
+  universal-step law _ _ _ _ related step
+    | StepFinished middle concrete nextRelated =
+        derive-universal nextRelated tail rest
+          | Completed final path =
+              Completed final
+                (CoupledStep _ related step concrete nextRelated path)
+
+
+;;; VI. Corollaries distinguish the two exact executions
+
+completed-symbolic-run :
+  {rho : Valuation} {code : List Instruction}
+  {S T : MachineState} {C : ConcreteState} →
+  (result : CompletedExecution rho code S T C) →
+  execute-native code S ≡ Right T
+completed-symbolic-run (Completed _ proof) =
+  coupled-symbolic-execution proof
+
+completed-concrete-run :
+  {rho : Valuation} {code : List Instruction}
+  {S T : MachineState} {C : ConcreteState} →
+  (result : CompletedExecution rho code S T C) →
+  concrete-run code C ≡ Right (completed-final-state result)
+completed-concrete-run (Completed _ proof) =
+  coupled-concrete-execution proof
+
+completed-related :
+  {rho : Valuation} {code : List Instruction}
+  {S T : MachineState} {C : ConcreteState} →
+  (result : CompletedExecution rho code S T C) →
+  denote-state rho T ≡ Right (completed-final-state result)
+completed-related (Completed _ proof) =
+  coupled-final-denotation proof
+
+| The real outstanding local theorem constructors must be supplied by
+| kernel-checked algebra, finite-map and x86-64 instruction proofs. There
+| is no conversion from RuntimeHIR acceptance, finite tests, or a compiler
+| self-test into an inhabitant of UniversalStep.

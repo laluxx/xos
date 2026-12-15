@@ -1,0 +1,222 @@
+;;; ProofGate.mon --- Separate constructive and executable compiler evidence
+
+:author Laluxx
+:version 0.20.0
+:keywords compiler proof gate translation validation certificate refinement
+
+;;; Commentary:
+
+| There are three logically different forms of evidence in this slice:
+|
+|  1. Ripple's universal equality proof over binary vectors, obtained by
+|     structural induction, not by testing a sampled arithmetic instance.
+|  2. Memory's nominal equality/reflection and frame proofs, obtained by
+|     Nat constructor induction and first-match list recursion.
+|  3. An executable *Word64* readback that checks bit extraction, modular
+|     conversion and register/memory preservation on particular inputs.
+|
+| Only (1) and (2) inhabit indexed equality types.  The executable (3)
+| cannot be cast to a universal theorem.  This gate keeps the distinction
+| in its constructors and explicitly requires the still-missing encoding
+| proofs whenever a caller asks for a universal machine-word theorem.
+|
+| The gate reuses original Compiler.Semantics.Word.Circuit and Canonical.
+| No new Word64, operation algebra, ISA or machine-state definition exists.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.AdderInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.MemoryReflection
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.MemoryFrame
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.RippleComplete
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.EncodingBridge
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.ProofGate where
+
+
+;;; I. Proof-carrying circuit certificates have indexed original inputs
+
+data CertifiedRipple (carry : Wire) (xs ys : Wires) :: Set
+  ClosedRipple :
+    ConstructedRipple carry xs ys →
+    CertifiedRipple carry xs ys
+
+certify-ripple :
+  (carry : Wire) → (xs ys : Wires) →
+  BinaryWire carry → BinaryVector xs → BinaryVector ys →
+  Maybe (CertifiedRipple carry xs ys)
+certify-ripple carry xs ys cProof xsProof ysProof =
+  construct-ripple carry xs ys cProof xsProof ysProof
+    | Nothing = Nothing
+    | Just proof = Just (ClosedRipple proof)
+
+certified-ripple-equation :
+  {carry : Wire} {xs ys : Wires} →
+  CertifiedRipple carry xs ys → ripple-equation carry xs ys
+certified-ripple-equation (ClosedRipple proof) =
+  constructed-ripple-proof proof
+
+certified-ripple-length :
+  {carry : Wire} {xs ys : Wires} →
+  CertifiedRipple carry xs ys → length xs ≡ length ys
+certified-ripple-length (ClosedRipple proof) =
+  constructed-ripple-length proof
+
+certified-ripple-output-length :
+  {carry : Wire} {xs ys : Wires} →
+  CertifiedRipple carry xs ys →
+  length (added-bits (add-wires-with-carry carry xs ys)) ≡ length xs
+certified-ripple-output-length (ClosedRipple proof) =
+  constructed-output-length proof
+
+
+;;; II. Bundle exact value correspondence separately from bit correctness
+
+data RepresentedWordAddition (left right : Word64) :: Set
+  RepresentedSum :
+    WordEncodingLaw left → WordEncodingLaw right →
+    CertifiedRipple 0 (wires-of left) (wires-of right) →
+    WordResultLaw (add-wires (wires-of left) (wires-of right))
+                  (add-word left right) →
+    RepresentedWordAddition left right
+
+represented-sum-input-law-left :
+  {left right : Word64} → RepresentedWordAddition left right →
+  WordEncodingLaw left
+represented-sum-input-law-left (RepresentedSum leftLaw _ _ _) = leftLaw
+
+represented-sum-input-law-right :
+  {left right : Word64} → RepresentedWordAddition left right →
+  WordEncodingLaw right
+represented-sum-input-law-right (RepresentedSum _ rightLaw _ _) = rightLaw
+
+represented-sum-circuit :
+  {left right : Word64} → RepresentedWordAddition left right →
+  CertifiedRipple 0 (wires-of left) (wires-of right)
+represented-sum-circuit (RepresentedSum _ _ proof _) = proof
+
+represented-sum-output :
+  {left right : Word64} → RepresentedWordAddition left right →
+  WordResultLaw (add-wires (wires-of left) (wires-of right))
+                (add-word left right)
+represented-sum-output (RepresentedSum _ _ _ outputLaw) = outputLaw
+
+
+;;; III. A genuine conjunctive theorem, not a Boolean-to-proof conversion
+
+data ConjunctiveAddEvidence (left right : Word64) :: Set
+  ExactAddition :
+    length (wires-of left) ≡ 64 →
+    length (wires-of right) ≡ 64 →
+    ripple-equation 0 (wires-of left) (wires-of right) →
+    word-from-bits (add-wires (wires-of left) (wires-of right)) ≡
+      add-word left right →
+    ConjunctiveAddEvidence left right
+
+construct-exact-addition :
+  (left right : Word64) →
+  RepresentedWordAddition left right →
+  ConjunctiveAddEvidence left right
+construct-exact-addition left right (RepresentedSum leftLaw rightLaw
+                                              circuitLaw outputLaw) =
+  ExactAddition
+    (word-encoding-length leftLaw)
+    (word-encoding-length rightLaw)
+    (certified-ripple-equation circuitLaw)
+    (word-result-value outputLaw)
+
+
+;;; IV. Memory identity joins proof and executable ownership
+
+data CertifiedMemoryFrame (observer : Memory)
+                          (writes : List MemoryWrite)
+                          (entries : List (Memory, Word64)) :: Set
+  PreservedObserver :
+    DoesNotWrite observer writes →
+    lookup-concrete-memory observer (apply-memory-writes writes entries) ≡
+      lookup-concrete-memory observer entries →
+    CertifiedMemoryFrame observer writes entries
+
+construct-memory-frame :
+  (observer : Memory) → (writes : List MemoryWrite) →
+  (entries : List (Memory, Word64)) →
+  DoesNotWrite observer writes →
+  CertifiedMemoryFrame observer writes entries
+construct-memory-frame observer writes entries distinct =
+  PreservedObserver distinct
+    (memory-write-frame observer writes entries distinct)
+
+certified-frame-equality :
+  {observer : Memory} {writes : List MemoryWrite}
+  {entries : List (Memory, Word64)} →
+  CertifiedMemoryFrame observer writes entries →
+  lookup-concrete-memory observer (apply-memory-writes writes entries) ≡
+    lookup-concrete-memory observer entries
+certified-frame-equality (PreservedObserver _ equation) = equation
+
+
+;;; V. Exact runtime word additions remain separately checked
+
+data AdditionGateFault :: Set
+  BinaryWordRejected : EncodingFailure → AdditionGateFault
+  ForgedReplay : AdditionGateFault
+  ChangedSourceWord : AdditionGateFault
+  ChangedResultWord : AdditionGateFault
+  InvalidPreservedFrame : AdditionGateFault
+  IncorrectBitVector : AdditionGateFault
+
+data AcceptedAddition :: Set
+  AdditionAdmitted : WordAdditionReplay → AcceptedAddition
+
+accept-addition : Word64 → Word64 → Either AdditionGateFault AcceptedAddition
+accept-addition left right =
+  check-word-addition left right
+    | Left err = Left (BinaryWordRejected err)
+    | Right replay =
+        check-replayed-addition replay
+          | Left _ = Left ForgedReplay
+          | Right exact = Right (AdditionAdmitted exact)
+
+addition-gate-readback : AcceptedAddition → Bool
+addition-gate-readback (AdditionAdmitted replay) = replay-readback replay
+
+
+;;; VI. Optional frame readback covers distinct nominal keys
+
+data AdmittedFrame :: Set
+  FrameAdmitted : CheckedMemoryFrame → AdmittedFrame
+
+accept-frame : Memory → List MemoryWrite → List (Memory, Word64) →
+               Either MemoryFrameFault AdmittedFrame
+accept-frame observer writes entries =
+  check-frame-observer observer writes entries
+    | Left err = Left err
+    | Right checked = Right (FrameAdmitted checked)
+
+admitted-frame-readback : AdmittedFrame → Maybe Word64 → Bool
+admitted-frame-readback (FrameAdmitted frame) claim =
+  memory-frame-readback frame claim
+
+
+;;; VII. A checked addition never authorizes general source-level erasure
+
+| A passing WordAdditionReplay asserts only the given two inputs and the
+| concrete result.  To obtain ConjunctiveAddEvidence, a caller must supply
+| both WordEncodingLaw instances, the structurally proved binary circuit
+| certificate and an equality-typed WordResultLaw.
+|
+| When all these proof terms are eventually kernel accepted, the result
+| is a reusable, proof-carrying Word64 addition slice.  Even then, the
+| compiler still needs its kernel-to-machine representation evidence,
+| selector refinement, allocator correspondence and object-code semantics.
+| None of those obligations is discharged by a finite arithmetic test.

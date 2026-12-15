@@ -1,0 +1,232 @@
+;;; SourceElaboration.mon --- Transactional Unicode Agda source elaboration
+
+:author   Laluxx
+:version  0.6.0
+:keywords agda agda-core mutaform source-elaboration scope-transactions dependent-types
+
+;;; Commentary:
+
+ Cycle 58 / 72. This module consumes the *same* well-scoped expressions,
+ dependent module telescopes, contextual substitutions, persistent scope
+ graph and nested family model established in Cycles 53–57. It does not
+ introduce a second term syntax, a second substitution theory, or a second
+ nominal declaration registry.
+
+ A Unicode source spelling and the mathematical declaration it denotes are
+ two presentations of one structure. This is Monad's mutaform perspective.
+ Conflating spelling with proof authority, however, would be unsound.
+
+ The corresponding Python reference parses a strict fragment of Unicode
+ Agda declarations, checks elaborated terms against frozen Cycles 53–57
+ signatures, and emits replayable *typed HIR requests*. No reader outcome
+ creates independent-kernel evidence or a theorem witness; the kernel must independently recheck every
+ binder, universe, environment, declared type and body before publication.
+
+ Research:
+   https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+   https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Substitute.agda
+   https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Checkers/TypeCheck.agda
+   https://agda.readthedocs.io/en/latest/language/module-system.html
+   https://agda.github.io/agda/Agda-Syntax-Concrete.html
+
+ Agda Core assumes already scoped input, while Agda's concrete/abstract
+ syntax and its scope checker handle parsing and name disambiguation. Cycle
+ 58 makes that missing intermediate elaboration boundary explicit, rather
+ than misrepresenting Agda Core as a source-level module parser.
+
+;;; Navigation:
+
+  I.    Source spans and syntax-preserving observations
+  II.   A single indexed source request language
+  III.  Reindexing of already elaborated dependent fibre observations
+  IV.   Persistent transactional scope changes
+  V.    Native elaboration, replay, and independent-checker obligations
+  VI.   Substitution and publication preservation laws
+  VII.  Executable reference fragment and its boundaries
+  VIII. Cycle 59 hand-off: typed HIR and independent replay
+
+;;; Code:
+
+import Primitive
+import Builtin.Bool
+import Builtin.Nat
+import Builtin.String
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Reflection
+import Logic.Derivation.ScopedKernel
+import Logic.Derivation.ContextMorphisms
+import Syntax.Agda
+import Syntax.Agda.ModuleTheory
+import Syntax.Agda.ScopeGraph
+import Syntax.Agda.GeneratedNamespaces
+import Syntax.Agda.DependentModules
+import Syntax.Agda.ModuleFusion
+
+module Syntax.Agda.SourceElaboration where
+
+
+;;; I. Positions are Unicode *scalar columns*, not UTF-8 byte offsets
+
+| Concrete syntax is source-anchored even when multiple spellings elaborate
+| to the same origin. Source spans are diagnostic metadata, never a proof.
+| The reference also records a canonical signature version and source hash.
+data AgdaSourcePosition : Set
+  source-position : Nat → Nat → AgdaSourcePosition
+
+
+data AgdaSourceSpan : Set
+  source-span : AgdaSourcePosition → AgdaSourcePosition → AgdaSourceSpan
+
+
+data AgdaSourceOwner : Set
+  source-owner : String → AgdaSourceOwner
+
+
+;;; II. Indexed requests preserve scope, *not* derivability
+
+| A constructor SCExpr n proves its term is scoped by n variables. It does
+| NOT entail Γ ⊢ term : A; that judgment belongs to the independent kernel.
+| Source annotations and the corresponding frozen type are both retained.
+| Their definitional equality is a checked side condition of elaboration.
+data AgdaCheckedSourceRequest :: Nat → Set
+  source-signature : AgdaSourceSpan → AgdaSourceOwner →
+                     AgdaResolvedOrigin → SCExpr n → SCExpr n →
+                     AgdaCheckedSourceRequest n
+
+  source-equation  : AgdaSourceSpan → AgdaSourceOwner →
+                     AgdaResolvedOrigin → SCExpr n → SCExpr n →
+                     AgdaCheckedSourceRequest n
+
+
+| A module application is indexed by its own source and target contexts.
+| It is separate from signature/body requests to prevent invalid generic
+| substitution across telescopes without dependent application replay.
+data AgdaSourceInstanceRequest :: Nat → Nat → Set
+  source-instance : AgdaSourceSpan → AgdaSourceOwner →
+                    DependentModuleApplication n m →
+                    AgdaSourceInstanceRequest n m
+
+
+| Identity is fixed by the registered signature, NOT the source's spelling.
+| A rename may change the scope view but never manufacture an origin.
+request-origin : AgdaCheckedSourceRequest n → Maybe AgdaResolvedOrigin
+request-origin (source-signature _ _ identity _ _) = Just identity
+request-origin (source-equation _ _ identity _ _) = Just identity
+
+
+;;; III. Reindexing preserves the source location and nominal identity
+
+| Source requests can be transported along the existing scoped substitution.
+| This is a pure operation. It does not grant type-preservation evidence.
+reindex-source-request : CMSubstitution n m →
+                         AgdaCheckedSourceRequest n →
+                         AgdaCheckedSourceRequest m
+reindex-source-request σ (source-signature span owner origin parsed frozen) =
+  source-signature span owner origin
+    (substitute-expression σ parsed)
+    (substitute-expression σ frozen)
+
+reindex-source-request σ (source-equation span owner origin parsed frozen) =
+  source-equation span owner origin
+    (substitute-expression σ parsed)
+    (substitute-expression σ frozen)
+
+| An instantiated module has its own telescope index. To transport it the
+| compiler must rebuild the checked module application, not just substitute
+| arbitrary raw term strings. That obligation has a separate indexed type.
+
+
+;;; IV. Transactions are persistent scope requests, not commits
+
+| The reader emits an ordered syntax log; each operation is applied to a
+| persistent lexical graph. A failed step discards the candidate graph.
+| Signature publication is a separate, kernel-authorized final operation.
+data SourceScopeOperation : Set
+  enter-scoped-module  : AgdaSourceSpan → String → SourceScopeOperation
+  leave-scoped-module  : AgdaSourceSpan → SourceScopeOperation
+  import-frozen-module : AgdaSourceSpan → String → SourceScopeOperation
+  open-resolved-module : AgdaSourceSpan → String → SourceScopeOperation
+  instantiate-module   : AgdaSourceSpan → String → SourceScopeOperation
+
+
+data AgdaSourceTransaction : Set
+  source-transaction : String → String → List SourceScopeOperation →
+                       AgdaSourceTransaction
+
+
+transaction-operations : AgdaSourceTransaction → List SourceScopeOperation
+transaction-operations (source-transaction _ _ steps) = steps
+
+
+transaction-origin : AgdaSourceTransaction → String
+transaction-origin (source-transaction base _ _) = base
+
+
+;;; V. Native implementation contract (not implemented primitives)
+
+| 1. Parse complete Unicode source while preserving concrete syntax spans,
+|    binder hiding/relevance and fixity annotations.
+| 2. Resolve qualification using persistent ScopeGraph, preserving ambiguity.
+| 3. Check each module telescope in declaration order, then its Γ/Δ morphism.
+| 4. Match resolved declaration identities against *frozen* signatures.
+| 5. Construct typed HIR retaining every binder, universe, substitution,
+|    origin, source span, erasure and visibility annotation.
+| 6. Run independent kernel rechecking on each resulting declaration, with
+|    termination/positivity gates where inductives or recursion are present.
+| 7. Commit all new declarations atomically or publish none on failure.
+|
+| The names below denote explicitly unimplemented compiler obligations;
+| they must not be mistaken for working native monadc intrinsics.
+opaque primitive elaborate-agda-sourceTC :
+  AgdaScopeGraph → AgdaSource → TC AgdaScopeGraph
+
+
+opaque primitive independent-source-requestTC :
+  AgdaCheckedSourceRequest n → TC Bool
+
+
+opaque primitive publish-checked-source-transactionTC :
+  AgdaScopeGraph → AgdaSourceTransaction → TC AgdaScopeGraph
+
+
+;;; VI. Laws to mechanize and validate in Cycle 59
+
+| S58.1  Γ ⊢ e : A and Δ ⊢ σ : Γ imply Δ ⊢ e[σ] : A[σ].
+| S58.2  α-renaming and Unicode normalization preserve the *resolved* origin.
+| S58.3  Reindexing and module opening commute under collision-free views.
+| S58.4  An application of M : Σ under σ preserves each dependent fibre.
+| S58.5  A failing source step is atomic: no new scope/publication survives.
+| S58.6  Source spans and modifier order never confer theorem evidence.
+| S58.7  Replayed requests are re-elaborated from the registered signature.
+| S58.8  Lexical nesting is structurally checked, not inferred from a prefix.
+|
+| The executable reference checks restricted instances of these statements.
+| It is NOT a formal proof of any native compiler metatheorem.
+
+
+;;; VII. Honest executable subset
+
+| Supported now in Python:
+|   - NFC Unicode names, scalar source positions and nested comments;
+|   - module headers with explicit checked dependent parameter telescopes;
+|   - nested module ownership verified against frozen registered signatures;
+|   - annotated names and simple equations matching frozen checked bodies;
+|   - qualified import, open import, modifiers, public views and aliases;
+|   - module applications with explicit local binder arguments;
+|   - nested applications using C57's NestedFamily and C56 ContextMorphism;
+|   - all-or-nothing immutable transactions and deterministic re-elaboration.
+|
+| Rejected explicitly: general patterns, hidden/instance inference, arbitrary
+| expressions, anonymous unregistered declarations, fixity and pragma syntax,
+| module declarations without matching frozen signatures, and independent
+| proof admission. Unsupported syntax must not be silently dropped.
+
+
+;;; VIII. Consequence: Cycle 59 must consume THESE source requests
+
+| Cycle 59: Source requests → typed HIR objects with binder/universe indices
+| and source spans → a separately implemented kernel replay that ignores the
+| source graph's authority, checks type preservation and the same origin
+| through frozen signatures, then issues an atomic publication permission.
+| The 20-cycle plan remains integration-driven, not expansion-driven.

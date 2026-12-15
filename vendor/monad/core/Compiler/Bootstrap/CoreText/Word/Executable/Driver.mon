@@ -1,0 +1,261 @@
+;;; Driver.mon --- Genuine source-origin Unit text to checked ELF64 image
+:author Laluxx
+:version 0.21.0
+:keywords compiler bootstrap linked executable original Agda Core
+
+;;; Commentary:
+|
+| This is a new executable path for the restricted generative Unit fragment.
+| The public entry starts with original text and does not accept source HIR,
+| purported Core certificates, an ELF object list or binary image supplied
+| by the caller. Its trust checks run in this order:
+|
+| text -> generative signature -> kernel re-certification -> source/Core
+| readback -> source/HIR readback -> closed-world abstract relation ->
+| compositional finite certificate -> closed-world semantic observation ->
+| RuntimeHIR objects -> independent bundle replay -> ELF placement ->
+| checked rel32 relocation -> exact file readback -> original call ledger.
+|
+| The Cycle 16 linker entry once required KernelCompiledObject. It would be
+| unsound to fabricate that object here: this program is governed by the
+| specific Unit representation relation, not an old source typing witness.
+| All layout and relocation functions are shared; only the original-source
+| input authority differs. An actual machine-level correctness theorem and
+| native Monad compilation remain unfinished.
+
+;;; Code:
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.IR.RuntimeHIR
+import Compiler.Bootstrap.Interface
+import Compiler.Bootstrap.Driver
+import Compiler.Bootstrap.Link.Model
+import Compiler.Bootstrap.Link.Layout
+import Compiler.Bootstrap.Link.Executable
+import Compiler.Bootstrap.Link.Readback
+import Compiler.Bootstrap.CoreText.Word.Model
+import Compiler.Bootstrap.CoreText.Word.Audit
+import Compiler.Bootstrap.CoreText.Word.Readback
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.CoreText.Word.Backend
+import Compiler.Bootstrap.CoreText.Word.Semantics
+import Compiler.Bootstrap.CoreText.Word.Driver
+import Compiler.Bootstrap.CoreText.Word.Proof.Refinement
+import Compiler.Bootstrap.CoreText.Word.Proof.Trace
+import Compiler.Bootstrap.CoreText.Word.Executable.Model
+import Compiler.Bootstrap.CoreText.Word.Executable.Layout
+import Compiler.Bootstrap.CoreText.Word.Executable.Provenance
+
+module Compiler.Bootstrap.CoreText.Word.Executable.Driver where
+
+
+;;; I. Accept source/compiled-object pairs only if both denote one program
+
+source-definitions-equal? : List UnitWordFunction →
+                            List UnitWordFunction → Bool
+source-definitions-equal? [] [] = True
+source-definitions-equal? (source ∷ rest) (other ∷ more) =
+  UnitWordFunction.source-global-id source ==
+    UnitWordFunction.source-global-id other and
+  same-text-definition?
+    (UnitWordFunction.source-definition source)
+    (UnitWordFunction.source-definition other) and
+  runtime-source-identical?
+    (UnitWordFunction.runtime-function source)
+    (UnitWordFunction.runtime-function other) and
+  source-definitions-equal? rest more
+source-definitions-equal? _ _ = False
+
+same-unit-provenance? : UnitWordProgram → UnitWordProgram → Bool
+same-unit-provenance? original compiled =
+  primStringEquality
+    (module-name (UnitWordProgram.source-module original))
+    (module-name (UnitWordProgram.source-module compiled)) and
+  source-definitions-equal?
+    (UnitWordProgram.source-functions original)
+    (UnitWordProgram.source-functions compiled) and
+  length (UnitWordProgram.source-functions original) ==
+    length (UnitWordProgram.source-functions compiled)
+
+
+;;; II. Check that the entry is actually a zero-argument Unit definition
+
+check-unit-process-entry : String → UnitWordProgram →
+  Either UnitExecutableError ()
+check-unit-process-entry requested program =
+  check-word-entry requested (UnitWordProgram.source-functions program)
+    | Left error = Left (ExecutableSourceRejected error)
+    | Right found =
+        if not (runtime-type=?
+              (runtime-result (UnitWordFunction.runtime-function found))
+              Signed64)
+        then Left (ExecutableEntryFailed requested)
+        else Right ()
+
+
+;;; III. No candidate can bypass the original source/core/unit gate
+
+check-original-unit-artifact : Nat → UnitWordProgram → UnitWordObjects →
+  Either UnitExecutableError ()
+check-original-unit-artifact coreFuel original objects =
+  check-word-program coreFuel original
+    | Left error = Left (ExecutableSourceRejected error)
+    | Right _ =
+        if not (same-unit-provenance? original
+             (UnitWordObjects.original-program objects))
+        then Left (ExecutableWrongSource "object-origin")
+        else check-word-program coreFuel
+          (UnitWordObjects.original-program objects)
+          | Left error = Left (ExecutableSourceRejected error)
+          | Right _ =
+              check-object-bundle objects
+                | Left error = Left error
+                | Right _ = Right ()
+
+
+;;; IV. Compile one checked Unit bundle through the shared ELF machinery
+
+link-unit-word-artifact : Nat → Nat → String → UnitWordObjects →
+  Either UnitExecutableError UnitWordExecutable
+link-unit-word-artifact coreFuel runtimeFuel entry objects =
+  let program = UnitWordObjects.original-program objects in
+  check-original-unit-artifact coreFuel program objects
+    | Left error = Left error
+    | Right _ =
+        build-unit-prefix-certificate coreFuel program
+          | Left _ = Left (ExecutableWrongSource "prefix-relation")
+          | Right proof =
+              verify-unit-prefix-certificate coreFuel proof
+                | Left _ = Left (ExecutableWrongSource "prefix-replay")
+                | Right _ =
+                    check-unit-process-entry entry program
+                      | Left error = Left error
+                      | Right _ =
+                          observe-unit-word coreFuel runtimeFuel program entry
+                            | Left error = Left (ExecutableObservationFailed error)
+                            | Right observation =
+                                if not (observation-claims-unit? observation)
+                                then Left (ExecutableEntryFailed entry)
+                                else observe-and-verify-unit-trace
+                                  coreFuel runtimeFuel program entry
+                                  | Left _ = Left (ExecutableEntryFailed entry)
+                                  | Right _ =
+                                      layout-unit-word-objects objects
+                                        | Left error = Left error
+                                        | Right layout =
+                                            emit-kernel-executable layout
+                                              (ExitWordMain entry)
+                                              | Left error = Left (ExecutableLayoutRejected error)
+                                              | Right image =
+                                                  admit-executable-readback image
+                                                    | Left error = Left (ExecutableImageRejected error)
+                                                    | Right accepted =
+                                                        replay-unit-image-provenance
+                                                          program accepted
+                                                          | Left error = Left error
+                                                          | Right _ =
+                                                              Right (UnitExecutable
+                                                                program objects
+                                                                (LinkUnitEntry entry
+                                                                  coreFuel runtimeFuel)
+                                                                accepted)
+
+
+;;; V. Public textual entry: no shortcut to a fabricated representation world
+
+compile-unit-word-executable-from-text : Nat → Nat → String → String →
+  Either UnitExecutableError UnitWordExecutable
+compile-unit-word-executable-from-text coreFuel runtimeFuel contents entry =
+  compile-unit-word-text coreFuel contents
+    | Left error = Left (ExecutableSourceRejected error)
+    | Right program =
+        compile-unit-word-objects coreFuel program
+          | Left error = Left (ExecutableObjectsRejected error)
+          | Right objects =
+              link-unit-word-artifact coreFuel runtimeFuel entry objects
+
+
+;;; VI. Independently rebuild untrusted public artifacts before using bytes
+
+same-unit-image? : ExecutableReadback → ExecutableReadback → Bool
+same-unit-image? (ReadbackAccepted original) (ReadbackAccepted rebuilt) =
+  primStringEquality (executable-owner original) (executable-owner rebuilt) and
+  same-layout? (executable-layout original) (executable-layout rebuilt) and
+  byte-vector=? (executable-text original) (executable-text rebuilt) and
+  byte-vector=? (executable-bytes original) (executable-bytes rebuilt)
+
+same-unit-object-byte-stream? : List BootstrapObject → List BootstrapObject → Bool
+same-unit-object-byte-stream? [] [] = True
+same-unit-object-byte-stream? (first ∷ rest) (other ∷ more) =
+  primStringEquality (bootstrap-object-name first)
+                      (bootstrap-object-name other) and
+  runtime-source-identical?
+    (object-source-runtime first) (object-source-runtime other) and
+  byte-vector=? (bootstrap-object-bytes first)
+                (bootstrap-object-bytes other) and
+  same-unit-object-byte-stream? rest more
+same-unit-object-byte-stream? _ _ = False
+
+verify-unit-word-executable : UnitWordExecutable →
+  Either UnitExecutableError ()
+verify-unit-word-executable candidate =
+  let original = UnitWordExecutable.original-program candidate in
+  let packaged = UnitWordExecutable.original-objects candidate in
+  let request = UnitWordExecutable.entry-request candidate in
+  let coreFuel = UnitExecutableRequest.core-fuel request in
+  let runtimeFuel = UnitExecutableRequest.target-fuel request in
+  let entry = UnitExecutableRequest.entry-name request in
+  check-original-unit-artifact coreFuel original packaged
+    | Left error = Left error
+    | Right _ =
+        compile-unit-word-objects coreFuel original
+          | Left error = Left (ExecutableObjectsRejected error)
+          | Right rebuiltObjects =
+              if not (same-unit-object-byte-stream?
+                        (bundle-objects (UnitWordObjects.compiled-bundle packaged))
+                        (bundle-objects (UnitWordObjects.compiled-bundle rebuiltObjects)))
+              then Left ExecutableReadbackChanged
+              else link-unit-word-artifact coreFuel runtimeFuel entry rebuiltObjects
+                | Left error = Left error
+                | Right rebuilt =
+                    if not (same-unit-image?
+                       (UnitWordExecutable.accepted-image candidate)
+                       (UnitWordExecutable.accepted-image rebuilt))
+                    then Left ExecutableReadbackChanged
+                    else replay-unit-image-provenance original
+                      (UnitWordExecutable.accepted-image candidate)
+                      | Left error = Left error
+                      | Right _ = Right ()
+
+
+;;; VII. Byte access is guarded by reproducible compilation and re-linking
+
+read-verified-unit-executable : UnitWordExecutable →
+  Either UnitExecutableError ByteVector
+read-verified-unit-executable candidate =
+  verify-unit-word-executable candidate
+    | Left error = Left error
+    | Right _ = Right (unit-executable-bytes candidate)
+
+unit-executable-entry-status-zero? : Nat → Nat → String → String → Bool
+unit-executable-entry-status-zero? coreFuel runtimeFuel source name =
+  compile-unit-word-executable-from-text coreFuel runtimeFuel source name
+    | Left _ = False
+    | Right executable =
+        verify-unit-word-executable executable
+          | Left _ = False
+          | Right _ = True
+
+
+;;; VIII. A valid ELF is not a self-hosted compiler
+|
+| The compiled program belongs to the total, nonrecursive Unit fragment:
+| it can construct and call Unit functions, but it cannot parse, elaborate,
+| allocate, inspect machine-code bytes, or write files on its own. No actual
+| Monad source has yet been compiled by an executable Monad compiler, and
+| the target-to-x86 preservation theorem remains open.

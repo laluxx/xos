@@ -1,0 +1,350 @@
+;;; Prefix.mon --- Productive coupled CFG prefixes with exact microstep cost
+
+:author   Laluxx
+:version  0.16.0
+:keywords step-indexed simulation finite prefixes cost monotonicity
+
+;;; Commentary:
+
+| A budget counts traversed source basic blocks, not native instructions.
+| Every accepted transfer carries its own native microtrace, so target
+| progress is measured rather than inferred from a selector estimate.
+| Every zero-fuel result records whether the source is *actually* final.
+|
+| Lists of squares are an audit log, never proof of a universal law.
+| The canonical small-step interpreters are rerun when that log is read.
+| We also retain an explicit initial pair: revisiting a source label
+| without revisiting its *entire machine state* is not a semantic loop.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+import Compiler.Semantics.Word.X64.CFG.Shape
+import Compiler.Semantics.Word.X64.CFG.Universal.Microstep
+
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.X64.Denotation
+module Compiler.Semantics.Word.X64.CFG.Universal.Prefix where
+
+
+;;; I. Counts are about semantic transitions, never machine-code bytes
+
+data PrefixFault :: Set
+  PrefixMicroFault : MicroFault → PrefixFault
+  PrefixMissingSource : BlockId → PrefixFault
+  PrefixMissingTarget : BlockId → PrefixFault
+  PrefixNotRelated : PrefixFault
+  PrefixUnexpectedTermination : Nat → PrefixFault
+  PrefixWrongStart : PrefixFault
+  PrefixWrongEnd : PrefixFault
+  PrefixWrongValuation : PrefixFault
+  PrefixWrongInventory : Nat → PrefixFault
+  PrefixWrongEvent : Nat → PrefixFault
+  PrefixWrongSourceSteps : Nat → Nat → PrefixFault
+  PrefixWrongTargetSteps : Nat → Nat → PrefixFault
+  PrefixNotProductive : Nat → PrefixFault
+  PrefixInvalidShape : PrefixFault
+  PrefixInventedPath : PrefixFault
+  PrefixPrematureHalt : Nat → PrefixFault
+  PrefixMixedStates : Nat → PrefixFault
+  PrefixChangedCFG : PrefixFault
+  PrefixHaltedAsDivergent : PrefixFault
+  PrefixInsufficientBudget : Nat → PrefixFault
+
+
+data MicroCFGPrefix :: Set
+  CoupledPrefix : Valuation → AbstractConfiguration →
+                  NativeConfiguration → List MicroSquare →
+                  AbstractConfiguration → NativeConfiguration →
+                  Nat → Nat → Bool → MicroCFGPrefix
+
+prefix-rho : MicroCFGPrefix → Valuation
+prefix-rho (CoupledPrefix rho _ _ _ _ _ _ _ _) = rho
+
+prefix-initial-source : MicroCFGPrefix → AbstractConfiguration
+prefix-initial-source (CoupledPrefix _ source _ _ _ _ _ _ _) = source
+
+prefix-initial-target : MicroCFGPrefix → NativeConfiguration
+prefix-initial-target (CoupledPrefix _ _ target _ _ _ _ _ _) = target
+
+prefix-squares : MicroCFGPrefix → List MicroSquare
+prefix-squares (CoupledPrefix _ _ _ squares _ _ _ _ _) = squares
+
+prefix-final-source : MicroCFGPrefix → AbstractConfiguration
+prefix-final-source (CoupledPrefix _ _ _ _ source _ _ _ _) = source
+
+prefix-final-target : MicroCFGPrefix → NativeConfiguration
+prefix-final-target (CoupledPrefix _ _ _ _ _ target _ _ _) = target
+
+prefix-source-steps : MicroCFGPrefix → Nat
+prefix-source-steps (CoupledPrefix _ _ _ _ _ _ source _ _) = source
+
+prefix-target-steps : MicroCFGPrefix → Nat
+prefix-target-steps (CoupledPrefix _ _ _ _ _ _ _ target _) = target
+
+prefix-complete? : MicroCFGPrefix → Bool
+prefix-complete? (CoupledPrefix _ _ _ _ _ _ _ _ complete) = complete
+
+prefix-blocks : MicroCFGPrefix → Nat
+prefix-blocks prefix = length (prefix-squares prefix)
+
+
+;;; II. An immutable transcript's observation is a list of terminal events
+
+micro-actions : List MicroSquare → List ControlAction
+micro-actions [] = []
+micro-actions (head ∷ tail) =
+  micro-square-event head ∷ micro-actions tail
+
+prefix-visible : MicroCFGPrefix → List ControlAction
+prefix-visible prefix = visible-actions (micro-actions (prefix-squares prefix))
+
+sum-source-micro : List MicroSquare → Nat
+sum-source-micro [] = 0
+sum-source-micro (head ∷ tail) =
+  source-micro-count (micro-square-source head) + sum-source-micro tail
+
+sum-target-micro : List MicroSquare → Nat
+sum-target-micro [] = 0
+sum-target-micro (head ∷ tail) =
+  target-micro-count (micro-square-target head) + sum-target-micro tail
+
+micro-has-work? : MicroSquare → Bool
+micro-has-work? square =
+  0 < source-micro-count (micro-square-source square) and
+  0 < target-micro-count (micro-square-target square)
+
+all-micro-productive? : List MicroSquare → Bool
+all-micro-productive? [] = True
+all-micro-productive? (head ∷ tail) =
+  micro-has-work? head and all-micro-productive? tail
+
+prefix-productivity? : MicroCFGPrefix → Bool
+prefix-productivity? prefix =
+  all-micro-productive? (prefix-squares prefix) and
+  prefix-blocks prefix <= prefix-source-steps prefix and
+  prefix-blocks prefix <= prefix-target-steps prefix
+
+
+;;; III. Executable prefix construction, with explicit suspension
+
+run-micro-prefix : Nat → Valuation → List RegisterBinding →
+                   MachineCFG → NativeProgram →
+                   AbstractConfiguration → NativeConfiguration →
+                   Either PrefixFault MicroCFGPrefix
+run-micro-prefix Z rho _ _ _ source target
+  | not (block-frontier-related? rho source target) =
+      Left PrefixNotRelated
+  | otherwise =
+      Right (CoupledPrefix rho source target [] source target 0 0
+        (not (abstract-running? source)))
+run-micro-prefix (S fuel) rho bindings machine native source target
+  | not (block-frontier-related? rho source target) =
+      Left PrefixNotRelated
+  | not (abstract-running? source) =
+      Right (CoupledPrefix rho source target [] source target 0 0 True)
+  | otherwise =
+      abstract-position source
+        | AtAbstract label 0 =
+            find-machine-block label (machine-blocks machine)
+              | Nothing = Left (PrefixMissingSource label)
+              | Just from =
+                  find-native-cfg-block label (native-blocks native)
+                    | Nothing = Left (PrefixMissingTarget label)
+                    | Just to =
+                        check-micro-square rho bindings machine native
+                          from to source target
+                          | Left fault = Left (PrefixMicroFault fault)
+                          | Right square =
+                              run-micro-prefix fuel rho bindings machine native
+                                (micro-source-after (micro-square-source square))
+                                (micro-target-after (micro-square-target square))
+                                | Left fault = Left fault
+                                | Right (CoupledPrefix _ _ _ rest afterS afterT
+                                        nSource nTarget complete) =
+                                    Right (CoupledPrefix rho source target
+                                      (square ∷ rest) afterS afterT
+                                      (source-micro-count (micro-square-source square)
+                                        + nSource)
+                                      (target-micro-count (micro-square-target square)
+                                        + nTarget)
+                                      complete)
+        | _ = Left (PrefixUnexpectedTermination fuel)
+
+check-micro-prefix : Nat → Valuation → List RegisterBinding →
+                     MachineCFG → NativeProgram →
+                     AbstractConfiguration → NativeConfiguration →
+                     Either PrefixFault MicroCFGPrefix
+check-micro-prefix fuel rho bindings machine native source target =
+  check-cfg-shape machine native
+    | Left _ = Left PrefixInvalidShape
+    | Right _ =
+        run-micro-prefix fuel rho bindings machine native source target
+          | Left fault = Left fault
+          | Right prefix
+            | prefix-productivity? prefix -> Right prefix
+            | otherwise -> Left (PrefixNotProductive fuel)
+
+
+;;; IV. Independently read back each claimed block by replaying both machines
+
+same-micro-square? : MicroSquare → MicroSquare → Bool
+same-micro-square? first second =
+  micro-square-label first == micro-square-label second and
+  same-valuation? (micro-square-valuation first)
+                  (micro-square-valuation second) and
+  abstract-configuration-equal?
+    (micro-source-before (micro-square-source first))
+    (micro-source-before (micro-square-source second)) and
+  native-configuration-equal?
+    (micro-target-before (micro-square-target first))
+    (micro-target-before (micro-square-target second)) and
+  abstract-configuration-equal?
+    (micro-source-after (micro-square-source first))
+    (micro-source-after (micro-square-source second)) and
+  native-configuration-equal?
+    (micro-target-after (micro-square-target first))
+    (micro-target-after (micro-square-target second)) and
+  same-abstract-micro-steps?
+    (micro-source-witnesses (micro-square-source first))
+    (micro-source-witnesses (micro-square-source second)) and
+  same-native-micro-steps?
+    (micro-target-witnesses (micro-square-target first))
+    (micro-target-witnesses (micro-square-target second))
+
+same-micro-inventory? : List MicroSquare → List MicroSquare → Bool
+same-micro-inventory? [] [] = True
+same-micro-inventory? (a ∷ as) (b ∷ bs) =
+  same-micro-square? a b and same-micro-inventory? as bs
+same-micro-inventory? _ _ = False
+
+same-micro-prefix? : MicroCFGPrefix → MicroCFGPrefix → Bool
+same-micro-prefix? expected actual =
+  same-valuation? (prefix-rho expected) (prefix-rho actual) and
+  abstract-configuration-equal?
+    (prefix-initial-source expected) (prefix-initial-source actual) and
+  native-configuration-equal?
+    (prefix-initial-target expected) (prefix-initial-target actual) and
+  abstract-configuration-equal?
+    (prefix-final-source expected) (prefix-final-source actual) and
+  native-configuration-equal?
+    (prefix-final-target expected) (prefix-final-target actual) and
+  same-micro-inventory? (prefix-squares expected) (prefix-squares actual) and
+  prefix-source-steps expected == prefix-source-steps actual and
+  prefix-target-steps expected == prefix-target-steps actual and
+  prefix-complete? expected == prefix-complete? actual
+
+verify-micro-prefix : List RegisterBinding → MachineCFG → NativeProgram →
+                      MicroCFGPrefix → Either PrefixFault MicroCFGPrefix
+verify-micro-prefix bindings machine native claim =
+  check-micro-prefix (prefix-blocks claim) (prefix-rho claim)
+    bindings machine native
+    (prefix-initial-source claim) (prefix-initial-target claim)
+    | Left fault = Left fault
+    | Right actual
+      | same-micro-prefix? actual claim -> Right actual
+      | otherwise -> Left PrefixInventedPath
+
+
+;;; V. Source and target microstep traces must agree on visible actions
+
+source-visible-transcript : List MicroSquare → List ControlAction
+source-visible-transcript [] = []
+source-visible-transcript (square ∷ rest) =
+  visible-actions (source-micro-actions (micro-square-source square)) ++
+    source-visible-transcript rest
+
+target-visible-transcript : List MicroSquare → List ControlAction
+target-visible-transcript [] = []
+target-visible-transcript (square ∷ rest) =
+  visible-actions (target-micro-actions (micro-square-target square)) ++
+    target-visible-transcript rest
+
+validate-observations : MicroCFGPrefix → Either PrefixFault (List ControlAction)
+validate-observations prefix
+  | not (same-actions? (source-visible-transcript (prefix-squares prefix))
+                       (target-visible-transcript (prefix-squares prefix))) =
+      Left (PrefixWrongEvent (prefix-blocks prefix))
+  | not (same-actions? (prefix-visible prefix)
+                       (source-visible-transcript (prefix-squares prefix))) =
+      Left (PrefixWrongEvent (prefix-blocks prefix))
+  | otherwise = Right (prefix-visible prefix)
+
+
+;;; VI. Prefix monotonicity: the next prefix extends, never rewrites
+
+square-prefix? : List MicroSquare → List MicroSquare → Bool
+square-prefix? [] _ = True
+square-prefix? (head ∷ rest) (other ∷ tail) =
+  same-micro-square? head other and square-prefix? rest tail
+square-prefix? _ _ = False
+
+prefix-extends? : MicroCFGPrefix → MicroCFGPrefix → Bool
+prefix-extends? shorter longer =
+  same-valuation? (prefix-rho shorter) (prefix-rho longer) and
+  abstract-configuration-equal?
+    (prefix-initial-source shorter) (prefix-initial-source longer) and
+  native-configuration-equal?
+    (prefix-initial-target shorter) (prefix-initial-target longer) and
+  prefix-blocks shorter <= prefix-blocks longer and
+  square-prefix? (prefix-squares shorter) (prefix-squares longer) and
+  prefix-source-steps shorter <= prefix-source-steps longer and
+  prefix-target-steps shorter <= prefix-target-steps longer
+
+check-prefix-extension : List RegisterBinding → MachineCFG → NativeProgram →
+                         MicroCFGPrefix → MicroCFGPrefix →
+                         Either PrefixFault MicroCFGPrefix
+check-prefix-extension bindings machine native shorter longer =
+  verify-micro-prefix bindings machine native shorter
+    | Left fault = Left fault
+    | Right short =
+        verify-micro-prefix bindings machine native longer
+          | Left fault = Left fault
+          | Right long
+            | prefix-extends? short long -> Right long
+            | otherwise -> Left PrefixInventedPath
+
+
+;;; VII. Budget calculations cannot certify termination by timeout
+
+exact-block-budget? : Nat → MicroCFGPrefix → Bool
+exact-block-budget? requested prefix =
+  prefix-blocks prefix == requested
+
+suspended-at-budget? : Nat → MicroCFGPrefix → Bool
+suspended-at-budget? requested prefix =
+  exact-block-budget? requested prefix and
+  not (prefix-complete? prefix) and
+  abstract-running? (prefix-final-source prefix) and
+  native-running? (prefix-final-target prefix)
+
+terminated-before-budget? : Nat → MicroCFGPrefix → Bool
+terminated-before-budget? requested prefix =
+  prefix-complete? prefix and
+  prefix-blocks prefix <= requested and
+  not (abstract-running? (prefix-final-source prefix)) and
+  not (native-running? (prefix-final-target prefix))
+
+require-suspension : Nat → MicroCFGPrefix → Either PrefixFault MicroCFGPrefix
+require-suspension requested prefix
+  | suspended-at-budget? requested prefix = Right prefix
+  | otherwise = Left (PrefixPrematureHalt requested)
+
+require-termination : MicroCFGPrefix → Either PrefixFault MicroCFGPrefix
+require-termination prefix
+  | prefix-complete? prefix = Right prefix
+  | otherwise = Left PrefixHaltedAsDivergent
+
+;;; End of Prefix.mon

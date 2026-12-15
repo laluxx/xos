@@ -1,0 +1,480 @@
+;;; Frame.mon --- ABI call-site validation and disjoint stack-frame regions
+
+:author   Laluxx
+:version  0.5.0
+:keywords compiler sysv frame outgoing-stack caller-save parallel-arguments
+
+;;; Commentary:
+
+ A 16-byte-aligned frame is a semantic invariant of System V AMD64 call
+ emission, not an assembler formatting convenience.  The stack pointer at
+ the CALL instruction must be divisible by sixteen.  CALL then pushes an
+ eight-byte return address, so the callee observes RSP ≡ 8 (mod 16).
+
+ Instead of dynamically adjusting RSP around each call, reserve one static
+ outgoing argument area at the *bottom* of the expanded frame.  The seventh
+ argument goes to [RSP+0], the eighth to [RSP+8], and so on.  The incoming
+ callee sees those words at [RSP+8], [RSP+16], respectively.
+
+ All call arguments are snapshotted to isolated home slots before argument
+ register shuffling.  This is an executable parallel-copy algorithm with
+ extra storage: it handles RDI↔RSI swaps, longer cycles, repeated operands,
+ memory reads, and stack arguments without fragile move-order heuristics.
+
+ The original selected function remains the authority for spill identifiers
+ and parameter snapshots.  New slots begin strictly below its original
+ *aligned* frame, so they cannot alias an old parameter or spill.
+
+ In this stage, R10 and R11 are reserved lowering scratch registers.  They
+ may not be declared live through a call or used as call-source registers.
+ Other nonvolatile registers are not implicitly saved: Cycle 3 has a strict
+ caller-saved profile.  Call instructions therefore cannot make a formerly
+ unsupported nonvolatile coloring valid by accident.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Select
+import Compiler.Target.X64.Verify
+import Compiler.Support.Bytes
+import Compiler.IR.CallPlan
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Target.X64.Calls.Frame where
+
+
+;;; I. A partition of the expanded frame into disjoint contiguous regions
+
+data CallFrame :: Set
+  FramedCalls : Nat → Nat → Nat → Nat → Nat → FramePlan → CallFrame
+
+| base slots, caller-save slots, argument snapshots, outgoing words,
+| total physical slots, and the actual encoder-visible FramePlan.
+
+call-base-slots : CallFrame → Nat
+call-base-slots (FramedCalls base _ _ _ _ _) = base
+
+call-save-slots : CallFrame → Nat
+call-save-slots (FramedCalls _ saves _ _ _ _) = saves
+
+call-snapshot-slots : CallFrame → Nat
+call-snapshot-slots (FramedCalls _ _ snapshots _ _ _) = snapshots
+
+call-outgoing-slots : CallFrame → Nat
+call-outgoing-slots (FramedCalls _ _ _ outgoing _ _) = outgoing
+
+call-total-slots : CallFrame → Nat
+call-total-slots (FramedCalls _ _ _ _ total _) = total
+
+call-native-frame : CallFrame → FramePlan
+call-native-frame (FramedCalls _ _ _ _ _ frame) = frame
+
+call-base-slot : CallFrame → Nat
+call-base-slot = call-base-slots
+
+call-save-begin : CallFrame → Nat
+call-save-begin frame = call-base-slots frame
+
+call-snapshot-begin : CallFrame → Nat
+call-snapshot-begin frame =
+  (nat-add (call-base-slots frame) (call-save-slots frame))
+
+call-outgoing-begin : CallFrame → Nat
+call-outgoing-begin frame =
+  (nat-sub (call-total-slots frame) (call-outgoing-slots frame))
+
+
+;;; II. Exact set of volatile registers that can be live-through
+
+call-saved-inventory : List GPR
+call-saved-inventory = [RAX , RCX , RDX , RSI , RDI , R8 , R9]
+
+call-increment-index : Maybe Nat → Maybe Nat
+call-increment-index Nothing = Nothing
+call-increment-index (Just index) = Just (S index)
+
+call-inventory-index : GPR → List GPR → Maybe Nat
+call-inventory-index _ [] = Nothing
+call-inventory-index wanted (head ∷ tail) =
+  (if (register=? wanted head)
+    (Just 0)
+    (call-increment-index (call-inventory-index wanted tail)))
+
+call-saved-index : GPR → Maybe Nat
+call-saved-index register = call-inventory-index register call-saved-inventory
+
+call-saved-register? : GPR → Bool
+call-saved-register? register =
+  call-saved-index register
+    | Nothing = False
+    | Just _ = True
+
+call-volatile-scratch? : GPR → Bool
+call-volatile-scratch? register =
+  register=? register R10 or register=? register R11
+
+call-available-register? : GPR → Bool
+call-available-register? register =
+  is-caller-saved? register and not (call-volatile-scratch? register)
+
+first-invalid-live : List GPR → Maybe GPR
+first-invalid-live [] = Nothing
+first-invalid-live (head ∷ tail)
+  | not (call-saved-register? head) -> Just head
+first-invalid-live (_ ∷ tail) = first-invalid-live tail
+
+first-invalid-origin : List GPR → Maybe GPR
+first-invalid-origin [] = Nothing
+first-invalid-origin (head ∷ tail)
+  | not (call-available-register? head) -> Just head
+first-invalid-origin (_ ∷ tail) = first-invalid-origin tail
+
+first-repeated-live : List GPR → Maybe GPR
+first-repeated-live [] = Nothing
+first-repeated-live (head ∷ tail)
+  | register-member? head tail -> Just head
+first-repeated-live (_ ∷ tail) = first-repeated-live tail
+
+call-saved-slot : CallFrame → GPR → Maybe SlotId
+call-saved-slot frame register =
+  call-saved-index register
+    | Nothing = Nothing
+    | Just index = Just (nat-add (call-save-begin frame) index)
+
+call-snapshot-slot : CallFrame → Nat → Maybe SlotId
+call-snapshot-slot frame argument
+  | (nat-less? argument (call-snapshot-slots frame)) ->
+      Just (nat-add (call-snapshot-begin frame) argument)
+call-snapshot-slot _ _ = Nothing
+
+call-outgoing-slot : CallFrame → Nat → Maybe SlotId
+call-outgoing-slot frame stackIndex =
+  (if (nat-less? stackIndex (call-outgoing-slots frame))
+    (Just (nat-sub (nat-sub (call-total-slots frame) (S Z)) stackIndex))
+    Nothing)
+
+call-outgoing-byte-offset : CallFrame → Nat → Maybe Nat
+call-outgoing-byte-offset frame stackIndex =
+  call-outgoing-slot frame stackIndex
+    | Nothing = Nothing
+    | Just slot =
+        Just (nat-sub (frame-bytes (call-native-frame frame))
+                      (stack-byte-offset slot))
+
+
+;;; III. Frame sizing and independently testable alignment laws
+
+call-even? : Nat → Bool
+call-even? Z = True
+call-even? (S Z) = False
+call-even? (S (S n)) = call-even? n
+
+call-align-slots : Nat → Nat
+call-align-slots n = (if (call-even? n) n (S n))
+
+call-aligned? : Nat → Bool
+call-aligned? n = call-even? (quotient-8 n)
+
+quotient-8 : Nat → Nat
+quotient-8 n = quotient-of (divide-positive n 8)
+
+call-base-reservation : FramePlan → Nat
+call-base-reservation frame = quotient-8 (frame-bytes frame)
+
+call-required-slots : FramePlan → List CallRequest → Nat
+call-required-slots frame requests =
+  nat-add
+    (nat-add
+      (nat-add (call-base-reservation frame) (length call-saved-inventory))
+      (max-call-arity requests))
+    (max-outgoing-count requests)
+
+plan-call-frame : FramePlan → List CallRequest → Either CallError CallFrame
+| With no calls, preserve Cycle 3's frame exactly, including its source
+| spill count and any existing alignment padding.  This gives the new
+| compiler stage a byte-for-byte identity law on call-free programs.
+plan-call-frame source requests =
+  (plan-call-frame-checked source requests (call-base-reservation source))
+
+source-frame-layout-valid? : FramePlan → Nat → Bool
+source-frame-layout-valid? source base =
+  (nat-equal? (frame-bytes source) (nat-mul base 8)) and call-even? base
+
+plan-call-frame-checked : FramePlan → List CallRequest → Nat →
+                          Either CallError CallFrame
+plan-call-frame-checked source [] base
+  | not (source-frame-layout-valid? source base) -> Left CallFrameWrongLayout
+  | otherwise -> Right (FramedCalls base 0 0 0 base source)
+plan-call-frame-checked source requests base
+  | not (source-frame-layout-valid? source base) -> Left CallFrameWrongLayout
+  | otherwise ->
+      plan-call-frame-sized source requests base
+        (call-align-slots (call-required-slots source requests))
+
+plan-call-frame-sized : FramePlan → List CallRequest → Nat → Nat →
+                        Either CallError CallFrame
+plan-call-frame-sized source requests base total
+  | frame-bytes-exceeds-limit? (nat-mul 8 total) ->
+      Left (CallFrameTooLarge (nat-mul 8 total))
+  | otherwise ->
+      Right (FramedCalls
+        base
+        (length call-saved-inventory)
+        (max-call-arity requests)
+        (max-outgoing-count requests)
+        total
+        (NativeFrame total (frame-parameters source) (nat-mul 8 total)))
+
+call-slot-interval-disjoint? : CallFrame → Bool
+call-slot-interval-disjoint? frame =
+  (nat-leq? (call-base-slots frame) (call-save-begin frame)) and
+  (nat-leq? (nat-add (call-save-begin frame) (call-save-slots frame))
+    (call-snapshot-begin frame)) and
+  (nat-leq? (nat-add (call-snapshot-begin frame)
+                     (call-snapshot-slots frame))
+    (call-outgoing-begin frame)) and
+  (nat-leq? (nat-add (call-outgoing-begin frame)
+                     (call-outgoing-slots frame))
+    (call-total-slots frame))
+
+call-outgoing-zero-based? : CallFrame → Bool
+call-outgoing-zero-based? frame =
+  call-outgoing-slots frame
+    | Z = True
+    | S _ =
+        call-outgoing-byte-offset frame 0
+          | Nothing = False
+          | Just offset = (nat-equal? offset 0)
+
+call-outgoing-layout? : CallFrame → Nat → Bool
+call-outgoing-layout? frame index =
+  call-outgoing-byte-offset frame index
+    | Nothing = nat-leq? (call-outgoing-slots frame) index
+    | Just actual = (nat-equal? actual (nat-mul 8 index))
+
+call-frame-structural-law : CallFrame → Bool
+call-frame-structural-law frame =
+  (nat-equal? (frame-bytes (call-native-frame frame))
+    (nat-mul 8 (call-total-slots frame)))
+    and call-even? (call-total-slots frame)
+    and call-slot-interval-disjoint? frame
+    and call-outgoing-zero-based? frame
+    and call-outgoing-layout? frame 0
+    and call-outgoing-layout? frame 1
+    and call-outgoing-layout? frame 2
+
+
+;;; IV. Validate incoming requests against the original, not expanded, frame
+
+call-source-spill? : FramePlan → SlotId → Bool
+call-source-spill? frame slot = nat-less? slot (frame-spills frame)
+
+call-source-parameter? : FramePlan → ParamId → Bool
+call-source-parameter? frame id =
+  find-parameter id (frame-parameters frame)
+    | Nothing = False
+    | Just _ = True
+
+check-call-argument : FramePlan → CallArgument → Either CallError ()
+check-call-argument _ (ArgumentRegister register)
+  | not (call-available-register? register) ->
+      Left (ReservedArgumentRegister register)
+check-call-argument _ (ArgumentRegister _) = Right ()
+check-call-argument frame (ArgumentSpill slot)
+  | not (call-source-spill? frame slot) -> Left (SpillOutsideSource slot)
+check-call-argument _ (ArgumentSpill _) = Right ()
+check-call-argument frame (ArgumentParameter parameter)
+  | not (call-source-parameter? frame parameter) ->
+      Left (UnknownParameter parameter)
+check-call-argument _ (ArgumentParameter _) = Right ()
+check-call-argument _ (ArgumentLiteral value)
+  | not (fits-signed64? value) -> Left (LiteralOutsideI64 value)
+check-call-argument _ (ArgumentLiteral _) = Right ()
+
+check-call-arguments : FramePlan → List CallArgument → Either CallError ()
+check-call-arguments _ [] = Right ()
+check-call-arguments frame (head ∷ rest) =
+  check-call-argument frame head
+    | Left err = Left err
+    | Right _ = check-call-arguments frame rest
+
+check-call-result : FramePlan → List GPR → CallResult → Either CallError ()
+check-call-result _ _ IgnoreReturn = Right ()
+check-call-result _ live (ReturnRegister target)
+  | not (call-available-register? target) ->
+      Left (ReservedResultRegister target)
+  | register-member? target live -> Left (ReturnOverwritesLive target)
+  | otherwise -> Right ()
+check-call-result frame _ (ReturnSpill slot)
+  | not (call-source-spill? frame slot) ->
+      Left (ResultSpillOutsideSource slot)
+  | otherwise -> Right ()
+
+check-call-live : List GPR → Either CallError ()
+check-call-live live =
+  first-repeated-live live
+    | Just duplicate = Left (LiveRegisterRepeated duplicate)
+    | Nothing =
+        first-invalid-live live
+          | Just bad = Left (LiveRegisterNotVolatile bad)
+          | Nothing = Right ()
+
+check-call-request-result : FramePlan → List GPR → CallResult →
+                            Either CallError ()
+check-call-request-result frame live result =
+  check-call-live live
+    | Left err = Left err
+    | Right _ = check-call-result frame live result
+
+check-call-request-arguments : FramePlan → List CallArgument → List GPR →
+                               CallResult → Either CallError ()
+check-call-request-arguments frame arguments live result =
+  check-call-arguments frame arguments
+    | Left err = Left err
+    | Right _ = check-call-request-result frame live result
+
+check-call-request-owner : FramePlan → String → String →
+                          List CallArgument → List GPR → CallResult →
+                          Either CallError ()
+check-call-request-owner frame owner symbol arguments live result =
+  (if (primStringEquality owner symbol)
+    (Left (CallSymbolShadowsFunction symbol))
+    (check-call-request-arguments frame arguments live result))
+
+check-call-request-fields : FramePlan → String → String →
+                            List CallArgument → List GPR → CallResult →
+                            Either CallError ()
+check-call-request-fields frame owner symbol arguments live result =
+  encode-linker-name symbol
+    | Left _ = Left (CallSymbolNotValid symbol)
+    | Right _ =
+        check-call-request-owner frame owner symbol arguments live result
+
+check-call-request : FramePlan → String → CallRequest → Either CallError ()
+check-call-request frame owner
+  (CallExternal _ symbol arguments live result) =
+    check-call-request-fields frame owner symbol arguments live result
+
+check-call-requests : FramePlan → String → List CallRequest →
+                      Either CallError ()
+check-call-requests _ _ [] = Right ()
+check-call-requests frame owner (head ∷ rest) =
+  check-call-request frame owner head
+    | Left err = Left err
+    | Right _ = check-call-requests frame owner rest
+
+
+;;; V. Every insertion site has to denote an exact original boundary
+
+find-original-call-block : BlockId → List NativeBlock → Maybe NativeBlock
+find-original-call-block _ [] = Nothing
+find-original-call-block wanted (NativeBasicBlock identifier fragments preparation terminal ∷ rest)
+  | (nat-equal? wanted identifier) ->
+      Just (NativeBasicBlock identifier fragments preparation terminal)
+find-original-call-block wanted (_ ∷ rest) =
+  find-original-call-block wanted rest
+
+check-call-site : List NativeBlock → CallSite → Either CallError ()
+check-call-site blocks (Boundary id position) =
+  find-original-call-block id blocks
+    | Nothing = Left (UnknownInsertionBlock id)
+    | Just block
+      | nat-less? (length (native-block-fragments block)) position ->
+          Left (OutsideFragmentBoundary (Boundary id position))
+      | otherwise -> Right ()
+
+check-call-sites : List NativeBlock → List CallRequest → Either CallError ()
+check-call-sites blocks requests =
+  first-repeated-call-site (call-request-sites requests)
+    | Just site = Left (DuplicateInsertion site)
+    | Nothing = check-call-sites-one blocks requests
+
+check-call-sites-one : List NativeBlock → List CallRequest → Either CallError ()
+check-call-sites-one _ [] = Right ()
+check-call-sites-one blocks (CallExternal site _ _ _ _ ∷ rest) =
+  check-call-site blocks site
+    | Left err = Left err
+    | Right _ = check-call-sites-one blocks rest
+
+
+;;; VI. Exact prologue transformation, preserving parameter snapshots
+
+data OriginalCallPrologue :: Set
+  OriginalCallPrologue : Nat → List Instruction → OriginalCallPrologue
+
+original-call-prologue : List Instruction → Maybe OriginalCallPrologue
+original-call-prologue (PushFramePointer ∷ SetFramePointer ∷ ReserveFrame bytes ∷ captures) =
+  Just (OriginalCallPrologue bytes captures)
+original-call-prologue _ = Nothing
+
+extend-call-prologue : FramePlan → FramePlan → List Instruction →
+                       Either CallError (List Instruction)
+extend-call-prologue old new instructions =
+  (extend-call-prologue-from old new
+    (original-call-prologue instructions))
+
+extend-call-prologue-from : FramePlan → FramePlan → Maybe OriginalCallPrologue →
+                            Either CallError (List Instruction)
+extend-call-prologue-from _ _ Nothing = Left MissingFrameReservation
+extend-call-prologue-from old new (Just (OriginalCallPrologue claimed captures)) =
+  (if (nat-equal? claimed (frame-bytes old))
+      (Right (PushFramePointer ∷ SetFramePointer ∷
+              ReserveFrame (frame-bytes new) ∷ captures))
+      (Left MissingFrameReservation))
+
+call-frame-preserves-old-homes? : FramePlan → FramePlan → Bool
+call-frame-preserves-old-homes? original expanded =
+  frame-bytes expanded >= frame-bytes original and
+  parameter-homes-equal? (frame-parameters original)
+                         (frame-parameters expanded) and
+  frame-spills expanded >= call-base-reservation original
+
+
+;;; VII. Deterministic whole-program planning
+
+data CallPreparation :: Set
+  PreparedFrame : CallFrame → List Instruction → CallPreparation
+
+prepare-call-frame-prologue : VerifiedNative → CallFrame →
+                              Either CallError (List Instruction)
+prepare-call-frame-prologue native frame =
+  extend-call-prologue (native-frame native) (call-native-frame frame)
+                       (native-prologue native)
+
+prepare-call-frame : VerifiedNative → String → List CallRequest →
+                     Either CallError CallPreparation
+prepare-call-frame previous owner requests =
+  accepted-native previous
+    | native =
+        check-call-requests (native-frame native) owner requests
+          | Left err = Left err
+          | Right _ =
+              check-call-sites (native-blocks native) requests
+                | Left err = Left err
+                | Right _ =
+                    plan-call-frame (native-frame native) requests
+                      | Left err = Left err
+                      | Right frame
+                        | not (call-frame-structural-law frame) ->
+                            Left CallFrameWrongLayout
+                        | otherwise ->
+                            prepare-call-frame-prologue native frame
+                              | Left err = Left err
+                              | Right prologue =
+                                  Right (PreparedFrame frame prologue)

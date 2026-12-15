@@ -1,0 +1,120 @@
+;;; Scope.mon --- Structural scope observations for reflected terms
+
+:author   Laluxx
+:version  0.1.0
+:keywords reflection de Bruijn binders telescope quotation scope
+
+;;; Commentary:
+
+ A REFLECTED term is allowed to be open or unknown. These checks are
+ executable structural observations, never type checking or proof evidence.
+ A successful observation does not establish that the expression has a
+ type, that a name is resolved, or that its metavariables are solved.
+
+ The telescope extends one binder at a time. A pattern lambda extends its
+ body by the whole clause telescope; patterns are checked at that scope.
+ The implementation stays structural, total, and faithful to Agda's
+ de Bruijn representation; no invented index or exception fallback.
+
+;;; Code:
+
+import Builtin.Reflection
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Sigma
+
+module Builtin.Reflection.Scope where
+
+
+;;; I. Diagnostic observations, explicitly not trusted judgments
+
+data ScopeObservation :: Set
+  ObservedScoped : ScopeObservation
+  EscapedIndex   : Nat → Nat → ScopeObservation
+  UnknownScope   : ScopeObservation
+
+combine : ScopeObservation → ScopeObservation → ScopeObservation
+combine (EscapedIndex i n) _                  = EscapedIndex i n
+combine _                  (EscapedIndex i n) = EscapedIndex i n
+combine UnknownScope       _                  = UnknownScope
+combine _                  UnknownScope       = UnknownScope
+combine ObservedScoped     ObservedScoped     = ObservedScoped
+
+index-scope : Nat → Nat → ScopeObservation
+index-scope depth i
+    | i <ᵇ depth = ObservedScoped
+    _            = EscapedIndex i depth
+
+
+;;; II. Structural inspection follows the entire reflected grammar
+
+mutual
+  observe-term : Nat → Term → ScopeObservation
+  observe-term depth (var i args)        = combine (index-scope depth i) (observe-args depth args)
+  observe-term depth (con _ args)        = observe-args depth args
+  observe-term depth (def _ args)        = observe-args depth args
+  observe-term depth (lam _ (abs _ t))   = observe-term (suc depth) t
+  observe-term depth (pat-lam cs args)   = combine (observe-clauses depth cs) (observe-args depth args)
+  observe-term depth (pi (arg _ a) (abs _ b)) =
+    combine (observe-term depth a) (observe-term (suc depth) b)
+  observe-term depth (agda-sort s)       = observe-sort depth s
+  observe-term _     (lit _)             = ObservedScoped
+  observe-term depth (meta _ args)       = combine UnknownScope (observe-args depth args)
+  observe-term _     unknown             = UnknownScope
+
+  observe-sort : Nat → Sort → ScopeObservation
+  observe-sort depth (set ℓ)   = observe-term depth ℓ
+  observe-sort _     (lit _)   = ObservedScoped
+  observe-sort depth (prop ℓ)  = observe-term depth ℓ
+  observe-sort _     (propLit _) = ObservedScoped
+  observe-sort _     (inf _)   = ObservedScoped
+  observe-sort _     unknown   = UnknownScope
+
+  observe-args : Nat → List (Arg Term) → ScopeObservation
+  observe-args _     []                    = ObservedScoped
+  observe-args depth (arg _ t ∷ rest) =
+    combine (observe-term depth t) (observe-args depth rest)
+
+  observe-patterns : Nat → Nat → List (Arg Pattern) → ScopeObservation
+  observe-patterns _     _     [] = ObservedScoped
+  observe-patterns depth binds (arg _ p ∷ rest) =
+    combine (observe-pattern depth binds p) (observe-patterns depth binds rest)
+
+  observe-pattern : Nat → Nat → Pattern → ScopeObservation
+  observe-pattern depth binds (con _ ps) = observe-patterns depth binds ps
+  observe-pattern depth _     (dot t)    = observe-term depth t
+  observe-pattern _     binds (var i)    = index-scope binds i
+  observe-pattern _     _     (lit _)    = ObservedScoped
+  observe-pattern _     _     (proj _)   = ObservedScoped
+  observe-pattern _     binds (absurd i) = index-scope binds i
+
+  observe-clauses : Nat → List Clause → ScopeObservation
+  observe-clauses _     []       = ObservedScoped
+  observe-clauses depth (c ∷ cs) =
+    combine (observe-clause depth c) (observe-clauses depth cs)
+
+  observe-clause : Nat → Clause → ScopeObservation
+  observe-clause depth (clause tel ps body) =
+    combine (observe-telescope depth tel)
+      (combine (observe-patterns (depth + length tel) (length tel) ps)
+               (observe-term (depth + length tel) body))
+  observe-clause depth (absurd-clause tel ps) =
+    combine (observe-telescope depth tel)
+            (observe-patterns (depth + length tel) (length tel) ps)
+
+  observe-telescope : Nat → Telescope → ScopeObservation
+  observe-telescope _     [] = ObservedScoped
+  observe-telescope depth ((_ , arg _ ty) ∷ rest) =
+    combine (observe-term depth ty) (observe-telescope (suc depth) rest)
+
+
+;;; III. Surface convenience; it is NOT a certificate
+
+observe-closed : Term → ScopeObservation
+observe-closed = observe-term zero
+
+| A result of ObservedScoped means only that observed de Bruijn indices
+| fit the syntactic binders. Meta or unknown returns UnknownScope.
+| Neither ObservedScoped nor any ScopeObservation can be coerced to
+| Logic.Derivation.Checked, Equality, or a kernel-certified theorem.

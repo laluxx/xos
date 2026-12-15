@@ -1,0 +1,302 @@
+;;; Schedule.mon --- Bounded saturation and the algebra of checked rounds
+
+:author   Laluxx
+:version  0.26.0
+:keywords compiler phase ordering saturation convergence translation validation
+
+;;; Commentary:
+
+ Let C, V, D and G denote checked conditional propagation, value
+ numbering, demand projection and graph normalization. One round is
+ the partial function R = G o D o V o C. A successful composition
+ requires the target of each component to be the exact source of the
+ next, not merely a function with the same signature.
+
+ A fixed point of R is not necessarily a fixed point of every component:
+ two transformations may undo each other. We therefore distinguish a
+ stable *round boundary* from a repeated nonadjacent revision and from
+ exhaustion of a resource budget. None of these conditions is a proof
+ of global optimality. In particular, a size vector is a policy, not a
+ well-founded measure for equal-size rewriting.
+
+ Every recorded round has already passed the individual translation
+ validators. If their semantic preservation relations are transitive,
+ the connected sequence preserves the original observation. This module
+ checks source continuity and resource policy; it does not discharge the
+ individual simulation theorems. The driver reconstructs all stages when
+ reading back an externally constructed artifact.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Analysis.Control.Index
+import Compiler.Pass.Optimize.Revision
+import Compiler.Pass.Optimize.ConstantAudit
+import Compiler.Pass.Optimize.ValueAudit
+import Compiler.Pass.Optimize.Audit
+import Compiler.Pass.Optimize.ControlPipeline
+
+module Compiler.Pass.Optimize.Schedule where
+
+
+;;; I. Structural observations are independent of numeric identifiers
+
+data ProgramSize :: Set
+  SizeVector : Nat → Nat → Nat → Nat → ProgramSize
+
+
+program-size : RuntimeFunction → ProgramSize
+program-size source =
+  SizeVector (length (runtime-blocks source))
+    (runtime-program-instruction-count (runtime-blocks source))
+    (length (runtime-all-binders (runtime-blocks source)))
+    (control-edge-count source)
+
+
+size-blocks : ProgramSize → Nat
+size-blocks (SizeVector blocks _ _ _) = blocks
+
+
+size-instructions : ProgramSize → Nat
+size-instructions (SizeVector _ code _ _) = code
+
+
+size-binders : ProgramSize → Nat
+size-binders (SizeVector _ _ binders _) = binders
+
+
+size-edges : ProgramSize → Nat
+size-edges (SizeVector _ _ _ edges) = edges
+
+
+nonincreasing? : Nat → Nat → Bool
+nonincreasing? before after = not (before < after)
+
+
+| This deliberately rejects growing rounds in the current reducing
+| optimizer. Future inlining and PRE will need a different policy.
+size-admitted? : ProgramSize → ProgramSize → Bool
+size-admitted? (SizeVector before-blocks before-code before-binders before-edges)
+  (SizeVector after-blocks after-code after-binders after-edges) =
+    nonincreasing? before-blocks after-blocks and
+    nonincreasing? before-code after-code and
+    nonincreasing? before-binders after-binders and
+    nonincreasing? before-edges after-edges
+
+
+;;; II. A checked round retains the intermediate semantic boundaries
+
+data RoundEvidence :: Set
+  RoundAccepted : CheckedConstant → CheckedValueNumber → CheckedDCE → CheckedControl →
+                  RoundEvidence
+
+
+round-source : RoundEvidence → RuntimeFunction
+round-source (RoundAccepted constant _ _ _) = constant-original constant
+
+
+round-constant : RoundEvidence → CheckedConstant
+round-constant (RoundAccepted constant _ _ _) = constant
+
+
+round-value : RoundEvidence → CheckedValueNumber
+round-value (RoundAccepted _ value _ _) = value
+
+
+round-demand : RoundEvidence → CheckedDCE
+round-demand (RoundAccepted _ _ demand _) = demand
+
+
+round-control : RoundEvidence → CheckedControl
+round-control (RoundAccepted _ _ _ control) = control
+
+
+round-target : RoundEvidence → RuntimeFunction
+round-target round = control-function (round-control round)
+
+
+round-connected? : RuntimeFunction → RoundEvidence → Bool
+round-connected? source (RoundAccepted constant value demand control) =
+  runtime-source-identical? source (constant-original constant) and
+  runtime-source-identical? (constant-function constant) (value-original value) and
+  runtime-source-identical? (value-function value) (dce-original demand) and
+  runtime-source-identical? (dce-function demand) (control-original control)
+
+
+round-admitted? : RuntimeFunction → RoundEvidence → Bool
+round-admitted? source round =
+  round-connected? source round and
+  size-admitted? (program-size source) (program-size (round-target round))
+
+
+;;; III. A diagnostic ledger derives invalidation from exact revisions
+
+data OptimizationPhase :: Set
+  ConditionalPhase : OptimizationPhase
+  CongruencePhase : OptimizationPhase
+  DemandPhase : OptimizationPhase
+  ControlPhase : OptimizationPhase
+
+
+data PhaseObservation :: Set
+  PhaseObserved : OptimizationPhase → ProgramSize → ProgramSize → RevisionDelta →
+                  PhaseObservation
+
+
+observe-phase : OptimizationPhase → RuntimeFunction → RuntimeFunction → PhaseObservation
+observe-phase phase before after =
+  PhaseObserved phase (program-size before) (program-size after) (revision-delta before after)
+
+
+observe-round : RoundEvidence → List PhaseObservation
+observe-round (RoundAccepted constant value demand control) =
+  [ observe-phase ConditionalPhase (constant-original constant) (constant-function constant)
+  , observe-phase CongruencePhase (value-original value) (value-function value)
+  , observe-phase DemandPhase (dce-original demand) (dce-function demand)
+  , observe-phase ControlPhase (control-original control) (control-function control) ]
+
+
+;;; IV. Exact recurrence detects oscillation without trusting hashes
+
+data ScheduleStop :: Set
+  StableRound : ScheduleStop
+  RepeatedRevision : ScheduleStop
+  RoundLimit : ScheduleStop
+
+
+same-stop? : ScheduleStop → ScheduleStop → Bool
+same-stop? StableRound StableRound = True
+same-stop? RepeatedRevision RepeatedRevision = True
+same-stop? RoundLimit RoundLimit = True
+same-stop? _ _ = False
+
+
+seen-revision? : RuntimeFunction → List RuntimeFunction → Bool
+seen-revision? _ [] = False
+seen-revision? source (prior ∷ rest) =
+  runtime-source-identical? source prior or seen-revision? source rest
+
+
+data RoundDecision :: Set
+  FinishRounds : ScheduleStop → RoundDecision
+  ContinueRounds : RoundDecision
+
+
+| Remaining is the number of additional rounds after the present one.
+| Prefer an observed fixed point or cycle to a resource-limit diagnosis.
+decide-round : Nat → List RuntimeFunction → RuntimeFunction → RuntimeFunction → RoundDecision
+decide-round remaining history before after =
+  runtime-source-identical? before after
+    | True = FinishRounds StableRound
+    | False =
+        seen-revision? after history
+          | True = FinishRounds RepeatedRevision
+          | False =
+              nat-equal? remaining 0
+                | True = FinishRounds RoundLimit
+                | False = ContinueRounds
+
+
+;;; V. A schedule has at least one admitted round
+
+data CheckedSchedule :: Set
+  ScheduleAccepted : RoundEvidence → List RoundEvidence → ScheduleStop → CheckedSchedule
+
+
+schedule-first : CheckedSchedule → RoundEvidence
+schedule-first (ScheduleAccepted first _ _) = first
+
+
+schedule-rounds : CheckedSchedule → List RoundEvidence
+schedule-rounds (ScheduleAccepted first rest _) = first ∷ rest
+
+
+schedule-stop : CheckedSchedule → ScheduleStop
+schedule-stop (ScheduleAccepted _ _ stop) = stop
+
+
+last-round : RoundEvidence → List RoundEvidence → RoundEvidence
+last-round first [] = first
+last-round _ (next ∷ rest) = last-round next rest
+
+
+schedule-last : CheckedSchedule → RoundEvidence
+schedule-last (ScheduleAccepted first rest _) = last-round first rest
+
+
+schedule-source : CheckedSchedule → RuntimeFunction
+schedule-source schedule = round-source (schedule-first schedule)
+
+
+schedule-target : CheckedSchedule → RuntimeFunction
+schedule-target schedule = round-target (schedule-last schedule)
+
+
+schedule-observations : List RoundEvidence → List PhaseObservation
+schedule-observations [] = []
+schedule-observations (round ∷ rest) =
+  _++_ (observe-round round) (schedule-observations rest)
+
+
+;;; VI. Validate the actual stop reason and ordered source continuity
+
+| This is a structural audit, not rechecking the internal certificates.
+| Every round must separately originate in the checked producer or be
+| reconstructed by the driver before the schedule is trusted.
+trace-agrees? : Nat → List RuntimeFunction → RuntimeFunction → List RoundEvidence →
+                ScheduleStop → Bool
+trace-agrees? _ _ _ [] _ = False
+trace-agrees? Z _ _ _ _ = False
+trace-agrees? (S remaining) history source (round ∷ rest) stop =
+  round-admitted? source round
+    | False = False
+    | True = check-decision? remaining history source (round-target round) rest stop
+
+
+check-decision? : Nat → List RuntimeFunction → RuntimeFunction → RuntimeFunction →
+                  List RoundEvidence → ScheduleStop → Bool
+check-decision? remaining history source target rest stop =
+  decide-round remaining history source target
+    | FinishRounds reason = finished-trace? rest reason stop
+    | ContinueRounds = trace-agrees? remaining (source ∷ history) target rest stop
+
+
+finished-trace? : List RoundEvidence → ScheduleStop → ScheduleStop → Bool
+finished-trace? [] expected claimed = same-stop? expected claimed
+finished-trace? _ _ _ = False
+
+
+schedule-agrees? : Nat → RuntimeFunction → CheckedSchedule → Bool
+schedule-agrees? budget source schedule =
+  trace-agrees? budget [] source (schedule-rounds schedule) (schedule-stop schedule)
+
+
+;;; VII. Readback compares every boundary, not just the final program
+
+same-round? : RoundEvidence → RoundEvidence → Bool
+same-round? a b =
+  runtime-source-identical? (round-source a) (round-source b) and
+  runtime-source-identical? (constant-function (round-constant a))
+    (constant-function (round-constant b)) and
+  runtime-source-identical? (value-function (round-value a))
+    (value-function (round-value b)) and
+  runtime-source-identical? (dce-function (round-demand a))
+    (dce-function (round-demand b)) and
+  runtime-source-identical? (round-target a) (round-target b)
+
+
+same-rounds? : List RoundEvidence → List RoundEvidence → Bool
+same-rounds? [] [] = True
+same-rounds? (a ∷ as) (b ∷ bs) = same-round? a b and same-rounds? as bs
+same-rounds? _ _ = False
+
+
+same-schedule? : CheckedSchedule → CheckedSchedule → Bool
+same-schedule? a b =
+  same-stop? (schedule-stop a) (schedule-stop b) and
+  same-rounds? (schedule-rounds a) (schedule-rounds b)

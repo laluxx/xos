@@ -1,0 +1,314 @@
+;;; Socket.mon --- small owned TCP socket interface
+
+:author   Laluxx
+:version  0.2.0
+:keywords network sockets tcp ownership io
+
+;;; Commentary:
+
+ Network.Socket turns the POSIX status protocol into explicit values and keeps
+ address layout out of applications. Blocking operations retry interruption,
+ writes are completed, and stream consumers distinguish EOF from failure.
+
+ Public bounds are checked before crossing the syscall boundary: TCP ports are
+ 0..65535, receive timeouts are non-negative, and buffer reads/sends may not
+ exceed the owned allocation. Invalid syscall-style arguments return -EINVAL
+ where the existing result type is an OS status; impossible pure buffer
+ observations fail before an out-of-bounds read.
+
+;;; Code:
+
+import System.Posix.Network
+import System.Posix.FileDescriptor
+
+module Network.Socket
+  [Socket SocketBuffer SocketResult SocketFailure SocketReady
+   SocketRead SocketReadFailure SocketReadRetry SocketReadTimeout SocketReadEOF SocketReadReady
+   listen-loopback accept-client
+   make-socket-buffer release-socket-buffer buffer-bytes receive
+   read-failed? read-retry? read-timeout? read-eof? read-ready? read-count-or
+   set-receive-timeout
+   send-buffer
+   send-text shutdown-write close-socket]
+
+
+layout Socket
+  [descriptor :: Int]
+
+
+data SocketBuffer
+  bytes    : *U8
+  capacity : Int
+
+
+data SocketResult
+  = SocketFailure Int
+  | SocketReady Socket
+
+
+data SocketRead
+  = SocketReadFailure Int
+  | SocketReadRetry Int
+  | SocketReadTimeout Int
+  | SocketReadEOF Int
+  | SocketReadReady Int
+
+
+define read-failed? :: SocketRead -> Bool
+  [SocketReadFailure status] -> True
+  _ -> False
+
+
+define read-retry? :: SocketRead -> Bool
+  [SocketReadRetry status] -> True
+  _ -> False
+
+
+define read-timeout? :: SocketRead -> Bool
+  [SocketReadTimeout status] -> True
+  _ -> False
+
+
+define read-eof? :: SocketRead -> Bool
+  [SocketReadEOF status] -> True
+  _ -> False
+
+
+define read-ready? :: SocketRead -> Bool
+  [SocketReadReady count] -> True
+  _ -> False
+
+
+define read-count-or :: Int -> SocketRead -> Int
+  _ [SocketReadReady count] -> count
+  fallback _ -> fallback
+
+
+define valid-network-port? :: Int -> Bool
+  port | (< port 0) -> False
+  port | (> port 65535) -> False
+  _ -> True
+
+
+define network-port :: Int -> Int
+  :doc "Encode a validated host-order TCP port in network byte order."
+  port -> ((port & 0xff) * 256) + ((div port 256) & 0xff)
+
+
+define close-socket :: Socket -io-> Int
+  :doc "Close SOCKET and return the operating-system status."
+  socket -> sys-close socket.descriptor
+
+
+define shutdown-write :: Socket -io-> Int
+  :doc "Finish sending on SOCKET while leaving its read side open."
+  socket -> sys-shutdown-write socket.descriptor
+
+
+define make-socket-buffer :: Int -io-> SocketBuffer
+  :doc "Allocate a connection-owned byte buffer with strictly positive CAPACITY."
+  capacity | (<= capacity 0) -> error "Network.Socket.make-socket-buffer: capacity must be positive"
+  capacity -> SocketBuffer (sys-network-buffer-allocate capacity) capacity
+
+
+define release-socket-buffer :: SocketBuffer -io-> Int
+  :doc "Release BUFFER exactly once after its connection is finished."
+  buffer -> sys-network-buffer-release buffer.bytes buffer.capacity
+
+
+define apply-receive-timeout :: Socket -> Timeval -io-> Int
+  socket timeout -> sys-receive-timeout socket.descriptor &timeout
+
+
+define set-receive-timeout :: Socket -> Int -io-> Int
+  :doc "Limit one blocking receive on SOCKET to non-negative SECONDS of inactivity."
+  _ seconds | (< seconds 0) -> -22
+  socket seconds -> apply-receive-timeout socket (Timeval seconds 0)
+
+
+define pointer-byte :: *U8 -> Int -> U8
+  bytes index -> (bytes index)
+
+
+define buffer-byte :: SocketBuffer -> Int -> U8
+  buffer index -> pointer-byte buffer.bytes index
+
+
+define buffer-bytes-from :: SocketBuffer -> Int -> Int -> [Byte]
+  buffer index byte-count | (>= index byte-count) -> []
+  buffer index byte-count ->
+    prepend (Byte (buffer-byte buffer index)) (buffer-bytes-from buffer (index + 1) byte-count)
+
+
+define buffer-bytes :: SocketBuffer -> Int -> [Byte]
+  :doc "Copy the first COUNT received octets from BUFFER into an immutable byte sequence."
+  _ byte-count | (<= byte-count 0) -> []
+  buffer byte-count | (> byte-count buffer.capacity) ->
+    error "Network.Socket.buffer-bytes: count exceeds buffer capacity"
+  buffer byte-count -> buffer-bytes-from buffer 0 byte-count
+
+
+define listener-failure :: Int -> Int -io-> SocketResult
+  descriptor status ->
+    def closed (sys-close descriptor)
+    SocketFailure status
+
+
+define enable-socket-close-on-exec :: Int -io-> Int
+  descriptor ->
+    def flags (sys-fcntl descriptor F_GETFD 0)
+    if flags < 0 then flags
+    else sys-fcntl descriptor F_SETFD (bit-or flags FD_CLOEXEC)
+
+
+define listener-result :: Int -> Int -> Int -> Int -io-> SocketResult
+  descriptor configured bind-status listen-status
+    | (< configured 0)    -> listener-failure descriptor configured
+    | (< bind-status 0)   -> listener-failure descriptor bind-status
+    | (< listen-status 0) -> listener-failure descriptor listen-status
+    | otherwise           -> SocketReady (Socket descriptor)
+
+
+define listen-descriptor :: Int -> Int -io-> SocketResult
+  _ descriptor | (< descriptor 0) -> SocketFailure descriptor
+  port descriptor ->
+    def configured (sys-reuse-address descriptor)
+    def address (SockAddrIn AF_INET (network-port port) 0x0100007f 0)
+    def bound (sys-bind descriptor &address 16)
+    def listening (sys-listen descriptor 16)
+    listener-result descriptor configured bound listening
+
+
+define configure-listener :: Int -> Int -> Int -io-> SocketResult
+  _ descriptor status | (< status 0) -> listener-failure descriptor status
+  port descriptor _ -> listen-descriptor port descriptor
+
+
+define listen-portable-result :: Int -> Int -io-> SocketResult
+  port descriptor | (< descriptor 0) -> SocketFailure descriptor
+                  | otherwise ->
+    configure-listener port descriptor (enable-socket-close-on-exec descriptor)
+
+
+define listen-portable :: Int -io-> SocketResult
+  port ->
+    def descriptor (sys-socket AF_INET SOCK_STREAM 0)
+    listen-portable-result port descriptor
+
+
+define listen-atomic-result :: Int -> Int -io-> SocketResult
+  port status | (= status -1)  -> listen-portable port
+              | (= status -22) -> listen-portable port
+              | (= status -38) -> listen-portable port
+              | otherwise      -> listen-descriptor port status
+
+
+define listen-loopback-validity :: Int -> Bool -io-> SocketResult
+  _ False -> SocketFailure (0 - 22)
+  port True ->
+    def descriptor (sys-socket AF_INET (bit-or SOCK_STREAM SOCK_CLOEXEC) 0)
+    listen-atomic-result port descriptor
+
+
+define listen-loopback :: Int -io-> SocketResult
+  :doc "Listen for TCP connections on 127.0.0.1 at a validated PORT."
+  port -> listen-loopback-validity port (valid-network-port? port)
+
+
+define accept-configured :: Int -> Int -io-> SocketResult
+  descriptor status | (< status 0) -> listener-failure descriptor status
+                    | otherwise    -> SocketReady (Socket descriptor)
+
+
+define accept-portable-result :: Socket -> Int -io-> SocketResult
+  listener descriptor | (= descriptor -4) -> accept-portable-result listener (sys-accept listener.descriptor)
+                      | (< descriptor 0)  -> SocketFailure descriptor
+                      | otherwise -> accept-configured descriptor (enable-socket-close-on-exec descriptor)
+
+
+define accept-portable :: Socket -io-> SocketResult
+  listener -> accept-portable-result listener (sys-accept listener.descriptor)
+
+
+define accept-result :: Socket -> Int -io-> SocketResult
+  listener descriptor | (= descriptor -4) -> accept-result listener (sys-accept-close-on-exec listener.descriptor)
+                      | (= descriptor -1)  -> accept-portable listener
+                      | (= descriptor -22) -> accept-portable listener
+                      | (= descriptor -38) -> accept-portable listener
+                      | (< descriptor 0)   -> SocketFailure descriptor
+                      | otherwise          -> SocketReady (Socket descriptor)
+
+
+define accept-client :: Socket -io-> SocketResult
+  :doc "Block until LISTENER accepts one client, retrying interruption."
+  listener -> accept-result listener (sys-accept-close-on-exec listener.descriptor)
+
+
+define send-all-result :: Socket -> SocketBuffer -> Int -> Int -> Int -io-> Int
+  client buffer offset remaining sent | (= sent -4) ->
+    send-all-from client buffer offset remaining
+  _ _ _ _ sent | (< sent 0) -> sent
+  _ _ _ _ 0 -> -32
+  _ _ _ remaining sent | (>= sent remaining) -> 0
+  client buffer offset remaining sent ->
+    send-all-from client buffer (offset + sent) (remaining - sent)
+
+
+define send-all-from :: Socket -> SocketBuffer -> Int -> Int -io-> Int
+  client buffer offset remaining ->
+    def sent (sys-send-from client.descriptor buffer.bytes offset remaining)
+    send-all-result client buffer offset remaining sent
+
+
+define send-buffer :: Socket -> SocketBuffer -> Int -io-> Int
+  :doc "Send COUNT bytes from BUFFER, retrying partial writes."
+  _ _ byte-count | (< byte-count 0) -> -22
+  _ _ 0 -> 0
+  _ buffer byte-count | (> byte-count buffer.capacity) -> -22
+  client buffer byte-count -> send-all-from client buffer 0 byte-count
+
+
+define send-all-text-result :: Socket -> String -> Int -> Int -> Int -io-> Int
+  client text offset remaining sent | (= sent -4) ->
+    send-all-text-from client text offset remaining
+  _ _ _ _ sent | (< sent 0) -> sent
+  _ _ _ _ 0 -> -32
+  _ _ _ remaining sent | (>= sent remaining) -> 0
+  client text offset remaining sent ->
+    send-all-text-from client text (offset + sent) (remaining - sent)
+
+
+define send-all-text-from :: Socket -> String -> Int -> Int -io-> Int
+  client text offset remaining ->
+    def sent (sys-send-text-from client.descriptor text offset remaining)
+    send-all-text-result client text offset remaining sent
+
+
+define send-text :: Socket -> String -io-> Int
+  :doc "Send the contiguous bytes of TEXT completely to SOCKET."
+  _ "" -> 0
+  client text -> send-all-text-from client text 0 (length text)
+
+
+define receive-result :: Socket -> SocketBuffer -> Int -io-> SocketRead
+  _ _ count | (= count (0 - 4)) -> SocketReadRetry count
+  _ _ count | (= count (0 - 11)) -> SocketReadTimeout count
+  _ _ count | (< count 0) -> SocketReadFailure count
+  _ _ count | (= count 0) -> SocketReadEOF 0
+  _ _ count -> SocketReadReady count
+
+
+define receive :: Socket -> SocketBuffer -io-> SocketRead
+  :doc "Read one stream fragment into BUFFER and distinguish data, retry, EOF, and failure."
+  _ buffer | (<= buffer.capacity 0) -> SocketReadFailure (0 - 22)
+  client buffer -> receive-result client buffer (sys-recv client.descriptor buffer.bytes buffer.capacity)
+
+
+tests
+  :port:
+  assert-eq (valid-network-port? 0) True "Network.Socket accepts port zero"
+  assert-eq (valid-network-port? 65535) True "Network.Socket accepts the largest TCP port"
+  assert-eq (valid-network-port? -1) False "Network.Socket rejects a negative port"
+  assert-eq (valid-network-port? 65536) False "Network.Socket rejects an oversized port"
+  assert-eq (network-port 80) 20480 "Network.Socket encodes a TCP port in network byte order"
+  :port:

@@ -1,0 +1,155 @@
+;;; KernelTypeFormation.mon --- Formation of kernel-owned family and Pi types
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-types family-formation self-host kernel
+
+;;; Commentary:
+
+ The original SortDone is scoped to CheckedSignature, which cannot
+ recognize an inductive family as a global type. Cycle 82 supplies the
+ missing formation operation in the kernel's ONE authoritative signature.
+ Family authority comes only from DataMember and CertifiedInductive, and
+ never from inspecting the printed global name or treating Global id as a
+ pre-admitted ordinary definition. Products are checked recursively in
+ their original dependent context. Other cases delegate to the existing
+ derivation-producing checker instead of duplicating it.
+
+;;; Code:
+
+import Builtin.Nat
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.InductiveSignature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Checkers.Derivations
+
+module Syntax.Agda.Core.Checkers.KernelTypeFormation where
+
+
+;;; I. Intrinsically certified sort of a kernel-owned type
+
+| The universe is recovered from the ORIGINAL formation certificate;
+| it is not a caller-supplied result annotation.
+data KernelSort :: KernelSignature Σ keys → Context n → Term n → Set
+  SortInKernel : (ℓ : Level) →
+                 KernelHasType kernel Γ A (U ℓ) →
+                 KernelSort kernel Γ A
+
+kernel-sort-level : KernelSort kernel Γ A → Level
+kernel-sort-level (SortInKernel level _) = level
+
+kernel-sort-derivation :
+  (sorted : KernelSort kernel Γ A) →
+  KernelHasType kernel Γ A (U (kernel-sort-level sorted))
+kernel-sort-derivation (SortInKernel level derivation) = derivation
+
+
+data KernelSortError :: Set
+  KernelSortFuelExhausted  : KernelSortError
+  KernelSortUnknownGlobal : Nat → KernelSortError
+  KernelSortOldRejected   : DerivationError → KernelSortError
+  KernelSortDomainError   : KernelSortError → KernelSortError
+  KernelSortCodomainError : KernelSortError → KernelSortError
+  KernelSortUnsupported   : KernelSortError
+
+
+;;; II. Original signature lookup preserves family identity and its level
+
+| An ordinary global can be sorted by the old HasType machinery. A
+| certified family must instead use KClosedFamily; it is NOT an ordinary
+| signature definition and therefore must not acquire TyGlobal by fiat.
+check-kernel-global-sort : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (id : Nat) →
+  Either KernelSortError (KernelSort kernel Γ (Global id))
+check-kernel-global-sort fuel kernel Γ id =
+  lookup-kernel-data kernel id
+    | Just (FoundData (DataBody id mid name level cs) certified member) →
+        Right (SortInKernel level (KClosedFamily member certified))
+    | Just (FoundData (DataBind _ _) _ _) →
+        Left KernelSortUnsupported
+    | Nothing →
+        lookup-kernel-linked kernel id
+          | Just (FoundLinked (DataBody id mid name level cs) formed member) →
+              Right (SortInKernel level (KLinkedFamily member))
+          | Just (FoundLinked (DataBind _ _) _ _) →
+              Left KernelSortUnsupported
+          | Nothing →
+              lookup-kernel-record kernel id
+                | Just (FoundRecord (RecordBody id mid name ctor level fields) formed member) →
+                    Right (SortInKernel level (KRecordFamily member))
+                | Just (FoundRecord (RecordBind _ _) _ _) → Left KernelSortUnsupported
+                | Nothing →
+                    lookup-kernel-definition kernel id
+                      | Just (FoundDefinition (Define id (U ℓ) body policy) member) →
+                          Right (SortInKernel ℓ (KDefinedGlobal member))
+                      | Just _ → Left KernelSortUnsupported
+                      | Nothing →
+                          sort-proof fuel (kernel-globals kernel) Γ (Global id)
+                            | Left err → Left (KernelSortOldRejected err)
+                            | Right (SortDone ℓ proof) →
+                                Right (SortInKernel ℓ (KOld proof))
+
+
+;;; III. Compositional formation of dependent function types
+
+| The codomain is checked under the EXACT extension Γ,A. A universe
+| level belonging to an unrelated context cannot be reused here.
+check-kernel-sort : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (A : Term n) → Either KernelSortError (KernelSort kernel Γ A)
+check-kernel-sort Z _ _ _ = Left KernelSortFuelExhausted
+check-kernel-sort (S fuel) kernel Γ (Global id) =
+  check-kernel-global-sort fuel kernel Γ id
+check-kernel-sort (S fuel) kernel Γ (Pi A B) =
+  check-kernel-sort fuel kernel Γ A
+    | Left err → Left (KernelSortDomainError err)
+    | Right (SortInKernel ℓ domain) →
+        check-kernel-sort fuel kernel (Extend Γ A) B
+          | Left err → Left (KernelSortCodomainError err)
+          | Right (SortInKernel k codomain) →
+              Right (SortInKernel (DCMaximum ℓ k)
+                (KPiFormation domain codomain))
+check-kernel-sort (S fuel) kernel Γ A =
+  sort-proof fuel (kernel-globals kernel) Γ A
+    | Left err → Left (KernelSortOldRejected err)
+    | Right (SortDone ℓ proof) →
+        Right (SortInKernel ℓ (KOld proof))
+
+
+;;; IV. A typed context fragment for generated kernel goals
+
+| This reuses the one Context n representation, preserving each binder's
+| checked type rather than storing a separately invented HIR context.
+data KernelValidContext :: KernelSignature Σ keys → Context n → Set
+  KernelContextEmpty : KernelValidContext kernel Empty
+
+  KernelContextExtend : KernelValidContext kernel Γ →
+                        KernelHasType kernel Γ A (U ℓ) →
+                        KernelValidContext kernel (Extend Γ A)
+
+| A context is built sequentially; no batch may insert later binders
+| whose types were checked against an earlier or different prefix.
+data SomeKernelContext :: KernelSignature Σ keys → Set
+  CheckedKernelContext : (Γ : Context n) → KernelValidContext kernel Γ →
+                         SomeKernelContext kernel
+
+extend-kernel-context :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → KernelValidContext kernel Γ →
+  (A : Term n) → Either KernelSortError (SomeKernelContext kernel)
+extend-kernel-context fuel kernel Γ valid A =
+  check-kernel-sort fuel kernel Γ A
+    | Left err → Left err
+    | Right (SortInKernel level typing) →
+        Right (CheckedKernelContext (Extend Γ A)
+          (KernelContextExtend valid typing))
+
+| Full universe metavariable solving and proof-producing context
+| substitution are still separate operations; this code never treats
+| syntactic finiteness as a solution of universe constraints.

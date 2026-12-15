@@ -1,0 +1,304 @@
+;;; UniverseConstraintAdmission.mon --- Kernel-facing finite universe obligations
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core universe-admission max-plus rigid-levels metavariables kernel-bootstrap
+
+;;; Commentary:
+
+ A level is an opaque predicative universe index, NEVER an ordinary Nat.
+ This module is the Monad-written bridge between primitive Level/Set syntax
+ and the existing canonical max-plus normalizer. It is not a replacement for
+ Logic.Derivation.LevelConstraints: that module owns equality and order.
+
+ A finite elaborator proposal has THREE independent obligations:
+
+   1. Every metavariable has at most one defining equation.
+   2. Every equation expands, terminates, and has a rigid normal form.
+   3. Every requested inequality/equality succeeds in that environment.
+
+ A well-formed assignment environment is checked in its ENTIRETY, including
+ definitions unused by the constraints. Cycles, dangling metavariables,
+ malformed rigid parameters and insufficient fuel are not accepted. No
+ result represents arbitrary typing, a term equality, or a trusted axiom.
+
+ Accepted readbacks are *observations* of the finite decision procedure.
+ The compiler must independently replay raw assignments and obligations;
+ a serialized readback is not an Agda proof, a KernelHasType, or permission
+ to insert a declaration into KernelSignature.
+
+ The source-level LevelUniv primitive is deliberately NOT redefined here.
+ Native name resolution must admit it independently (local Cycle 83 work).
+ This slice provides the next source-level consumer of that boundary.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Logic.Derivation.DependentCore
+import Logic.Derivation.LevelConstraints
+
+module Syntax.Agda.Core.Checkers.UniverseConstraintAdmission where
+
+
+;;; I. Assignments: a finite acyclic partial substitution
+
+| Errors must distinguish malformed input from a legitimately unsolved
+| elaboration problem. In particular Unknown is not equal to Solved.
+data UniverseEnvironmentError :: Set
+  DuplicateUniverseMeta : Nat → UniverseEnvironmentError
+  CyclicUniverseMeta    : Nat → UniverseEnvironmentError
+  MissingUniverseMeta   : Nat → UniverseEnvironmentError
+  MalformedUniverseRHS  : Nat → UniverseEnvironmentError
+  UniverseFuelExhausted : Nat → UniverseEnvironmentError
+  NonRigidUniverseRHS   : Nat → UniverseEnvironmentError
+
+| Keeping every normalization exposes deterministic recheck material.
+| These values are *not* the proof-indexed sort formation judgments.
+data UniverseAssignmentReadback :: Set
+  NormalizedAssignment : Nat → DCLevel → LevelPolynomial →
+                         UniverseAssignmentReadback
+
+data UniverseEnvironment :: Set
+  CheckedUniverseEnvironment : List LevelAssignment →
+                               List UniverseAssignmentReadback →
+                               UniverseEnvironment
+
+original-universe-assignments : UniverseEnvironment → List LevelAssignment
+original-universe-assignments (CheckedUniverseEnvironment requests _) = requests
+
+normalized-universe-assignments : UniverseEnvironment → List UniverseAssignmentReadback
+normalized-universe-assignments (CheckedUniverseEnvironment _ readbacks) = readbacks
+
+| Defining the same hole twice is rejected, even if the two right-hand
+| sides happen to be textually identical. There is no 'last writer wins'.
+unique-universe-keys : List Nat → List LevelAssignment →
+                       Either UniverseEnvironmentError (List Nat)
+unique-universe-keys seen [] = Right seen
+unique-universe-keys seen (AssignLevel id rhs ∷ rest) =
+  contains? id seen
+    | True  → Left (DuplicateUniverseMeta id)
+    | False → unique-universe-keys (id ∷ seen) rest
+
+| expand-level is cycle-aware and fuel-bounded. A successful result is
+| normalized by the ONLY universe algebra in the project, rather than
+| accepting a syntactically different or guessed representation.
+check-universe-assignment : (fuel : Nat) → List LevelAssignment →
+                            LevelAssignment →
+                            Either UniverseEnvironmentError UniverseAssignmentReadback
+check-universe-assignment fuel env (AssignLevel id rhs) =
+  expand-level fuel [] env (DCMeta id)
+    | Cyclic culprit     → Left (CyclicUniverseMeta culprit)
+    | Unassigned missing → Left (MissingUniverseMeta missing)
+    | MalformedLevel     → Left (MalformedUniverseRHS id)
+    | Exhausted          → Left (UniverseFuelExhausted id)
+    | Expanded rigid →
+        normalize-rigid? rigid
+          | nil → Left (NonRigidUniverseRHS id)
+          | polynomial → Right (NormalizedAssignment id rhs polynomial)
+
+| The complete environment is built only after duplicate checking.
+| A cyclic, unused auxiliary meta still causes the whole proposal to fail.
+check-universe-assignments : (fuel : Nat) →
+                             (env : List LevelAssignment) →
+                             List LevelAssignment →
+                             Either UniverseEnvironmentError
+                               (List UniverseAssignmentReadback)
+check-universe-assignments _ _ [] = Right []
+check-universe-assignments fuel env (assignment ∷ rest) =
+  check-universe-assignment fuel env assignment
+    | Left err → Left err
+    | Right readback →
+        check-universe-assignments fuel env rest
+          | Left err → Left err
+          | Right tail → Right (readback ∷ tail)
+
+certify-universe-environment : (fuel : Nat) →
+                               (env : List LevelAssignment) →
+                               Either UniverseEnvironmentError UniverseEnvironment
+certify-universe-environment fuel env =
+  unique-universe-keys [] env
+    | Left err → Left err
+    | Right _ →
+        check-universe-assignments fuel env env
+          | Left err → Left err
+          | Right normalized →
+              Right (CheckedUniverseEnvironment env normalized)
+
+
+;;; II. One obligation has explicit expanded and normalized endpoints
+
+| This index is the ORIGINAL request; it cannot be overwritten by a claimed
+| output. The two polynomial fields are for diagnostic comparison, not
+| authority for checking arbitrary source terms.
+data UniverseConstraintReadback :: LevelConstraint → Set
+  SameUniverseReadback :
+    (left right : LevelPolynomial) →
+    UniverseConstraintReadback (SameLevel a b)
+
+  BelowUniverseReadback :
+    (left right : LevelPolynomial) →
+    UniverseConstraintReadback (BelowLevel a b)
+
+
+data UniverseObligationError :: Set
+  ObligationCyclic      : Nat → UniverseObligationError
+  ObligationUnassigned  : Nat → UniverseObligationError
+  ObligationMalformed   : UniverseObligationError
+  ObligationExhausted   : UniverseObligationError
+  ObligationNonRigid    : UniverseObligationError
+  ObligationContradicts : UniverseObligationError
+
+| The position is zero-based and retains the first failed obligation.
+| A missing meta is not treated as a true inequality by default.
+data UniverseBatchError :: Set
+  InvalidUniverseEnvironment : UniverseEnvironmentError → UniverseBatchError
+  FailedUniverseObligation   : Nat → UniverseObligationError → UniverseBatchError
+
+| Both views come from ONE successful expansion of the original level.
+| The rigid expression is passed back to the already-published decision
+| API; the polynomial is only retained for inspectable diagnostics.
+data ExpandedUniverseSide :: Set
+  RigidUniverseSide : DCLevel → LevelPolynomial → ExpandedUniverseSide
+
+polynomial-of : ExpandedUniverseSide → LevelPolynomial
+polynomial-of (RigidUniverseSide _ polynomial) = polynomial
+
+rigid-of : ExpandedUniverseSide → DCLevel
+rigid-of (RigidUniverseSide rigid _) = rigid
+
+expand-obligation-side : (fuel : Nat) →
+                         (env : List LevelAssignment) → DCLevel →
+                         Either UniverseObligationError ExpandedUniverseSide
+expand-obligation-side fuel env level =
+  expand-level fuel [] env level
+    | Unassigned id → Left (ObligationUnassigned id)
+    | Cyclic id     → Left (ObligationCyclic id)
+    | MalformedLevel → Left ObligationMalformed
+    | Exhausted      → Left ObligationExhausted
+    | Expanded rigid →
+        normalize-rigid? rigid
+          | nil → Left ObligationNonRigid
+          | normal → Right (RigidUniverseSide rigid normal)
+
+| We use the EXISTING public comparison API rather than exposing its
+| internal raw-polynomial comparison to clients. No separate solver.
+check-universe-equality : (left right : ExpandedUniverseSide) →
+                          Either UniverseObligationError Bool
+check-universe-equality left right =
+  rigid-level≡? (rigid-of left) (rigid-of right)
+    | nil   → Left ObligationNonRigid
+    | False → Left ObligationContradicts
+    | True  → Right True
+
+check-universe-order : (left right : ExpandedUniverseSide) →
+                       Either UniverseObligationError Bool
+check-universe-order left right =
+  rigid-level≤? (rigid-of left) (rigid-of right)
+    | nil   → Left ObligationNonRigid
+    | True  → Right True
+    | False → Left ObligationContradicts
+
+| This is a decision procedure over rigid max-plus polynomials, not a
+| declaration that constraint satisfaction implies a type theorem.
+check-one-universe-obligation : (fuel : Nat) →
+                                (env : UniverseEnvironment) →
+                                (request : LevelConstraint) →
+                                Either UniverseObligationError
+                                  (UniverseConstraintReadback request)
+check-one-universe-obligation fuel env (SameLevel a b) = do
+  lhs ← expand-obligation-side fuel (original-universe-assignments env) a
+  rhs ← expand-obligation-side fuel (original-universe-assignments env) b
+  _   ← check-universe-equality lhs rhs
+  Right (SameUniverseReadback (polynomial-of lhs) (polynomial-of rhs))
+check-one-universe-obligation fuel env (BelowLevel a b) = do
+  lhs ← expand-obligation-side fuel (original-universe-assignments env) a
+  rhs ← expand-obligation-side fuel (original-universe-assignments env) b
+  _   ← check-universe-order lhs rhs
+  Right (BelowUniverseReadback (polynomial-of lhs) (polynomial-of rhs))
+
+
+;;; III. A total, finite ordered conjunction of universe constraints
+
+| Each readback is tied to exactly the same original request at its
+| position. No constraint is omitted and no failure produces a prefix
+| certificate that could be accidentally committed as a full result.
+data UniverseBatchReadback :: List LevelConstraint → Set
+  UniverseBatchEnd : UniverseBatchReadback []
+  UniverseBatchStep : UniverseConstraintReadback first →
+                      UniverseBatchReadback rest →
+                      UniverseBatchReadback (first ∷ rest)
+
+universe-obligation-count : UniverseBatchReadback requests → Nat
+universe-obligation-count UniverseBatchEnd = Z
+universe-obligation-count (UniverseBatchStep _ rest) =
+  S (universe-obligation-count rest)
+
+check-universe-conjunction : (fuel position : Nat) →
+                             (env : UniverseEnvironment) →
+                             (requests : List LevelConstraint) →
+                             Either UniverseBatchError
+                               (UniverseBatchReadback requests)
+check-universe-conjunction _ _ _ [] = Right UniverseBatchEnd
+check-universe-conjunction fuel position env (head ∷ rest) =
+  check-one-universe-obligation fuel env head
+    | Left err → Left (FailedUniverseObligation position err)
+    | Right checked →
+        check-universe-conjunction fuel (S position) env rest
+          | Left err → Left err
+          | Right tail → Right (UniverseBatchStep checked tail)
+
+| Admission is TRANSACTIONAL: validation of the whole substitution is
+| completed before the first inequality, and the whole conjunction must
+| succeed before returning a positive observation.
+data AdmittedUniverseBatch :: List LevelConstraint → Set
+  AllUniverseObligationsChecked : UniverseEnvironment →
+                                  UniverseBatchReadback requests →
+                                  AdmittedUniverseBatch requests
+
+admit-universe-batch : (fuel : Nat) →
+                       (env : List LevelAssignment) →
+                       (requests : List LevelConstraint) →
+                       Either UniverseBatchError (AdmittedUniverseBatch requests)
+admit-universe-batch fuel env requests =
+  certify-universe-environment fuel env
+    | Left err → Left (InvalidUniverseEnvironment err)
+    | Right checked →
+        check-universe-conjunction fuel Z checked requests
+          | Left err → Left err
+          | Right proof → Right (AllUniverseObligationsChecked checked proof)
+
+| A committed observation may expose its original constraints, never
+| claim an arbitrary target level. The native caller needs to replay.
+admitted-universe-count : AdmittedUniverseBatch requests → Nat
+admitted-universe-count (AllUniverseObligationsChecked _ evidence) =
+  universe-obligation-count evidence
+
+admitted-universe-environment : AdmittedUniverseBatch requests →
+                                List LevelAssignment
+admitted-universe-environment (AllUniverseObligationsChecked env _) =
+  original-universe-assignments env
+
+
+;;; IV. Rechecking takes ORIGINAL INPUT, not a serialized readback
+
+| This interface is intentionally boring. The compiler can deserialize a
+| request, reconstruct this observation, and then discard it. A forged
+| AllUniverseObligationsChecked object is never accepted as an input.
+replay-universe-request : (fuel : Nat) →
+                          List LevelAssignment →
+                          (requests : List LevelConstraint) →
+                          Either UniverseBatchError (AdmittedUniverseBatch requests)
+replay-universe-request = admit-universe-batch
+
+| The native primitive contract remains:
+|
+|   Level : LevelUniv
+|   lzero : Level
+|   lsuc  : Level → Level
+|   _⊔_   : Level → Level → Level
+|   Set ℓ : Sort (lsuc ℓ)
+|
+| Nothing in this module turns LevelUniv into Set₀, enumerates Level as
+| Nat, defaults unresolved holes, or fabricates KernelHasType evidence.

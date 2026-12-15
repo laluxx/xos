@@ -1,0 +1,345 @@
+;;; FiniteMapProofLaws.mon --- Cycle 18 proof-obligation and mutation canaries
+
+:author Laluxx
+:version 0.18.0
+:keywords compiler proof regression read-over-write finite-map SETcc
+
+;;; Commentary:
+
+| These are executable Monad definitions, not outcomes already observed
+| from a Monad runtime. Each expected positive example has a paired
+| adversarial variant with altered results, overlapping owners, stale
+| flags or incorrect byte writes. The tests invoke the REAL Concrete,
+| ISA, arithmetic circuit and frame validator.
+|
+| The closed identity-type proof terms from Laws.Theorem are checked
+| only if the native Monad checker is run. The reference implementation
+| outside this source tree may exhaust small domains and compare
+| generated instruction behaviour with x86-64 hardware, but that does
+| not execute these Monad canaries nor close the universal theorem.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Local.Footprint
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.FiniteMap
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Alias
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Byte
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Word
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Frame
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Theorem
+
+module Compiler.Test.X64.FiniteMapProofLaws where
+
+
+;;; I. One completely owned entry state, no duplicate keys
+
+entry-flags : FlagKnowledge
+entry-flags = comparison-flags (canonical-word 3) (canonical-word 5)
+
+entry-state : ConcreteState
+entry-state =
+  MachineWords
+    [ (RAX , canonical-word 3)
+    , (RBX , canonical-word 5)
+    , (RCX , canonical-word 0)
+    , (R10 , word-all-ones)
+    , (R11 , canonical-word 17)
+    ]
+    [ (LocalWord 0 , canonical-word 4)
+    , (LocalWord 1 , canonical-word 7)
+    , (ParameterWord 0 , canonical-word 8)
+    , (IncomingArgument 0 , canonical-word 9)
+    ]
+    entry-flags
+
+entry-domain-valid : Bool
+entry-domain-valid = well-owned-state? entry-state
+
+
+;;; II. Read-after-write and distinct-key preservation
+
+register-write-accepted : Bool
+register-write-accepted =
+  check-register-law RCX (canonical-word 8) entry-state
+    | Left _ = False
+    | Right law =
+        readback-register-law law
+          | Left _ = False
+          | Right replay =
+              memory-view-preserved?
+                (register-old-state replay) (register-new-state replay)
+
+register-write-other-preserved : Bool
+register-write-other-preserved =
+  check-register-law RCX (canonical-word 55) entry-state
+    | Left _ = False
+    | Right proof =
+        check-excluded-register RCX RBX
+          (register-old-state proof) (register-new-state proof)
+            | Left _ = False
+            | Right word = word-equal? word (canonical-word 5)
+
+register-write-missing-key-rejected : Bool
+register-write-missing-key-rejected =
+  check-register-law R15 (canonical-word 11) entry-state
+    | Left _ = True
+    | Right _ = False
+
+register-write-out-of-range-rejected : Bool
+register-write-out-of-range-rejected =
+  check-register-law RAX (Word word-modulus) entry-state
+    | Left _ = True
+    | Right _ = False
+
+memory-write-accepted : Bool
+memory-write-accepted =
+  check-memory-law (LocalWord 1) (canonical-word 33) entry-state
+    | Left _ = False
+    | Right proof =
+        readback-memory-law proof
+          | Left _ = False
+          | Right _ = True
+
+memory-write-other-preserved : Bool
+memory-write-other-preserved =
+  check-memory-law (LocalWord 0) (canonical-word 33) entry-state
+    | Left _ = False
+    | Right proof =
+        check-excluded-memory (LocalWord 0) (ParameterWord 0)
+          (memory-old-state proof) (memory-new-state proof)
+            | Left _ = False
+            | Right word = word-equal? word (canonical-word 8)
+
+memory-write-missing-key-rejected : Bool
+memory-write-missing-key-rejected =
+  check-memory-law (LocalWord 99) word-one entry-state
+    | Left _ = True
+    | Right _ = False
+
+
+;;; III. Replaying forged claims must fail
+
+register-forged-result-rejected : Bool
+register-forged-result-rejected =
+  readback-register-law
+    (RegisterUpdate RAX word-one entry-state entry-state)
+      | Left _ = True
+      | Right _ = False
+
+memory-forged-result-rejected : Bool
+memory-forged-result-rejected =
+  readback-memory-law
+    (MemoryUpdate (LocalWord 0) word-one entry-state entry-state)
+      | Left _ = True
+      | Right _ = False
+
+register-forged-value-rejected : Bool
+register-forged-value-rejected =
+  check-register-law R10 (canonical-word 19) entry-state
+    | Left _ = False
+    | Right actual =
+        readback-register-law
+          (RegisterUpdate R10 (canonical-word 20)
+             (register-old-state actual) (register-new-state actual))
+            | Left _ = True
+            | Right _ = False
+
+memory-forged-value-rejected : Bool
+memory-forged-value-rejected =
+  check-memory-law (LocalWord 0) (canonical-word 19) entry-state
+    | Left _ = False
+    | Right actual =
+        readback-memory-law
+          (MemoryUpdate (LocalWord 0) (canonical-word 20)
+             (memory-old-state actual) (memory-new-state actual))
+            | Left _ = True
+            | Right _ = False
+
+
+;;; IV. Alias view and memory kind boundaries
+
+set-byte-aliases-own-register : Bool
+set-byte-aliases-own-register = full-low-alias? RAX
+
+set-byte-does-not-alias-other : Bool
+set-byte-does-not-alias-other = full-other-disjoint? RAX RBX
+
+register-view-duplicates-rejected : Bool
+register-view-duplicates-rejected =
+  check-view-separation [Full64 R10 , Low8 R10]
+    | Left _ = True
+    | Right _ = False
+
+register-view-disjoint-accepted : Bool
+register-view-disjoint-accepted =
+  check-view-separation [Full64 R10 , Low8 R11]
+    | Left _ = False
+    | Right _ = True
+
+memory-classes-do-not-collide : Bool
+memory-classes-do-not-collide =
+  nominal-memory-disjoint? (LocalWord 0) (ParameterWord 0) and
+  nominal-memory-disjoint? (LocalWord 0) (IncomingArgument 0)
+
+memory-duplicate-rejected : Bool
+memory-duplicate-rejected =
+  check-memory-separation [LocalWord 0 , LocalWord 0]
+    | Left _ = True
+    | Right _ = False
+
+
+;;; V. Byte-update laws around zero initialization and stale high bits
+
+byte-preserves-upper-on-all-ones : Bool
+byte-preserves-upper-on-all-ones =
+  check-byte-upper-law word-all-ones True and
+  check-byte-lower-law word-all-ones True and
+  check-byte-bounds-law word-all-ones True
+
+byte-write-after-zero-is-boolean : Bool
+byte-write-after-zero-is-boolean =
+  check-byte-zero-law True and check-byte-zero-law False
+
+byte-write-not-whole-register : Bool
+byte-write-not-whole-register =
+  not (word-equal? (set-low-byte-value word-all-ones False) word-zero)
+
+byte-write-last-wins : Bool
+byte-write-last-wins =
+  check-byte-last-write (canonical-word 257) True False and
+  check-byte-last-write word-all-ones False True
+
+byte-set-after-cmp : Bool
+byte-set-after-cmp =
+  check-byte-update IfSignedLess RCX entry-state
+    | Left _ = False
+    | Right proof =
+        readback-byte-update proof
+          | Left _ = False
+          | Right _ = True
+
+byte-zero-then-set : Bool
+byte-zero-then-set =
+  check-zero-set-word IfSignedLess R10 entry-state
+
+byte-missing-provenance-rejected : Bool
+byte-missing-provenance-rejected =
+  check-byte-update IfEqual RCX
+    (update-concrete-flags UntrackedFlags entry-state)
+      | Left _ = True
+      | Right _ = False
+
+byte-forged-result-rejected : Bool
+byte-forged-result-rejected =
+  readback-byte-update
+    (ByteChanged IfSignedLess RCX True word-zero entry-state entry-state)
+      | Left _ = True
+      | Right _ = False
+
+
+;;; VI. Two-address ALU and memory write semantics
+
+same-register-add-accepted : Bool
+same-register-add-accepted =
+  check-word-step (Add64 RAX (FromGPR RAX)) entry-state
+    | Left _ = False
+    | Right proof =
+        check-aliased-capture proof and
+        (readback-word-step proof
+          | Left _ = False
+          | Right _ = True)
+
+same-register-xor-zero : Bool
+same-register-xor-zero =
+  check-word-step (Xor64 R10 (FromGPR R10)) entry-state
+    | Left _ = False
+    | Right proof =
+        read-concrete-register R10 (word-step-after proof)
+          | Left _ = False
+          | Right word = word-equal? word word-zero
+
+memory-load-accepted : Bool
+memory-load-accepted =
+  check-word-step (Move64 R11 (FromMemory (LocalWord 1))) entry-state
+    | Left _ = False
+    | Right proof =
+        readback-word-step proof
+          | Left _ = False
+          | Right _ = True
+
+memory-store-accepted : Bool
+memory-store-accepted =
+  check-word-step (Move64ToMemory (LocalWord 0) RAX) entry-state
+    | Left _ = False
+    | Right proof =
+        readback-word-step proof
+          | Left _ = False
+          | Right _ = True
+
+unsupported-immediate-multiply-rejected : Bool
+unsupported-immediate-multiply-rejected =
+  check-word-step (Multiply64 RAX (FromSigned32 (pos 3))) entry-state
+    | Left _ = True
+    | Right _ = False
+
+
+;;; VII. Whole-trace frame and witness mutation
+
+legal-trace : List Instruction
+legal-trace =
+  [ Move64 R10 (FromGPR RAX)
+  , Add64 R10 (FromGPR RBX)
+  , Move64ToMemory (LocalWord 0) R10
+  , Compare64 RAX (FromGPR RBX)
+  , MoveImmediate64 RCX 0
+  , SetLowByte IfSignedLess RCX
+  ]
+
+trace-frame-valid : Bool
+trace-frame-valid =
+  make-frame-trace legal-trace entry-state
+    | Left _ = False
+    | Right trace =
+        check-frame-global trace
+          | Left _ = False
+          | Right inventory =
+              not (writes-register? RBX inventory) and
+              not (writes-memory? (ParameterWord 0) inventory)
+
+trace-exact-replay : Bool
+trace-exact-replay =
+  make-frame-trace legal-trace entry-state
+    | Left _ = False
+    | Right trace =
+        readback-frame-trace trace
+          | Left _ = False
+          | Right _ = True
+
+trace-forged-intermediate-rejected : Bool
+trace-forged-intermediate-rejected =
+  make-frame-trace legal-trace entry-state
+    | Left _ = False
+    | Right trace =
+        readback-frame-trace
+          (FrameTraceNext (Move64 RAX (FromGPR RBX))
+            (Accesses [RBX] [] [RAX] [] PreserveKnowledge)
+            entry-state entry-state trace)
+              | Left _ = True
+              | Right _ = False
+
+trace-empty-theorem :
+  concrete-run [] entry-state ≡ Right entry-state
+trace-empty-theorem = empty-code-preserves-state entry-state
+
+;;; VIII. Every canary above is source, not an observed Monad test result

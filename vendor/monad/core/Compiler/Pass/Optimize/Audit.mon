@@ -1,0 +1,275 @@
+;;; Audit.mon --- Independent least-demand and typed-subsequence validation
+
+:author   Laluxx
+:version  0.22.0
+:keywords compiler translation validation DCE fixed point typed SSA
+
+;;; Commentary:
+
+ The producer performs sparse graph traversal and projects typed HIR.
+ This checker imports neither the worklist nor the projection algorithm.
+ It reconstructs the least demand set by scanning the ORIGINAL erased
+ blocks synchronously. The shared removal policy is the semantic contract;
+ the scheduling and transformation implementations are independent.
+
+ Starting at bottom, each strict round adds at least one of n definitions.
+ A bound of n + 1 sweeps suffices, including the final stable observation.
+ The accepted candidate must retain precisely the least set, preserve the
+ typed signature and every retained definition, and preserve the complete
+ control-flow skeleton. Edge arguments are checked by walking the original
+ binder/argument pairs against the proposed sequence, not by re-projecting.
+
+ These are executable translation-validation obligations, not yet a
+ kernel-checked simulation theorem. In particular the total-word policy
+ still needs a machine semantic refinement proof. No external call or
+ potentially trapping operation can be erased by this contract.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.CFG
+import Compiler.IR.EffectSSA
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Demand.Graph
+import Compiler.Pass.Erasure.Verify
+import Compiler.Driver.RuntimeHIR
+
+module Compiler.Pass.Optimize.Audit where
+
+
+;;; I. Independent synchronous reconstruction on the original SSA
+
+scan-phis : List ValueId → List Phi → List ValueId
+scan-phis _ [] = []
+scan-phis previous (phi ∷ rest) =
+  (_∈?_ (phi-output phi) previous)
+    | True = phi-used-values phi ∪ scan-phis previous rest
+    | False = scan-phis previous rest
+
+
+scan-instructions : List ValueId → List EffectInstruction → List ValueId
+scan-instructions _ [] = []
+scan-instructions previous (instruction ∷ rest) =
+  observable-instruction? instruction
+    | True = insertⁿ (effect-definition instruction)
+               (effect-instruction-uses instruction ∪ scan-instructions previous rest)
+    | False =
+        (_∈?_ (effect-definition instruction) previous)
+          | True = effect-instruction-uses instruction ∪ scan-instructions previous rest
+          | False = scan-instructions previous rest
+
+
+scan-block : List ValueId → EffectBlock → List ValueId
+scan-block previous block =
+  terminal-values (effect-terminal block)
+  ∪ scan-phis previous (effect-phis block)
+  ∪ scan-instructions previous (effect-instructions block)
+
+
+scan-program : List ValueId → List EffectBlock → List ValueId
+scan-program _ [] = []
+scan-program previous (block ∷ rest) =
+  scan-block previous block ∪ scan-program previous rest
+
+
+data DCEAuditFailure :: Set
+  DCEOriginalRejected : RuntimeAuditError → DCEAuditFailure
+  DCEReplayBudget : Nat → DCEAuditFailure
+  DCEReplayOutsideUniverse : DCEAuditFailure
+  DCEIncorrectDemand : DCEAuditFailure
+  DCEChangedSignature : DCEAuditFailure
+  DCEChangedBlockInventory : DCEAuditFailure
+  DCEChangedBinders : BlockId → DCEAuditFailure
+  DCEChangedInstructions : BlockId → DCEAuditFailure
+  DCEChangedTerminator : BlockId → DCEAuditFailure
+
+
+replay-demand : Nat → Nat → List EffectBlock → List ValueId → List ValueId →
+                Either DCEAuditFailure (List ValueId)
+replay-demand Z rounds _ _ _ = Left (DCEReplayBudget rounds)
+replay-demand (S fuel) rounds blocks universe previous =
+  previous ∪ scan-program previous blocks
+    | next =
+        (_⊆?_ next universe)
+          | False = Left DCEReplayOutsideUniverse
+          | True =
+              set=? previous next
+                | True = Right next
+                | False = replay-demand fuel (S rounds) blocks universe next
+
+
+least-demand : EffectCFG → Either DCEAuditFailure (List ValueId)
+least-demand graph =
+  all-effect-definitions (effect-blocks graph)
+    | universe = replay-demand (S (length universe)) 0
+                   (effect-blocks graph) universe []
+
+
+;;; II. Validate an exact typed subsequence, including all annotations
+
+binders-agree? : List ValueId → List RuntimeBinder → List RuntimeBinder → Bool
+binders-agree? _ [] [] = True
+binders-agree? _ [] (_ ∷ _) = False
+binders-agree? live (binder ∷ rest) proposed =
+  (_∈?_ (binder-identity binder) live)
+    | False = binders-agree? live rest proposed
+    | True = binders-agree-head? live binder rest proposed
+
+
+binders-agree-head? : List ValueId → RuntimeBinder → List RuntimeBinder →
+                      List RuntimeBinder → Bool
+binders-agree-head? _ _ _ [] = False
+binders-agree-head? live binder rest (candidate ∷ remaining) =
+  same-runtime-binder? binder candidate and binders-agree? live rest remaining
+
+
+instructions-agree? : List ValueId → List RuntimeInstruction →
+                      List RuntimeInstruction → Bool
+instructions-agree? _ [] [] = True
+instructions-agree? _ [] (_ ∷ _) = False
+instructions-agree? live (instruction ∷ rest) proposed =
+  (_∈?_ (binder-identity (runtime-instruction-binder instruction)) live)
+    | False = instructions-agree? live rest proposed
+    | True = instructions-agree-head? live instruction rest proposed
+
+
+instructions-agree-head? : List ValueId → RuntimeInstruction →
+                           List RuntimeInstruction → List RuntimeInstruction → Bool
+instructions-agree-head? _ _ _ [] = False
+instructions-agree-head? live instruction rest (candidate ∷ remaining) =
+  same-runtime-instruction? instruction candidate and
+  instructions-agree? live rest remaining
+
+
+;;; III. Verify edge projection against the original destination binders
+
+arguments-agree? : List ValueId → List RuntimeBinder → List RuntimeAtom →
+                   List RuntimeAtom → Bool
+arguments-agree? _ [] [] [] = True
+arguments-agree? live (binder ∷ binders) (atom ∷ atoms) proposed =
+  (_∈?_ (binder-identity binder) live)
+    | False = arguments-agree? live binders atoms proposed
+    | True = arguments-agree-head? live binders atom atoms proposed
+arguments-agree? _ _ _ _ = False
+
+
+arguments-agree-head? : List ValueId → List RuntimeBinder → RuntimeAtom →
+                        List RuntimeAtom → List RuntimeAtom → Bool
+arguments-agree-head? _ _ _ _ [] = False
+arguments-agree-head? live binders atom atoms (candidate ∷ rest) =
+  same-runtime-atom? atom candidate and arguments-agree? live binders atoms rest
+
+
+| The proposed target is never consulted for the parameter mask.
+targets-agree? : List RuntimeBlock → List ValueId → RuntimeTarget → RuntimeTarget → Bool
+targets-agree? original live (HTarget source args) (HTarget target proposed) =
+  (_≡ᵇ_ source target)
+    | False = False
+    | True =
+        find-runtime-block source original
+          | Nothing = False
+          | Just block = arguments-agree? live (runtime-block-parameters block)
+                           args proposed
+
+
+terminals-agree? : List RuntimeBlock → List ValueId → RuntimeTerminator →
+                   RuntimeTerminator → Bool
+terminals-agree? original live (HJump target) (HJump proposed) =
+  targets-agree? original live target proposed
+terminals-agree? original live (HBranch test yes no) (HBranch other left right) =
+  same-runtime-atom? test other and
+  targets-agree? original live yes left and targets-agree? original live no right
+terminals-agree? _ _ (HReturn atom) (HReturn other) = same-runtime-atom? atom other
+terminals-agree? _ _ (HTrap reason) (HTrap other) = _≡ᵇ_ reason other
+terminals-agree? _ _ _ _ = False
+
+
+;;; IV. No block, signature, or ordering change is permitted
+
+same-signature? : RuntimeFunction → RuntimeFunction → Bool
+same-signature? original proposed =
+  primStringEquality (runtime-owner original) (runtime-owner proposed) and
+  (_≡ᵇ_ (runtime-entry original) (runtime-entry proposed)) and
+  same-runtime-parameters? (runtime-parameters original) (runtime-parameters proposed) and
+  same-runtime-foreigns? (runtime-foreigns original) (runtime-foreigns proposed) and
+  runtime-type=? (runtime-result original) (runtime-result proposed)
+
+
+check-block-pair : List RuntimeBlock → List ValueId → RuntimeBlock → RuntimeBlock →
+                   Either DCEAuditFailure ()
+check-block-pair original live (HBlock name binders body end)
+                               (HBlock other proposed code terminal) =
+  (_≡ᵇ_ name other)
+    | False = Left DCEChangedBlockInventory
+    | True =
+        binders-agree? live binders proposed
+          | False = Left (DCEChangedBinders name)
+          | True =
+              instructions-agree? live body code
+                | False = Left (DCEChangedInstructions name)
+                | True =
+                    terminals-agree? original live end terminal
+                      | False = Left (DCEChangedTerminator name)
+                      | True = Right ()
+
+
+check-block-pairs : List RuntimeBlock → List ValueId → List RuntimeBlock →
+                    List RuntimeBlock → Either DCEAuditFailure ()
+check-block-pairs _ _ [] [] = Right ()
+check-block-pairs original live (block ∷ rest) (candidate ∷ remaining) =
+  check-block-pair original live block candidate
+    | Left failure = Left failure
+    | Right _ = check-block-pairs original live rest remaining
+check-block-pairs _ _ _ _ = Left DCEChangedBlockInventory
+
+
+;;; V. The public boundary rechecks original erasure, not a forged witness
+
+data CheckedDCE :: Set
+  DCEAccepted : RuntimeFunction → RuntimeFunction → List ValueId → CheckedDCE
+
+
+dce-original : CheckedDCE → RuntimeFunction
+dce-original (DCEAccepted original _ _) = original
+
+
+dce-function : CheckedDCE → RuntimeFunction
+dce-function (DCEAccepted _ candidate _) = candidate
+
+
+dce-live : CheckedDCE → List ValueId
+dce-live (DCEAccepted _ _ live) = live
+
+
+check-dce-slice : RuntimeFunction → RuntimeFunction → List ValueId →
+                  Either DCEAuditFailure CheckedDCE
+check-dce-slice original candidate live =
+  same-signature? original candidate
+    | False = Left DCEChangedSignature
+    | True =
+        check-block-pairs (runtime-blocks original) live
+          (runtime-blocks original) (runtime-blocks candidate)
+          | Left failure = Left failure
+          | Right _ = Right (DCEAccepted original candidate live)
+
+
+verify-dce : Nat → RuntimeFunction → EffectCFG → List ValueId → RuntimeFunction →
+             Either DCEAuditFailure CheckedDCE
+verify-dce fuel original erased claimed candidate =
+  verify-runtime-lowering fuel original erased
+    | Left failure = Left (DCEOriginalRejected failure)
+    | Right _ =
+        least-demand erased
+          | Left failure = Left failure
+          | Right live =
+              set=? live claimed
+                | False = Left DCEIncorrectDemand
+                | True = check-dce-slice original candidate live

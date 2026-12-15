@@ -1,0 +1,260 @@
+;;; ConcreteAudit.mon --- Strengthening checked native selection with Word64 replay
+
+:author Laluxx
+:version 0.13.0
+:keywords translation validation native target refinement concrete ABI
+
+;;; Commentary:
+
+| The existing Target.X64.Verify proves an exact *symbolic* correspondence
+| for instruction fragments, including register preservation and memory
+| ownership. The new concrete auditor is an OPTIONAL, independent layer
+| on top of that accepted product. It rechecks the original native ticket
+| before inspecting any proposed instruction bytes or trace claims.
+|
+| For an explicit valuation ρ it checks every selected fragment against
+| the concrete 64-bit Intel subset. This is not the same as claiming one
+| valuation represents every possible program input: evidence retains ρ.
+|
+| Prologue and epilogue are excluded from this local theorem. Their ABI
+| obligations remain with Target.X64.Verify and the Calls verifier.
+| For return preparations we exclude only the final ReleaseFrame, which
+| changes RSP/RBP and is not part of the word-instruction sublanguage.
+|
+| The phase contract is:
+|   VerifiedMachine + native proposal --verify-native--> VerifiedNative
+|   VerifiedNative + ρ --audit-native--> CheckedConcreteNative ρ
+|
+| A generated source statement never becomes trustworthy by referring
+| directly to this module. The independent verifier must still discharge
+| the obligations for the actual execution environment and runtime ABI.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.Machine
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Verify
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Simulation
+
+module Compiler.Target.X64.ConcreteAudit where
+
+
+;;; I. Explicit failure modes and provenance
+
+data ConcreteAuditError :: Set
+  NativeAuthorityInvalid : NativeError → ConcreteAuditError
+  SelectedFragmentInvalid : BlockId → Nat → SimulationError →
+                            ConcreteAuditError
+  SelectedPreparationInvalid : BlockId → SimulationError →
+                               ConcreteAuditError
+  MissingReturnRelease : BlockId → ConcreteAuditError
+  InvalidReadbackClaim : ConcreteAuditError
+  DifferentBlockInventory : ConcreteAuditError
+
+
+data AuditedFragment :: Set
+  AuditedBody : BlockId → Nat → CheckedTrace → AuditedFragment
+  AuditedPreparation : BlockId → CheckedTrace → AuditedFragment
+
+fragment-block : AuditedFragment → BlockId
+fragment-block (AuditedBody name _ _) = name
+fragment-block (AuditedPreparation name _) = name
+
+fragment-trace : AuditedFragment → CheckedTrace
+fragment-trace (AuditedBody _ _ trace) = trace
+fragment-trace (AuditedPreparation _ trace) = trace
+
+
+;;; II. Source verifier must be replayed, not merely trusted by constructor
+
+recheck-native-authority : VerifiedNative →
+                           Either ConcreteAuditError VerifiedNative
+recheck-native-authority (NativeAccepted machine bindings native) =
+  verify-native machine bindings native
+    | Left err = Left (NativeAuthorityInvalid err)
+    | Right accepted = Right accepted
+
+
+;;; III. Independent fragments start from identical arbitrary old homes
+
+| The original symbolic verifier checks each fragment separately from
+| initial-body-state. This is deliberately the same observation boundary:
+| neither the concrete auditor nor the old verifier invents extra user
+| commands between fragments.
+
+audit-body : BlockId → Nat → Valuation → MachineState →
+             List Instruction → Either ConcreteAuditError AuditedFragment
+audit-body block index rho initial instructions =
+  verify-concrete-fragment rho instructions initial
+    | Left err = Left (SelectedFragmentInvalid block index err)
+    | Right trace = Right (AuditedBody block index trace)
+
+
+audit-bodies : BlockId → Nat → Valuation → MachineState →
+               List (List Instruction) →
+               Either ConcreteAuditError (List AuditedFragment)
+audit-bodies _ _ _ _ [] = Right []
+audit-bodies block index rho initial (head ∷ rest) =
+  audit-body block index rho initial head
+    | Left err = Left err
+    | Right certificate =
+        audit-bodies block (S index) rho initial rest
+          | Left err = Left err
+          | Right more = Right (certificate ∷ more)
+
+
+;;; IV. Return frame release is outside body semantics
+
+preparation-body : BlockId → Terminal → List Instruction →
+                   Either ConcreteAuditError (List Instruction)
+preparation-body block ReturnWord instructions =
+  remove-final-release instructions
+    | Nothing = Left (MissingReturnRelease block)
+    | Just body = Right body
+preparation-body _ _ instructions = Right instructions
+
+
+audit-preparation : BlockId → Valuation → MachineState → NativeBlock →
+                    Either ConcreteAuditError AuditedFragment
+audit-preparation block rho initial native =
+  preparation-body block (native-block-end native)
+    (native-block-preparation native)
+    | Left err = Left err
+    | Right instructions =
+        verify-concrete-fragment rho instructions initial
+          | Left err = Left (SelectedPreparationInvalid block err)
+          | Right trace = Right (AuditedPreparation block trace)
+
+
+;;; V. Every block is checked and no block can be omitted
+
+audit-one-block : Valuation → List RegisterBinding → FramePlan →
+                  NativeBlock → Either ConcreteAuditError (List AuditedFragment)
+audit-one-block rho bindings frame native =
+  native-block-id native
+    | block =
+        initial-body-state bindings frame
+          | initial =
+              audit-bodies block 0 rho initial
+                (native-block-fragments native)
+                | Left err = Left err
+                | Right fragments =
+                    audit-preparation block rho initial native
+                      | Left err = Left err
+                      | Right preparation =
+                          Right (fragments ++ [preparation])
+
+
+audit-all-blocks : Valuation → List RegisterBinding → FramePlan →
+                   List NativeBlock →
+                   Either ConcreteAuditError (List AuditedFragment)
+audit-all-blocks _ _ _ [] = Right []
+audit-all-blocks rho bindings frame (block ∷ rest) =
+  audit-one-block rho bindings frame block
+    | Left err = Left err
+    | Right fragments =
+        audit-all-blocks rho bindings frame rest
+          | Left err = Left err
+          | Right tail = Right (fragments ++ tail)
+
+
+;;; VI. A ticket always includes the exact original machine and valuation
+
+data CheckedConcreteNative :: Set
+  NativeConcreteAccepted : VerifiedNative → Valuation →
+                           List AuditedFragment → CheckedConcreteNative
+
+checked-native : CheckedConcreteNative → VerifiedNative
+checked-native (NativeConcreteAccepted native _ _) = native
+
+checked-valuation : CheckedConcreteNative → Valuation
+checked-valuation (NativeConcreteAccepted _ rho _) = rho
+
+checked-fragments : CheckedConcreteNative → List AuditedFragment
+checked-fragments (NativeConcreteAccepted _ _ fragments) = fragments
+
+
+audit-native : Valuation → VerifiedNative →
+               Either ConcreteAuditError CheckedConcreteNative
+audit-native rho proposed =
+  recheck-native-authority proposed
+    | Left err = Left err
+    | Right valid =
+        valid
+          | NativeAccepted _ bindings native =
+              audit-all-blocks rho bindings (native-frame native)
+                (native-blocks native)
+                | Left err = Left err
+                | Right fragments =
+                    Right (NativeConcreteAccepted valid rho fragments)
+
+
+;;; VII. Explicit comparison of every claim with recomputed observations
+
+| Readback includes every intermediate square and both initial inventories.
+| Equal final states alone would permit forged canceling mutations in a trace.
+same-trace-end? : CheckedTrace → CheckedTrace → Bool
+same-trace-end?
+  (NativeTrace _ sourceA concreteA squaresA lastA resultA)
+  (NativeTrace _ sourceB concreteB squaresB lastB resultB) =
+    same-symbolic-state? sourceA sourceB and
+    concrete-state-equal? concreteA concreteB and
+    verify-step-inventory 0 squaresA squaresB and
+    same-symbolic-state? lastA lastB and
+    concrete-state-equal? resultA resultB
+
+same-fragment? : AuditedFragment → AuditedFragment → Bool
+same-fragment? (AuditedBody a i first) (AuditedBody b j second) =
+  a == b and i == j and same-trace-end? first second
+same-fragment? (AuditedPreparation a first)
+               (AuditedPreparation b second) =
+  a == b and same-trace-end? first second
+same-fragment? _ _ = False
+
+same-audits? : List AuditedFragment → List AuditedFragment → Bool
+same-audits? [] [] = True
+same-audits? (first ∷ fs) (second ∷ ss) =
+  same-fragment? first second and same-audits? fs ss
+same-audits? _ _ = False
+
+| The public constructor cannot smuggle a result through this validator.
+| The entire native source is rechecked and all fragments are reconstructed.
+
+verify-concrete-audit : CheckedConcreteNative →
+                        Either ConcreteAuditError CheckedConcreteNative
+verify-concrete-audit (NativeConcreteAccepted source rho claims) =
+  audit-native rho source
+    | Left err = Left err
+    | Right accepted
+      | same-audits? claims (checked-fragments accepted) -> Right accepted
+      | otherwise -> Left InvalidReadbackClaim
+
+
+;;; VIII. Quick acceptance probes; not a machine-checked universal theorem
+
+native-audit-accepted? : Valuation → VerifiedNative → Bool
+native-audit-accepted? rho native =
+  audit-native rho native
+    | Left _ = False
+    | Right _ = True
+
+native-audit-rejected? : Valuation → VerifiedNative → Bool
+native-audit-rejected? rho native =
+  not (native-audit-accepted? rho native)
+
+
+audit-count : CheckedConcreteNative → Nat
+audit-count accepted = length (checked-fragments accepted)
+
+checked-audit-nonempty? : CheckedConcreteNative → Bool
+checked-audit-nonempty? accepted = audit-count accepted > 0

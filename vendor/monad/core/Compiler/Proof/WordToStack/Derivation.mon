@@ -1,0 +1,153 @@
+;;; Derivation.mon --- Indexed Word-to-Stack structural judgments
+
+:author Laluxx
+:version 0.10.0
+:keywords CakeML proof-relevant GADTs WordLang StackLang
+
+;;; Commentary:
+
+| These GADT rules express the intended structural translation by full
+| source and target indices. Unlike a Boolean certificate they cannot
+| silently change code labels, foreign effects, or return operands.
+| The layout obligation is separated: FrameWord membership and absence
+| are inductive relations, while canonical offset arithmetic remains a
+| decidable check outside this derivation. No constructor claims that
+| evaluation is preserved for all runs or that the Monad kernel checked it.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.String
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Builtin.List
+import Compiler.IR.WordRecursive
+import Compiler.IR.StackRecursive
+
+module Compiler.Proof.WordToStack.Derivation where
+
+
+;;; I. Proof-relevant membership in a live set
+
+data FrameMember :: WordSlot → List WordSlot → Set
+  FrameHere : FrameMember word (word ∷ rest)
+  FrameLater : FrameMember word rest →
+               FrameMember word (other ∷ rest)
+
+
+data FrameApart :: Nat → Nat → Set
+  FrameZeroSucc : FrameApart Z (S b)
+  FrameSuccZero : FrameApart (S a) Z
+  FrameSuccSucc : FrameApart a b → FrameApart (S a) (S b)
+
+
+data FrameAbsent :: WordSlot → List WordSlot → Set
+  AbsentNil : FrameAbsent word []
+  AbsentCons : FrameApart word first → FrameAbsent word rest →
+               FrameAbsent word (first ∷ rest)
+
+
+data FrameDistinct :: List WordSlot → Set
+  DistinctNil : FrameDistinct []
+  DistinctCons : FrameAbsent word rest → FrameDistinct rest →
+                 FrameDistinct (word ∷ rest)
+
+
+;;; II. Each slot reference is justified by original live membership
+
+data FrameLocationOf :: List WordSlot → StackLocation → Set
+  LocationOf : FrameMember word live →
+               FrameLocationOf live (StackAt word offset)
+
+
+data FrameLocationsOf :: List WordSlot → List StackLocation → Set
+  EmptyLocations : FrameLocationsOf live []
+  MoreLocations : FrameLocationOf live entry →
+                  FrameLocationsOf live rest →
+                  FrameLocationsOf live (entry ∷ rest)
+
+
+;;; III. Call typing and the absence of continuation allocation at tails
+
+data StackCallOf :: WordStep → StackStep → Set
+  CallOf : (binder : WordBinder) → (label owner : Nat) →
+           (args : List WordAtom) → (cutset : List WordSlot) →
+           (layout : StackLayout) →
+           FrameDistinct cutset →
+           FrameLocationsOf cutset (stack-layout-locations layout) →
+           StackCallOf (WCall binder label owner args cutset)
+             (SCall binder label owner args layout)
+
+
+data StackInstructionOf :: WordInstruction → StackInstruction → Set
+  PrimitiveOf : (binder : WordBinder) → (op : Operation) →
+                (operands : List WordAtom) →
+                StackInstructionOf (WPrimitive binder op operands)
+                  (SPrimitive binder op operands)
+  ForeignOf : (binder : WordBinder) → (name : String) →
+              (operands : List WordAtom) →
+              StackInstructionOf (WForeign binder name operands)
+                (SForeign binder name operands)
+
+
+data StackStepOf :: WordStep → StackStep → Set
+  SavedOf : (owner code : Nat) → (args : List WordAtom) →
+            StackStepOf (WSave owner code args) (SSave owner code args)
+  ExecutedOf : StackInstructionOf source target →
+               StackStepOf (WExecute source) (SExecute target)
+  CalledOf : StackCallOf source target → StackStepOf source target
+  BranchedOf : (test : WordAtom) →
+               StackStepsOf yes left → StackStepsOf no right →
+               StackStepOf (WIfZero test yes no) (SIfZero test left right)
+
+
+data StackStepsOf :: List WordStep → List StackStep → Set
+  EmptySteps : StackStepsOf [] []
+  ConsStep : StackStepOf source target →
+             StackStepsOf rest remaining →
+             StackStepsOf (source ∷ rest) (target ∷ remaining)
+
+
+;;; IV. Indexed exits preserve tails as terminal transfers
+
+data StackExitOf :: WordExit result → StackExit result → Set
+  ReturnedOf : (atom : WordAtom) →
+               StackExitOf (WReturn atom) (SReturn atom)
+  TailedOf : (label owner : Nat) → (args : List WordAtom) →
+             StackExitOf (WTail label owner args) (STail label owner args)
+  ExitBranchOf : (test : WordAtom) →
+                 StackExitOf yes left → StackExitOf no right →
+                 StackExitOf (WExitIfZero test yes no)
+                   (SExitIfZero test left right)
+
+
+;;; V. Code entries preserve the original result type index
+
+data StackCodeOf :: WordCode → StackCode → Set
+  CodeOf : (source label : Nat) →
+           (captures args : List WordFormal) →
+           (result : RuntimeType) →
+           StackStepsOf body translated →
+           StackExitOf exit finish →
+           StackCodeOf (WCode source label captures args result body exit)
+             (SCode source label captures args result translated finish)
+
+
+data StackTableOf :: List WordCode → List StackCode → Set
+  EmptyCodeTable : StackTableOf [] []
+  ConsCode : StackCodeOf source target →
+             StackTableOf rest remaining →
+             StackTableOf (source ∷ rest) (target ∷ remaining)
+
+
+;;; VI. A program witness requires all source and target sections
+
+data StackProgramOf :: WordProgram → StackProgram → Set
+  ProgramOf : (owner : String) → (params : List WordFormal) →
+              (ffi : List RuntimeForeign) → (result : RuntimeType) →
+              StackTableOf codes table →
+              StackStepsOf main steps →
+              StackExitOf exit finish →
+              StackProgramOf (WProgram owner params ffi result codes main exit)
+                (SProgram owner params ffi result table steps finish)

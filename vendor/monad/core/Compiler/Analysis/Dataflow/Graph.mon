@@ -1,0 +1,357 @@
+;;; Graph.mon --- Canonical finite dataflow graph, independent of compiler IR
+
+:author   Laluxx
+:version  0.8.0
+:keywords compiler dataflow graph checked edges finite powerset
+
+;;; Commentary:
+
+ One graph, one notion of transfer facts, and no import from a particular
+ source language, SSA form, register allocator, or machine target.  A node
+ names a block, states its upward-exposed uses and locally killed names,
+ and declares its exact outgoing successor set.  An edge has two additional
+ components: edge-specific kills and uses.  This is necessary for SSA φ:
+ an incoming argument is a use of the predecessor EDGE, not a use in the
+ successor's block.  A plain CFG uses empty edge components.
+
+                    Edge(b,s,X) = Gen(b,s) ∪ (X ∖ Kill(b,s))
+                    Out(b) = ⋃ Edge(b,s,In(s))
+                    In(b)  = Use(b) ∪ (Out(b) ∖ Def(b)).
+
+ Names are nominal natural identifiers, not array positions.  All sets are
+ canonicalised through Compiler.Support.NatSet, which remains the unique
+ finite-set implementation.  The graph validator rejects ambiguous edges
+ and missing destinations; it does not convert them to empty sets.
+
+ This graph is an ANALYSIS input.  It does not assert SSA dominance, source
+ typing, machine calling conventions, or absence of unreachable blocks.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.Support.NatSet
+
+module Compiler.Analysis.Dataflow.Graph where
+
+
+;;; I. Facts and explicit per-edge transfer functions
+
+data FlowNode :: Set
+  Node : Nat → List Nat → List Nat → List Nat → FlowNode
+
+data FlowEdge :: Set
+  Edge : Nat → Nat → List Nat → List Nat → FlowEdge
+
+data FlowGraph :: Set
+  FiniteGraph : List FlowNode → List FlowEdge → FlowGraph
+
+node-name : FlowNode → Nat
+node-name (Node name _ _ _) = name
+
+node-uses : FlowNode → List Nat
+node-uses (Node _ uses _ _) = uses
+
+node-defs : FlowNode → List Nat
+node-defs (Node _ _ defs _) = defs
+
+node-successors : FlowNode → List Nat
+node-successors (Node _ _ _ successors) = successors
+
+edge-origin : FlowEdge → Nat
+edge-origin (Edge origin _ _ _) = origin
+
+edge-destination : FlowEdge → Nat
+edge-destination (Edge _ destination _ _) = destination
+
+edge-kills : FlowEdge → List Nat
+edge-kills (Edge _ _ kills _) = kills
+
+edge-gens : FlowEdge → List Nat
+edge-gens (Edge _ _ _ gens) = gens
+
+graph-nodes : FlowGraph → List FlowNode
+graph-nodes (FiniteGraph nodes _) = nodes
+
+graph-edges : FlowGraph → List FlowEdge
+graph-edges (FiniteGraph _ edges) = edges
+
+flow-node-names : List FlowNode → List Nat
+flow-node-names [] = []
+flow-node-names (head ∷ rest) = node-name head ∷ flow-node-names rest
+
+find-flow-node : Nat → List FlowNode → Maybe FlowNode
+find-flow-node _ [] = Nothing
+find-flow-node name (head ∷ rest) =
+  find-flow-node-result name head rest (_≡ᵇ_ (node-name head) name)
+
+find-flow-node-result : Nat → FlowNode → List FlowNode → Bool →
+                        Maybe FlowNode
+find-flow-node-result _ head _ True = Just head
+find-flow-node-result name _ rest False = find-flow-node name rest
+
+find-flow-edge : Nat → Nat → List FlowEdge → Maybe FlowEdge
+find-flow-edge _ _ [] = Nothing
+find-flow-edge from to (head ∷ rest) =
+  find-flow-edge-origin-result from to head rest
+    (_≡ᵇ_ (edge-origin head) from)
+
+find-flow-edge-origin-result : Nat → Nat → FlowEdge → List FlowEdge →
+                              Bool → Maybe FlowEdge
+find-flow-edge-origin-result from to head rest True =
+  find-flow-edge-target-result from to head rest
+    (_≡ᵇ_ (edge-destination head) to)
+find-flow-edge-origin-result from to _ rest False =
+  find-flow-edge from to rest
+
+find-flow-edge-target-result : Nat → Nat → FlowEdge → List FlowEdge →
+                              Bool → Maybe FlowEdge
+find-flow-edge-target-result _ _ head _ True = Just head
+find-flow-edge-target-result from to _ rest False =
+  find-flow-edge from to rest
+
+edge-identity=? : FlowEdge → FlowEdge → Bool
+edge-identity=? left right =
+  and (_≡ᵇ_ (edge-origin left) (edge-origin right))
+    (_≡ᵇ_ (edge-destination left) (edge-destination right))
+
+edge-exists? : FlowEdge → List FlowEdge → Bool
+edge-exists? _ [] = False
+edge-exists? candidate (head ∷ rest) =
+  edge-exists-result candidate head rest
+    (edge-identity=? candidate head)
+
+edge-exists-result : FlowEdge → FlowEdge → List FlowEdge → Bool → Bool
+edge-exists-result _ _ _ True = True
+edge-exists-result candidate _ rest False = edge-exists? candidate rest
+
+
+;;; II. Normalization: canonical sets, never canonicalized block identity
+
+normalize-node : FlowNode → FlowNode
+normalize-node (Node name uses defs successors) =
+  Node name (canonicalⁿ uses) (canonicalⁿ defs) (canonicalⁿ successors)
+
+normalize-edge : FlowEdge → FlowEdge
+normalize-edge (Edge from to kills gens) =
+  Edge from to (canonicalⁿ kills) (canonicalⁿ gens)
+
+normalize-nodes : List FlowNode → List FlowNode
+normalize-nodes [] = []
+normalize-nodes (head ∷ rest) =
+  normalize-node head ∷ normalize-nodes rest
+
+normalize-edges : List FlowEdge → List FlowEdge
+normalize-edges [] = []
+normalize-edges (head ∷ rest) =
+  normalize-edge head ∷ normalize-edges rest
+
+normalize-graph : FlowGraph → FlowGraph
+normalize-graph (FiniteGraph nodes edges) =
+  FiniteGraph (normalize-nodes nodes) (normalize-edges edges)
+
+
+;;; III. Total diagnostics; no silent lookup fallback
+
+data GraphFailure :: Set
+  EmptyFlowGraph : GraphFailure
+  RepeatedFlowBlock : Nat → GraphFailure
+  RepeatedFlowEdge : Nat → Nat → GraphFailure
+  UnknownFlowTarget : Nat → Nat → GraphFailure
+  UnknownFlowOrigin : Nat → GraphFailure
+  UndeclaredFlowEdge : Nat → Nat → GraphFailure
+  MissingFlowEdge : Nat → Nat → GraphFailure
+  MissingFlowNode : Nat → GraphFailure
+
+check-node-targets : List Nat → FlowNode → Either GraphFailure ()
+check-node-targets _ (Node _ _ _ []) = Right ()
+check-node-targets known (Node name uses defs (to ∷ rest)) =
+  check-node-target-result known name uses defs to rest (_∈?_ to known)
+
+check-node-target-result : List Nat → Nat → List Nat → List Nat → Nat →
+                          List Nat → Bool → Either GraphFailure ()
+check-node-target-result known name uses defs _ rest True =
+  check-node-targets known (Node name uses defs rest)
+check-node-target-result _ name _ _ to _ False =
+  Left (UnknownFlowTarget name to)
+
+check-every-node-target : List Nat → List FlowNode →
+                          Either GraphFailure ()
+check-every-node-target _ [] = Right ()
+check-every-node-target known (head ∷ rest) =
+  check-node-targets known head
+    | Left err = Left err
+    | Right _ = check-every-node-target known rest
+
+check-edge-list : List FlowNode → List FlowEdge → List FlowEdge →
+                  Either GraphFailure ()
+check-edge-list _ _ [] = Right ()
+check-edge-list nodes seen (head ∷ rest) =
+  check-edge-source nodes seen head rest
+    (find-flow-node (edge-origin head) nodes)
+
+check-edge-source : List FlowNode → List FlowEdge → FlowEdge →
+                    List FlowEdge → Maybe FlowNode → Either GraphFailure ()
+check-edge-source _ _ head _ Nothing =
+  Left (UnknownFlowOrigin (edge-origin head))
+check-edge-source nodes seen head rest (Just source) =
+  check-edge-destination nodes seen head rest source
+
+check-edge-destination : List FlowNode → List FlowEdge → FlowEdge →
+                         List FlowEdge → FlowNode → Either GraphFailure ()
+check-edge-destination nodes seen head rest source =
+  check-edge-target nodes seen head rest source
+    (find-flow-node (edge-destination head) nodes)
+
+check-edge-target :
+  List FlowNode → List FlowEdge → FlowEdge →
+  List FlowEdge → FlowNode → Maybe FlowNode →
+  Either GraphFailure ()
+check-edge-target _ _ head _ _ Nothing =
+  Left (UnknownFlowTarget (edge-origin head) (edge-destination head))
+check-edge-target nodes seen head rest source (Just _) =
+  check-edge-membership nodes seen head rest source
+
+check-edge-membership : List FlowNode → List FlowEdge → FlowEdge →
+                        List FlowEdge → FlowNode →
+                        Either GraphFailure ()
+check-edge-membership nodes seen head rest source =
+  check-edge-membership-result nodes seen head rest
+    (_∈?_ (edge-destination head) (node-successors source))
+
+check-edge-membership-result : List FlowNode → List FlowEdge → FlowEdge →
+                              List FlowEdge → Bool →
+                              Either GraphFailure ()
+check-edge-membership-result _ _ head _ False =
+  Left (UndeclaredFlowEdge (edge-origin head) (edge-destination head))
+check-edge-membership-result nodes seen head rest True =
+  check-edge-uniqueness nodes seen head rest
+
+check-edge-uniqueness : List FlowNode → List FlowEdge → FlowEdge →
+                        List FlowEdge → Either GraphFailure ()
+check-edge-uniqueness nodes seen head rest =
+  edge-exists? head seen
+    | True = Left (RepeatedFlowEdge (edge-origin head) (edge-destination head))
+    | False = check-edge-list nodes (head ∷ seen) rest
+
+check-edge-coverage : List FlowNode → List FlowEdge →
+                      Either GraphFailure ()
+check-edge-coverage [] _ = Right ()
+check-edge-coverage (node ∷ rest) edges =
+  check-edge-coverage-node node rest edges
+
+check-edge-coverage-node : FlowNode → List FlowNode → List FlowEdge →
+                           Either GraphFailure ()
+check-edge-coverage-node (Node name uses defs successors) rest edges =
+  check-successor-coverage name successors edges
+    | Left err = Left err
+    | Right _ = check-edge-coverage rest edges
+
+check-successor-coverage : Nat → List Nat → List FlowEdge →
+                           Either GraphFailure ()
+check-successor-coverage _ [] _ = Right ()
+check-successor-coverage from (to ∷ rest) edges =
+  find-flow-edge from to edges
+    | Nothing = Left (MissingFlowEdge from to)
+    | Just _ = check-successor-coverage from rest edges
+
+
+data CheckedFlowGraph :: Set
+  GraphChecked : FlowGraph → CheckedFlowGraph
+
+accepted-flow-graph : CheckedFlowGraph → FlowGraph
+accepted-flow-graph (GraphChecked graph) = graph
+
+check-flow-graph : FlowGraph → Either GraphFailure CheckedFlowGraph
+check-flow-graph graph =
+  normalize-graph graph
+    | FiniteGraph [] _ = Left EmptyFlowGraph
+    | normalized =
+        graph-nodes normalized
+          | nodes =
+              first-repeated (flow-node-names nodes)
+                | Just name = Left (RepeatedFlowBlock name)
+                | Nothing =
+                    check-every-node-target (flow-node-names nodes) nodes
+                      | Left err = Left err
+                      | Right _ =
+                          check-edge-list nodes [] (graph-edges normalized)
+                            | Left err = Left err
+                            | Right _ =
+                                check-edge-coverage nodes
+                                    (graph-edges normalized)
+                                  | Left err = Left err
+                                  | Right _ = Right (GraphChecked normalized)
+
+
+;;; IV. Explicit universes for termination arguments
+
+node-universe : List FlowNode → List Nat
+node-universe [] = []
+node-universe (head ∷ rest) =
+  _∪_ (node-uses head) (_∪_ (node-defs head) (node-universe rest))
+
+edge-universe : List FlowEdge → List Nat
+edge-universe [] = []
+edge-universe (head ∷ rest) =
+  _∪_ (edge-kills head) (_∪_ (edge-gens head) (edge-universe rest))
+
+flow-universe : CheckedFlowGraph → List Nat
+flow-universe (GraphChecked (FiniteGraph nodes edges)) =
+  _∪_ (node-universe nodes) (edge-universe edges)
+
+flow-height : CheckedFlowGraph → Nat
+flow-height checked =
+  nat-product (length (graph-nodes (accepted-flow-graph checked)))
+    (nat-product (length (flow-universe checked)) (S (S Z)))
+
+nat-product : Nat → Nat → Nat
+nat-product Z _ = Z
+nat-product (S count) size =
+  nat-sum size (nat-product count size)
+
+nat-sum : Nat → Nat → Nat
+nat-sum Z right = right
+nat-sum (S left) right = S (nat-sum left right)
+
+| Two bitvectors (In and Out) per block ascend in the finite powerset.
+| The +1 sweep witnesses equality after the last possible insertion.
+flow-complete-budget : CheckedFlowGraph → Nat
+flow-complete-budget checked = S (flow-height checked)
+
+
+;;; V. An edge has an observable, non-commutative transfer
+
+apply-flow-edge : FlowEdge → List Nat → List Nat
+apply-flow-edge (Edge _ _ killed generated) successor-input =
+  _∪_ generated (_∖_ successor-input killed)
+
+edge-empty : Nat → Nat → FlowEdge
+edge-empty from to = Edge from to [] []
+
+plain-edges : Nat → List Nat → List FlowEdge
+plain-edges _ [] = []
+plain-edges from (to ∷ rest) =
+  edge-empty from to ∷ plain-edges from rest
+
+plain-node-edges : List FlowNode → List FlowEdge
+plain-node-edges [] = []
+plain-node-edges (head ∷ rest) =
+  plain-edges (node-name head) (node-successors head) ++
+  plain-node-edges rest
+
+plain-flow-graph : List FlowNode → FlowGraph
+plain-flow-graph nodes = FiniteGraph nodes (plain-node-edges nodes)
+
+| In particular, a zero-successor block has no invented exit state.
+flow-leaves : List FlowNode → List Nat
+flow-leaves [] = []
+flow-leaves (head ∷ rest) =
+  flow-leaf-step head rest (node-successors head)
+
+flow-leaf-step : FlowNode → List FlowNode → List Nat → List Nat
+flow-leaf-step head rest [] = node-name head ∷ flow-leaves rest
+flow-leaf-step _ rest (_ ∷ _) = flow-leaves rest

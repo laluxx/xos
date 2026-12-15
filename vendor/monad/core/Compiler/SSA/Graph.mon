@@ -1,0 +1,495 @@
+;;; Graph.mon --- A nominal control-flow graph for Monad's first SSA compiler stage
+
+:author   Laluxx
+:version  0.1.0
+:keywords compiler control-flow SSA dominance nominal-blocks source-locations
+
+;;; Commentary:
+
+ A control-flow graph is an executable representation, not another syntax
+ for the dependent object language.  The frontend may emit this graph ONLY
+ after all source-level typing and erasure obligations have been discharged.
+ Nothing in this module claims that a raw graph was produced by an admitted
+ term; a graph describes ordinary runtime computation and can be rejected.
+
+ The distinction between source variables and SSA registers is essential.
+ Source variables may be assigned repeatedly.  SSA registers may have one
+ definition only.  Parameters are a third, disjoint namespace.  Constructor
+ switch labels retain their nominal constructor IDs; they are not small
+ ordinal positions in a generated datatype.
+
+ The graph has a unique entry, a finite set of uniquely named blocks, and
+ explicit terminators.  There are no implicit fall-through edges.  An
+ ordinary switch always has a default edge: only a separate, kernel-owned
+ exhaustiveness certificate may justify removing it in later lowering.
+
+ The operations here are pure and deterministic.  Their failures never
+ authorize publication of typed HIR, SSA, or code-generation artifacts.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Operation
+
+module Compiler.SSA.Graph where
+
+
+;;; I. Two disjoint names and one operational instruction family
+
+data SourceOperand :: Set
+  FromLocal     : LocalId → SourceOperand
+  FromParameter : ParamId → SourceOperand
+  Immediate     : Int → SourceOperand
+
+
+data SSAOperand :: Set
+  Register  : ValueId → SSAOperand
+  Parameter : ParamId → SSAOperand
+  Constant  : Int → SSAOperand
+
+
+data SourceInstruction :: Set
+  Assign : LocalId → Operation → List SourceOperand → SourceInstruction
+
+
+data SSAInstruction :: Set
+  Bind : ValueId → LocalId → Operation → List SSAOperand → SSAInstruction
+
+
+;;; II. Total control-flow syntax and exact successor edges
+
+data SourceTerminator :: Set
+  JumpTo    : BlockId → SourceTerminator
+  BranchOn  : SourceOperand → BlockId → BlockId → SourceTerminator
+  SwitchOn  : SourceOperand → List (ConId, BlockId) → BlockId → SourceTerminator
+  Return    : SourceOperand → SourceTerminator
+  Trap      : Nat → SourceTerminator
+
+
+data SSATerminator :: Set
+  SSAJump   : BlockId → SSATerminator
+  SSABranch : SSAOperand → BlockId → BlockId → SSATerminator
+  SSASwitch : SSAOperand → List (ConId, BlockId) → BlockId → SSATerminator
+  SSAReturn : SSAOperand → SSATerminator
+  SSATrap   : Nat → SSATerminator
+
+
+data SourceBlock :: Set
+  RawBlock : BlockId → List SourceInstruction → SourceTerminator → SourceBlock
+
+
+data Phi :: Set
+  Merge : LocalId → ValueId → List (BlockId, SSAOperand) → Phi
+
+
+data SSABlock :: Set
+  BasicBlock : BlockId → List Phi → List SSAInstruction →
+               SSATerminator → SSABlock
+
+
+data SourceCFG :: Set
+  RawCFG : BlockId → List ParamId → List SourceBlock → SourceCFG
+
+
+data SSACFG :: Set
+  GraphSSA : BlockId → List ParamId → List SSABlock → SSACFG
+
+block-name : SourceBlock → BlockId
+block-name (RawBlock id _ _) = id
+
+ssa-block-name : SSABlock → BlockId
+ssa-block-name (BasicBlock id _ _ _) = id
+
+block-instructions : SourceBlock → List SourceInstruction
+block-instructions (RawBlock _ statements _) = statements
+
+block-terminator : SourceBlock → SourceTerminator
+block-terminator (RawBlock _ _ terminal) = terminal
+
+ssa-block-phis : SSABlock → List Phi
+ssa-block-phis (BasicBlock _ phis _ _) = phis
+
+ssa-block-instructions : SSABlock → List SSAInstruction
+ssa-block-instructions (BasicBlock _ _ instructions _) = instructions
+
+ssa-block-terminator : SSABlock → SSATerminator
+ssa-block-terminator (BasicBlock _ _ _ terminal) = terminal
+
+switch-destinations : List (ConId, BlockId) → List BlockId
+switch-destinations [] = []
+switch-destinations ((_ , destination) ∷ rest) =
+  destination ∷ switch-destinations rest
+
+successors : SourceTerminator → List BlockId
+successors (JumpTo next) = [next]
+successors (BranchOn _ yes no) = [yes , no]
+successors (SwitchOn _ cases fallback) =
+  switch-destinations cases ++ [fallback]
+successors (Return _) = []
+successors (Trap _) = []
+
+ssa-successors : SSATerminator → List BlockId
+ssa-successors (SSAJump next) = [next]
+ssa-successors (SSABranch _ yes no) = [yes , no]
+ssa-successors (SSASwitch _ cases fallback) =
+  switch-destinations cases ++ [fallback]
+ssa-successors (SSAReturn _) = []
+ssa-successors (SSATrap _) = []
+
+
+;;; III. Canonical finite sets of nominal identifiers
+
+| Lists are used as persistent, sorted, duplicate-free finite sets.
+| Unlike a hash table, the ordering of diagnostics is independent of the
+| host runtime, address randomization, or incremental compilation order.
+_∈?_ : Nat → List Nat → Bool
+_∈?_ _ [] = False
+_∈?_ x (y ∷ ys) = contains-after x y ys
+
+contains-after : Nat → Nat → List Nat → Bool
+contains-after x y ys =
+  (_≡ᵇ_ x y)
+    | True = True
+    | False = _∈?_ x ys
+
+_⊆?_ : List Nat → List Nat → Bool
+_⊆?_ [] _ = True
+_⊆?_ (x ∷ xs) ys = and (_∈?_ x ys) (_⊆?_ xs ys)
+
+insertⁿ : Nat → List Nat → List Nat
+insertⁿ x [] = [x]
+insertⁿ x (y ∷ ys) = insert-after x y ys
+
+insert-after : Nat → Nat → List Nat → List Nat
+insert-after x y ys =
+  (_≡ᵇ_ x y)
+    | True = y ∷ ys
+    | False =
+        (_<ᵇ_ x y)
+          | True = x ∷ y ∷ ys
+          | False = y ∷ insertⁿ x ys
+
+canonicalⁿ : List Nat → List Nat
+canonicalⁿ [] = []
+canonicalⁿ (x ∷ xs) = insertⁿ x (canonicalⁿ xs)
+
+_∪_ : List Nat → List Nat → List Nat
+_∪_ [] ys = ys
+_∪_ (x ∷ xs) ys = _∪_ xs (insertⁿ x ys)
+
+_∩_ : List Nat → List Nat → List Nat
+_∩_ [] _ = []
+_∩_ (x ∷ xs) ys = intersect-after x xs ys
+
+intersect-after : Nat → List Nat → List Nat → List Nat
+intersect-after x xs ys =
+  (_∈?_ x ys)
+    | True = insertⁿ x (_∩_ xs ys)
+    | False = _∩_ xs ys
+
+_∖_ : List Nat → List Nat → List Nat
+_∖_ [] _ = []
+_∖_ (x ∷ xs) ys = difference-after x xs ys
+
+difference-after : Nat → List Nat → List Nat → List Nat
+difference-after x xs ys =
+  (_∈?_ x ys)
+    | True = _∖_ xs ys
+    | False = insertⁿ x (_∖_ xs ys)
+
+set=? : List Nat → List Nat → Bool
+set=? xs ys = and (_⊆?_ xs ys) (_⊆?_ ys xs)
+
+sorted? : List Nat → Bool
+sorted? [] = True
+sorted? (x ∷ xs) = sorted-after x xs
+
+sorted-after : Nat → List Nat → Bool
+sorted-after _ [] = True
+sorted-after x (y ∷ ys) = and (_<ᵇ_ x y) (sorted? (y ∷ ys))
+
+
+;;; IV. Explicit lookup and the named program boundary
+
+find-block : BlockId → List SourceBlock → Maybe SourceBlock
+find-block _ [] = Nothing
+find-block wanted (block ∷ blocks) =
+  find-block-result wanted block blocks
+
+find-ssa-block : BlockId → List SSABlock → Maybe SSABlock
+find-ssa-block _ [] = Nothing
+find-ssa-block wanted (block ∷ blocks) =
+  find-ssa-block-result wanted block blocks
+
+find-block-result : BlockId → SourceBlock → List SourceBlock →
+                    Maybe SourceBlock
+find-block-result wanted block blocks =
+  (_≡ᵇ_ (block-name block) wanted)
+    | True = Just block
+    | False = find-block wanted blocks
+
+find-ssa-block-result : BlockId → SSABlock → List SSABlock →
+                        Maybe SSABlock
+find-ssa-block-result wanted block blocks =
+  (_≡ᵇ_ (ssa-block-name block) wanted)
+    | True = Just block
+    | False = find-ssa-block wanted blocks
+
+all-block-names : List SourceBlock → List BlockId
+all-block-names [] = []
+all-block-names (block ∷ blocks) = block-name block ∷ all-block-names blocks
+
+all-ssa-block-names : List SSABlock → List BlockId
+all-ssa-block-names [] = []
+all-ssa-block-names (block ∷ blocks) = ssa-block-name block ∷ all-ssa-block-names blocks
+
+source-operand-locals : SourceOperand → List LocalId
+source-operand-locals (FromLocal id) = [id]
+source-operand-locals _ = []
+
+instruction-local-uses : SourceInstruction → List LocalId
+instruction-local-uses (Assign _ _ operands) =
+  canonicalⁿ (source-operands-locals operands)
+
+source-operands-locals : List SourceOperand → List LocalId
+source-operands-locals [] = []
+source-operands-locals (x ∷ xs) =
+  _∪_ (source-operand-locals x) (source-operands-locals xs)
+
+instruction-local-def : SourceInstruction → LocalId
+instruction-local-def (Assign id _ _) = id
+
+terminator-local-uses : SourceTerminator → List LocalId
+terminator-local-uses (JumpTo _) = []
+terminator-local-uses (BranchOn test _ _) = source-operand-locals test
+terminator-local-uses (SwitchOn test _ _) = source-operand-locals test
+terminator-local-uses (Return result) = source-operand-locals result
+terminator-local-uses (Trap _) = []
+
+source-operand-params : SourceOperand → List ParamId
+source-operand-params (FromParameter id) = [id]
+source-operand-params _ = []
+
+source-operands-params : List SourceOperand → List ParamId
+source-operands-params [] = []
+source-operands-params (x ∷ xs) =
+  _∪_ (source-operand-params x) (source-operands-params xs)
+
+instruction-params : SourceInstruction → List ParamId
+instruction-params (Assign _ _ values) = source-operands-params values
+
+terminator-params : SourceTerminator → List ParamId
+terminator-params (BranchOn x _ _) = source-operand-params x
+terminator-params (SwitchOn x _ _) = source-operand-params x
+terminator-params (Return x) = source-operand-params x
+terminator-params _ = []
+
+
+;;; V. Graph verification before any SSA names are allocated
+
+data GraphError :: Set
+  NoBlocks             : GraphError
+  MissingEntry         : BlockId → GraphError
+  DuplicateBlock       : BlockId → GraphError
+  DuplicateParameter   : ParamId → GraphError
+  UnknownTarget        : BlockId → BlockId → GraphError
+  DuplicateSwitchCase  : BlockId → ConId → GraphError
+  OperationArity       : BlockId → LocalId → Nat → Nat → GraphError
+  UnknownParameter     : BlockId → ParamId → GraphError
+  UnreachableBlock     : BlockId → GraphError
+  GraphBudgetExhausted : GraphError
+
+first-repeated : List Nat → Maybe Nat
+first-repeated [] = Nothing
+first-repeated (x ∷ xs) = first-repeated-step x xs
+
+first-repeated-step : Nat → List Nat → Maybe Nat
+first-repeated-step x xs =
+  (_∈?_ x xs)
+    | True = Just x
+    | False = first-repeated xs
+
+switch-identifiers : List (ConId, BlockId) → List ConId
+switch-identifiers [] = []
+switch-identifiers ((id , _) ∷ rest) = id ∷ switch-identifiers rest
+
+verify-switch : BlockId → SourceTerminator → Either GraphError ()
+verify-switch block (SwitchOn _ cases _) =
+  first-repeated (switch-identifiers cases)
+    | Just id = Left (DuplicateSwitchCase block id)
+    | Nothing = Right ()
+verify-switch _ _ = Right ()
+
+verify-targets : BlockId → List BlockId → List BlockId →
+                 Either GraphError ()
+verify-targets _ _ [] = Right ()
+verify-targets source available (target ∷ targets) =
+  verify-target-membership source available target targets
+
+verify-target-membership : BlockId → List BlockId → BlockId → List BlockId →
+                          Either GraphError ()
+verify-target-membership source available target targets =
+  verify-target-result source available target targets
+    (_∈?_ target available)
+
+verify-target-result : BlockId → List BlockId → BlockId → List BlockId →
+                       Bool → Either GraphError ()
+verify-target-result source available _ targets True =
+  verify-targets source available targets
+verify-target-result source _ target _ False =
+  Left (UnknownTarget source target)
+
+verify-parameter-use : BlockId → List ParamId → List ParamId →
+                       Either GraphError ()
+verify-parameter-use _ _ [] = Right ()
+verify-parameter-use block known (x ∷ xs) =
+  verify-parameter-membership block known x xs
+
+verify-parameter-membership : BlockId → List ParamId → ParamId → List ParamId →
+                             Either GraphError ()
+verify-parameter-membership owner known parameter rest =
+  verify-parameter-result owner known parameter rest
+    (_∈?_ parameter known)
+
+verify-parameter-result : BlockId → List ParamId → ParamId → List ParamId →
+                          Bool → Either GraphError ()
+verify-parameter-result owner known _ rest True =
+  verify-parameter-use owner known rest
+verify-parameter-result owner _ parameter _ False =
+  Left (UnknownParameter owner parameter)
+
+verify-instructions : BlockId → List ParamId → List SourceInstruction →
+                      Either GraphError ()
+verify-instructions _ _ [] = Right ()
+verify-instructions block parameters (instruction ∷ rest) =
+  verify-instruction block parameters instruction rest
+
+verify-instruction : BlockId → List ParamId → SourceInstruction →
+                     List SourceInstruction → Either GraphError ()
+verify-instruction block parameters (Assign target opcode args) rest =
+  verify-instruction-arity block parameters target opcode args rest
+    (length args ≡ᵇ operation-arity opcode)
+
+verify-instruction-arity : BlockId → List ParamId → LocalId → Operation →
+                           List SourceOperand → List SourceInstruction →
+                           Bool → Either GraphError ()
+verify-instruction-arity block parameters target opcode args rest True =
+  verify-instruction-parameters block parameters target opcode args rest
+    (verify-parameter-use block parameters (source-operands-params args))
+verify-instruction-arity block _ target opcode args _ False =
+  Left (OperationArity block target (operation-arity opcode) (length args))
+
+verify-instruction-parameters :
+  BlockId → List ParamId → LocalId → Operation →
+  List SourceOperand → List SourceInstruction →
+  Either GraphError () → Either GraphError ()
+verify-instruction-parameters block parameters _ _ _ rest (Left err) =
+  Left err
+verify-instruction-parameters block parameters _ _ _ rest (Right _) =
+  verify-instructions block parameters rest
+
+verify-blocks : List BlockId → List ParamId → List SourceBlock →
+                Either GraphError ()
+verify-blocks _ _ [] = Right ()
+verify-blocks names parameters (block ∷ blocks) =
+  verify-block names parameters block blocks
+
+verify-block : List BlockId → List ParamId → SourceBlock → List SourceBlock →
+               Either GraphError ()
+verify-block names parameters (RawBlock id statements terminal) blocks =
+  verify-instructions id parameters statements
+    | Left err = Left err
+    | Right _ =
+        verify-parameter-use id parameters (terminator-params terminal)
+          | Left err = Left err
+          | Right _ =
+              verify-targets id names (successors terminal)
+                | Left err = Left err
+                | Right _ =
+                    verify-switch id terminal
+                      | Left err = Left err
+                      | Right _ = verify-blocks names parameters blocks
+
+reachable-step : List SourceBlock → List BlockId → List BlockId
+reachable-step blocks seen =
+  visit-reachable blocks seen seen
+
+visit-reachable : List SourceBlock → List BlockId → List BlockId → List BlockId
+visit-reachable _ accumulated [] = accumulated
+visit-reachable blocks accumulated (id ∷ rest) =
+  find-block id blocks
+    | Nothing = visit-reachable blocks accumulated rest
+    | Just block =
+        visit-reachable blocks
+          (_∪_ accumulated
+              (canonicalⁿ (successors (block-terminator block))))
+          rest
+
+| Reachability uses a bounded fixed point, not recursive graph traversal;
+| graph cycles therefore cannot cause a host-language stack overflow.
+same-set : List BlockId → List BlockId → Bool
+same-set xs ys = and (_⊆?_ xs ys) (_⊆?_ ys xs)
+
+reachability : Nat → List SourceBlock → List BlockId →
+               Either GraphError (List BlockId)
+reachability Z _ _ = Left GraphBudgetExhausted
+reachability (S fuel) blocks known =
+  reachable-step blocks known
+    | next | same-set next known -> Right known
+    | next = reachability fuel blocks next
+
+check-reachability : List BlockId → List BlockId → Either GraphError ()
+check-reachability [] _ = Right ()
+check-reachability (id ∷ rest) seen =
+  check-reachability-membership id rest seen
+
+check-reachability-membership : BlockId → List BlockId → List BlockId →
+                               Either GraphError ()
+check-reachability-membership id rest seen =
+  (_∈?_ id seen)
+    | True = check-reachability rest seen
+    | False = Left (UnreachableBlock id)
+
+data CheckedGraph :: Set
+  GraphReady : SourceCFG → List BlockId → CheckedGraph
+
+check-graph : Nat → SourceCFG → Either GraphError CheckedGraph
+check-graph fuel (RawCFG entry parameters blocks) =
+  all-block-names blocks
+    | [] = Left NoBlocks
+    | names =
+        first-repeated names
+          | Just id = Left (DuplicateBlock id)
+          | Nothing =
+              first-repeated parameters
+                | Just id = Left (DuplicateParameter id)
+                | Nothing =
+                    (_∈?_ entry names)
+                      | False -> Left (MissingEntry entry)
+                      | True ->
+                          verify-blocks names parameters blocks
+                            | Left err = Left err
+                            | Right _ =
+                                reachability fuel blocks [entry]
+                                  | Left err = Left err
+                                  | Right seen =
+                                      check-reachability names seen
+                                        | Left err = Left err
+                                        | Right _ =
+                                            Right (GraphReady
+                                              (RawCFG entry parameters blocks)
+                                              (canonicalⁿ names))
+
+;;; VI. Invariants passed to the next compiler stage
+
+| Every RawBlock is reachable from the unique entry, every branch target
+| resolves, and every switch constructor label occurs at most once.  The
+| SSA builder additionally requires defined-before-use semantics; checking
+| graph shape alone must never pretend to establish that stronger property.
+| The checked graph remains a COMPILER artifact, not kernel typing evidence.

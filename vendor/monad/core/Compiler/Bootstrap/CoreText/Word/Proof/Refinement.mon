@@ -1,0 +1,269 @@
+;;; Refinement.mon --- Declaration-prefix relation with independent replay
+:author Laluxx
+:version 0.21.0
+:keywords compiler logical-relation prefix-induction source simulation
+
+;;; Commentary:
+|
+| In a nonrecursive module, a related function can assume the previously
+| certified functions are related. The proof structure is a nested induction:
+| declarations in increasing nominal global ID, then their expression
+| evidence trees. This module checks all finite premises in the actual
+| admitted source and target before issuing a *finite certificate*.
+|
+| No field of this record represents a derivation of Agda HasType, an
+| unbounded big-step evaluation theorem, or an x86 machine simulation.
+| Those objects can only be constructed by the corresponding proof system.
+
+;;; Code:
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Interface
+import Compiler.IR.RuntimeHIR
+import Compiler.Bootstrap.ObjectLink
+import Compiler.Bootstrap.CoreText.Word.Model
+import Compiler.Bootstrap.CoreText.Word.Audit
+import Compiler.Bootstrap.CoreText.Word.Relation
+import Compiler.Bootstrap.CoreText.Word.Proof.Expression
+
+module Compiler.Bootstrap.CoreText.Word.Proof.Refinement where
+
+
+;;; I. Proof-shaped bookkeeping with honest, bounded meaning
+
+record UnitFunctionPremise : Set where
+  constructor RelatedFunctionPremise
+  field
+    source-global        : Nat
+    source-symbol        : String
+    parameters-related   : Nat
+    source-calls         : List String
+    runtime-call-count   : Nat
+    runtime-local-count  : Nat
+
+record UnitPrefixCertificate : Set where
+  constructor CheckedUnitPrefix
+  field
+    source-module-name   : String
+    input-program        : UnitWordProgram
+    expression-trees     : List UnitDefinitionEvidence
+    function-premises    : List UnitFunctionPremise
+    prior-call-ledger    : List String
+
+
+data UnitPrefixError :: Set
+  PrefixSourceRejected : UnitWordError → UnitPrefixError
+  PrefixExpressionRejected : UnitWordError → UnitPrefixError
+  PrefixTargetRejected : UnitWordError → UnitPrefixError
+  PrefixLengthDisagrees : Nat → Nat → UnitPrefixError
+  PrefixGlobalDisagrees : String → UnitPrefixError
+  PrefixCallLedgerDisagrees : String → UnitPrefixError
+  PrefixParameterDisagrees : String → UnitPrefixError
+  PrefixEvidenceReplayedDifferently : String → UnitPrefixError
+
+
+;;; II. Source and target represent different evaluators, not the same value
+
+source-global-identity : UnitWordFunction → Nat
+source-global-identity source = UnitWordFunction.source-global-id source
+
+source-function-symbol : UnitWordFunction → String
+source-function-symbol source =
+  TextDefinition.name (UnitWordFunction.source-definition source)
+
+source-function-call-ledger : UnitWordFunction → List String
+source-function-call-ledger source =
+  source-expression-calls
+    (TextDefinition.parameters (UnitWordFunction.source-definition source))
+    (TextDefinition.body (UnitWordFunction.source-definition source))
+
+source-runtime-call-ledger? : UnitWordFunction → Bool
+source-runtime-call-ledger? source =
+  same-call-multiset
+    (source-function-call-ledger source)
+    (source-function-calls (UnitWordFunction.runtime-function source))
+
+
+;;; III. Require actual source definition ID and HIR summary for each premise
+
+make-function-premise : UnitWordFunction → UnitTransferSummary →
+  Either UnitPrefixError UnitFunctionPremise
+make-function-premise source summary =
+  let name = source-function-symbol source in
+  let runtime = UnitWordFunction.runtime-function source in
+  let original = UnitWordFunction.source-definition source in
+  if not (primStringEquality name (runtime-owner runtime) and
+          primStringEquality name (UnitTransferSummary.owner-name summary))
+  then Left (PrefixGlobalDisagrees name)
+  else if not (source-global-identity source ==
+                  UnitTransferSummary.source-global summary)
+       then Left (PrefixGlobalDisagrees name)
+       else if not (length (TextDefinition.parameters original) ==
+                   UnitTransferSummary.arity summary)
+            then Left (PrefixParameterDisagrees name)
+            else if not (source-runtime-call-ledger? source and
+                         length (source-function-call-ledger source) ==
+                           UnitTransferSummary.certified-calls summary)
+                 then Left (PrefixCallLedgerDisagrees name)
+                 else Right (RelatedFunctionPremise
+                      (source-global-identity source) name
+                      (length (TextDefinition.parameters original))
+                      (source-function-call-ledger source)
+                      (UnitTransferSummary.certified-calls summary)
+                      (UnitTransferSummary.final-locals summary))
+
+
+;;; IV. The summary is computed independently by the abstract interpreter
+
+make-function-premises : List UnitWordFunction → List UnitTransferSummary →
+  Either UnitPrefixError (List UnitFunctionPremise)
+make-function-premises [] [] = Right []
+make-function-premises (source ∷ rest) (summary ∷ more) =
+  make-function-premise source summary
+    | Left error = Left error
+    | Right accepted =
+        make-function-premises rest more
+          | Left error = Left error
+          | Right remaining = Right (accepted ∷ remaining)
+make-function-premises sources summaries =
+  Left (PrefixLengthDisagrees (length sources) (length summaries))
+
+
+;;; V. Source expression trees must agree with the abstract word summaries
+
+source-evidence-premises? : List UnitDefinitionEvidence →
+  List UnitFunctionPremise → Bool
+source-evidence-premises? [] [] = True
+source-evidence-premises? (source ∷ rest) (target ∷ more) =
+  primStringEquality
+    (TextDefinition.name (UnitDefinitionEvidence.source source))
+    (UnitFunctionPremise.source-symbol target) and
+  UnitDefinitionEvidence.parameter-count source ==
+    UnitFunctionPremise.parameters-related target and
+  same-string-sequence?
+    (UnitDefinitionEvidence.calls-in-order source)
+    (UnitFunctionPremise.source-calls target) and
+  length (UnitDefinitionEvidence.calls-in-order source) ==
+    UnitFunctionPremise.runtime-call-count target and
+  source-evidence-premises? rest more
+source-evidence-premises? _ _ = False
+
+
+;;; VI. Recheck the whole graph, not only the entry's reachable functions
+
+build-unit-prefix-certificate : Nat → UnitWordProgram →
+  Either UnitPrefixError UnitPrefixCertificate
+build-unit-prefix-certificate fuel original =
+  check-word-program fuel original
+    | Left error = Left (PrefixSourceRejected error)
+    | Right _ =
+        let sources = module-definitions
+             (UnitWordProgram.source-module original) in
+        let functions = UnitWordProgram.source-functions original in
+        make-prefix-evidence [] sources
+          | Left error = Left (PrefixExpressionRejected error)
+          | Right expressions =
+              if not (check-prefix-evidence [] sources expressions)
+              then Left (PrefixEvidenceReplayedDifferently "expression-tree")
+              else summarize-unit-graph [] functions
+                | Left error = Left (PrefixTargetRejected error)
+                | Right summaries =
+                    make-function-premises functions summaries
+                      | Left error = Left error
+                      | Right premises =
+                          if not (source-evidence-premises? expressions premises)
+                          then Left (PrefixCallLedgerDisagrees "all-source-calls")
+                          else Right (CheckedUnitPrefix
+                            (module-name (UnitWordProgram.source-module original))
+                            original expressions premises
+                            (prefix-evidence-calls expressions))
+
+
+;;; VII. A public record is never trusted without redoing its checks
+
+same-premise? : UnitFunctionPremise → UnitFunctionPremise → Bool
+same-premise? a b =
+  UnitFunctionPremise.source-global a ==
+    UnitFunctionPremise.source-global b and
+  primStringEquality (UnitFunctionPremise.source-symbol a)
+    (UnitFunctionPremise.source-symbol b) and
+  UnitFunctionPremise.parameters-related a ==
+    UnitFunctionPremise.parameters-related b and
+  same-string-sequence?
+    (UnitFunctionPremise.source-calls a)
+    (UnitFunctionPremise.source-calls b) and
+  UnitFunctionPremise.runtime-call-count a ==
+    UnitFunctionPremise.runtime-call-count b and
+  UnitFunctionPremise.runtime-local-count a ==
+    UnitFunctionPremise.runtime-local-count b
+
+same-premises? : List UnitFunctionPremise → List UnitFunctionPremise → Bool
+same-premises? [] [] = True
+same-premises? (first ∷ rest) (other ∷ more) =
+  same-premise? first other and same-premises? rest more
+same-premises? _ _ = False
+
+verify-unit-prefix-certificate : Nat → UnitPrefixCertificate →
+  Either UnitPrefixError ()
+verify-unit-prefix-certificate fuel candidate =
+  build-unit-prefix-certificate fuel
+    (UnitPrefixCertificate.input-program candidate)
+    | Left error = Left error
+    | Right expected =
+        if not (primStringEquality
+                  (UnitPrefixCertificate.source-module-name candidate)
+                  (UnitPrefixCertificate.source-module-name expected) and
+                same-premises?
+                  (UnitPrefixCertificate.function-premises candidate)
+                  (UnitPrefixCertificate.function-premises expected) and
+                same-string-sequence?
+                  (UnitPrefixCertificate.prior-call-ledger candidate)
+                  (UnitPrefixCertificate.prior-call-ledger expected))
+        then Left (PrefixEvidenceReplayedDifferently "certificate-replay")
+        else if not (source-evidence-premises?
+                       (UnitPrefixCertificate.expression-trees candidate)
+                       (UnitPrefixCertificate.function-premises candidate))
+             then Left (PrefixEvidenceReplayedDifferently "untrusted-tree")
+             else Right ()
+
+
+;;; VIII. The remaining genuine metatheory is not expressed as Bool
+
+data UnitRefinementGoal :: Set
+  RelatedEnvironmentSubstitution : UnitRefinementGoal
+  UnitCoreEvaluationCanonical : UnitRefinementGoal
+  ParameterCasePreservesRepresentation : UnitRefinementGoal
+  GlobalDeltaReductionPreservesCalls : UnitRefinementGoal
+  SaturatedApplicationSimulatesHCall : UnitRefinementGoal
+  AbstractValueTransferSoundness : UnitRefinementGoal
+  CompilerPreservesTargetMachineState : UnitRefinementGoal
+  EntrySysVExitStatusCorrespondence : UnitRefinementGoal
+
+open-refinement-goals : List UnitRefinementGoal
+open-refinement-goals =
+  [ RelatedEnvironmentSubstitution
+  , UnitCoreEvaluationCanonical
+  , ParameterCasePreservesRepresentation
+  , GlobalDeltaReductionPreservesCalls
+  , SaturatedApplicationSimulatesHCall
+  , AbstractValueTransferSoundness
+  , CompilerPreservesTargetMachineState
+  , EntrySysVExitStatusCorrespondence
+  ]
+
+
+;;; IX. Real proof target (not claimed as an implemented term)
+|
+| Γ ⊢ e : Unit    RelatedEnv(ρs,ρt)    RelatedPrefix(Γ,Π)
+| -----------------------------------------------------
+| evalCore(Γ,e,ρs) ⇓ tt  ∧  evalHIR(Π,compile(e),ρt) ⇓ 0
+|
+| The induction is over the expression tree and source declaration prefix.
+| It must account for source evaluation order, fuel, and delta reduction.
+| The missing backend simulation then relates successful HIR observations
+| to concrete x86 instruction executions. A finite check cannot replace it.

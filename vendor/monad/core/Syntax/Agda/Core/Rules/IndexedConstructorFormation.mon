@@ -1,0 +1,175 @@
+;;; IndexedConstructorFormation.mon --- Proof-producing formation of GADT returns
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core indexed-family constructor-telescope strict-positivity
+
+;;; Commentary:
+
+ A constructor result is checked after EVERY preceding field binder has
+ been introduced. Its index arguments inhabit the family's dependent index
+ telescope, weakened into the constructor-field context. A recursive field
+ must be a direct application of the same family to family-free indices.
+
+ No GADT constructor receives trusted elimination authority merely because
+ these introduction obligations succeed. Indexed injectivity, coverage,
+ strict positivity beyond direct recursion and elimination preservation are
+ separately represented, not implicitly assumed.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Logic.Derivation.ContextMorphisms
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.IndexConstraints
+import Syntax.Agda.Core.Rules.InductiveFormation
+import Syntax.Agda.Core.Rules.IndexTyping
+import Syntax.Agda.Core.Rules.FamilySafety
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Rules.IndexedConstructorFormation where
+
+
+;;; I. A field is either ordinary or direct indexed recursion
+
+data IndexedFieldFormation :: Signature k → Nat → Context n →
+                              IndexTelescope n → Term n → Set
+  OrdinaryIndexedField :
+                         (fieldLevel : Level) →
+                         NoSelf family A → HasType Σ Γ A (U fieldLevel) →
+                         IndexedFieldFormation Σ family Γ Δ A
+  DirectIndexedField   :
+                         FamilyHead family A →
+                         CheckedIndices Σ Γ Δ xs →
+                         (A ≡ apply-spine (Global family) xs) →
+                         IndexedFieldFormation Σ family Γ Δ A
+
+| This structural spine construction is also used for the return type;
+| constructor identity is independent of how the application is printed.
+apply-spine : Term n → List (Term n) → Term n
+apply-spine head [] = head
+apply-spine head (x ∷ xs) = apply-spine (App head x) xs
+
+data IndexedFormationError :: Set
+  NegativeFieldOccurrence    : IndexedFormationError
+  UnsortedField              : DerivationError → IndexedFormationError
+  IncorrectFieldIndices      : IndexTypeError → IndexedFormationError
+  IncorrectResultIndices     : IndexTypeError → IndexedFormationError
+  IncorrectReturnFamily      : Nat → IndexedFormationError
+  InvalidConstructorQuantity : Nat → IndexedFormationError
+
+check-indexed-field : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                      (family : Nat) → (Γ : Context n) →
+                      (Δ : IndexTelescope n) → (A : Term n) →
+                      Either IndexedFormationError
+                        (IndexedFieldFormation Σ family Γ Δ A)
+check-indexed-field fuel checked family Γ Δ A =
+  prove-safe-field family A
+    | Nothing → Left NegativeFieldOccurrence
+    | Just (HigherRecursive _) → Left NegativeFieldOccurrence
+    | Just (NonRecursiveField absent) →
+        sort-proof fuel checked Γ A
+          | Left err → Left (UnsortedField err)
+          | Right (SortDone ℓ proof) →
+              Right (OrdinaryIndexedField ℓ absent proof)
+    | Just (DirectRecursive head) →
+        family-application family A
+          | Nothing → Left NegativeFieldOccurrence
+          | Just (AppliedFamily _ xs) →
+              check-index-arguments fuel checked Γ Δ xs
+                | Left err → Left (IncorrectFieldIndices err)
+                | Right arguments →
+                    same-scoped A (apply-spine (Global family) xs)
+                      | Just refl → Right (DirectIndexedField head arguments refl)
+                      | Nothing → Left NegativeFieldOccurrence
+
+
+;;; II. Indexed constructor return is checked in its field context
+
+data IndexedReturn :: Signature k → Nat → Context n →
+                      IndexTelescope n → Term n → Set
+  CheckedReturn :
+                  CheckedIndices Σ Γ Δ xs →
+                  IndexedReturn Σ family Γ Δ (apply-spine (Global family) xs)
+
+data IndexedConstructorFormation :: Signature k → Nat → Context n →
+                                    IndexTelescope n → Constructor n → Set
+  IndexedReturns :
+                   IndexedReturn Σ family Γ Δ target →
+                   IndexedConstructorFormation Σ family Γ Δ (Returns id name target)
+  IndexedTakes   :
+                   (parameter : Parameter n) →
+                   IndexedFieldFormation Σ family Γ Δ (parameter-type parameter) →
+                   IndexedConstructorFormation Σ family
+                     (Extend Γ (parameter-type parameter))
+                     (rename-indices (shift-renaming (identity-renaming n)) Δ) tail →
+                   IndexedConstructorFormation Σ family Γ Δ (Takes parameter tail)
+
+check-indexed-constructor : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                            (family : Nat) → (Γ : Context n) →
+                            (Δ : IndexTelescope n) →
+                            (ctor : Constructor n) →
+                            Either IndexedFormationError
+                              (IndexedConstructorFormation Σ family Γ Δ ctor)
+check-indexed-constructor fuel checked family Γ Δ (Returns id name target) =
+  family-application family target
+    | Nothing → Left (IncorrectReturnFamily id)
+    | Just (AppliedFamily _ xs) →
+        check-index-arguments fuel checked Γ Δ xs
+          | Left err → Left (IncorrectResultIndices err)
+          | Right proof →
+              same-scoped target (apply-spine (Global family) xs)
+                | Just refl → Right (IndexedReturns (CheckedReturn proof))
+                | Nothing → Left (IncorrectReturnFamily id)
+check-indexed-constructor fuel checked family Γ Δ (Takes p rest) =
+  parameter-quantity p
+    | Many →
+        check-indexed-field fuel checked family Γ Δ (parameter-type p)
+          | Left err → Left err
+          | Right field →
+              check-indexed-constructor fuel checked family
+                (Extend Γ (parameter-type p))
+                (rename-indices (shift-renaming
+                  (identity-renaming (context-length Γ))) Δ)
+                rest
+                  | Left err → Left err
+                  | Right body → Right (IndexedTakes p field body)
+    | _ → Left (InvalidConstructorQuantity (constructor-id rest))
+
+
+;;; III. Full constructor inventory: nothing silently omitted
+
+data IndexedConstructorInventory :: Signature k → Nat → Context n →
+                                    IndexTelescope n → List (Constructor n) → Set
+  InventoryEnd  : IndexedConstructorInventory Σ family Γ Δ []
+  InventoryCons : (constructor : Constructor n) →
+                  IndexedConstructorFormation Σ family Γ Δ constructor →
+                  IndexedConstructorInventory Σ family Γ Δ cs →
+                  IndexedConstructorInventory Σ family Γ Δ (constructor ∷ cs)
+
+check-indexed-inventory : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                          (family : Nat) → (Γ : Context n) →
+                          (Δ : IndexTelescope n) →
+                          (cs : List (Constructor n)) →
+                          Either IndexedFormationError
+                            (IndexedConstructorInventory Σ family Γ Δ cs)
+check-indexed-inventory fuel checked family Γ Δ [] = Right InventoryEnd
+check-indexed-inventory fuel checked family Γ Δ (c ∷ cs) =
+  check-indexed-constructor fuel checked family Γ Δ c
+    | Left err → Left err
+    | Right first →
+        check-indexed-inventory fuel checked family Γ Δ cs
+          | Left err → Left err
+          | Right rest → Right (InventoryCons c first rest)
+
+| The result certificate is indexed by the original constructors. It is
+| impossible to replace the inventory by a source-supplied list of names.

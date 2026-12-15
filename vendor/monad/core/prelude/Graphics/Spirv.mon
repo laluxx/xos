@@ -1,0 +1,366 @@
+;;; Spirv.mon --- pure, typed fragment expressions to Vulkan SPIR-V
+
+:author   Monad Core contributors
+:version  0.1.1
+:keywords graphics spirv shader vulkan ssa staged-computation
+
+;;; Commentary:
+
+ Graphics.Spirv is a small, *real* SPIR-V backend and a staging boundary.
+ Shader functions execute on the host ONLY TO CONSTRUCT a typed expression
+ tree; the generated instructions execute on the GPU. No GLSL strings and no
+ invocation of the host Monad evaluator from a Vulkan shader.
+
+ This first, deliberately narrow profile emits one Vulkan-compatible fragment
+ entry point (main), reading FragCoord.xy and writing a vec4 at location 0.
+ Arithmetic is scalar 32-bit floating-point; components are built with
+ OpCompositeConstruct. No pointers escape, no general loops, resource bindings,
+ user-defined control flow, or unsupported GPU effects are smuggled through.
+
+ Float constants are supplied as EXACT IEEE-754 binary32 words. Core's Float
+ representation is compiler-owned, so casting a Float to an integer would NOT
+ be a bitcast. A native, compiler-certified f32-bitcast/literal-lowering hook
+ can replace this explicit boundary later. The binary encoder is entirely
+ pure and returns words/bytes; the caller owns buffer lifetime at Vulkan's
+ vkCreateShaderModule boundary.
+
+ SPIR-V 1.3, Capability Shader, Logical addressing, GLSL450 memory model.
+ Result IDs are deterministic, densely allocated and bounded. Declarations
+ precede functions; function body uses SSA values. Compile errors are values.
+
+ The long-term compiler route is lowering typed Monad function IR/QTT effects
+ directly into this backend, NOT translating arbitrary native Monad functions
+ as though an ordinary host closure were GPU executable.
+
+;;; Code:
+
+import Sequence
+
+module Graphics.Spirv
+  [F32Expr RGBA FragmentResult SpirvError SpirvWords
+   literal-bits f32-zero f32-one f32-half f32-quarter
+   frag-x frag-y f32-add f32-sub f32-mul f32-div rgba
+   fragment compile-fragment fragment-ok? words-or error-or
+   spirv-bytes spirv-word-count]
+
+
+;;; Typed shader IR: one result type, F32; no implicit host Float conversion.
+
+data F32Expr
+  = F32Literal Int
+  | FragmentX
+  | FragmentY
+  | F32Add F32Expr F32Expr
+  | F32Sub F32Expr F32Expr
+  | F32Mul F32Expr F32Expr
+  | F32Div F32Expr F32Expr
+
+layout RGBA
+  [r :: F32Expr]
+  [g :: F32Expr]
+  [b :: F32Expr]
+  [a :: F32Expr]
+
+
+data FragmentResult
+  = SpirvError String
+  | SpirvWords [Int]
+
+
+;;; An internal immutable emitter state. Instructions retain *instruction*
+| boundaries until final serialization so the logical SPIR-V section order
+| is visible in the implementation.
+
+layout SpvConstant
+  [bits :: Int]
+  [identifier :: Int]
+
+layout SpvBuild
+  [next-id   :: Int]
+  [constants :: [Int]]
+  [body      :: [Int]]
+  [interned  :: [SpvConstant]]
+  [value-id  :: Int]
+
+
+method literal-bits :: Int -> F32Expr
+  bits -> F32Literal bits
+
+method f32-zero :: F32Expr
+  -> F32Literal 0x00000000
+
+method f32-one :: F32Expr
+  -> F32Literal 0x3f800000
+
+method f32-half :: F32Expr
+  -> F32Literal 0x3f000000
+
+method f32-quarter :: F32Expr
+  -> F32Literal 0x3e800000
+
+method frag-x :: F32Expr
+  -> FragmentX
+
+method frag-y :: F32Expr
+  -> FragmentY
+
+method f32-add :: F32Expr -> F32Expr -> F32Expr
+  x y -> F32Add x y
+
+method f32-sub :: F32Expr -> F32Expr -> F32Expr
+  x y -> F32Sub x y
+
+method f32-mul :: F32Expr -> F32Expr -> F32Expr
+  x y -> F32Mul x y
+
+method f32-div :: F32Expr -> F32Expr -> F32Expr
+  x y -> F32Div x y
+
+method rgba :: F32Expr -> F32Expr -> F32Expr -> F32Expr -> RGBA
+  r g b a -> RGBA r g b a
+
+
+;;; Word encoding and bounded preflight
+
+define spv-u32? :: Int -> Bool
+  value -> (value >= 0) and (value <= 0xffffffff)
+
+
+define spv-valid-literals? :: F32Expr -> Bool
+  [F32Literal bits] -> spv-u32? bits
+  [FragmentX]       -> True
+  [FragmentY]       -> True
+  [F32Add x y]      -> (spv-valid-literals? x) and (spv-valid-literals? y)
+  [F32Sub x y]      -> (spv-valid-literals? x) and (spv-valid-literals? y)
+  [F32Mul x y]      -> (spv-valid-literals? x) and (spv-valid-literals? y)
+  [F32Div x y]      -> (spv-valid-literals? x) and (spv-valid-literals? y)
+
+
+define spv-expr-cost :: F32Expr -> Int
+  [F32Literal _] -> 1
+  [FragmentX]       -> 2
+  [FragmentY]       -> 2
+  [F32Add x y]      -> 1 + (spv-expr-cost x) + (spv-expr-cost y)
+  [F32Sub x y]      -> 1 + (spv-expr-cost x) + (spv-expr-cost y)
+  [F32Mul x y]      -> 1 + (spv-expr-cost x) + (spv-expr-cost y)
+  [F32Div x y]      -> 1 + (spv-expr-cost x) + (spv-expr-cost y)
+
+
+define spv-color-cost :: RGBA -> Int
+  color -> (spv-expr-cost color.r) + (spv-expr-cost color.g) + (spv-expr-cost color.b) + (spv-expr-cost color.a)
+
+
+define spv-color-valid? :: RGBA -> Bool
+  color -> (spv-valid-literals? color.r) and (spv-valid-literals? color.g) and (spv-valid-literals? color.b) and (spv-valid-literals? color.a)
+
+
+| The first word is (word-count << 16) | opcode. No implicit bit
+| truncation: only the private, fixed SPIR-V grammar below calls this.
+
+define spv-instruction :: Int -> [Int] -> [Int]
+  opcode operands -> prepend (((count operands) + 1) * 65536 + opcode) operands
+
+
+define spv-find-constant :: Int -> [SpvConstant] -> Int
+  _ [] -> 0
+  bits [entry|rest]
+             | entry.bits = bits -> entry.identifier
+             | otherwise         -> spv-find-constant bits rest
+
+
+define spv-lower-literal :: Int -> SpvBuild -> SpvBuild
+  bits state | (spv-find-constant bits state.interned) > 0 ->
+    def value-id (spv-find-constant bits state.interned)
+    (SpvBuild state.next-id state.constants state.body state.interned value-id)
+  bits state ->
+    def next-id (state.next-id + 1)
+    def instruction (spv-instruction 43 (list 2 state.next-id bits))
+    def constants (append state.constants instruction)
+    def interned (prepend (SpvConstant bits state.next-id) state.interned)
+    (SpvBuild next-id constants state.body interned state.next-id)
+
+
+| Fixed IDs are reserved for the module's interface/types/function:
+|   1 void, 2 float, 3 vec4, 4 ptr(Output,vec4), 5 fn(void),
+|   6 ptr(Input,vec4), 7 output, 8 FragCoord, 9 main, 10 label.
+| Every computed SSA value begins at ID 11.
+
+define spv-lower-frag-component :: Int -> SpvBuild -> SpvBuild
+  component state ->
+    def vector-id state.next-id
+    def scalar-id (vector-id + 1)
+    def loaded (spv-instruction 61 (list 3 vector-id 8))
+    def extracted (spv-instruction 81 (list 2 scalar-id vector-id component))
+    def body (append state.body (append loaded extracted))
+    (SpvBuild (scalar-id + 1) state.constants body state.interned scalar-id)
+
+
+define spv-lower-binary :: Int -> F32Expr -> F32Expr -> SpvBuild -> SpvBuild
+  opcode left right state ->
+    def lhs (spv-lower left state)
+    def rhs (spv-lower right lhs)
+    def result-id rhs.next-id
+    def instruction (spv-instruction opcode (list 2 result-id lhs.value-id rhs.value-id))
+    def body (append rhs.body instruction)
+    (SpvBuild (result-id + 1) rhs.constants body rhs.interned result-id)
+
+
+define spv-lower :: F32Expr -> SpvBuild -> SpvBuild
+  [F32Literal bits] state -> spv-lower-literal bits state
+  [FragmentX] state -> spv-lower-frag-component 0 state
+  [FragmentY] state -> spv-lower-frag-component 1 state
+  [F32Add x y] state -> spv-lower-binary 129 x y state
+  [F32Sub x y] state -> spv-lower-binary 131 x y state
+  [F32Mul x y] state -> spv-lower-binary 133 x y state
+  [F32Div x y] state -> spv-lower-binary 136 x y state
+
+
+| Four channels are lowered in order. Constants are automatically interned.
+| Passing values as separate arguments avoids type-erased operand arrays.
+
+define spv-lower-color :: RGBA -> SpvBuild -> SpvBuild
+  color state ->
+    def r (spv-lower color.r state)
+    def g (spv-lower color.g r)
+    def b (spv-lower color.b g)
+    def a (spv-lower color.a b)
+    def result-id a.next-id
+    def composite (spv-instruction 80 (list 3 result-id r.value-id g.value-id b.value-id a.value-id))
+    def body (append a.body composite)
+    (SpvBuild (result-id + 1) a.constants body a.interned result-id)
+
+
+define spv-flatten-instructions :: [[Int]] -> [Int]
+  [] -> []
+  [instruction|rest] -> append instruction (spv-flatten-instructions rest)
+
+| SPIR-V v1.3 fixed pipeline. This grammar is intentionally closed: all
+| public operations lower to f32 scalar SSA, and only the fixed interface and
+| declarations below can affect Vulkan layout. If the subset expands, update
+| the independent source/word oracle and run spirv-val before release.
+| OpEntryPoint's `main` name consumes
+| two 32-bit words including the trailing NUL. Interface contains *both*
+| global variables (SPIR-V 1.3 Input/Output interface rule).
+
+define spv-preamble :: [[Int]]
+  '((spv-instruction 17 (list 1))
+    (spv-instruction 14 (list 0 1))
+    (spv-instruction 15 (list 4 9 0x6e69616d 0 7 8))
+    (spv-instruction 16 (list 9 7))
+    (spv-instruction 71 (list 7 30 0))
+    (spv-instruction 71 (list 8 11 15)))
+
+
+define spv-declarations :: [[Int]]
+  `((spv-instruction 19 (list 1))
+    (spv-instruction 22 (list 2 32))
+    (spv-instruction 23 (list 3 2 4))
+    (spv-instruction 32 (list 4 3 3))
+    (spv-instruction 33 (list 5 1))
+    (spv-instruction 32 (list 6 1 3))
+    (spv-instruction 59 (list 4 7 3))
+    (spv-instruction 59 (list 6 8 1)))
+
+
+define spv-function-start :: [[Int]]
+  '((spv-instruction 54 (list 1 9 0 5))
+    (spv-instruction 248 (list 10)))
+
+
+define spv-function-end :: Int -> [[Int]]
+  color-id -> '((spv-instruction 62  (list 7 color-id))
+                (spv-instruction 253 (list))
+                (spv-instruction 56  (list)))
+
+
+define spv-assemble :: SpvBuild -> [Int]
+  state ->
+    def preamble (spv-flatten-instructions spv-preamble)
+    def declarations (append preamble (spv-flatten-instructions spv-declarations))
+    def constants (append declarations state.constants)
+    def function-start (append constants (spv-flatten-instructions spv-function-start))
+    def body (append function-start state.body)
+    def sections (append body (spv-flatten-instructions (spv-function-end state.value-id)))
+    (append (list 0x07230203 0x00010300 0 state.next-id 0) sections)
+
+
+╭─ Emit Vulkan SPIR-V 1.3 words for a pure, f32-only fragment shader.
+method compile-fragment :: RGBA -> FragmentResult
+  color | not (spv-color-valid? color) -> SpirvError "invalid binary32 literal"
+  color | (spv-color-cost color) > 2048 -> SpirvError "shader expression budget exceeded"
+  color ->
+    def initial (SpvBuild 11 [] [] [] 0)
+    SpirvWords (spv-assemble (spv-lower-color color initial))
+
+╭─ Stage a typed Monad function over fragment coordinates into SPIR-V.
+method fragment :: (F32Expr -> F32Expr -> RGBA) -> FragmentResult
+  shader -> compile-fragment (shader frag-x frag-y)
+
+
+method fragment-ok? :: FragmentResult -> Bool
+  [SpirvWords _] -> True
+  [SpirvError _] -> False
+
+
+method words-or :: [Int] -> FragmentResult -> [Int]
+  _ [SpirvWords words] -> words
+  fallback [SpirvError _] -> fallback
+
+
+method error-or :: String -> FragmentResult -> String
+  fallback [SpirvWords _] -> fallback
+  _ [SpirvError message] -> message
+
+
+method spirv-word-count :: FragmentResult -> Int
+  result -> count (words-or [] result)
+
+
+| vkCreateShaderModule consumes owned, aligned U32 words. Files consume
+| bytes. Core's Int list is neither a contiguous U32 pointer nor a file.
+| Use prefix >>> consistently with Core's bit-operation conventions; always
+| serialize in explicit little-endian order, independent of host endian.
+
+define spv-word-bytes :: Int -> [Int]
+  word -> list
+    (word & 255)
+    ((>>> word 8) & 255)
+    ((>>> word 16) & 255)
+    ((>>> word 24) & 255)
+
+
+define spv-encode-bytes :: [Int] -> [Int]
+  [] -> []
+  [word|rest] -> append (spv-word-bytes word) (spv-encode-bytes rest)
+
+
+method spirv-bytes :: FragmentResult -> [Int]
+  result -> spv-encode-bytes (words-or [] result)
+
+
+| Core-native executable assertions; binary instructions are independently
+| checked by tests/spirv_reference.py when a Monad runner is available.
+
+define spv-test-fragment :: FragmentResult
+  fragment (lambda ([x : F32Expr] [y : F32Expr] -> RGBA)
+    (rgba (f32-div x (literal-bits 0x44800000))
+          (f32-div y (literal-bits 0x44800000))
+          (f32-add f32-quarter f32-quarter)
+          f32-one))
+
+
+tests
+  :profile:
+  assert-eq (fragment-ok? spv-test-fragment) True "shader function stages to SPIR-V"
+  assert-eq (take 2 (words-or [] spv-test-fragment)) (list 0x07230203 0x00010300) "SPIR-V 1.3 header"
+  assert-eq (count (spirv-bytes spv-test-fragment)) ((spirv-word-count spv-test-fragment) * 4) "binary32 word-to-byte serialization"
+  assert-eq (spv-word-bytes 0x07230203) (list 3 2 35 7) "SPIR-V little endian magic"
+  assert-eq (spv-word-bytes 0x80000000) (list 0 0 0 128) "high bit is encoded unsigned"
+  assert-eq (spv-word-bytes 0xffffffff) (list 255 255 255 255) "all bits encoded as bytes"
+  assert-eq (take 5 (words-or [] spv-test-fragment))
+    (list 0x07230203 0x00010300 0 22 0)
+    "known fixture header bound is stable"
+  assert-eq (fragment-ok? (compile-fragment (rgba (literal-bits -1) f32-zero f32-one f32-one))) False "invalid word fails closed"
+  assert-eq (fragment-ok? (compile-fragment (rgba (literal-bits 0x100000000) f32-zero f32-one f32-one))) False "overflow word fails closed"
+  assert-eq (spv-expr-cost (f32-add f32-one (f32-mul f32-quarter f32-half))) 5 "expression cost is structural"
+  :profile:

@@ -1,0 +1,297 @@
+;;; Obligation.mon --- Independently reconstructible local simulation duties
+
+:author Laluxx
+:version 0.17.0
+:keywords local refinement translation validation exact provenance obligation
+
+;;; Commentary:
+
+| Cycle 14 checks the machine instruction footprint and independent circuit
+| result. Cycle 13 interprets the existing symbolic machine under a word
+| valuation. This module joins those facts at exactly ONE instruction step.
+|
+| A checked local obligation is indexed at runtime by:
+|   - the unchanged instruction and valuation;
+|   - the old and new symbolic states;
+|   - the old and new concrete states;
+|   - the independently reconstructed ALU or memory write;
+|   - the required EFLAGS origin before and after the instruction.
+|
+| We deliberately rerun the original two interpreters. A candidate cannot
+| invent a successful successor, and a verifier cannot accept a result
+| solely because it has the expected type name. A successful check is
+| EVIDENCE ABOUT ONE CONFIGURATION only. Nothing in this file attempts to
+| produce a universal premise from a finite collection of checks.
+|
+| The error sum is discriminated so the compiler can tell semantic
+| disagreement from malformed input, undocumented flag clobbering, stale
+| witness data or a violation of the canonical footprint.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.Target.X64.ISA
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.Local.Arithmetic
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Footprint
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Obligation where
+
+
+;;; I. Every failed transition has a distinct diagnostic boundary
+
+data LocalFault :: Set
+  LocalInvalidInitialState : LocalFault
+  LocalUnrepresentableInitial : DenotationError → LocalFault
+  LocalUnrelatedInitial : LocalFault
+  LocalSymbolicError : StepError → LocalFault
+  LocalConcreteError : ConcreteError → LocalFault
+  LocalAlgebraError : AlgebraError → LocalFault
+  LocalFrameMismatch : LocalFault
+  LocalFlagProvenance : OriginFault → LocalFault
+  LocalResultUnrepresentable : DenotationError → LocalFault
+  LocalResultMismatch : LocalFault
+  LocalClaimedSourceMismatch : LocalFault
+  LocalClaimedTargetMismatch : LocalFault
+  LocalClaimedInstructionMismatch : LocalFault
+  LocalClaimedWordMismatch : LocalFault
+  LocalClaimedFlagMismatch : LocalFault
+  LocalClaimedProfileMismatch : LocalFault
+  LocalMissingWitness : Nat → LocalFault
+  LocalUnexpectedWitness : Nat → LocalFault
+  LocalUnsupportedFrameInstruction : Instruction → LocalFault
+
+
+;;; II. Local evidence is indexed by data, not a Boolean success marker
+
+data CheckedLocal :: Set
+  LocalSquare : Valuation → Instruction →
+                MachineState → ConcreteState →
+                MachineState → ConcreteState →
+                DataExpectation → InstructionEffect →
+                FlagOrigin → FlagOrigin → CheckedLocal
+
+local-valuation : CheckedLocal → Valuation
+local-valuation (LocalSquare rho _ _ _ _ _ _ _ _ _) = rho
+
+local-instruction : CheckedLocal → Instruction
+local-instruction (LocalSquare _ instruction _ _ _ _ _ _ _ _) = instruction
+
+local-before-symbolic : CheckedLocal → MachineState
+local-before-symbolic (LocalSquare _ _ symbolic _ _ _ _ _ _ _) = symbolic
+
+local-before-concrete : CheckedLocal → ConcreteState
+local-before-concrete (LocalSquare _ _ _ concrete _ _ _ _ _ _) = concrete
+
+local-after-symbolic : CheckedLocal → MachineState
+local-after-symbolic (LocalSquare _ _ _ _ symbolic _ _ _ _ _) = symbolic
+
+local-after-concrete : CheckedLocal → ConcreteState
+local-after-concrete (LocalSquare _ _ _ _ _ concrete _ _ _ _) = concrete
+
+local-expected-write : CheckedLocal → DataExpectation
+local-expected-write (LocalSquare _ _ _ _ _ _ expected _ _ _) = expected
+
+local-effect : CheckedLocal → InstructionEffect
+local-effect (LocalSquare _ _ _ _ _ _ _ effect _ _) = effect
+
+local-flag-before : CheckedLocal → FlagOrigin
+local-flag-before (LocalSquare _ _ _ _ _ _ _ _ origin _) = origin
+
+local-flag-after : CheckedLocal → FlagOrigin
+local-flag-after (LocalSquare _ _ _ _ _ _ _ _ _ origin) = origin
+
+
+;;; III. A stronger relation than "the return register happens to match"
+
+local-entry-related? : Valuation → MachineState → ConcreteState → Bool
+local-entry-related? rho symbolic concrete =
+  valid-concrete-state? concrete and state-related? rho symbolic concrete
+
+local-exit-related? : Valuation → MachineState → ConcreteState → Bool
+local-exit-related? rho symbolic concrete =
+  denote-state rho symbolic
+    | Left _ = False
+    | Right denotation = concrete-state-equal? denotation concrete
+
+check-origin-on-state : FlagOrigin → ConcreteState → Bool
+check-origin-on-state claimed state =
+  origin-equal? claimed (origin-of-knowledge (concrete-flags state))
+
+
+;;; IV. The concrete and symbolic interpreters are distinct authorities
+
+check-local : Valuation → Instruction → MachineState → ConcreteState →
+              Either LocalFault CheckedLocal
+check-local rho instruction beforeSymbolic beforeConcrete
+  | not (body-instruction? instruction) =
+      Left (LocalUnsupportedFrameInstruction instruction)
+  | not (valid-concrete-state? beforeConcrete) =
+      Left LocalInvalidInitialState
+  | not (local-entry-related? rho beforeSymbolic beforeConcrete) =
+      Left LocalUnrelatedInitial
+  | otherwise =
+      step-native instruction beforeSymbolic
+        | Left err = Left (LocalSymbolicError err)
+        | Right afterSymbolic =
+            concrete-step instruction beforeConcrete
+              | Left err = Left (LocalConcreteError err)
+              | Right afterConcrete =
+                  check-algebra instruction beforeConcrete afterConcrete
+                    | Left err = Left (LocalAlgebraError err)
+                    | Right expected
+                      | not (check-exact-frame instruction
+                               beforeConcrete afterConcrete) =
+                          Left LocalFrameMismatch
+                      | otherwise =
+                          local-exit-related? rho afterSymbolic afterConcrete
+                            | False = Left LocalResultMismatch
+                            | True =
+                                transfer-origin instruction
+                                  (origin-of-knowledge
+                                    (concrete-flags beforeConcrete))
+                                  | Left err = Left (LocalFlagProvenance err)
+                                  | Right origin =
+                                      check-origin-on-state origin afterConcrete
+                                        | False = Left LocalClaimedFlagMismatch
+                                        | True = Right
+                                            (LocalSquare rho instruction
+                                              beforeSymbolic beforeConcrete
+                                              afterSymbolic afterConcrete
+                                              expected
+                                              (instruction-effect instruction)
+                                              (origin-of-knowledge
+                                                (concrete-flags beforeConcrete))
+                                              origin)
+
+
+;;; V. Readback does not trust the witness it is asked to verify
+
+same-profile? : InstructionEffect → InstructionEffect → Bool
+same-profile? (BodyEffect a b c d f) (BodyEffect x y z w g) =
+  register-subset? a x and register-subset? x a and
+  register-subset? b y and register-subset? y b and
+  memory-subset? c z and memory-subset? z c and
+  memory-subset? d w and memory-subset? w d and
+  same-flag-effect? f g
+
+same-flag-effect? : FlagEffect → FlagEffect → Bool
+same-flag-effect? LeavesFlags LeavesFlags = True
+same-flag-effect? KillsFlags KillsFlags = True
+same-flag-effect? MakesComparison MakesComparison = True
+same-flag-effect? MakesTest MakesTest = True
+same-flag-effect? ReadsComparison ReadsComparison = True
+same-flag-effect? ReadsTest ReadsTest = True
+same-flag-effect? _ _ = False
+
+local-metadata-equal? : CheckedLocal → CheckedLocal → Bool
+local-metadata-equal? first second =
+  instruction=? (local-instruction first) (local-instruction second) and
+  expected-write-equal? (local-expected-write first)
+                        (local-expected-write second) and
+  same-profile? (local-effect first) (local-effect second) and
+  origin-equal? (local-flag-before first) (local-flag-before second) and
+  origin-equal? (local-flag-after first) (local-flag-after second)
+
+local-configurations-equal? : CheckedLocal → CheckedLocal → Bool
+local-configurations-equal? first second =
+  concrete-state-equal? (local-before-concrete first)
+                        (local-before-concrete second) and
+  concrete-state-equal? (local-after-concrete first)
+                        (local-after-concrete second) and
+  local-exit-related? (local-valuation first)
+    (local-after-symbolic first) (local-after-concrete second) and
+  local-entry-related? (local-valuation first)
+    (local-before-symbolic first) (local-before-concrete second)
+
+reverify-local : CheckedLocal → Either LocalFault CheckedLocal
+reverify-local proposal =
+  check-local (local-valuation proposal) (local-instruction proposal)
+    (local-before-symbolic proposal) (local-before-concrete proposal)
+    | Left fault = Left fault
+    | Right actual
+      | not (local-metadata-equal? actual proposal) =
+          Left LocalClaimedProfileMismatch
+      | not (local-configurations-equal? actual proposal) =
+          Left LocalClaimedTargetMismatch
+      | not (machine-states-equal? (local-after-symbolic actual)
+                                    (local-after-symbolic proposal)) =
+          Left LocalClaimedSourceMismatch
+      | otherwise = Right actual
+
+
+;;; VI. State equality is derived from old canonical expression trees
+
+machine-states-equal? : MachineState → MachineState → Bool
+machine-states-equal? (NativeState ra ma fa) (NativeState rb mb fb) =
+  symbolic-registers-equal? ra rb and
+  symbolic-memory-equal? ma mb and
+  symbolic-flags-equal? fa fb
+
+symbolic-registers-equal? : List (GPR, Meaning) →
+                            List (GPR, Meaning) → Bool
+symbolic-registers-equal? [] [] = True
+symbolic-registers-equal? ((name , value) ∷ rest)
+                          ((other , word) ∷ tail) =
+  register=? name other and meaning=? value word and
+  symbolic-registers-equal? rest tail
+symbolic-registers-equal? _ _ = False
+
+symbolic-memory-equal? : List (Memory, Meaning) →
+                         List (Memory, Meaning) → Bool
+symbolic-memory-equal? [] [] = True
+symbolic-memory-equal? ((name , value) ∷ rest)
+                       ((other , word) ∷ tail) =
+  memory=? name other and meaning=? value word and
+  symbolic-memory-equal? rest tail
+symbolic-memory-equal? _ _ = False
+
+symbolic-flags-equal? : SymbolicFlags → SymbolicFlags → Bool
+symbolic-flags-equal? FlagsUnavailable FlagsUnavailable = True
+symbolic-flags-equal? (ComparedWords a b) (ComparedWords c d) =
+  meaning=? a c and meaning=? b d
+symbolic-flags-equal? (TestedWord a) (TestedWord b) = meaning=? a b
+symbolic-flags-equal? _ _ = False
+
+
+;;; VII. Expose only the properties a downstream proof can actually use
+
+local-is-checked? : CheckedLocal → Bool
+local-is-checked? proposal =
+  reverify-local proposal
+    | Right _ = True
+    | Left _ = False
+
+local-data-preserved? : CheckedLocal → Bool
+local-data-preserved? proposal =
+  reverify-local proposal
+    | Left _ = False
+    | Right checked =
+        check-exact-frame (local-instruction checked)
+          (local-before-concrete checked) (local-after-concrete checked)
+
+local-concrete-progress? : CheckedLocal → Bool
+local-concrete-progress? checked =
+  concrete-step (local-instruction checked) (local-before-concrete checked)
+    | Right next = concrete-state-equal? next (local-after-concrete checked)
+    | Left _ = False
+
+local-symbolic-progress? : CheckedLocal → Bool
+local-symbolic-progress? checked =
+  step-native (local-instruction checked) (local-before-symbolic checked)
+    | Right next = machine-states-equal? next (local-after-symbolic checked)
+    | Left _ = False
+
+local-word-refinement? : CheckedLocal → Bool
+local-word-refinement? checked =
+  state-related? (local-valuation checked)
+    (local-after-symbolic checked) (local-after-concrete checked)
+
+;;; End of Obligation.mon

@@ -1,0 +1,584 @@
+;;; ABI.mon --- A checked System V AMD64 word-parameter calling boundary
+
+:author   Laluxx
+:version  0.3.0
+:keywords compiler x86-64 sysv abi physical-register frame parameters
+
+;;; Commentary:
+
+ The previous compiler cycles speak about abstract physical register names.
+ At the native boundary a name must resolve to exactly one architectural
+ register.  Registers are storage, not mathematical variables, and SysV
+ distinguishes caller-saved from callee-saved locations.  This first native
+ backend deliberately emits only leaf functions: no calls, no SIMD, no
+ aggregate arguments, no varargs, and no hidden heap or runtime ABI.
+
+ We do not assume that an arbitrary coloring bank fits the ISA.  Every name
+ must be mapped bijectively onto a permitted caller-saved general-purpose
+ register; RSP and RBP are never allocatable.  The reserved scratch views
+ cannot alias any persistent value.  Restricting this slice to caller-saved
+ registers lets us implement complete prologues without silently omitting
+ callee-save restoration; later cycles may extend the profile.
+
+ Parameters have a different ownership rule.  At entry the first six integer
+ arguments inhabit RDI, RSI, RDX, RCX, R8, R9; additional arguments inhabit
+ incoming stack slots.  Those locations can be overwritten during program
+ execution.  We therefore snapshot *every* argument to its own immutable
+ frame location before the first allocated basic block.  This gives the
+ source's `ReadParameter` its correct invariant meaning, even in loops.
+
+ Frame offsets use a retained RBP: spilled virtual slot i is located at
+ -(8*(i+1)); parameter j is located at -(8*(spill-count+j+1)).
+ The frame reserves sixteen-byte-aligned storage; after push rbp, subtracting
+ the aligned frame maintains SysV call-boundary alignment.  Incoming stack
+ arguments start at [rbp+16].  No red-zone assumption is made.
+
+ ISA and integer semantics are separate proof obligations.  Although this
+ backend uses 64-bit integer registers, `Int` in the SSA is unbounded.  Its
+ arithmetic is *not* silently declared equivalent to 64-bit wraparound.
+ Native admission therefore carries a word-semantics precondition; this
+ module only establishes storage and calling-convention facts.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Compiler.SSA.Graph
+import Compiler.IR.Machine
+import Compiler.IR.Names
+
+module Compiler.X64.ABI where
+
+
+;;; I. Architectural register identity
+
+data GPR :: Set
+  RAX : GPR
+  RCX : GPR
+  RDX : GPR
+  RBX : GPR
+  RSP : GPR
+  RBP : GPR
+  RSI : GPR
+  RDI : GPR
+  R8  : GPR
+  R9  : GPR
+  R10 : GPR
+  R11 : GPR
+  R12 : GPR
+  R13 : GPR
+  R14 : GPR
+  R15 : GPR
+
+register-code : GPR → Nat
+register-code RAX = Z
+register-code RCX = S Z
+register-code RDX = S (register-code RCX)
+register-code RBX = S (register-code RDX)
+register-code RSP = S (register-code RBX)
+register-code RBP = S (register-code RSP)
+register-code RSI = S (register-code RBP)
+register-code RDI = S (register-code RSI)
+register-code R8  = S (register-code RDI)
+register-code R9  = S (register-code R8)
+register-code R10 = S (register-code R9)
+register-code R11 = S (register-code R10)
+register-code R12 = S (register-code R11)
+register-code R13 = S (register-code R12)
+register-code R14 = S (register-code R13)
+register-code R15 = S (register-code R14)
+
+register=? : GPR → GPR → Bool
+register=? a b = _≡ᵇ_ (register-code a) (register-code b)
+
+register-list-equal? : List GPR → List GPR → Bool
+register-list-equal? [] [] = True
+register-list-equal? [a|as] [b|bs] =
+  (if (register=? a b) (register-list-equal? as bs) False)
+register-list-equal? _ _ = False
+
+register-member? : GPR → List GPR → Bool
+register-member? _ [] = False
+register-member? wanted [r|rest] =
+  (if (register=? wanted r) True (register-member? wanted rest))
+
+register-repeat : List GPR → Maybe GPR
+register-repeat [] = Nothing
+register-repeat [r|rest] =
+  register-repeat-result r rest (register-member? r rest)
+
+register-repeat-result : GPR → List GPR → Bool → Maybe GPR
+register-repeat-result r _ True = Just r
+register-repeat-result _ rest False = register-repeat rest
+
+is-caller-saved? : GPR → Bool
+is-caller-saved? RAX = True
+is-caller-saved? RCX = True
+is-caller-saved? RDX = True
+is-caller-saved? RSI = True
+is-caller-saved? RDI = True
+is-caller-saved? R8  = True
+is-caller-saved? R9  = True
+is-caller-saved? R10 = True
+is-caller-saved? R11 = True
+is-caller-saved? _   = False
+
+is-callee-saved? : GPR → Bool
+is-callee-saved? RBX = True
+is-callee-saved? RBP = True
+is-callee-saved? R12 = True
+is-callee-saved? R13 = True
+is-callee-saved? R14 = True
+is-callee-saved? R15 = True
+is-callee-saved? _ = False
+
+is-reserved? : GPR → Bool
+is-reserved? RSP = True
+is-reserved? RBP = True
+is-reserved? _ = False
+
+sysv-register-arguments : List GPR
+sysv-register-arguments = [RDI , RSI , RDX , RCX , R8 , R9]
+
+argument-register : Nat → Maybe GPR
+argument-register Z = Just RDI
+argument-register (S Z) = Just RSI
+argument-register (S (S Z)) = Just RDX
+argument-register (S (S (S Z))) = Just RCX
+argument-register (S (S (S (S Z)))) = Just R8
+argument-register (S (S (S (S (S Z))))) = Just R9
+argument-register _ = Nothing
+
+
+;;; II. Checked binding of nominal PhysId to architectural registers
+
+data RegisterBinding :: Set
+  BindPhysical : PhysId → GPR → RegisterBinding
+
+binding-id : RegisterBinding → PhysId
+binding-id (BindPhysical id _) = id
+
+binding-register : RegisterBinding → GPR
+binding-register (BindPhysical _ r) = r
+
+binding-ids : List RegisterBinding → List PhysId
+binding-ids [] = []
+binding-ids [(BindPhysical id _)|rest] = [id|binding-ids rest]
+
+binding-registers : List RegisterBinding → List GPR
+binding-registers [] = []
+binding-registers [(BindPhysical _ register)|rest] =
+  [register|binding-registers rest]
+
+resolve-physical : PhysId → List RegisterBinding → Maybe GPR
+resolve-physical _ [] = Nothing
+resolve-physical wanted [(BindPhysical id register)|rest] =
+  resolve-physical-result wanted register rest (_≡ᵇ_ wanted id)
+
+resolve-physical-result : PhysId → GPR → List RegisterBinding → Bool →
+                         Maybe GPR
+resolve-physical-result _ register _ True = Just register
+resolve-physical-result wanted _ rest False = resolve-physical wanted rest
+
+binding-has-only-volatile? : List RegisterBinding → Bool
+binding-has-only-volatile? [] = True
+binding-has-only-volatile? [(BindPhysical _ r)|rest] =
+  is-caller-saved? r and binding-has-only-volatile? rest
+
+all-bindings-covered? : List PhysId → List RegisterBinding → Bool
+all-bindings-covered? [] _ = True
+all-bindings-covered? [id|rest] bindings =
+  (_∧_ (_∈?_ id (binding-ids bindings))
+        (all-bindings-covered? rest bindings))
+
+data TargetError :: Set
+  AbstractBankInvalid : BankError → TargetError
+  DuplicatePhysicalBinding : PhysId → TargetError
+  DuplicateArchitecturalRegister : GPR → TargetError
+  MissingArchitecturalBinding : PhysId → TargetError
+  UnknownArchitecturalBinding : PhysId → TargetError
+  CalleeSavedWithoutRestore : GPR → TargetError
+  FramePointerUsedAsValue : GPR → TargetError
+  ScratchRegisterMissing : TargetError
+  ScratchRegistersOverlap : TargetError
+  FrameTooLarge : Nat → TargetError
+  DuplicateParameterName : ParamId → TargetError
+  ParameterHomeMissing : ParamId → TargetError
+  ParameterOutsideFrame : ParamId → TargetError
+
+find-nonvolatile : List RegisterBinding → Maybe GPR
+find-nonvolatile [] = Nothing
+find-nonvolatile (entry ∷ rest) = find-nonvolatile-entry entry rest
+
+find-nonvolatile-entry : RegisterBinding → List RegisterBinding →
+                         Maybe GPR
+find-nonvolatile-entry (BindPhysical _ r) rest =
+  find-nonvolatile-result r rest (not (is-caller-saved? r))
+find-nonvolatile-entry _ rest = find-nonvolatile rest
+
+find-nonvolatile-result : GPR → List RegisterBinding → Bool → Maybe GPR
+find-nonvolatile-result r _ True = Just r
+find-nonvolatile-result _ rest False = find-nonvolatile rest
+
+first-extra-binding : List PhysId → List RegisterBinding → Maybe PhysId
+first-extra-binding _ [] = Nothing
+first-extra-binding inventory (entry ∷ rest) =
+  first-extra-binding-result inventory entry rest
+    (not (_∈?_ (binding-id entry) inventory))
+
+first-extra-binding-result : List PhysId → RegisterBinding →
+                             List RegisterBinding → Bool → Maybe PhysId
+first-extra-binding-result _ entry _ True = Just (binding-id entry)
+first-extra-binding-result inventory _ rest False =
+  first-extra-binding inventory rest
+
+first-missing-binding : List PhysId → List RegisterBinding → Maybe PhysId
+first-missing-binding [] _ = Nothing
+first-missing-binding (id ∷ rest) bindings =
+  first-missing-binding-result id rest bindings
+    (not (_∈?_ id (binding-ids bindings)))
+
+first-missing-binding-result : PhysId → List PhysId →
+                              List RegisterBinding → Bool → Maybe PhysId
+first-missing-binding-result id _ _ True = Just id
+first-missing-binding-result _ rest bindings False =
+  first-missing-binding rest bindings
+
+validate-bindings : RegisterBank → List RegisterBinding →
+                    Either TargetError (List RegisterBinding)
+validate-bindings bank bindings =
+  check-bank bank
+    | Left err = Left (AbstractBankInvalid err)
+    | Right _ =
+        first-repeated (binding-ids bindings)
+          | Just id = Left (DuplicatePhysicalBinding id)
+          | Nothing =
+              register-repeat (binding-registers bindings)
+                | Just r = Left (DuplicateArchitecturalRegister r)
+                | Nothing =
+                    first-missing-binding (bank-allocatable-ids bank ++
+                                           bank-scratch-ids bank) bindings
+                      | Just id = Left (MissingArchitecturalBinding id)
+                      | Nothing =
+                          first-extra-binding
+                            (bank-allocatable-ids bank ++ bank-scratch-ids bank)
+                            bindings
+                            | Just id = Left (UnknownArchitecturalBinding id)
+                            | Nothing =
+                                find-nonvolatile bindings
+                                  | Just r = Left (CalleeSavedWithoutRestore r)
+                                  | Nothing = Right bindings
+
+
+;;; III. Byte-accurate frame plan
+
+type ByteOffset = Nat
+
+data ParameterHome :: Set
+  ParameterInFrame : ParamId → Nat → ParameterHome
+
+parameter-home-id : ParameterHome → ParamId
+parameter-home-id (ParameterInFrame id _) = id
+
+parameter-home-index : ParameterHome → Nat
+parameter-home-index (ParameterInFrame _ index) = index
+
+parameter-home-ids : List ParameterHome → List ParamId
+parameter-home-ids [] = []
+parameter-home-ids (home ∷ rest) =
+  [parameter-home-id home|parameter-home-ids rest]
+
+parameter-home-indices : List ParameterHome → List Nat
+parameter-home-indices [] = []
+parameter-home-indices (home ∷ rest) =
+  [parameter-home-index home|parameter-home-indices rest]
+
+find-parameter : ParamId → List ParameterHome → Maybe ParameterHome
+find-parameter _ [] = Nothing
+find-parameter wanted (home ∷ rest) =
+  find-parameter-result wanted home rest
+    (_≡ᵇ_ wanted (parameter-home-id home))
+
+find-parameter-result : ParamId → ParameterHome → List ParameterHome → Bool →
+                        Maybe ParameterHome
+find-parameter-result _ home _ True = Just home
+find-parameter-result wanted _ rest False = find-parameter wanted rest
+
+data FramePlan :: Set
+  NativeFrame : Nat → List ParameterHome → Nat → FramePlan
+
+frame-spills : FramePlan → Nat
+frame-spills (NativeFrame spills _ _) = spills
+
+frame-parameters : FramePlan → List ParameterHome
+frame-parameters (NativeFrame _ params _) = params
+
+frame-bytes : FramePlan → Nat
+frame-bytes (NativeFrame _ _ bytes) = bytes
+
+word-bytes : Nat
+word-bytes = S (S (S (S (S (S (S (S Z)))))))
+
+frame-slot-count : FramePlan → Nat
+frame-slot-count plan = (nat-add (frame-spills plan) (length (frame-parameters plan)))
+
+stack-byte-offset : SlotId → ByteOffset
+stack-byte-offset slot = nat-mul word-bytes (nat-add slot (S Z))
+
+parameter-byte-offset : FramePlan → ParamId → Maybe ByteOffset
+parameter-byte-offset plan name =
+  find-parameter name (frame-parameters plan)
+    | Nothing = Nothing
+    | Just (ParameterInFrame _ slot) = Just (stack-byte-offset slot)
+
+even-slot-count? : Nat → Bool
+even-slot-count? Z = True
+even-slot-count? (S Z) = False
+even-slot-count? (S (S rest)) = even-slot-count? rest
+
+align-slot-bytes : Nat → Nat
+align-slot-bytes slots =
+  align-slot-count slots (even-slot-count? slots)
+
+align-slot-count : Nat → Bool → Nat
+align-slot-count slots True = nat-mul slots word-bytes
+align-slot-count slots False =
+  (nat-mul (nat-add slots (S Z)) word-bytes)
+
+| The strict 2^31 frame bound is a concrete disp32/imm32 guarantee. Keep it
+| symbolic: constructing 2^31 as a unary Nat eagerly allocates billions of
+| successors during module initialization.
+| Large frames require a different addressing and stack-probe policy.
+double-natural : Nat → Nat
+double-natural value = nat-add value value
+
+power-two : Nat → Nat
+power-two Z = S Z
+power-two (S exponent) = double-natural (power-two exponent)
+
+four-natural : Nat
+four-natural = (S (S (S (S Z))))
+
+fifteen : Nat
+fifteen = (nat-sub (power-two four-natural) (S Z))
+
+max-frame-exponent : Nat
+max-frame-exponent = (nat-add fifteen (nat-add fifteen (S Z)))
+
+frame-bound-half : Nat → Nat
+frame-bound-half Z = Z
+frame-bound-half (S Z) = Z
+frame-bound-half (S (S rest)) = S (frame-bound-half rest)
+
+exceeds-power-of-two? : Nat → Nat → Bool
+exceeds-power-of-two? Z Z = False
+exceeds-power-of-two? Z (S _) = True
+exceeds-power-of-two? (S exponent) bytes =
+  exceeds-power-of-two? exponent (frame-bound-half bytes)
+
+frame-bytes-exceeds-limit? : Nat → Bool
+frame-bytes-exceeds-limit? bytes =
+  exceeds-power-of-two? max-frame-exponent bytes
+
+make-parameter-homes : Nat → List ParamId → List ParameterHome
+make-parameter-homes _ [] = []
+make-parameter-homes slot (parameter ∷ rest) =
+  [ParameterInFrame parameter slot|make-parameter-homes (nat-add slot (S Z)) rest]
+
+plan-frame : Nat → List ParamId → Either TargetError FramePlan
+plan-frame spills params =
+  plan-frame-duplicates spills params (first-repeated params)
+
+plan-frame-duplicates : Nat → List ParamId → Maybe ParamId →
+                        Either TargetError FramePlan
+plan-frame-duplicates _ _ (Just id) = Left (DuplicateParameterName id)
+plan-frame-duplicates spills params Nothing =
+  plan-frame-size spills params
+    (align-slot-bytes (nat-add spills (length params)))
+
+plan-frame-size : Nat → List ParamId → Nat →
+                  Either TargetError FramePlan
+plan-frame-size spills params bytes =
+  plan-frame-size-limit spills params bytes (frame-bytes-exceeds-limit? bytes)
+
+plan-frame-size-limit : Nat → List ParamId → Nat → Bool →
+                        Either TargetError FramePlan
+plan-frame-size-limit _ _ bytes True = Left (FrameTooLarge bytes)
+plan-frame-size-limit spills params bytes False =
+  Right (NativeFrame spills (make-parameter-homes spills params) bytes)
+
+rangeⁿ : Nat → List Nat
+rangeⁿ Z = []
+rangeⁿ (S n) = (rangeⁿ n) ++ [n]
+
+frame-spill-addresses : FramePlan → List ByteOffset
+frame-spill-addresses plan =
+  frame-slot-addresses (rangeⁿ (frame-spills plan))
+
+frame-slot-addresses : List SlotId → List ByteOffset
+frame-slot-addresses [] = []
+frame-slot-addresses (slot ∷ rest) =
+  [stack-byte-offset slot|frame-slot-addresses rest]
+
+frame-home-addresses : FramePlan → List ByteOffset
+frame-home-addresses plan =
+  frame-slot-addresses (parameter-home-indices (frame-parameters plan))
+
+valid-frame? : Nat → List ParamId → FramePlan → Bool
+valid-frame? spills params plan =
+  plan-frame spills params
+    | Left _ = False
+    | Right (NativeFrame expectedSpills expectedParams expectedBytes) =
+        (_∧_ (_≡ᵇ_ (frame-spills plan) expectedSpills)
+          (_∧_ (_≡ᵇ_ (frame-bytes plan) expectedBytes)
+                (parameter-homes-equal? (frame-parameters plan)
+                                        expectedParams)))
+
+parameter-homes-equal? : List ParameterHome → List ParameterHome → Bool
+parameter-homes-equal? [] [] = True
+parameter-homes-equal? [(ParameterInFrame a i)|xs] [(ParameterInFrame b j)|ys] =
+  (_∧_ (_≡ᵇ_ a b)
+        (_∧_ (_≡ᵇ_ i j) (parameter-homes-equal? xs ys)))
+parameter-homes-equal? _ _ = False
+
+
+;;; IV. Incoming parameter locations are disjoint from local frame slots
+
+data Incoming :: Set
+  IncomingRegister : GPR → Incoming
+  IncomingStack : Nat → Incoming
+
+incoming-at : Nat → Incoming
+incoming-at position =
+  argument-register position
+    | Just reg = IncomingRegister reg
+    | Nothing = IncomingStack (incoming-stack-offset position)
+
+incoming-stack-offset : Nat → Nat
+incoming-stack-offset position = nat-add (nat-add word-bytes word-bytes) (nat-mul word-bytes (nat-sub position (S (S (S (S (S (S Z))))))))
+
+position-of : ParamId → List ParamId → Maybe Nat
+position-of _ [] = Nothing
+position-of wanted [id|rest] =
+  position-of-entry wanted id rest (_≡ᵇ_ wanted id)
+
+position-of-entry : ParamId → ParamId → List ParamId → Bool → Maybe Nat
+position-of-entry _ _ _ True = Just Z
+position-of-entry wanted _ rest False =
+  position-of wanted rest
+
+incoming-parameter : ParamId → List ParamId → Maybe Incoming
+incoming-parameter parameter inventory =
+  position-of parameter inventory
+    | Nothing = Nothing
+    | Just index = Just (incoming-at index)
+
+parameter-position-in-frame : FramePlan → ParamId → Maybe Nat
+parameter-position-in-frame plan parameter =
+  find-parameter parameter (frame-parameters plan)
+    | Nothing = Nothing
+    | Just (ParameterInFrame _ index) = Just index
+
+incoming-registers : List ParamId → List GPR
+incoming-registers params =
+  incoming-registers-at Z params
+
+incoming-registers-at : Nat → List ParamId → List GPR
+incoming-registers-at _ [] = []
+incoming-registers-at index (_ ∷ rest) =
+  incoming-at index
+    | IncomingRegister reg -> [reg|incoming-registers-at (S index) rest]
+    | IncomingStack _ -> incoming-registers-at (S index) rest
+
+
+;;; V. A concrete and reproducible profile for native canaries
+
+physical-one : PhysId
+physical-one = S (Z)
+
+physical-two : PhysId
+physical-two = S physical-one
+
+physical-three : PhysId
+physical-three = S physical-two
+
+physical-four : PhysId
+physical-four = S physical-three
+
+physical-five : PhysId
+physical-five = S physical-four
+
+physical-six : PhysId
+physical-six = S physical-five
+
+amd64-word-bank : RegisterBank
+amd64-word-bank = (WordBank [RegisterView physical-one [physical-one], RegisterView physical-two [physical-two], RegisterView physical-three [physical-three], RegisterView physical-four [physical-four]] [RegisterView physical-five [physical-five], RegisterView physical-six [physical-six]])
+
+amd64-binding : List RegisterBinding
+amd64-binding = [BindPhysical physical-one RAX, BindPhysical physical-two RCX, BindPhysical physical-three RDX, BindPhysical physical-four RSI, BindPhysical physical-five R10, BindPhysical physical-six R11]
+
+native-profile-valid? : Bool
+native-profile-valid? = (match (validate-bindings amd64-word-bank amd64-binding) with | (Left _) -> False | (Right _) -> True)
+
+native-profile-valid-canary : Bool
+native-profile-valid-canary = native-profile-valid?
+
+profile-bank-canary : Bool
+profile-bank-canary = (match (check-bank amd64-word-bank) with | (Left _) -> False | (Right _) -> True)
+
+profile-physical-ids-canary : Bool
+profile-physical-ids-canary = (match (first-repeated (binding-ids amd64-binding)) with | (Nothing) -> True | (Just _) -> False)
+
+profile-registers-canary : Bool
+profile-registers-canary = (match (register-repeat (binding-registers amd64-binding)) with | (Nothing) -> True | (Just _) -> False)
+
+profile-register-order-canary : Bool
+profile-register-order-canary = register-list-equal? (binding-registers amd64-binding) [RAX, RCX, RDX, RSI, R10, R11]
+
+profile-complete-canary : Bool
+profile-complete-canary = (match (first-missing-binding (bank-allocatable-ids amd64-word-bank ++ bank-scratch-ids amd64-word-bank) amd64-binding) with | (Nothing) -> True | (Just _) -> False)
+
+profile-known-canary : Bool
+profile-known-canary = (match (first-extra-binding (bank-allocatable-ids amd64-word-bank ++ bank-scratch-ids amd64-word-bank) amd64-binding) with | (Nothing) -> True | (Just _) -> False)
+
+profile-volatile-canary : Bool
+profile-volatile-canary = (match (find-nonvolatile amd64-binding) with | (Nothing) -> True | (Just _) -> False)
+
+small-bound-below : Bool
+small-bound-below = exceeds-power-of-two? four-natural fifteen
+
+small-bound-at : Bool
+small-bound-at = exceeds-power-of-two? four-natural (S fifteen)
+
+
+tests
+  assert-eq small-bound-below False "the frame-size bound admits values below 2^4"
+  assert-eq small-bound-at True "the frame-size bound rejects 2^4 itself"
+  assert-eq profile-bank-canary True "the canonical register bank is well-formed"
+  assert-eq profile-physical-ids-canary True "the canonical profile binds each physical identifier once"
+  assert-eq (_≡ᵇ_ (register-code RAX) 0) True "RAX has architectural code zero"
+  assert-eq (_≡ᵇ_ (register-code RCX) 1) True "RCX has architectural code one"
+  assert-eq (_≡ᵇ_ (register-code RDX) 2) True "RDX has architectural code two"
+  assert-eq (_≡ᵇ_ (register-code RBX) 3) True "RBX has architectural code three"
+  assert-eq (_≡ᵇ_ (register-code RSP) 4) True "RSP has architectural code four"
+  assert-eq (_≡ᵇ_ (register-code RBP) 5) True "RBP has architectural code five"
+  assert-eq (_≡ᵇ_ (register-code RSI) 6) True "RSI has architectural code six"
+  assert-eq (_≡ᵇ_ (register-code RDI) 7) True "RDI has architectural code seven"
+  assert-eq (_≡ᵇ_ (register-code R8) 8) True "R8 has architectural code eight"
+  assert-eq (_≡ᵇ_ (register-code R9) 9) True "R9 has architectural code nine"
+  assert-eq (_≡ᵇ_ (register-code R10) 10) True "R10 has architectural code ten"
+  assert-eq (_≡ᵇ_ (register-code R11) 11) True "R11 has architectural code eleven"
+  assert-eq (_≡ᵇ_ (register-code R12) 12) True "R12 has architectural code twelve"
+  assert-eq (_≡ᵇ_ (register-code R13) 13) True "R13 has architectural code thirteen"
+  assert-eq (_≡ᵇ_ (register-code R14) 14) True "R14 has architectural code fourteen"
+  assert-eq (_≡ᵇ_ (register-code R15) 15) True "R15 has architectural code fifteen"
+  assert-eq profile-registers-canary True "the canonical profile binds distinct architectural registers"
+  assert-eq profile-register-order-canary True "binding projection preserves architectural register identities"
+  assert-eq profile-complete-canary True "every canonical bank register has a binding"
+  assert-eq profile-known-canary True "the canonical profile contains no out-of-bank binding"
+  assert-eq profile-volatile-canary True "the canonical profile uses only caller-saved registers"
+  assert-eq native-profile-valid-canary True "the canonical AMD64 register profile satisfies ABI validation"

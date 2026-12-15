@@ -1,0 +1,238 @@
+;;; FamilyAdmission.mon --- Proof-indexed staging of inductive families
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core self-host inductive signatures GADT nominal-admission
+
+;;; Commentary:
+
+ A checked constructor inventory needs distinct identities, strict
+ positivity, a well-formed parameter telescope, typed index returns and a
+ consistent global namespace. We implement the first two requirements
+ constructively. The result is a STAGED family, not kernel-authorized
+ inductive equality. The missing universe and constructor-return typing
+ premises remain explicit, with no unsafe coercion from a parser flag.
+
+ Stage is immutable: failure yields an error, never a partial registry.
+ A successful proposal is also distinct from a published constructor.
+ This is the natural place for the eventual mutaform compiler to consume
+ one first-class DataFamily and synthesize its syntax and typing rules.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Maybe
+import Data.Either
+import Builtin.List
+import Builtin.Unit
+import Builtin.String
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.IndexConstraints
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.SignatureMembership
+import Syntax.Agda.Core.Rules.FamilySafety
+
+module Syntax.Agda.Core.Checkers.FamilyAdmission where
+
+
+;;; I. Freshness is constructive and uniform for constructor origins
+
+data NotConstructor :: Nat → List (Constructor n) → Set
+  NotEmpty : NotConstructor id []
+  NotCons  : Apart id (constructor-id current) →
+             NotConstructor id rest →
+             NotConstructor id (current ∷ rest)
+
+not-constructor : (id : Nat) → (cs : List (Constructor n)) →
+                  Maybe (NotConstructor id cs)
+not-constructor _ [] = Just NotEmpty
+not-constructor id (c ∷ rest) =
+  flatMap (apart-nat id (constructor-id c))
+    (λ distinct →
+      flatMap (not-constructor id rest)
+        (λ others → Just (NotCons distinct others)))
+
+data UniqueConstructors :: List (Constructor n) → Set
+  EmptyConstructors : UniqueConstructors []
+  UniqueCons        : NotConstructor (constructor-id c) rest →
+                      UniqueConstructors rest → UniqueConstructors (c ∷ rest)
+
+unique-constructors : (cs : List (Constructor n)) →
+                      Maybe (UniqueConstructors cs)
+unique-constructors [] = Just EmptyConstructors
+unique-constructors (c ∷ rest) =
+  flatMap (not-constructor (constructor-id c) rest)
+    (λ first →
+      flatMap (unique-constructors rest)
+        (λ later → Just (UniqueCons first later)))
+
+
+;;; II. A family has safe positivity and distinct constructor members
+
+data StagedFamily :: DataFamily n → Set
+  StagedBody : SafeConstructors id cs → UniqueConstructors cs →
+               StagedFamily (DataBody id moduleId name level cs)
+  StagedBind : NoSelf (family-id rest) (parameter-type p) →
+               StagedFamily rest → StagedFamily (DataBind p rest)
+
+stage-family : (family : DataFamily n) → Maybe (StagedFamily family)
+stage-family (DataBody id moduleId name level cs) =
+  flatMap (prove-safe-constructors id cs)
+    (λ safe →
+      flatMap (unique-constructors cs)
+        (λ distinct → Just (StagedBody safe distinct)))
+stage-family (DataBind p rest) =
+  flatMap (decide-no-self (family-id rest) (parameter-type p))
+    (λ absent →
+      flatMap (stage-family rest)
+        (λ staged → Just (StagedBind absent staged)))
+
+| Projection back to ordinary occurrence evidence is total and preserves
+| the exact family term rather than recreating it from a name.
+staged-positive : StagedFamily family → SafeFamily family
+staged-positive (StagedBody safe distinct) = SafeData safe
+staged-positive (StagedBind independent rest) =
+  SafeParameter independent (staged-positive rest)
+
+
+;;; III. Immutable pending signature (not the trusted global signature)
+
+data PendingFamily :: Set
+  Proposed : (n : Nat) → (family : DataFamily n) →
+             StagedFamily family → PendingFamily
+
+pending-id : PendingFamily → Nat
+pending-id (Proposed _ family _) = family-id family
+
+pending-name : PendingFamily → String
+pending-name (Proposed _ family _) = family-name family
+
+constructor-ids : List (Constructor n) → List Nat
+constructor-ids [] = []
+constructor-ids (c ∷ cs) = constructor-id c ∷ constructor-ids cs
+
+family-constructor-ids : DataFamily n → List Nat
+family-constructor-ids (DataBind _ rest) = family-constructor-ids rest
+family-constructor-ids (DataBody _ _ _ _ cs) = constructor-ids cs
+
+pending-constructors : PendingFamily → List Nat
+pending-constructors (Proposed _ (DataBind _ rest) _) =
+  family-constructor-ids rest
+pending-constructors (Proposed _ (DataBody _ _ _ _ cs) _) = constructor-ids cs
+
+data PendingInductives :: Set
+  NoPending   : PendingInductives
+  MorePending : PendingInductives → PendingFamily → PendingInductives
+
+data StagingError :: Set
+  UnsafeOrUnsupportedOccurrence : Nat → StagingError
+  DuplicateFamilyOrigin         : Nat → StagingError
+  DuplicateConstructorOrigin    : Nat → StagingError
+  UnexpectedConstructorOrigin   : Nat → StagingError
+
+pending-contains : PendingInductives → Nat → Bool
+pending-contains NoPending _ = False
+pending-contains (MorePending prefix pending) id =
+  same-id (pending-id pending) id or pending-contains prefix id
+
+| Check that a constructor identifier is never reused by another family.
+contains-pending-constructor : PendingInductives → Nat → Bool
+contains-pending-constructor NoPending _ = False
+contains-pending-constructor (MorePending prefix pending) id =
+  contains-name id (pending-constructors pending) or
+  contains-pending-constructor prefix id
+
+| A family identity cannot impersonate an already proposed constructor
+| and a constructor identity cannot impersonate a family.
+check-pending-ids : PendingInductives → Nat → List Nat →
+                    Either StagingError Builtin.Unit.Unit
+check-pending-ids pending family [] = Right Builtin.Unit.tt
+check-pending-ids pending family (id ∷ rest) =
+  if same-id family id then Left (DuplicateConstructorOrigin id)
+  else if pending-contains pending id or contains-pending-constructor pending id
+       then Left (DuplicateConstructorOrigin id)
+       else check-pending-ids pending family rest
+
+stage-after-constructor-check : PendingInductives → (n : Nat) →
+                                (family : DataFamily n) →
+                                StagedFamily family → Nat →
+                                Either StagingError Builtin.Unit.Unit →
+                                Either StagingError PendingInductives
+stage-after-constructor-check pending n family proof id (Left err) =
+  Left err
+stage-after-constructor-check pending n family proof id (Right _) =
+  Right (MorePending pending (Proposed n family proof))
+
+stage-if-family-duplicate : PendingInductives → (n : Nat) →
+                            (family : DataFamily n) →
+                            StagedFamily family → Nat → Bool →
+                            Either StagingError PendingInductives
+stage-if-family-duplicate pending n family proof id True =
+  Left (DuplicateFamilyOrigin id)
+stage-if-family-duplicate pending n family proof id False =
+  stage-after-constructor-check pending n family proof id
+    (check-pending-ids pending id
+      (pending-constructors (Proposed n family proof)))
+
+stage-into-classified : PendingInductives → (n : Nat) →
+                        (family : DataFamily n) →
+                        Maybe (StagedFamily family) →
+                        Either StagingError PendingInductives
+stage-into-classified pending n family Nothing =
+  Left (UnsafeOrUnsupportedOccurrence (family-id family))
+stage-into-classified pending n family (Just proof) =
+  stage-if-family-duplicate pending n family proof (family-id family)
+    (pending-contains pending (family-id family) or
+      contains-pending-constructor pending (family-id family))
+
+stage-into : PendingInductives → (n : Nat) → (family : DataFamily n) →
+             Either StagingError PendingInductives
+stage-into pending n family =
+  stage-into-classified pending n family (stage-family family)
+
+| Local let desugaring must shift every enclosing dependent binder in its
+| body; otherwise this `pending` reference is mistaken for the Nat parameter.
+let-scope-canary : PendingInductives → (n : Nat) →
+                   (family : DataFamily n) → PendingInductives
+let-scope-canary pending n family =
+  (let [identity (family-id family)] pending)
+
+| Atomic staging: only the fully reconstructed last result is returned.
+| There is no mutable environment or unchecked escape into CheckedSignature.
+data FamilyRequest :: Set
+  ProposeFamily : (n : Nat) → DataFamily n → FamilyRequest
+
+stage-families-after-admission : List FamilyRequest →
+                                 Either StagingError PendingInductives →
+                                 Either StagingError PendingInductives
+stage-families-after-admission _ (Left err) = Left err
+stage-families-after-admission rest (Right staged) =
+  stage-families staged rest
+
+stage-families : PendingInductives → List FamilyRequest →
+                 Either StagingError PendingInductives
+stage-families pending [] = Right pending
+stage-families pending (ProposeFamily n family ∷ rest) =
+  stage-families-after-admission rest (stage-into pending n family)
+
+
+;;; IV. The missing proof is itself expressed by a typed declaration
+
+| Universe, constructor-target, and parameter sort derivations are not
+| inferred from the success of stage-family. This index records the exact
+| remaining evidence required to lift a proposal to a kernel family.
+data FamilyAdmissionObligation :: PendingFamily → Set
+  NeedsKernelProof : (checked : CheckedSignature Σ) →
+                     (familyType : Term 0) →
+                     HasType Σ Empty familyType (U ℓ) →
+                     FamilyAdmissionObligation (Proposed n family safety)
+
+| The kernel must additionally establish that the declaration of the
+| family itself (not a transparent ordinary definition) extends its trusted
+| signature, together with typed constructors and disjointness. At present
+| no transition from FamilyAdmissionObligation to CheckedDisjointness exists.

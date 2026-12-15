@@ -1,0 +1,183 @@
+;;; Domain.mon --- The finite-height domain of conditional word propagation
+
+:author   Laluxx
+:version  0.23.0
+:keywords compiler abstract interpretation flat lattice word semantics
+
+;;; Commentary:
+
+ The abstract value of a definition is either absent (no execution has
+ supplied a value), one exact signed spelling of a 64-bit word, or varying.
+ Absent is not a source-language undefined value. Varying is not a trap.
+
+                  varying
+                 /   |   \
+                0    1   ...
+                 \   |   /
+                   absent
+
+ The order has height two regardless of the word width. Join is therefore
+ inflationary and a definition changes at most twice. Signed spellings
+ provide a unique literal for each bit pattern, including unsigned words
+ with their high bit set. The original typed context is always preserved.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.EffectSSA
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Refinement
+import Compiler.Support.NatSet
+
+module Compiler.Analysis.Constant.Domain where
+
+
+;;; I. A flat lattice, with a unique spelling of each constant
+
+data ConstantFact :: Set
+  Absent : ConstantFact
+  Exact : Int → ConstantFact
+  Varying : ConstantFact
+
+
+fact-equal? : ConstantFact → ConstantFact → Bool
+fact-equal? Absent Absent = True
+fact-equal? Varying Varying = True
+fact-equal? (Exact a) (Exact b) = integer-equal a b
+fact-equal? _ _ = False
+
+
+join-fact : ConstantFact → ConstantFact → ConstantFact
+join-fact Absent right = right
+join-fact left Absent = left
+join-fact (Exact a) (Exact b) =
+  integer-equal a b
+    | True = Exact a
+    | False = Varying
+join-fact _ _ = Varying
+
+
+fact-present? : ConstantFact → Bool
+fact-present? Absent = False
+fact-present? _ = True
+
+
+;;; II. A sparse finite map; absent entries need no storage
+
+data ConstantEntry :: Set
+  FactAt : ValueId → ConstantFact → ConstantEntry
+
+
+lookup-fact : ValueId → List ConstantEntry → ConstantFact
+lookup-fact _ [] = Absent
+lookup-fact wanted (FactAt name fact ∷ rest) =
+  nat-equal? wanted name
+    | True = fact
+    | False = lookup-fact wanted rest
+
+
+raise-fact : ValueId → ConstantFact → List ConstantEntry → List ConstantEntry
+raise-fact _ Absent entries = entries
+raise-fact name fact [] = [FactAt name fact]
+raise-fact name fact (FactAt other old ∷ rest) =
+  nat-equal? name other
+    | True = FactAt name (join-fact old fact) ∷ rest
+    | False = FactAt other old ∷ raise-fact name fact rest
+
+
+merge-facts : List ConstantEntry → List ConstantEntry → List ConstantEntry
+merge-facts accumulated [] = accumulated
+merge-facts accumulated (FactAt name fact ∷ rest) =
+  merge-facts (raise-fact name fact accumulated) rest
+
+
+changed-facts : List ConstantEntry → List ConstantEntry → List ValueId
+changed-facts _ [] = []
+changed-facts before (FactAt name fact ∷ rest) =
+  fact-equal? (lookup-fact name before) fact
+    | True = changed-facts before rest
+    | False = insertⁿ name (changed-facts before rest)
+
+
+facts-equal? : List ConstantEntry → List ConstantEntry → Bool
+facts-equal? a b =
+  and (set=? (changed-facts a b) []) (set=? (changed-facts b a) [])
+
+
+atom-fact : List ConstantEntry → RuntimeAtom → ConstantFact
+atom-fact facts (LocalAtom name) = lookup-fact name facts
+atom-fact _ (ParamAtom _) = Varying
+atom-fact _ (LiteralAtom value) = Exact value
+
+
+atom-facts : List ConstantEntry → List RuntimeAtom → List ConstantFact
+atom-facts _ [] = []
+atom-facts facts (atom ∷ rest) = atom-fact facts atom ∷ atom-facts facts rest
+
+
+;;; III. Transfer of a typed primitive uses the existing dual semantics
+
+| Failure to evaluate is a loss of precision, never permission to delete a
+| potentially effectful or trapping computation. The strict lifting waits
+| for ALL operands to be present, even when one is already varying.
+all-present? : List ConstantFact → Bool
+all-present? [] = True
+all-present? (fact ∷ rest) = fact-present? fact and all-present? rest
+
+
+constant-words : List RuntimeType → List ConstantFact → Maybe (List TypedWord)
+constant-words [] [] = Just []
+constant-words (kind ∷ kinds) (Exact number ∷ rest) =
+  check-word-literal kind number
+    | Left _ = Nothing
+    | Right word =
+        constant-words kinds rest
+          | Nothing = Nothing
+          | Just words = Just (word ∷ words)
+constant-words _ _ = Nothing
+
+
+literal-result : RuntimeType → TypedWord → ConstantFact
+literal-result kind word =
+  word-signed-int (typed-bits word)
+    | number =
+        literal-admitted? kind number
+          | True = Exact number
+          | False = Varying
+
+
+checked-constant : RuntimeType → Operation → List TypedWord → ConstantFact
+checked-constant kind operation words =
+  check-primitive-step kind operation words
+    | Left _ = Varying
+    | Right checked = literal-result kind (checked-result checked)
+
+
+constant-application : RuntimeType → Operation → List ConstantFact → ConstantFact
+constant-application kind operation operands =
+  all-present? operands
+    | False = Absent
+    | True =
+        primitive-signature kind operation
+          | Nothing = Varying
+          | Just signature =
+              constant-words (signature-arguments signature) operands
+                | Nothing = Varying
+                | Just words = checked-constant kind operation words
+
+
+instruction-fact : List ConstantEntry → RuntimeInstruction → ConstantFact
+instruction-fact facts (HPrimitive binder operation args) =
+  constant-application (binder-representation binder) operation (atom-facts facts args)
+instruction-fact _ (HCall _ _ _) = Varying

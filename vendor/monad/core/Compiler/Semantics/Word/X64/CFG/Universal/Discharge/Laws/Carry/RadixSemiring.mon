@@ -1,0 +1,252 @@
+;;; RadixSemiring.mon --- Constructive arithmetic for the carry induction
+
+:author Laluxx
+:version 0.20.0
+:keywords compiler Nat semiring radix two calculation identity proof
+
+;;; Commentary:
+
+| A one-bit adder identity is not an n-bit theorem.  The missing step is
+| an ordinary but essential semiring calculation: take the head-bit law,
+| multiply the tail invariant by two, combine them, and account for the
+| weight of the carry leaving the final bit.
+|
+| This file gives the actual Nat equality derivation in small reusable
+| pieces.  All multiplication is the existing Peano Builtin.Nat._*_;
+| no ring axiom, field axiom, SMT oracle, or trusted tactic is introduced.
+|
+| In particular, the elementary distributivity proof below recurses on
+| its left argument.  The result is used to establish
+|
+|     (2 × p) × q = 2 × (p × q)
+|
+| without assuming an unproven general multiplication associativity.
+| This directly supplies the final 2^n carry weight in the ripple theorem.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Data.Bool
+import Builtin.Equality
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.NatAlgebra
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.RadixSemiring where
+
+
+;;; I. Reuse the original constructive addition laws
+
+radix-add-assoc : (a : Nat) → (b : Nat) → (c : Nat) →
+  (((a + b) + c) ≡ (a + (b + c)))
+radix-add-assoc a b c = nat-plus-associative a b c
+
+radix-add-comm : (a : Nat) → (b : Nat) → ((a + b) ≡ (b + a))
+radix-add-comm a b = nat-plus-commutative a b
+
+radix-add-swap : (a : Nat) → (b : Nat) → (c : Nat) →
+  (((a + b) + c) ≡ ((a + c) + b))
+radix-add-swap a b c = nat-plus-swap-middle a b c
+
+radix-add-rotate : (a : Nat) → (b : Nat) → (c : Nat) →
+  ((a + (b + c)) ≡ (b + (a + c)))
+radix-add-rotate a b c = nat-plus-rotate a b c
+
+
+;;; II. The pairwise interleaving identity
+
+radix-interleave : (a : Nat) → (x : Nat) → (b : Nat) → (y : Nat) →
+  (((a + x) + (b + y)) ≡ ((a + b) + (x + y)))
+radix-interleave a x b y =
+  trans (nat-plus-associative a x (b + y))
+    (trans (cong (λ t → a + t)
+                   (sym (nat-plus-associative x b y)))
+      (trans (cong (λ t → a + (t + y))
+                     (nat-plus-commutative x b))
+        (trans (cong (λ t → a + t)
+                       (nat-plus-associative b x y))
+          (sym (nat-plus-associative a b (x + y))))))
+
+radix-interleave-symmetric : (a : Nat) → (b : Nat) → (x : Nat) → (y : Nat) →
+  (((a + b) + (x + y)) ≡ ((a + x) + (b + y)))
+radix-interleave-symmetric a b x y =
+  sym (radix-interleave a x b y)
+
+radix-interleave-zero : (a : Nat) → (b : Nat) →
+  (((a + 0) + (b + 0)) ≡ ((a + b) + (0 + 0)))
+radix-interleave-zero a b =
+  radix-interleave a 0 b 0
+
+
+;;; III. Multiplication by two and its distributivity
+
+radix-product : Nat → Nat → Nat
+radix-product left right = left * right
+
+radix-double : Nat → Nat
+radix-double n = radix-product (S (S Z)) n
+
+radix-twice-add : (a : Nat) → (b : Nat) →
+  (((S (S Z)) * (a + b)) ≡
+    (((S (S Z)) * a) + ((S (S Z)) * b)))
+radix-twice-add a b = nat-two-distributes a b
+
+radix-twice-commutes : (a : Nat) → (b : Nat) →
+  ((((S (S Z)) * a) + ((S (S Z)) * b)) ≡
+   (((S (S Z)) * b) + ((S (S Z)) * a)))
+radix-twice-commutes a b =
+  nat-plus-commutative (radix-double a) (radix-double b)
+
+radix-twice-swap : (a : Nat) → (b : Nat) →
+  (((a + a) + (b + b)) ≡ ((b + a) + (b + a)))
+radix-twice-swap a b =
+  nat-plus-commutative (a + a) (b + b)
+
+nat-two-commutes : (a : Nat) → (b : Nat) →
+  ((((S (S Z)) * a) + ((S (S Z)) * b)) ≡
+   (((S (S Z)) * b) + ((S (S Z)) * a)))
+nat-two-commutes a b = radix-twice-commutes a b
+
+
+;;; IV. Left distributivity for structural multiplication
+
+radix-times-add-left : (a : Nat) → (b : Nat) → (c : Nat) →
+  (((a + b) * c) ≡ ((a * c) + (b * c)))
+radix-times-add-left Z b c = refl
+radix-times-add-left (S a) b c =
+  trans (cong (λ rest → c + rest)
+               (radix-times-add-left a b c))
+        (sym (nat-plus-associative c (a * c) (b * c)))
+
+radix-double-product : (p : Nat) → (q : Nat) →
+  ((((S (S Z)) * p) * q) ≡ ((S (S Z)) * (radix-product p q)))
+radix-double-product p q =
+  trans (cong (λ x → x * q) (nat-two-times p))
+    (trans (radix-times-add-left p p q)
+      (sym (nat-two-times (radix-product p q))))
+
+radix-double-product-reverse : (p : Nat) → (q : Nat) →
+  (((S (S Z)) * (radix-product p q)) ≡ (((S (S Z)) * p) * q))
+radix-double-product-reverse p q =
+  sym (radix-double-product p q)
+
+
+;;; V. Head/tail rebracketing for the binary numeral interpretation
+
+radix-group-heads :
+  (a : Nat) → (b : Nat) → (c : Nat) → (x : Nat) → (y : Nat) →
+  ((((a + ((S (S Z)) * x)) + (b + ((S (S Z)) * y))) + c) ≡
+   (((a + b) + c) + ((S (S Z)) * (x + y))))
+radix-group-heads a b c x y =
+  trans (cong (λ result → result + c)
+               (radix-interleave a (radix-double x) b (radix-double y)))
+    (trans (nat-plus-swap-middle (a + b)
+                                 (radix-double x + radix-double y) c)
+      (cong (λ result → ((a + b) + c) + result)
+            (sym (nat-two-distributes x y))))
+
+radix-merge-carry : (s : Nat) → (k : Nat) → (u : Nat) →
+  (((s + ((S (S Z)) * k)) + ((S (S Z)) * u)) ≡
+   (s + ((S (S Z)) * (u + k))))
+radix-merge-carry s k u =
+  trans (nat-plus-associative s (radix-double k) (radix-double u))
+    (trans (cong (λ x → s + x)
+                   (sym (nat-two-distributes k u)))
+      (cong (λ x → s + radix-double x)
+            (nat-plus-commutative k u)))
+
+radix-distribute-carry : (s : Nat) → (z : Nat) → (q : Nat) →
+  ((s + ((S (S Z)) * (z + q))) ≡
+   ((s + ((S (S Z)) * z)) + ((S (S Z)) * q)))
+radix-distribute-carry s z q =
+  trans (cong (λ t → s + t) (nat-two-distributes z q))
+        (sym (nat-plus-associative s (radix-double z) (radix-double q)))
+
+
+;;; VI. The central fusion step, parameterized by the two REAL proofs
+
+radix-fusion :
+  (a : Nat) → (b : Nat) → (c : Nat) → (s : Nat) → (k : Nat) →
+  (x : Nat) → (y : Nat) → (z : Nat) → (q : Nat) →
+  (((a + b) + c) ≡ (s + ((S (S Z)) * k))) →
+  (((x + y) + k) ≡ (z + q)) →
+  ((((a + ((S (S Z)) * x)) + (b + ((S (S Z)) * y))) + c) ≡
+   ((s + ((S (S Z)) * z)) + ((S (S Z)) * q)))
+radix-fusion a b c s k x y z q bitLaw tailLaw =
+  trans (radix-group-heads a b c x y)
+    (trans (cong (λ n → n + radix-double (x + y)) bitLaw)
+      (trans (radix-merge-carry s k (x + y))
+        (trans (cong (λ n → s + radix-double n) tailLaw)
+          (radix-distribute-carry s z q))))
+
+radix-fusion-backwards :
+  (a : Nat) → (b : Nat) → (c : Nat) → (s : Nat) → (k : Nat) →
+  (x : Nat) → (y : Nat) → (z : Nat) → (q : Nat) →
+  (((a + b) + c) ≡ (s + ((S (S Z)) * k))) →
+  (((x + y) + k) ≡ (z + q)) →
+  (((s + ((S (S Z)) * z)) + ((S (S Z)) * q)) ≡
+   (((a + ((S (S Z)) * x)) + (b + ((S (S Z)) * y))) + c))
+radix-fusion-backwards a b c s k x y z q bitLaw tailLaw =
+  sym (radix-fusion a b c s k x y z q bitLaw tailLaw)
+
+
+;;; VII. Power-of-two carry placement, with NO general multiplication axiom
+
+radix-carry-weight : (p : Nat) → (carry : Nat) →
+  (((S (S Z)) * (radix-product p carry)) ≡
+   (((S (S Z)) * p) * carry))
+radix-carry-weight p carry =
+  radix-double-product-reverse p carry
+
+radix-carry-weight-backwards : (p : Nat) → (carry : Nat) →
+  ((((S (S Z)) * p) * carry) ≡
+   ((S (S Z)) * (radix-product p carry)))
+radix-carry-weight-backwards p carry =
+  radix-double-product p carry
+
+radix-carry-weight-in-context :
+  (s : Nat) → (z : Nat) → (p : Nat) → (carry : Nat) →
+  (((s + ((S (S Z)) * z)) +
+     ((S (S Z)) * (radix-product p carry))) ≡
+   ((s + ((S (S Z)) * z)) + (((S (S Z)) * p) * carry)))
+radix-carry-weight-in-context s z p carry =
+  cong (λ tail → (s + radix-double z) + tail)
+       (radix-carry-weight p carry)
+
+radix-fusion-carry :
+  (a : Nat) → (b : Nat) → (c : Nat) → (s : Nat) → (k : Nat) →
+  (x : Nat) → (y : Nat) → (z : Nat) → (p : Nat) → (final : Nat) →
+  (((a + b) + c) ≡ (s + ((S (S Z)) * k))) →
+  (((x + y) + k) ≡ (z + (radix-product p final))) →
+  ((((a + ((S (S Z)) * x)) + (b + ((S (S Z)) * y))) + c) ≡
+   ((s + ((S (S Z)) * z)) + (((S (S Z)) * p) * final)))
+radix-fusion-carry a b c s k x y z p final headLaw tailLaw =
+  trans (radix-fusion a b c s k x y z (radix-product p final)
+                       headLaw tailLaw)
+        (radix-carry-weight-in-context s z p final)
+
+
+;;; VIII. Hand-checkable algebraic certificates for independent auditing
+
+data RadixArithmeticFault :: Set
+  HeadIdentityFailed : RadixArithmeticFault
+  TailIdentityFailed : RadixArithmeticFault
+  RebracketingFailed : RadixArithmeticFault
+  WeightedCarryFailed : RadixArithmeticFault
+
+data RadixWitness :: Set
+  RecordedRadix : Nat → Nat → Nat → Nat → Nat → Nat → Nat →
+                  Nat → Nat → Nat → RadixWitness
+
+record-radix-instance :
+  (a : Nat) → (b : Nat) → (c : Nat) → (s : Nat) → (k : Nat) →
+  (x : Nat) → (y : Nat) → (z : Nat) → (p : Nat) → (final : Nat) →
+  Bool
+record-radix-instance a b c s k x y z p final =
+  and? (_≡ᵇ_ ((a + b) + c) (s + radix-double k))
+    (and? (_≡ᵇ_ ((x + y) + k) (z + radix-product p final))
+      (_≡ᵇ_ (((a + radix-double x) + (b + radix-double y)) + c)
+             ((s + radix-double z) + radix-double (radix-product p final))))
+
+| record-radix-instance is a diagnostic, NOT a proof constructor.  The
+| formal radix-fusion-carry above consumes two exact equality proofs and
+| returns the required conclusion by trans/cong over Peano arithmetic.

@@ -1,0 +1,203 @@
+;;; CheckedIndexEquations.mon --- Proof-relevant equations for indexed elimination
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core indexed-unification dependent-equations contradictions
+
+;;; Commentary:
+
+ An index equation is not an untyped pair of expressions. Both endpoints
+ must inhabit the same type in the ORIGINAL context and signature. A
+ checked equation can be solved by reflexivity, refuted by a certified
+ rigid clash, or left blocked. These outcomes are intentionally distinct.
+
+ A flexible-variable proposal is not a context isomorphism. This module
+ never deletes an index binder merely because an occurs check succeeds.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.IndexConstraints
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.IndexUnification
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Rules.CheckedIndexEquations where
+
+
+;;; I. A well-typed equation retains its type, context and terms
+
+data WellTypedEquation :: Signature k → Context n → Term n → Term n → Term n → Set
+  EquationTyping : HasType Σ Γ A (U ℓ) →
+                   HasType Σ Γ lhs A →
+                   HasType Σ Γ rhs A →
+                   WellTypedEquation Σ Γ A lhs rhs
+
+data SomeEquation :: Signature k → Context n → Set
+  MakeEquation : (A lhs rhs : Term n) →
+                 WellTypedEquation Σ Γ A lhs rhs →
+                 SomeEquation Σ Γ
+
+data EquationError :: Set
+  InvalidEquationType : DerivationError → EquationError
+  InvalidLeftIndex    : DerivationError → EquationError
+  InvalidRightIndex   : DerivationError → EquationError
+  EquationNeedsFuel   : EquationError
+
+| No caller can supply a proof-irrelevant flag in place of HasType.
+check-equation : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                 (Γ : Context n) → (A lhs rhs : Term n) →
+                 Either EquationError (WellTypedEquation Σ Γ A lhs rhs)
+check-equation fuel checked Γ A lhs rhs =
+  sort-proof fuel checked Γ A
+    | Left err → Left (InvalidEquationType err)
+    | Right (SortDone _ type-proof) →
+        check-proof fuel checked Γ lhs A
+          | Left err → Left (InvalidLeftIndex err)
+          | Right (Done left-proof) →
+              check-proof fuel checked Γ rhs A
+                | Left err → Left (InvalidRightIndex err)
+                | Right (Done right-proof) →
+                    Right (EquationTyping type-proof left-proof right-proof)
+
+
+;;; II. The three semantic outcomes of a typed equation
+
+| A successful comparison is a derivation, not a Boolean observation.
+| A refutation depends on disjoint constructors of a certified inventory.
+| A blocked equation is NOT a contradiction and cannot erase a case arm.
+data EquationResult :: (inventory : FamilyInventory m) →
+                       (Σ : Signature k) → (Γ : Context n) →
+                       (A lhs rhs : Term n) → Set
+  SolvedReflexively : (lhs ≡ rhs) →
+                      WellTypedEquation Σ Γ A lhs rhs →
+                      EquationResult inventory Σ Γ A lhs rhs
+  RefutedByHead     : IndexClash inventory lhs rhs →
+                      WellTypedEquation Σ Γ A lhs rhs →
+                      EquationResult inventory Σ Γ A lhs rhs
+  BlockedByIndices  : WellTypedEquation Σ Γ A lhs rhs →
+                      EquationResult inventory Σ Γ A lhs rhs
+
+classify-typed-equation : (inventory : FamilyInventory m) →
+                          Maybe (CheckedDisjointness inventory) →
+                          (A lhs rhs : Term n) →
+                          WellTypedEquation Σ Γ A lhs rhs →
+                          EquationResult inventory Σ Γ A lhs rhs
+classify-typed-equation inventory authority A lhs rhs premise =
+  same-scoped lhs rhs
+    | Just refl → SolvedReflexively refl premise
+    | Nothing →
+        classify-index inventory authority lhs rhs
+          | RigidConflict contradiction → RefutedByHead contradiction premise
+          | _ → BlockedByIndices premise
+
+| This elimination observes outcomes but never creates proof authority.
+possible-equation : EquationResult inventory Σ Γ A lhs rhs → Bool
+possible-equation (RefutedByHead _ _) = False
+possible-equation (SolvedReflexively _ _) = True
+possible-equation (BlockedByIndices _) = True
+
+
+;;; III. An equation telescope is ordered and contains no skipped equation
+
+data EquationTelescope :: (Σ : Signature k) → Context n → Set
+  NoEquations   : EquationTelescope Σ Γ
+  MoreEquations : SomeEquation Σ Γ → EquationTelescope Σ Γ →
+                  EquationTelescope Σ Γ
+
+data EquationRequest :: Nat → Set
+  RequestEquation : Term n → Term n → Term n → EquationRequest n
+
+check-equations : (fuel : Nat) → (checked : CheckedSignature Σ) →
+                  (Γ : Context n) → List (EquationRequest n) →
+                  Either EquationError (EquationTelescope Σ Γ)
+check-equations _ _ _ [] = Right NoEquations
+check-equations fuel checked Γ (RequestEquation A lhs rhs ∷ rest) = do
+  premise ← check-equation fuel checked Γ A lhs rhs
+  tail ← check-equations fuel checked Γ rest
+  Right (MoreEquations (MakeEquation A lhs rhs premise) tail)
+
+| Refutation is explicit. An unknown equation never becomes ``solved''.
+data EquationDisposition :: Set
+  AllSolved     : EquationDisposition
+  Contradictory : EquationDisposition
+  StillOpen     : EquationDisposition
+
+accumulate-equation : EquationDisposition → EquationDisposition → EquationDisposition
+accumulate-equation Contradictory _ = Contradictory
+accumulate-equation _ Contradictory = Contradictory
+accumulate-equation StillOpen _ = StillOpen
+accumulate-equation _ StillOpen = StillOpen
+accumulate-equation AllSolved AllSolved = AllSolved
+
+summary-result : EquationResult inventory Σ Γ A lhs rhs → EquationDisposition
+summary-result (SolvedReflexively _ _) = AllSolved
+summary-result (RefutedByHead _ _) = Contradictory
+summary-result (BlockedByIndices _) = StillOpen
+
+| The typed prefix is required even for a contradiction: a syntactic clash
+| between terms at unrelated types is not a meaningful indexed equation.
+summarize-equations : (inventory : FamilyInventory m) →
+                      Maybe (CheckedDisjointness inventory) →
+                      EquationTelescope Σ Γ → EquationDisposition
+summarize-equations _ _ NoEquations = AllSolved
+summarize-equations inventory authority (MoreEquations (MakeEquation A lhs rhs p) tail) =
+  accumulate-equation
+    (summary-result (classify-typed-equation inventory authority A lhs rhs p))
+    (summarize-equations inventory authority tail)
+
+
+;;; IV. Equation elimination: refl is safe; blocked is never absurd
+
+data ReflexiveEquation :: Signature k → Context n → Set
+  Reflexive : (A t : Term n) → HasType Σ Γ t A →
+              ReflexiveEquation Σ Γ
+
+data ReflexiveSystem :: Signature k → Context n → Set
+  ReflexiveNil  : ReflexiveSystem Σ Γ
+  ReflexiveCons : ReflexiveEquation Σ Γ → ReflexiveSystem Σ Γ →
+                  ReflexiveSystem Σ Γ
+
+data SimplificationError :: Set
+  CannotDeleteBlocked : SimplificationError
+  ContradictorySystem : SimplificationError
+
+reflexive-system : (inventory : FamilyInventory m) →
+                   Maybe (CheckedDisjointness inventory) →
+                   EquationTelescope Σ Γ →
+                   Either SimplificationError (ReflexiveSystem Σ Γ)
+reflexive-system _ _ NoEquations = Right ReflexiveNil
+reflexive-system inventory authority (MoreEquations (MakeEquation A lhs rhs p) tail) =
+  classify-typed-equation inventory authority A lhs rhs p
+    | SolvedReflexively refl (EquationTyping _ left _) → do
+        rest ← reflexive-system inventory authority tail
+        Right (ReflexiveCons (Reflexive A lhs left) rest)
+    | RefutedByHead _ _ → Left ContradictorySystem
+    | BlockedByIndices _ → Left CannotDeleteBlocked
+
+| Future dependent unification must produce a checked context morphism and
+| transport ALL later equation types. Nothing here pretends to do so.
+
+
+;;; V. Finite observations of the original typed equation telescope
+
+| These total folds are useful to allocation, diagnostics and scheduling.
+| They do not decide an equation or drop one from the proof context.
+equation-count : EquationTelescope Σ Γ → Nat
+equation-count NoEquations = Z
+equation-count (MoreEquations _ rest) = S (equation-count rest)
+
+equation-types : EquationTelescope Σ Γ → List (Term n)
+equation-types NoEquations = []
+equation-types (MoreEquations (MakeEquation A _ _ _) rest) =
+  A ∷ equation-types rest
+
+| A declaration's original dependent context remains intact. An equation
+| solved by a flexible variable cannot simply disappear from this list:
+| it may occur in the types of all later equations.

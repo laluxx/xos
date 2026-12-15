@@ -1,0 +1,139 @@
+;;; Plan.mon --- Canonical loop boundaries as a policy over audited natural loops
+
+:author   Laluxx
+:version  0.28.0
+:keywords compiler LoopSimplify preheader latch dedicated exits nested regions
+
+;;; Commentary:
+
+ LLVM's LoopSimplify form requires a preheader, one backedge, and dedicated
+ exits. RuntimeHIR block arguments make all three transformations instances
+ of the same operation: factor a family of incoming edges through an
+ identity adapter. A dedicated exit is a destination outside the region
+ whose incoming predecessors are all inside the region.
+
+ The policy processes the smallest region with an outstanding obligation.
+ By laminarity this is an innermost outstanding region (ties retain the
+ forest order). Splitting a boundary can change surrounding loop membership;
+ therefore a request is valid only for the snapshot from which it arose.
+ Never carry the old loop forest across an edit.
+
+ Entry-header loops and irreducible graphs are deliberately excluded from
+ this first policy. The former require explicit treatment of implicit
+ entry semantics; the latter need a general cycle representation. This is
+ a stated eligibility restriction, not an assertion that they have no loops.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Control.Index
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Queries
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Pass.Loop.Contract
+
+module Compiler.Pass.Loop.Plan where
+
+
+;;; I. Project incoming occurrences to nominal predecessor sets
+
+
+boundary-owners : List TransferOccurrence → List BlockId
+boundary-owners [] = []
+boundary-owners (edge ∷ rest) =
+  insertⁿ (occurrence-source edge) (boundary-owners rest)
+
+
+exit-labels : List TransferOccurrence → List BlockId
+exit-labels [] = []
+exit-labels (edge ∷ rest) =
+  insertⁿ (occurrence-destination edge) (exit-labels rest)
+
+
+;;; II. A mixed exit needs precisely its inside incoming family factored
+
+
+mixed-exit-request : ControlIndex → NaturalLoop → List BlockId → Maybe BoundaryRequest
+mixed-exit-request _ _ [] = Nothing
+mixed-exit-request index row (destination ∷ rest) =
+  exit-family-request index row destination rest
+    (boundary-owners (indexed-incoming destination index))
+
+
+exit-family-request : ControlIndex → NaturalLoop → BlockId → List BlockId →
+                      List BlockId → Maybe BoundaryRequest
+exit-family-request index row destination rest incoming =
+  _⊆?_ incoming (loop-members row)
+    | True = mixed-exit-request index row rest
+    | False = Just (FactorBoundary ExitBoundary (loop-header row) destination
+        (_∩_ incoming (loop-members row)))
+
+
+;;; III. One request per region, in the order entry, recurrence, exit
+
+
+region-request : RuntimeFunction → ControlIndex → NaturalLoop → Maybe BoundaryRequest
+region-request source index row =
+  loop-preheader source row
+    | Nothing = Just (FactorBoundary PreheaderBoundary (loop-header row) (loop-header row)
+        (boundary-owners (loop-entry-edges source row)))
+    | Just _ =
+        (1 < length (loop-latches row))
+          | True = Just (FactorBoundary LatchBoundary (loop-header row) (loop-header row)
+              (loop-latches row))
+          | False = mixed-exit-request index row (exit-labels (loop-exit-edges source row))
+
+
+data RankedBoundary :: Set
+  RankedRequest : Nat → BoundaryRequest → RankedBoundary
+
+
+prefer-request : Nat → BoundaryRequest → Maybe RankedBoundary → Maybe RankedBoundary
+prefer-request rank request Nothing = Just (RankedRequest rank request)
+prefer-request rank request (Just (RankedRequest old previous)) =
+  (rank < old)
+    | True = Just (RankedRequest rank request)
+    | False = Just (RankedRequest old previous)
+
+
+choose-region-request : RuntimeFunction → ControlIndex → List NaturalLoop →
+                        Maybe RankedBoundary → Maybe RankedBoundary
+choose-region-request _ _ [] best = best
+choose-region-request source index (row ∷ rest) best =
+  region-request source index row
+    | Nothing = choose-region-request source index rest best
+    | Just request = choose-region-request source index rest
+        (prefer-request (length (loop-members row)) request best)
+
+
+entry-is-header? : BlockId → List NaturalLoop → Bool
+entry-is-header? _ [] = False
+entry-is-header? entry (row ∷ rest) =
+  nat-equal? entry (loop-header row) or entry-is-header? entry rest
+
+
+data BoundaryDecision :: Set
+  BoundariesReady : BoundaryDecision
+  UnsupportedEntryLoop : BoundaryDecision
+  UnsupportedIrreducible : BoundaryDecision
+  NeedsBoundary : BoundaryRequest → BoundaryDecision
+
+
+choose-boundary : LoopSnapshot → BoundaryDecision
+choose-boundary (SnapshotLoops source _ forest) =
+  reducible-forest? forest
+    | False = UnsupportedIrreducible
+    | True =
+        entry-is-header? (runtime-entry source) (forest-loops forest)
+          | True = UnsupportedEntryLoop
+          | False =
+              choose-region-request source (build-control-index source) (forest-loops forest) Nothing
+                | Nothing = BoundariesReady
+                | Just (RankedRequest _ request) = NeedsBoundary request

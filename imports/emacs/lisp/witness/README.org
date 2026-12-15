@@ -1,0 +1,408 @@
+#+title: Witness
+#+options: toc:2
+
+* Witness
+
+=witness= provides durable, named positions for Emacs with file-local
+identity and a persistent machine-wide search index.
+
+A witness is a real Emacs marker while its file is open, so insertions and
+deletions move the witness automatically.  Witness does not run Lisp on
+every edit to chase positions; it uses Emacs's native marker machinery and a
+buffer modification tick to notice at persistence time that anchors need a new
+checkpoint.  When the buffer leaves memory, the package serializes the marker
+to a small sidecar and reconstructs it next time the file is visited.
+
+The design target is source-code knowledge systems: compiler notes, research
+records, Org context gardens, test specifications, review notes, and any other
+place where =line:column= is too brittle.
+
+** Why this is different from a line number
+
+A line number describes where text happened to be.  A witness names a logical
+point and lets Emacs maintain the current position.
+
+While the buffer is alive, Emacs itself relocates the marker.  Across buffer
+lifetimes, Witness stores:
+
+- the absolute character position,
+- marker insertion type,
+- context before and after the position,
+- a same-line fragment,
+- the SHA-256 of the complete file at persistence time.
+
+If the file hash still matches on reopen, reconstruction is immediate.  If the
+file changed outside that Emacs buffer (for example through Git), contextual
+anchors are searched and scored.  The winning candidate must also beat the
+runner-up by a configurable margin; ambiguous duplicate code is marked stale
+instead of guessed.  Normal jumps refuse stale witnesses.  Reanchor one at a
+verified point with =M-x witness-reanchor= (or use a prefix argument on a
+jump only to inspect its historical fallback).  A witness can therefore survive
+many edits without putting a line or column in the reference that points to it.
+
+** Installation
+
+The package requires Emacs 28.1 or newer.  Consult and Vertico are optional,
+but together they provide the recommended navigation interface.  Current
+Consult releases require Emacs 29.1 or newer.
+
+Add the repository to =load-path= while developing:
+
+#+begin_src emacs-lisp
+(add-to-list 'load-path "/path/to/witness")
+(require 'witness)
+(global-witness-mode 1)
+#+end_src
+
+For MELPA, the repository recipe is:
+
+#+begin_src emacs-lisp
+(witness :fetcher github :repo "laluxx/witness")
+#+end_src
+
+** 1.1 naming boundary
+
+Version 1.1 uses the concise =witness= namespace everywhere.  It is an
+intentional API rename rather than an alias layer: use =witness-*= commands and
+variables, =witness-mode= / =global-witness-mode=, and =(require 'witness)=.
+Existing =.witnesses= sidecars remain readable and are migrated privately; new
+writes use the canonical Witness schema.
+
+A complete =use-package= setup is:
+
+#+begin_src emacs-lisp
+(use-package witness
+  :load-path "~/.config/emacs/lisp/witness"
+  :bind (("C-x j" . witness-jump)
+         ("C-x s" . witness-set))
+  :config
+  (setq witness-persist-policy 'kill
+        witness-jump-interface 'consult
+        witness-jump-completion-styles '(flex basic)
+        witness-index-roots '("/"))
+  (global-witness-mode 1))
+#+end_src
+
+** Core workflow
+
+Visit a source file and run:
+
+#+begin_example
+M-x witness-set RET dep.pattern-unification RET
+#+end_example
+
+=witness-set= always creates a *new* file-local witness.  It never
+silently moves an existing witness with the same name; use
+=M-x witness-reanchor= when an existing logical witness should move.
+A source file may contain any number of independently named witnesses.
+
+The marker now follows edits in that buffer.  Jump back with:
+
+#+begin_example
+M-x witness-jump RET dep.pattern-unification RET
+#+end_example
+
+Inspect the current file's witnesses with =M-x witness-list=.
+
+** Global persistent index
+
+=witness-jump= searches every witness known to Witness, not merely
+the current buffer.  Individual sidecars remain authoritative; a compact
+central index is stored at =witness-index-file= and exists only to make
+global lookup immediate.
+
+When =global-witness-mode= is enabled, Witness:
+
+- deserializes the central index immediately, so startup navigation is fast;
+- reconciles =witness-index-roots= incrementally on idle time;
+- skips unchanged sidecars by modification time and size;
+- checkpoints long scans periodically, so first-time discovery survives a
+  restart;
+- updates and serializes the central index immediately after a successful
+  sidecar write or deletion, before a killed source buffer can disappear;
+- repairs a missing central-cache entry whenever an existing durable sidecar is
+  loaded in a source buffer;
+- retains closed-file records after their buffers are killed; closing a buffer
+  removes only the live overlay, never the durable cached record;
+- overlays cached records with live markers from open buffers, including
+  marker movement which has not yet been persisted.
+
+The default discovery root is your home directory.  For a literal
+whole-filesystem index on Unix, configure:
+
+#+begin_src emacs-lisp
+(setq witness-index-roots '("/"))
+#+end_src
+
+The default =witness-index-ignored-paths= excludes =/proc=, =/sys=,
+=/dev=, and =/run= so a root scan does not descend into Linux virtual
+filesystems.  Large generated trees such as =node_modules= and VCS metadata
+are excluded by =witness-index-ignored-directory-names=.
+
+Force an authoritative synchronous reconciliation with:
+
+#+begin_example
+M-x witness-index-refresh-now
+#+end_example
+
+Normally this is unnecessary: startup reconciliation is incremental, sidecars
+written by the running Emacs are indexed eagerly, and opening an existing
+sidecar repairs any missing central-cache entry automatically.
+
+The central index is derived data and can always be discarded without losing
+witnesses.  Use =M-x witness-index-clear-cache= to clear it, or a prefix
+argument to clear and rebuild immediately.  For development checkouts,
+=make clean= also removes the conventional XDG/Emacs central cache while
+preserving every per-file =.witnesses= sidecar.  Override
+=WITNESS_CACHE_FILE= when your =user-emacs-directory= is non-standard.
+
+Witness names remain file-local, so the same name may exist in multiple
+repositories.  The global identity is effectively =(absolute-file, name)= and
+the selector includes the file path to disambiguate duplicates.
+
+** Consult + Vertico navigation
+
+=witness-jump= has a rich Consult interface when Consult is installed.
+Vertico renders the minibuffer candidate list automatically when
+=vertico-mode= is enabled; Witness does not replace or globally enable
+your completion UI.
+
+The recommended setup is:
+
+#+begin_src emacs-lisp
+(require 'witness)
+(global-witness-mode 1)
+
+;; Prefer the rich navigator and fail loudly if Consult is missing.
+(setq witness-jump-interface 'consult)
+
+;; Native fuzzy subsequence matching, independent of Orderless.
+(setq witness-jump-completion-styles '(flex basic))
+#+end_src
+
+With Vertico enabled, =M-x witness-jump= shows witnesses from the
+complete global index vertically.  Candidate text includes the source path so
+fuzzy matching can search semantic names, repositories, and filenames in one
+minibuffer.  Each candidate is colorized by status and annotated with its
+=line:column=, availability state, and source-line context.  Moving through
+the Vertico selection previews witnesses across files and highlights the
+candidate line.  Aborting returns to the original point; RET
+performs the real jump and pushes the origin onto the mark ring.
+
+The global jump state column distinguishes =live=, =cached=, and =stale=.
+A reopened source immediately changes its retained candidate from =cached= back
+to =live=.  Exact/verified/relocated remain reconstruction details of the local
+marker engine rather than global buffer-liveness states.  A stale witness is
+still visible in the selector, but its fallback
+position is not previewed or accepted unless the command is invoked with a
+prefix argument.
+
+The default =witness-jump-interface= is =auto=: use Consult when present,
+otherwise use ordinary =completing-read=.  Set it to =completion= to force the
+plain interface.
+
+If your completion setup already uses Orderless or another preferred matching
+style, preserve it with:
+
+#+begin_src emacs-lisp
+(setq witness-jump-completion-styles nil)
+#+end_src
+
+This makes Witness inherit your normal completion category settings.
+
+By default, metadata is persisted at *buffer kill* (and Emacs exit), not on
+every source save.  Kill is a true witness durability boundary: Witness
+checkpoints the current dying buffer snapshot even when its source text is
+modified, updates the central index, and only then removes the live marker
+overlay.  A killed witness therefore remains in =witness-jump= as a cached
+record.
+
+If modified source edits are discarded while killing the buffer, the sidecar's
+content hash will differ from the on-disk file on the next visit.  Witness
+then uses the normal contextual relocation algorithm; ambiguous results become
+=stale= instead of being guessed.  By default a checkpoint failure aborts the
+Witness detach path rather than silently losing permanent references; set
+=witness-protect-kill-checkpoint= to nil only if you explicitly prefer
+best-effort killing.
+
+The policy is configurable:
+
+#+begin_src emacs-lisp
+(setq witness-persist-policy 'kill)          ; default
+;; or: 'save, 'save-and-kill, 'manual
+#+end_src
+
+For an explicit checkpoint:
+
+#+begin_example
+M-x witness-save
+#+end_example
+
+** Org links
+
+Witness keeps Org integration lazy.  Requiring =witness= does not
+load Org while you are editing ordinary source buffers; after Org is loaded,
+Witness installs the =witness:= link type automatically.
+
+The syntax is:
+
+#+begin_example
+[[witness:FILE::NAME][description]]
+#+end_example
+
+For example, from =context/dep.org=:
+
+#+begin_example
+[[witness:../dep.c::dep.pattern-unification][pattern unification implementation]]
+#+end_example
+
+Opening that link visits =../dep.c=, reconstructs its witnesses if necessary,
+and jumps to the current location of =dep.pattern-unification=.  There is no
+line or column in the Org document.
+
+From a source buffer, =M-x witness-org-store-new= creates a witness
+at point and pushes a matching link into Org's stored-link machinery.  That
+command stores an absolute source path because the destination Org buffer is not
+known yet.  For repository-relative links, run =org-insert-link= in the target
+Org buffer, choose the =witness:= completion, and select the source file and
+witness there.  If point is already exactly on a witness, ordinary
+=org-store-link= can store it too.
+
+** Sidecar format and repository use
+
+For =/repo/src/dep.c=, the default sidecar is:
+
+#+begin_example
+/repo/src/.dep.c.witnesses
+#+end_example
+
+The sidecar is deliberately adjacent and hidden.  You can commit it when the
+witnesses are part of project knowledge, or ignore it for private navigation.
+The file contains a single Lisp data object but is *never loaded or evaluated*.
+=witness= binds =read-eval= to nil while parsing it.
+
+Storage is pluggable through =witness-sidecar-file-function=.  That makes
+it possible to keep sidecars in a project metadata tree or a centralized user
+directory without changing the rest of the package.
+
+** Insertion semantics
+
+A witness has normal Emacs marker insertion semantics.  The default is an
+insertion type of =t=: inserting text exactly at the witness moves the witness
+after the inserted text.  This is usually what you want when a witness marks
+the beginning of a definition and you insert a comment immediately before it.
+
+Change a witness explicitly with:
+
+#+begin_example
+M-x witness-set-insertion-type
+#+end_example
+
+** Safety and concurrency
+
+Witness uses optimistic concurrency with safe three-way reconciliation.
+The sidecar state loaded by a buffer is retained as a baseline.  If another
+Emacs instance rewrites the same sidecar, Witness compares baseline,
+current live witnesses, and the new on-disk sidecar:
+
+- disjoint witness additions/deletions/updates are merged automatically when
+  both writers describe the same source contents;
+- semantically equivalent rewrites are accepted without false conflicts;
+- incompatible concurrent edits to the same witness remain a hard conflict;
+- changes based on different source-content hashes remain a hard conflict.
+
+This keeps normal multi-Emacs workflows frictionless without allowing silent
+last-writer-wins corruption.
+
+Sidecar writes use a temporary file created next to the final sidecar and then
+rename it into place, so normal updates are atomic on the target filesystem.
+
+** Compiler-context pattern
+
+For a compiler context corpus, witnesses can replace source references such as:
+
+#+begin_example
+src:dep.c:1607
+#+end_example
+
+with durable Org navigation such as:
+
+#+begin_example
+[[witness:../dep.c::dep.pattern-unification][dep.c — pattern unification]]
+#+end_example
+
+The identifier becomes the stable fact.  The character offset, line number,
+and local text are merely reconstruction evidence maintained by Emacs.
+
+That makes the link act much more like a named source-level witness than a
+bookmark to a historical coordinate.
+
+** Development
+
+Run the ERT suite:
+
+#+begin_src sh
+make test
+#+end_src
+
+In a terminal, successful tests are green and failures are red when stdout is
+a TTY.  In an Emacs compilation buffer rooted at a Witness checkout, the
+package applies the theme-native =success= and =error= faces directly, so no
+ANSI-color hook is required.  You can also run the same suite with:
+
+#+begin_example
+M-x witness-run-tests
+#+end_example
+
+Run one test while iterating on a failure:
+
+#+begin_src sh
+make test-one TEST=witness-global-index-retains-witness-after-kill
+#+end_src
+
+Byte-compile:
+
+#+begin_src sh
+make compile
+#+end_src
+
+If =package-lint= is installed:
+
+#+begin_src sh
+make package-lint
+#+end_src
+
+Before submitting a MELPA recipe, also run current =package-lint=, =checkdoc=,
+byte compilation, and MELPA's current additional lint tooling.
+
+* Aligned Consult / Vertico navigation
+
+The Consult interface renders witnesses as a fixed-column table.  Column starts
+are computed from the current candidate set, while long names and paths are
+truncated only for display.  The underlying completion key still contains the
+full witness name and absolute source path, so fuzzy matching remains lossless.
+
+The global selector is laid out as:
+
+#+begin_example
+NAME   FILE   LINE:COLUMN   STATE   SOURCE CONTEXT
+#+end_example
+
+Long paths are truncated from the left so the filename and nearest source
+directories remain visible.
+
+* Global cache lifecycle
+
+The global index is intentionally stable across buffer switching, buffer death,
+and Emacs restarts.  The serialized index is the candidate universe used by
+=witness-jump=.  Live buffers only overlay fresher positions.
+
+With =witness-persist-policy= set to =kill=, killing a source buffer is a
+checkpoint boundary: the witness transitions from =live= to =cached= and remains
+searchable.  Exiting Emacs is an additional guaranteed checkpoint: all live
+witness buffers are persisted first and the central index is serialized last.
+
+Ordinary incremental refresh is non-destructive.  Use
+=witness-index-prune= to forget missing sources/sidecars explicitly, or
+=witness-index-rebuild= to replace the cache authoritatively from the
+configured roots.

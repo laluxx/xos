@@ -1,0 +1,228 @@
+;;; OptimizeCycle28.mon --- Canonical boundary and adapter simulation regression canaries
+
+:author   Laluxx
+:version  0.28.0
+:keywords compiler loop preheader latch exit typed forwarding regression
+
+;;; Commentary:
+
+ The fixture has two distinct incoming paths to a loop header, two
+ latches, and an exit destination also reachable by a bypass. Every
+ loop-carried value is explicit. A correct preparation must produce
+ three adapters, preserve the return and foreign interface, and report
+ completion only after a fresh forest confirms that no requests remain.
+ The bypass must not be redirected through the dedicated loop exit.
+
+ These assertions are written for the Monad toolchain. Their presence
+ does not establish that they have executed or that the module type checks.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Compiler.Driver.RuntimeHIR
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Analysis.Loop.Canonical
+import Compiler.Pass.Loop.Contract
+import Compiler.Pass.Loop.Factor
+import Compiler.Pass.Loop.FactorAudit
+import Compiler.Pass.Loop.Plan
+import Compiler.Pass.Loop.Prepare
+import Compiler.Test.OptimizeCycle27
+
+module Compiler.Test.OptimizeCycle28 where
+
+
+;;; I. A loop with multiple entrances, latches, and a mixed exit
+
+
+boundary-source : RuntimeFunction
+boundary-source = HFunction "boundary_loop" 0
+  [RuntimeParam 0 Boolean64, RuntimeParam 1 Boolean64] [] Signed64
+  [ HBlock 0 [] [] (HBranch (ParamAtom 0) (HTarget 10 []) (HTarget 20 []))
+  , HBlock 10 [] [] (HBranch (ParamAtom 1) (HTarget 40 [LiteralAtom 2, LiteralAtom 8])
+      (HTarget 90 [LiteralAtom 99, LiteralAtom 0]))
+  , HBlock 20 [] [] (HJump (HTarget 40 [LiteralAtom 3, LiteralAtom 7]))
+  , HBlock 40 [RuntimeBind 100 Signed64, RuntimeBind 101 Signed64]
+      [HPrimitive (RuntimeBind 102 Boolean64) Less [LiteralAtom 0, LocalAtom 100]]
+      (HBranch (LocalAtom 102) (HTarget 50 [LocalAtom 100, LocalAtom 101])
+        (HTarget 90 [LocalAtom 100, LocalAtom 101]))
+  , HBlock 50 [RuntimeBind 103 Signed64, RuntimeBind 104 Signed64] []
+      (HBranch (ParamAtom 0) (HTarget 60 [LocalAtom 103, LocalAtom 104])
+        (HTarget 70 [LocalAtom 103, LocalAtom 104]))
+  , HBlock 60 [RuntimeBind 105 Signed64, RuntimeBind 106 Signed64]
+      [HPrimitive (RuntimeBind 107 Signed64) Sub [LocalAtom 105, LiteralAtom 1]]
+      (HJump (HTarget 40 [LocalAtom 107, LocalAtom 106]))
+  , HBlock 70 [RuntimeBind 108 Signed64, RuntimeBind 109 Signed64]
+      [HPrimitive (RuntimeBind 110 Signed64) Sub [LocalAtom 108, LiteralAtom 1]]
+      (HJump (HTarget 40 [LocalAtom 110, LocalAtom 109]))
+  , HBlock 90 [RuntimeBind 120 Signed64, RuntimeBind 121 Signed64] [] (HReturn (LocalAtom 121)) ]
+
+
+ready? : LoopPreparation → Bool
+ready? result = same-preparation-stop? PreparationReady (preparation-stop result)
+
+
+boundaries-confirmed? : RuntimeFunction → Bool
+boundaries-confirmed? source =
+  capture-loops source
+    | Left _ = False
+    | Right snapshot = canonical-forest? snapshot
+
+
+three-boundaries-law : Bool
+three-boundaries-law =
+  prepare-loops 512 3 boundary-source
+    | Left _ = False
+    | Right prepared = ready? prepared and
+        nat-equal? 3 (length (preparation-history prepared)) and
+        nat-equal? 11 (length (runtime-blocks (preparation-function prepared))) and
+        boundaries-confirmed? (preparation-function prepared)
+
+
+budget-law : Bool
+budget-law =
+  prepare-loops 512 2 boundary-source
+    | Left _ = False
+    | Right prepared =
+        same-preparation-stop? PreparationLimit (preparation-stop prepared) and
+        nat-equal? 2 (length (preparation-history prepared))
+
+
+zero-budget-law : Bool
+zero-budget-law =
+  prepare-loops 512 0 boundary-source
+    | Left _ = False
+    | Right prepared =
+        same-preparation-stop? PreparationLimit (preparation-stop prepared) and
+        runtime-source-identical? boundary-source (preparation-function prepared)
+
+
+idempotent-preparation-law : Bool
+idempotent-preparation-law =
+  prepare-loops 512 3 boundary-source
+    | Left _ = False
+    | Right first =
+        prepare-loops 512 0 (preparation-function first)
+          | Left _ = False
+          | Right second = ready? second and
+              runtime-source-identical? (preparation-function first) (preparation-function second)
+
+
+;;; II. The independent relation rejects changed payloads and invalid selectors
+
+
+factor-law : Bool
+factor-law =
+  propose-factor boundary-source 40 [10, 20]
+    | Nothing = False
+    | Just (BoundaryCandidate edit candidate) =
+        verify-factor 512 boundary-source edit candidate
+          | Left _ = False
+          | Right _ = True
+
+
+invalid-selector-law : Bool
+invalid-selector-law =
+  propose-factor boundary-source 40 [10, 90]
+    | Nothing = False
+    | Just (BoundaryCandidate edit candidate) = not (factor-relation? boundary-source edit candidate)
+
+
+no-adapter-law : Bool
+no-adapter-law = not (factor-relation? boundary-source (FactorEdges 40 [10, 20] 91) boundary-source)
+
+
+forged-history-law : Bool
+forged-history-law =
+  readback-preparation 512 3 boundary-source
+    (PreparedLoops boundary-source boundary-source [] PreparationReady)
+      | Left PreparationReadbackMismatch = True
+      | _ = False
+
+
+readback-law : Bool
+readback-law =
+  prepare-loops 512 3 boundary-source
+    | Left _ = False
+    | Right prepared =
+        readback-preparation 512 3 boundary-source prepared
+          | Left _ = False
+          | Right rebuilt = preparation-identical? prepared rebuilt
+
+
+;;; III. Positional type telescopes are independent of nominal identities
+
+
+heterogeneous-source : RuntimeFunction
+heterogeneous-source = HFunction "heterogeneous_adapter" 0 [RuntimeParam 0 Boolean64] [] Signed64
+  [ HBlock 0 [] [] (HBranch (ParamAtom 0) (HTarget 10 []) (HTarget 20 []))
+  , HBlock 10 [] [] (HJump (HTarget 40 [LiteralAtom 1, LiteralAtom 17]))
+  , HBlock 20 [] [] (HJump (HTarget 40 [LiteralAtom 0, LiteralAtom 22]))
+  , HBlock 40 [RuntimeBind 100 Boolean64, RuntimeBind 101 Signed64] []
+      (HReturn (LocalAtom 101)) ]
+
+
+heterogeneous-law : Bool
+heterogeneous-law =
+  propose-factor heterogeneous-source 40 [10, 20]
+    | Nothing = False
+    | Just (BoundaryCandidate (FactorEdges _ _ adapter) candidate) =
+        find-runtime-block adapter (runtime-blocks candidate)
+          | Nothing = False
+          | Just block = same-runtime-types? [Boolean64, Signed64]
+              (binder-representations (runtime-block-parameters block)) and
+              factor-relation? heterogeneous-source (FactorEdges 40 [10, 20] adapter) candidate
+
+
+wrong-telescope-law : Bool
+wrong-telescope-law =
+  not (adapter-slots-agree? [RuntimeBind 1 Boolean64, RuntimeBind 2 Signed64]
+    [RuntimeBind 10 Signed64, RuntimeBind 11 Boolean64] [LocalAtom 10, LocalAtom 11])
+
+
+;;; IV. Irreducible control flow is not falsely reported as canonical
+
+
+irreducible-policy-law : Bool
+irreducible-policy-law =
+  capture-loops irreducible-source
+    | Left _ = False
+    | Right snapshot =
+        choose-boundary snapshot
+          | UnsupportedIrreducible = True
+          | _ = False
+
+
+entry-policy-law : Bool
+entry-policy-law =
+  capture-loops self-source
+    | Left _ = False
+    | Right snapshot =
+        choose-boundary snapshot
+          | UnsupportedEntryLoop = True
+          | _ = False
+
+
+tests
+  :cycle28-loop-boundaries:
+  assert-eq three-boundaries-law True "preheader latch and dedicated exit are synthesized"
+  assert-eq budget-law True "an insufficient budget is not a canonical form"
+  assert-eq zero-budget-law True "zero budget preserves the admitted source"
+  assert-eq idempotent-preparation-law True "a ready revision needs no additional edits"
+  assert-eq factor-law True "the typed factor relation admits fresh identity adapters"
+  assert-eq invalid-selector-law True "a nonexistent incoming predecessor is rejected"
+  assert-eq no-adapter-law True "the witness cannot claim a missing adapter"
+  assert-eq forged-history-law True "a fabricated readiness observation is rejected"
+  assert-eq readback-law True "the full deterministic history is reconstructed"
+  assert-eq heterogeneous-law True "adapter telescopes preserve heterogeneous representations"
+  assert-eq wrong-telescope-law True "permuting representation slots is rejected"
+  assert-eq irreducible-policy-law True "irreducible regions are explicitly unsupported"
+  assert-eq entry-policy-law True "implicit entry semantics are explicitly excluded"

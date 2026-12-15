@@ -1,0 +1,759 @@
+;;; KernelCaseTyping.mon --- A single proof-relevant typing extension
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core kernel-typing constructor-elimination typed-case
+
+;;; Commentary:
+
+ The ordinary HasType calculus is defined over the closed global prefix.
+ KernelHasType extends that SAME syntax with the additional trusted premises
+ of the kernel's admitted datatype spine. Its eliminator takes exactly one
+ ClosedEliminator witness, which ties scrutinee, motive and branches to
+ original family formation. It is not a type-checker success flag.
+
+ The signature index is unchanged. This extension is deliberately not
+ called HasType until the production kernel implements interleaved
+ signatures and can recheck the full inductive formation evidence.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Fin
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.RecursorSchemes
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.CaseTrees
+import Syntax.Agda.Core.Reduce.CertifiedIota
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Checkers.DependentBranches
+import Syntax.Agda.Core.Reduce.KernelIota
+import Syntax.Agda.Core.Rules.RecordFormation
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.CanonicalHeads
+import Syntax.Agda.Core.Rules.ClosedCaseElimination
+import Syntax.Agda.Core.Checkers.CanonicalValues
+
+module Syntax.Agda.Core.Rules.KernelCaseTyping where
+
+
+;;; I. Proof-relevant kernel conversion extends, rather than weakens, Converts
+
+| The old conversion calculus remains valid in the kernel. The additional
+| iota rule is available ONLY for a certified case and a target derivation
+| whose type is exactly the original case motive applied to its scrutinee.
+| Unlike untyped IotaComputation, this is a type-preserving reduction rule.
+| Neither arbitrary rewriting nor an equality-reflection rule is admitted.
+mutual
+  data KernelConverts :: KernelSignature Σ keys → Context n →
+                         Term n → Term n → Set
+    KCOrdinary : Converts Σ Γ a b → KernelConverts kernel Γ a b
+
+    | Delta is authorized by the ACTUAL transparent declaration; both
+    | endpoints are independently typed in the current complete kernel.
+    KCDefinedDelta :
+      DefinitionMember kernel (Define id A body Transparent) →
+      KernelHasType kernel Γ (Global id) (embed-closed n A) →
+      KernelHasType kernel Γ (embed-closed n body) (embed-closed n A) →
+      KernelConverts kernel Γ (Global id) (embed-closed n body)
+
+    | Recursive delta fires only on a genuinely typed constructor argument.
+    | Neutral scrutinees stay stuck; the actual declaration fixes body and fibre.
+    KCGuardedDefinitionDelta :
+      DefinitionMember kernel (Define id (Pi (Global family) P) body GuardedTransparent) →
+      KernelHasType kernel Γ (Con c args) (Global family) →
+      KernelHasType kernel Γ (App (Global id) (Con c args))
+        (instantiate n (open-recursor-motive n P) (Con c args)) →
+      KernelHasType kernel Γ (App (embed-closed n body) (Con c args))
+        (instantiate n (open-recursor-motive n P) (Con c args)) →
+      KernelConverts kernel Γ (App (Global id) (Con c args))
+        (App (embed-closed n body) (Con c args))
+
+    KCIota :
+      (case : ClosedEliminator kernel Γ) →
+      (step : SomeKernelIota kernel Γ) →
+      closed-case-term case ≡ kernel-iota-source step →
+      HasType Σ Γ (kernel-iota-target step) (closed-case-type case) →
+      KernelConverts kernel Γ (closed-case-term case)
+        (kernel-iota-target step)
+
+    | Named projection congruence retains both complete endpoint typings.
+    KCRecordProjectionCongruence : (field : Nat) →
+      KernelConverts kernel Γ receiver target →
+      KernelHasType kernel Γ (Proj field receiver) A →
+      KernelHasType kernel Γ (Proj field target) A →
+      KernelConverts kernel Γ (Proj field receiver) (Proj field target)
+
+    | Upstream CEtaRecords specialized to canonical expansion, with typing.
+    | Empty records are excluded, as in the upstream untyped converter.
+    KCRecordEta :
+      RecordMember kernel (RecordBody id mid name ctor level fields) →
+      NonEmptyRecordFields fields →
+      RecordEtaExpansion (open-record-fields n fields) receiver values →
+      KernelHasType kernel Γ receiver (Global id) →
+      KernelHasType kernel Γ (Record id values) (Global id) →
+      KernelConverts kernel Γ receiver (Record id values)
+
+    | A nominal lookup alone is insufficient: recheck both endpoints at A.
+    KCRecordProjectionBeta :
+      KernelHasType kernel Γ (Record id values) (Global id) →
+      RecordValueLookup values field value →
+      KernelHasType kernel Γ (Proj field (Record id values)) A →
+      KernelHasType kernel Γ value A →
+      KernelConverts kernel Γ (Proj field (Record id values)) value
+
+    KCSymmetric : KernelConverts kernel Γ a b →
+                  KernelConverts kernel Γ b a
+
+    KCTransitive : KernelConverts kernel Γ a b →
+                   KernelConverts kernel Γ b c →
+                   KernelConverts kernel Γ a c
+
+    KCApplication : KernelConverts kernel Γ f g →
+                    KernelConverts kernel Γ a b →
+                    KernelConverts kernel Γ (App f a) (App g b)
+
+    | Contextual reduction of the scrutinee of a DEPENDENT case.
+    | Both original inventories are independently certified; the motive
+    | changes its instance along the scrutinee conversion. The reduct's
+    | typing is subsequently transported BACK into the original fibre.
+    | This is congruence of definitional equality, not a new iota rule.
+    KCCaseScrutinee : (s t : Term n) → (P : Term (S n)) →
+      (arms : List (Nat, Term n)) →
+      KernelConverts kernel Γ s t →
+      KernelConverts kernel Γ (instantiate n P s) (instantiate n P t) →
+      KernelHasType kernel Γ (Case s P arms) (instantiate n P s) →
+      KernelHasType kernel Γ (Case t P arms) (instantiate n P s) →
+      KernelConverts kernel Γ (Case s P arms) (Case t P arms)
+
+    | Conversion of motive instances is a structural substitution rule.
+    | Both motives inhabit the SAME universe under the ORIGINAL family
+    | binder. The endpoint is a checked member of that family. This is
+    | definitional congruence, not an eliminator for propositional Id.
+    KCMotiveInstantiation : (P Q : Term (S n)) → (s : Term n) →
+      KernelHasType kernel (Extend Γ D) P (U ℓ) →
+      KernelHasType kernel (Extend Γ D) Q (U ℓ) →
+      KernelHasType kernel Γ s D →
+      KernelConverts kernel (Extend Γ D) P Q →
+      KernelConverts kernel Γ (instantiate n P s) (instantiate n Q s)
+
+    | Changing a dependent case motive changes EVERY constructor method
+    | type, as well as the resulting fibre. Both original eliminations
+    | are independently admitted; the methods and scrutinee are literally
+    | shared, while the motive and each dependent branch goal may convert.
+    | The target is explicitly retargeted to the source result fibre.
+    KCCaseMotive :
+      (left right : KernelNativeCase kernel Γ) →
+      kernel-native-scrutinee left ≡ kernel-native-scrutinee right →
+      kernel-native-branches left ≡ kernel-native-branches right →
+      kernel-native-family left ≡ kernel-native-family right →
+      KernelConverts kernel
+        (Extend Γ (Global (kernel-native-family left)))
+        (kernel-native-motive left) (kernel-native-motive right) →
+      KernelMotiveBranchPointwise kernel Γ
+        (kernel-native-constructors left)
+        (kernel-native-motive left) (kernel-native-motive right)
+        (kernel-native-branches left) →
+      KernelConverts kernel Γ
+        (kernel-native-type left) (kernel-native-type right) →
+      KernelHasType kernel Γ (kernel-native-term right)
+        (kernel-native-type left) →
+      KernelConverts kernel Γ
+        (kernel-native-term left) (kernel-native-term right)
+
+    | Pointwise equality of canonical constructor branches. Both native
+    | eliminations were independently admitted; every original branch
+    | receives conversion at its OWN dependent telescope goal. The motive
+    | and scrutinee agree literally, and the family origin is identical.
+    | This is case congruence, never an induction or coverage shortcut.
+    KCCaseBranches :
+      (left right : KernelNativeCase kernel Γ) →
+      kernel-native-scrutinee left ≡ kernel-native-scrutinee right →
+      kernel-native-motive left ≡ kernel-native-motive right →
+      kernel-native-family left ≡ kernel-native-family right →
+      KernelBranchPointwise kernel Γ
+        (kernel-native-constructors left) (kernel-native-motive left)
+        (kernel-native-branches left) (kernel-native-branches right) →
+      KernelConverts kernel Γ (kernel-native-term left) (kernel-native-term right)
+
+    | Native ι does not obtain conversion from a matching constructor tag.
+    | The scrutinee and selected branch are exact original case components,
+    | and target typing at P (Con c xs) is a separately checked premise.
+    KCIotaNative :
+      (case : KernelNativeCase kernel Γ) →
+      (id : Nat) → (args : List (Term n)) → (body : Term n) →
+      kernel-native-scrutinee case ≡ Con id args →
+      branch-for id (kernel-native-branches case) ≡ Just body →
+      KernelHasType kernel Γ
+        (apply-constructor-branch body args) (kernel-native-type case) →
+      KernelConverts kernel Γ (kernel-native-term case)
+        (apply-constructor-branch body args)
+
+    | Kernel-native β never derives subject reduction by assumption.
+    | Both the original application and its capture-avoiding reduct are
+    | checked at one type by KernelNativeBetaReplay before this rule is used.
+    KCBetaNative :
+      KernelHasType kernel Γ (App (Lam D body) argument) A →
+      KernelHasType kernel Γ (instantiate n body argument) A →
+      KernelConverts kernel Γ (App (Lam D body) argument)
+        (instantiate n body argument)
+
+    | Dependent Σ computation is admitted only with independently checked
+    | source and target at the exact same type. In particular Second uses
+    | B[First pair], not a guessed nondependent field type.
+    KCFirstNative :
+      KernelHasType kernel Γ (First (Pair x y (Sigma A B))) A →
+      KernelHasType kernel Γ x A →
+      KernelConverts kernel Γ (First (Pair x y (Sigma A B))) x
+
+    KCSecondNative :
+      KernelHasType kernel Γ (Second (Pair x y (Sigma A B)))
+        (instantiate n B (First (Pair x y (Sigma A B)))) →
+      KernelHasType kernel Γ y
+        (instantiate n B (First (Pair x y (Sigma A B)))) →
+      KernelConverts kernel Γ (Second (Pair x y (Sigma A B))) y
+
+    | J computes only on a syntactically reflexive path. No equality
+    | reflection, UIP, or K is used. Both ends receive their own proof.
+    KCJReflexiveNative :
+      KernelHasType kernel Γ
+        (ElimJ A x P base x (Refl A x))
+        (instantiate² n P x (Refl A x)) →
+      KernelHasType kernel Γ base
+        (instantiate² n P x (Refl A x)) →
+      KernelConverts kernel Γ
+        (ElimJ A x P base x (Refl A x)) base
+
+    | Congruence of a DEPENDENT fibre along a typed definitional equality.
+    | B is checked under precisely one A-binder. Unlike equality reflection,
+    | no identity proof is converted into a judgmental equality. This is
+    | ordinary congruence of definitional conversion through substitution.
+    KCFibreInstantiation : (B : Term (S n)) →
+      KernelHasType kernel (Extend Γ A) B (U ℓ) →
+      KernelHasType kernel Γ u A →
+      KernelHasType kernel Γ v A →
+      KernelConverts kernel Γ u v →
+      KernelConverts kernel Γ (instantiate n B u) (instantiate n B v)
+
+    KCFirstCongruence : KernelConverts kernel Γ p q →
+                        KernelConverts kernel Γ (First p) (First q)
+
+    KCSecondCongruence : KernelConverts kernel Γ p q →
+                         KernelConverts kernel Γ (Second p) (Second q)
+
+    KCPiCodomain : KernelConverts kernel (Extend Γ A) B C →
+                   KernelConverts kernel Γ (Pi A B) (Pi A C)
+
+    | Converted-domain Pi congruence, matching upstream CPi.
+    | https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L77-L81
+    | C is independently formed under BOTH domains. No equality of
+    | contexts or unproved general substitution operation is assumed.
+    KCPiDomains :
+      KernelHasType kernel Γ A (U ℓ) →
+      KernelHasType kernel Γ D (U ℓ) →
+      KernelConverts kernel Γ A D →
+      KernelHasType kernel (Extend Γ A) B (U k) →
+      KernelHasType kernel (Extend Γ D) C (U k) →
+      KernelHasType kernel (Extend Γ A) C (U k) →
+      KernelConverts kernel (Extend Γ A) B C →
+      KernelConverts kernel Γ (Pi A B) (Pi D C)
+
+    KCLambdaBody : KernelConverts kernel (Extend Γ A) b c →
+                   KernelConverts kernel Γ (Lam A b) (Lam A c)
+
+
+    | Typed counterpart of upstream CLam for Monad's annotated lambdas.
+    | https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L74-L76
+    | Domains compare to one formed A; bodies have original AND common
+    | context typings. Both complete functions already inhabit Pi A B.
+    KCLambdaDomains : (A D E : Term n) → (B body other : Term (S n)) →
+      KernelHasType kernel Γ A (U ℓ) →
+      KernelHasType kernel Γ D (U ℓ) →
+      KernelHasType kernel Γ E (U ℓ) →
+      KernelConverts kernel Γ D A →
+      KernelConverts kernel Γ E A →
+      KernelHasType kernel (Extend Γ A) B (U k) →
+      KernelHasType kernel (Extend Γ D) body B →
+      KernelHasType kernel (Extend Γ E) other B →
+      KernelHasType kernel (Extend Γ A) body B →
+      KernelHasType kernel (Extend Γ A) other B →
+      KernelConverts kernel (Extend Γ A) body other →
+      KernelHasType kernel Γ (Lam D body) (Pi A B) →
+      KernelHasType kernel Γ (Lam E other) (Pi A B) →
+      KernelConverts kernel Γ (Lam D body) (Lam E other)
+
+    | Conversion of a Σ codomain is only admitted UNDER ITS ORIGINAL
+    | DOMAIN. Changing domains would require context transport; it is
+    | deliberately not smuggled into this congruence constructor.
+    KCSigmaCodomain :
+      KernelConverts kernel (Extend Γ A) B C →
+      KernelHasType kernel Γ (Sigma A B) T →
+      KernelHasType kernel Γ (Sigma A C) T →
+      KernelConverts kernel Γ (Sigma A B) (Sigma A C)
+
+    | Monad Σ extension of the converted-binder discipline of upstream CPi.
+    | Original and common-context formations are separate premises.
+    KCSigmaDomains :
+      KernelHasType kernel Γ A (U ℓ) →
+      KernelHasType kernel Γ D (U ℓ) →
+      KernelConverts kernel Γ A D →
+      KernelHasType kernel (Extend Γ A) B (U k) →
+      KernelHasType kernel (Extend Γ D) C (U k) →
+      KernelHasType kernel (Extend Γ A) C (U k) →
+      KernelConverts kernel (Extend Γ A) B C →
+      KernelConverts kernel Γ (Sigma A B) (Sigma D C)
+
+    | For dependent pairs the first component is IDENTICAL. Thus both
+    | second fields live in the same fibre B[first], with no implicit
+    | coercion between B[x] and B[y]. Both annotated pairs are typed.
+    KCPairFixedFirst :
+      (A : Term n) → (B : Term (S n)) → (first : Term n) →
+      KernelConverts kernel Γ second other →
+      KernelHasType kernel Γ
+        (Pair first second (Sigma A B)) (Sigma A B) →
+      KernelHasType kernel Γ
+        (Pair first other (Sigma A B)) (Sigma A B) →
+      KernelConverts kernel Γ
+        (Pair first second (Sigma A B))
+        (Pair first other (Sigma A B))
+
+    | A dependent pair may change its first component when the ORIGINAL
+    | kernel proves conversion of the first values and the second values
+    | are compared in the SAME transported fibre. In particular this rule
+    | does not identify B[x] with B[y] without a kernel derivation.
+    KCPairTransportedFirst :
+      (A : Term n) → (B : Term (S n)) → (x y : Term n) →
+      KernelConverts kernel Γ x y →
+      KernelConverts kernel Γ (instantiate n B x) (instantiate n B y) →
+      KernelConverts kernel Γ b c →
+      KernelHasType kernel Γ
+        (Pair x b (Sigma A B)) (Sigma A B) →
+      KernelHasType kernel Γ
+        (Pair y c (Sigma A B)) (Sigma A B) →
+      KernelConverts kernel Γ
+        (Pair x b (Sigma A B)) (Pair y c (Sigma A B))
+
+    | A fixed identity carrier makes both endpoint comparisons occur
+    | at the same type. This is definitional congruence, not J, UIP, or
+    | reflection of an arbitrary propositional identity proof.
+    KCIdentityEndpoints :
+      (A : Term n) →
+      KernelConverts kernel Γ x u →
+      KernelConverts kernel Γ y v →
+      KernelHasType kernel Γ (Equal A x y) (U ℓ) →
+      KernelHasType kernel Γ (Equal A u v) (U ℓ) →
+      KernelConverts kernel Γ (Equal A x y) (Equal A u v)
+
+    | Reflexivity is congruent only for one IDENTICAL carrier, with
+    | independently checked resulting proofs at one expected type.
+    KCReflexivityArgument :
+φ      (A : Term n) →
+      KernelConverts kernel Γ x y →
+      KernelHasType kernel Γ (Refl A x) T →
+      KernelHasType kernel Γ (Refl A y) T →
+      KernelConverts kernel Γ (Refl A x) (Refl A y)
+
+
+    | An ascription has no computational authority of its own.
+    | Both annotations are identical and each whole source is checked.
+    KCAscriptionCongruence :
+      (A : Term n) →
+      KernelConverts kernel Γ x y →
+      KernelHasType kernel Γ (Ascribe x A) A →
+      KernelHasType kernel Γ (Ascribe y A) A →
+      KernelConverts kernel Γ (Ascribe x A) (Ascribe y A)
+
+  | NOTE: KCIota is deliberately not executable from only an untrusted
+  | SomeKernelIota. KernelConversion supplies the checked construction API.
+
+
+  ;;; II. A mutual family of native typing and dependent telescope judgments
+
+  data KernelHasType :: KernelSignature Σ keys → Context n → Term n → Term n → Set
+    KOld : HasType Σ Γ term A → KernelHasType kernel Γ term A
+
+    | The exact prefix certificate in KernelDefine is introduction authority.
+    | The ordinary root is preserved; no SigSnoc is fabricated for a datatype.
+    KDefinedGlobal : DefinitionMember kernel definition →
+      KernelHasType kernel Γ (Global (identifier definition))
+        (embed-closed n (declared-type definition))
+
+    | Family typing is recovered from the linked source declaration's
+    | ACTUAL membership. The normal ordinary signature is unchanged.
+    KLinkedFamily :
+      LinkedDataMember kernel (DataBody id mid name level cs) →
+      KernelHasType kernel Γ (Global id) (U level)
+
+    KClosedFamily :
+      DataMember kernel (DataBody id mid name level cs) →
+      CertifiedInductive Σ (DataBody id mid name level cs) →
+      KernelHasType kernel Γ (Global id) (U level)
+
+    | Closed nonrecursive records are admitted by their original telescope,
+    | including the field-universe bound introduced at declaration admission.
+    KRecordFamily :
+      RecordMember kernel (RecordBody id mid name ctor level fields) →
+      KernelHasType kernel Γ (Global id) (U level)
+
+    KRecordValue :
+      RecordMember kernel (RecordBody id mid name ctor level fields) →
+      KernelRecordValues kernel Γ (open-record-fields n fields) values →
+      KernelHasType kernel Γ (Record id values) (Global id)
+
+    KRecordProjection :
+      RecordMember kernel (RecordBody id mid name ctor level fields) →
+      KernelHasType kernel Γ receiver (Global id) →
+      RecordProjectionType (open-record-fields n fields) receiver field A →
+      KernelHasType kernel Γ (Proj field receiver) A
+
+    | A local variable is given the type computed by the unique dependent
+    | context lookup. Native entrypoints separately certify context formation.
+    KVariable : (i : Fin n) →
+                KernelHasType kernel Γ (V i) (lookup-type n Γ i)
+
+    | Ascription changes synthesis mode, never the type or its derivation.
+    KAscription : KernelHasType kernel Γ term A →
+                  KernelHasType kernel Γ (Ascribe term A) A
+
+    KPiFormation :
+      KernelHasType kernel Γ A (U ℓ) →
+      KernelHasType kernel (Extend Γ A) B (U k) →
+      KernelHasType kernel Γ (Pi A B) (U (DCMaximum ℓ k))
+
+    KLambda :
+      KernelHasType kernel Γ A (U ℓ) →
+      KernelHasType kernel (Extend Γ A) body B →
+      KernelHasType kernel Γ (Lam A body) (Pi A B)
+
+    KApplication :
+      KernelHasType kernel Γ f (Pi A B) →
+      KernelHasType kernel Γ x A →
+      KernelHasType kernel Γ (App f x) (instantiate n B x)
+
+    | Identity formation uses the very type whose inhabitants are equated;
+    | Refl introduces only a reflexive equality, never equality reflection.
+    KIdentity :
+      KernelHasType kernel Γ A (U ℓ) →
+      KernelHasType kernel Γ x A →
+      KernelHasType kernel Γ y A →
+      KernelHasType kernel Γ (Equal A x y) (U ℓ)
+
+    KReflexivity :
+      KernelHasType kernel Γ A (U ℓ) →
+      KernelHasType kernel Γ x A →
+      KernelHasType kernel Γ (Refl A x) (Equal A x x)
+
+    | The original Σ formation and projection rules, now parameterized by
+    | the FULL kernel so A and B may refer to admitted inductive families.
+    KSigmaFormation :
+      KernelHasType kernel Γ A (U ℓ) →
+      KernelHasType kernel (Extend Γ A) B (U k) →
+      KernelHasType kernel Γ (Sigma A B) (U (DCMaximum ℓ k))
+
+    KDependentPair :
+      KernelHasType kernel Γ x A →
+      KernelHasType kernel Γ y (instantiate n B x) →
+      KernelHasType kernel Γ (Sigma A B) (U ℓ) →
+      KernelHasType kernel Γ (Pair x y (Sigma A B)) (Sigma A B)
+
+    KFirstProjection :
+      KernelHasType kernel Γ pair (Sigma A B) →
+      KernelHasType kernel Γ (First pair) A
+
+    KSecondProjection :
+      KernelHasType kernel Γ pair (Sigma A B) →
+      KernelHasType kernel Γ (Second pair)
+        (instantiate n B (First pair))
+
+    | A two-binder motive ranges over an endpoint y and a path from x
+    | to y. The extra binder is a genuine identity-family extension.
+    | We reuse the original SCJ and instantiate², never an alternative J AST.
+    KIdentityElimination :
+      KernelHasType kernel Γ A (U ℓ) →
+      KernelHasType kernel Γ x A →
+      KernelHasType kernel
+        (Extend (Extend Γ A)
+          (Equal (weaken n A) (weaken n x) (V FZ)))
+        P (U k) →
+      KernelHasType kernel Γ base
+        (instantiate² n P x (Refl A x)) →
+      KernelHasType kernel Γ y A →
+      KernelHasType kernel Γ path (Equal A x y) →
+      KernelHasType kernel Γ (ElimJ A x P base y path)
+        (instantiate² n P y path)
+
+    KConstructor :
+      CanonicalValue kernel Γ (Con id args) result →
+      KernelHasType kernel Γ (Con id args) result
+
+    KClosedCase :
+      (case : ClosedEliminator kernel Γ) →
+      KernelHasType kernel Γ (closed-case-term case) (closed-case-type case)
+
+    KNativeConstructor :
+      (head : KernelClosedHead kernel) → (args : List (Term n)) →
+      KernelCheckedFields kernel Γ
+        (rename-constructor (empty-renaming n) (head-constructor head))
+        args result →
+      KernelHasType kernel Γ (Con (closed-head-id head) args) result
+
+    | The original linked constructor telescope, not an arbitrary
+    | numerical head, determines each field domain in sequence.
+    KLinkedConstructor :
+      (head : LocatedLinkedHead kernel) → (args : List (Term n)) →
+      KernelCheckedFields kernel Γ
+        (rename-constructor (empty-renaming n) (linked-head-constructor head))
+        args result →
+      KernelHasType kernel Γ (Con (linked-head-id head) args) result
+
+    KNativeCase : (case : KernelNativeCase kernel Γ) →
+      KernelHasType kernel Γ (kernel-native-term case) (kernel-native-type case)
+
+    KKernelConversion :
+      KernelHasType kernel Γ term A →
+      KernelHasType kernel Γ B (U ℓ) →
+      KernelConverts kernel Γ A B →
+      KernelHasType kernel Γ term B
+
+    KConversion :
+      KernelHasType kernel Γ term A →
+      HasType Σ Γ B (U ℓ) →
+      Converts Σ Γ A B →
+      KernelHasType kernel Γ term B
+
+  | The KClosedCase typing rule is a candidate object-logic rule. It is
+  | justified only for the restricted nonrecursive case fragment whose
+  | formation, branch and motive premises are all checked.
+
+
+  | Constructor values are introduced by the kernel, field by dependent
+  | field. Unlike the earlier ordinary CheckedConstructorArguments, their
+  | premises may themselves end in KNativeConstructor or KNativeCase.
+  | Every successor telescope is the ORIGINAL one instantiated with the
+  | value that was checked at the predecessor's exact domain.
+  | Every stored field is checked before substituting its actual value
+  | into the remaining declaration telescope. Order and IDs are exact.
+  data KernelRecordValues :: KernelSignature Σ keys → Context n →
+    RecordFields n → List (Nat, Term n) → Set
+    KRecordValuesEnd : KernelRecordValues kernel Γ FieldEnd []
+    KRecordValuesTake :
+      KernelHasType kernel Γ value (parameter-type p) →
+      KernelRecordValues kernel Γ (instantiate-record-fields n value rest) values →
+      KernelRecordValues kernel Γ (FieldBind id p rest) [(id, value)|values]
+
+
+  data KernelCheckedFields ::
+    KernelSignature Σ keys → Context n → Constructor n →
+    List (Term n) → Term n → Set
+    KFieldsEnd :
+      KernelCheckedFields kernel Γ (Returns id name result) [] result
+
+    KFieldsTake :
+      KernelHasType kernel Γ x (parameter-type p) →
+      KernelCheckedFields kernel Γ
+        (substitute-constructor (single n x) remaining) xs result →
+      KernelCheckedFields kernel Γ (Takes p remaining) (x ∷ xs) result
+
+  | The value's nominal origin is the original certified constructor head.
+  | Constructor identity and its declaration are never reconstructed from
+  | a numeric field or from a generated module presentation.
+  data KernelCheckedBranch ::
+    KernelSignature Σ keys → Context n → Constructor n → Term (S n) → Set
+    KCheckedBranch : (body : Term n) →
+      KernelHasType kernel Γ body (branch-goal n constructor motive) →
+      KernelCheckedBranch kernel Γ constructor motive
+
+  data KernelCheckedBranches ::
+    KernelSignature Σ keys → Context n →
+    List (Constructor n) → Term (S n) → Set
+    KNoBranches : KernelCheckedBranches kernel Γ [] motive
+    KMoreBranches : KernelCheckedBranch kernel Γ c motive →
+      KernelCheckedBranches kernel Γ cs motive →
+      KernelCheckedBranches kernel Γ (c ∷ cs) motive
+
+  | The original constructor telescope is the index of each comparison.
+  | A branch cannot change its nominal constructor ID or field goal.
+  data KernelBranchPointwise ::
+    KernelSignature Σ keys → Context n → List (Constructor n) →
+    Term (S n) → List (Nat, Term n) → List (Nat, Term n) → Set
+    KBPDone : KernelBranchPointwise kernel Γ [] motive [] []
+    KBPStep : (left right : Term n) →
+      KernelHasType kernel Γ left (branch-goal n constructor motive) →
+      KernelHasType kernel Γ right (branch-goal n constructor motive) →
+      KernelConverts kernel Γ left right →
+      KernelBranchPointwise kernel Γ constructors motive ls rs →
+      KernelBranchPointwise kernel Γ (constructor ∷ constructors) motive
+        ((constructor-id constructor, left) ∷ ls)
+        ((constructor-id constructor, right) ∷ rs)
+
+  | Canonical method transport under a DIFFERENT motive.
+  | No branch can be dropped: the indexed list carries the original
+  | constructor IDs and one typed conversion of the corresponding goals.
+  | Both typings of the actual method are retained, not assumed from the
+  | equality of the two endpoint motive expressions.
+  data KernelMotiveBranchPointwise ::
+    KernelSignature Σ keys → Context n → List (Constructor n) →
+    Term (S n) → Term (S n) → List (Nat, Term n) → Set
+    KMBEnd : KernelMotiveBranchPointwise kernel Γ [] P Q []
+    KMBTake : (method : Term n) →
+      KernelHasType kernel Γ method (branch-goal n constructor P) →
+      KernelHasType kernel Γ method (branch-goal n constructor Q) →
+      KernelConverts kernel Γ
+        (branch-goal n constructor P) (branch-goal n constructor Q) →
+      KernelMotiveBranchPointwise kernel Γ constructors P Q rest →
+      KernelMotiveBranchPointwise kernel Γ
+        (constructor ∷ constructors) P Q
+        ((constructor-id constructor, method) ∷ rest)
+
+  kernel-native-alternatives :
+    KernelCheckedBranches kernel Γ constructors motive → List (Nat, Term n)
+  kernel-native-alternatives KNoBranches = []
+  kernel-native-alternatives (KMoreBranches (KCheckedBranch {constructor = ctor} body _) rest) =
+    (constructor-id ctor, body) ∷ kernel-native-alternatives rest
+
+  | Nonrecursive closed elimination. The motive is checked in Γ,x:D;
+  | all branches are checked at the exact dependent Π telescope derived
+  | from the *same* admitted constructors. Recursive induction requires
+  | positivity, IH formation, and a separately certified recursor.
+  data KernelNativeCase :: KernelSignature Σ keys → Context n → Set
+    KernelCaseRule :
+      (family : DataFamily 0) →
+      DataMember kernel family → CertifiedInductive Σ family →
+      (scrutinee : Term n) → (motive : Term (S n)) →
+      KernelHasType kernel Γ scrutinee (Global (family-id family)) →
+      (ℓ : Level) →
+      KernelHasType kernel (Extend Γ (Global (family-id family))) motive (U ℓ) →
+      KernelCheckedBranches kernel Γ
+        (rename-closed-constructors n (closed-constructors family)) motive →
+      KernelNativeCase kernel Γ
+
+    | Elimination authority for an ordered linked family is supplied by
+    | its actual membership in the SAME signature. This is not the old
+    | ordinary HasType eliminator, and it is not a new type constructor.
+    | Recursive fields are handled by ordinary nonrecursive case analysis;
+    | no induction hypotheses or recursive eliminator are fabricated.
+    KernelLinkedCaseRule :
+      (family : DataFamily 0) →
+      LinkedDataMember kernel family →
+      (scrutinee : Term n) → (motive : Term (S n)) →
+      KernelHasType kernel Γ scrutinee (Global (family-id family)) →
+      (ℓ : Level) →
+      KernelHasType kernel (Extend Γ (Global (family-id family))) motive (U ℓ) →
+      KernelCheckedBranches kernel Γ
+        (rename-closed-constructors n (closed-constructors family)) motive →
+      KernelNativeCase kernel Γ
+
+  | This provenance is recovered from the proof constructor. It cannot be
+  | forged by using the same displayed name or by exchanging head IDs.
+  data KernelCaseProvenance :: KernelSignature Σ keys → Set
+    OriginalCaseOrigin : (family : DataFamily 0) →
+      DataMember kernel family → KernelCaseProvenance kernel
+    LinkedCaseOrigin : (family : DataFamily 0) →
+      LinkedDataMember kernel family → KernelCaseProvenance kernel
+
+  kernel-native-provenance : KernelNativeCase kernel Γ → KernelCaseProvenance kernel
+  kernel-native-provenance (KernelCaseRule family member _ _ _ _ _ _ _) =
+    OriginalCaseOrigin family member
+  kernel-native-provenance (KernelLinkedCaseRule family member _ _ _ _ _ _) =
+    LinkedCaseOrigin family member
+
+  kernel-native-family : KernelNativeCase kernel Γ → Nat
+  kernel-native-family (KernelCaseRule family _ _ _ _ _ _ _ _) = family-id family
+  kernel-native-family (KernelLinkedCaseRule family _ _ _ _ _ _ _) = family-id family
+
+  | The only inventory trusted by branch congruence is recovered from
+  | the admitted datatype, never from a serialized list of alternatives.
+  kernel-native-constructors : KernelNativeCase kernel Γ → List (Constructor n)
+  kernel-native-constructors (KernelCaseRule family _ _ _ _ _ _ _ _) =
+    rename-closed-constructors n (closed-constructors family)
+  kernel-native-constructors (KernelLinkedCaseRule family _ _ _ _ _ _ _) =
+    rename-closed-constructors n (closed-constructors family)
+
+  kernel-native-term : KernelNativeCase kernel Γ → Term n
+  kernel-native-term (KernelCaseRule _ _ _ s P _ _ _ arms) =
+    Case s P (kernel-native-alternatives arms)
+  kernel-native-term (KernelLinkedCaseRule _ _ s P _ _ _ arms) =
+    Case s P (kernel-native-alternatives arms)
+
+  kernel-native-type : KernelNativeCase kernel Γ → Term n
+  kernel-native-type (KernelCaseRule _ _ _ s P _ _ _ _) = instantiate n P s
+  kernel-native-type (KernelLinkedCaseRule _ _ s P _ _ _ _) = instantiate n P s
+
+  kernel-native-scrutinee : KernelNativeCase kernel Γ → Term n
+  kernel-native-scrutinee (KernelCaseRule _ _ _ s _ _ _ _ _) = s
+  kernel-native-scrutinee (KernelLinkedCaseRule _ _ s _ _ _ _) = s
+
+  kernel-native-motive : KernelNativeCase kernel Γ → Term (S n)
+  kernel-native-motive (KernelCaseRule _ _ _ _ P _ _ _ _) = P
+  kernel-native-motive (KernelLinkedCaseRule _ _ _ P _ _ _ _) = P
+
+  kernel-native-branches : KernelNativeCase kernel Γ → List (Nat, Term n)
+  kernel-native-branches (KernelCaseRule _ _ _ _ _ _ _ _ branches) =
+    kernel-native-alternatives branches
+  kernel-native-branches (KernelLinkedCaseRule _ _ _ _ _ _ _ branches) =
+    kernel-native-alternatives branches
+
+
+;;; III. A complete case-checking operation constructs the indexed result
+
+data SomeKernelCase :: KernelSignature Σ keys → Context n → Set
+  TypedKernelCase :
+                    (term result : Term n) →
+                    KernelHasType kernel Γ term result →
+                    SomeKernelCase kernel Γ
+
+check-kernel-case :
+  Nat → (kernel : KernelSignature Σ keys) → Context n → Nat →
+  (scrutinee : Term n) → (motive : Term (S n)) →
+  List (Nat, Term n) →
+  Either ClosedEliminationError (SomeKernelCase kernel Γ)
+check-kernel-case fuel kernel Γ family scrutinee motive arms =
+  check-closed-eliminator fuel kernel Γ family scrutinee motive arms
+    | Left err → Left err
+    | Right checked →
+        Right (TypedKernelCase (closed-case-term checked)
+          (closed-case-type checked) (KClosedCase checked))
+
+
+;;; IV. Canonical literals receive an intrinsically computed result type
+
+data SomeKernelConstructor :: KernelSignature Σ keys → Context n → Set
+  TypedKernelConstructor :
+                           (term result : Term n) →
+                           KernelHasType kernel Γ term result →
+                           SomeKernelConstructor kernel Γ
+
+check-kernel-constructor :
+  Nat → (kernel : KernelSignature Σ keys) → Context n →
+  Nat → Nat → List (Term n) →
+  Either CanonicalValueError (SomeKernelConstructor kernel Γ)
+check-kernel-constructor fuel kernel Γ family constructor arguments =
+  check-canonical-value fuel kernel Γ family constructor arguments
+    | Left err → Left err
+    | Right (FoundCanonicalValue term result value) →
+        Right (TypedKernelConstructor term result (KConstructor value))
+
+
+;;; V. The exact certificate travels with elaborated terms
+
+kernel-case-type : SomeKernelCase kernel Γ → Term n
+kernel-case-type (TypedKernelCase _ A _) = A
+
+kernel-case-expression : SomeKernelCase kernel Γ → Term n
+kernel-case-expression (TypedKernelCase term _ _) = term
+
+kernel-constructor-type : SomeKernelConstructor kernel Γ → Term n
+kernel-constructor-type (TypedKernelConstructor _ A _) = A
+
+kernel-constructor-expression : SomeKernelConstructor kernel Γ → Term n
+kernel-constructor-expression (TypedKernelConstructor term _ _) = term
+
+| No trust is conferred by merely serializing a SomeKernelCase: a native
+| checker must reconstruct its KClosedCase premises from kernel-owned
+| signatures. Erasure of the proof is permitted only AFTER rechecking.

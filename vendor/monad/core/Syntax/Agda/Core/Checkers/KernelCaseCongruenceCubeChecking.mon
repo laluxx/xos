@@ -1,0 +1,214 @@
+;;; KernelCaseCongruenceCubeChecking.mon --- Independent three-axis case replay
+
+:author   Laluxx
+:version  0.1.0
+:keywords dependent eliminators coherent conversion neutral cases checked motives
+
+;;; Commentary:
+
+  The input is a pair of RAW SCExpr cases and a demanded type, NEVER a
+  preaccepted conversion certificate. The checker first verifies the
+  original case family, context, all methods, and both case endpoints.
+
+  When s = t, conversion of the motive and its constructor methods is
+  enough. For distinct scrutinees we require TWO independently validated
+  paths through the cube:
+
+    (s,P,b) → (s,Q,d) → (t,Q,d)
+    (s,P,b) → (t,P,b) → (t,Q,d)
+
+  The left and right vertical edges are positive certified-neutral-case
+  comparisons. Their existence is not inferred from a stuck evaluator.
+  The horizontal edges use the original dependent constructor telescopes
+  via Cycle 110/109. The final result type P(s) can differ from Q(t):
+  that conversion is checked at a universe and used to reclassify the
+  destination typing proof. No unchecked type cast is available.
+
+  Requiring both routes is intentional. If one side of the square cannot
+  be justified, the full cube is rejected, even if an unrelated evaluator
+  happens to normalize both input cases to the same expression. This
+  module is a SUBSYSTEM entrypoint; it does not modify the global kernel.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelCaseCongruenceCube
+import Syntax.Agda.Core.Checkers.KernelMotiveCongruenceChecking
+import Syntax.Agda.Core.Checkers.KernelNeutralCaseConversion
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelDefinitionalChecking
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Checkers.KernelCaseCongruenceCubeChecking where
+
+
+;;; I. Discriminated errors at every authority boundary
+
+data CompleteCaseError :: Set
+  CCNoFuel : CompleteCaseError
+  CCNotCases : CompleteCaseError
+  CCInvalidContext : NativeCheckError → CompleteCaseError
+  CCSourceInvalid : NativeCheckError → CompleteCaseError
+  CCTargetInvalid : NativeCheckError → CompleteCaseError
+  CCSourceNotNative : CompleteCaseError
+  CCTargetNotNative : CompleteCaseError
+  CCSourceWrongType : CompleteCaseError
+  CCTargetWrongNaturalType : CompleteCaseError
+  CCSourceWrongTerm : CompleteCaseError
+  CCTargetWrongTerm : CompleteCaseError
+  CCResultTypeNotFormed : NativeCheckError → CompleteCaseError
+  CCResultFibreNotConvertible : DefinitionError → CompleteCaseError
+  CCFixedMotiveMethods : MotiveEqualityError → CompleteCaseError
+  CCUpperMotiveMethods : MotiveEqualityError → CompleteCaseError
+  CCLowerMotiveMethods : MotiveEqualityError → CompleteCaseError
+  CCLeftNeutral : NeutralConversionError → CompleteCaseError
+  CCRightNeutral : NeutralConversionError → CompleteCaseError
+
+
+;;; II. Independent formation of BOTH complete case endpoints
+
+| The first case's exact inferred type must be the caller's expected A.
+| The second has natural type Q(t); its transport into A is explicit.
+| Both case certificates come from public-synth-native on raw syntax.
+data OriginalCaseEndpoints :: KernelSignature Σ keys → Context n →
+                              Term n → Term n → Term n → Term n → Set
+  OriginalCaseEndpointsAccepted :
+    KernelHasType kernel Γ left A →
+    KernelHasType kernel Γ right T →
+    OriginalCaseEndpoints kernel Γ left right A T
+
+recheck-original-case-endpoints : (fuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (s t : Term n) → (P Q : Term (S n)) →
+  (old new : List (Nat, Term n)) → (A : Term n) →
+  Either CompleteCaseError
+    (OriginalCaseEndpoints kernel Γ
+      (Case s P old) (Case t Q new) A (instantiate n Q t))
+recheck-original-case-endpoints Z _ _ _ _ _ _ _ _ _ = Left CCNoFuel
+recheck-original-case-endpoints (S fuel) kernel Γ s t P Q old new A =
+  public-synth-native fuel kernel Γ (Case s P old)
+    | Left err → Left (CCSourceInvalid err)
+    | Right (NativeInferred sourceType (KNativeCase source)) →
+        same-scoped sourceType A
+          | Nothing → Left CCSourceWrongType
+          | Just refl →
+              same-scoped (kernel-native-term source) (Case s P old)
+                | Nothing → Left CCSourceWrongTerm
+                | Just refl →
+                    public-synth-native fuel kernel Γ (Case t Q new)
+                      | Left err → Left (CCTargetInvalid err)
+                      | Right (NativeInferred targetType (KNativeCase target)) →
+                          same-scoped targetType (instantiate n Q t)
+                            | Nothing → Left CCTargetWrongNaturalType
+                            | Just refl →
+                                same-scoped (kernel-native-term target) (Case t Q new)
+                                  | Nothing → Left CCTargetWrongTerm
+                                  | Just refl → Right (OriginalCaseEndpointsAccepted
+                                      (KNativeCase source) (KNativeCase target))
+                      | Right _ → Left CCTargetNotNative
+                
+    | Right _ → Left CCSourceNotNative
+
+
+;;; III. The vertical/horizontal cube is checked in BOTH orders
+
+| The neutral right edge sees Q with the NEW canonical methods.
+| The neutral left edge sees P with the ORIGINAL canonical methods.
+| The top and bottom horizontal edges may transport dependent method
+| types in DIFFERENT result fibres, which is why their expected types
+| are P(s) and P(t), respectively.
+replay-open-case-cube : (fuel depth reductionFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (s t : Term n) → (P Q : Term (S n)) →
+  (old new : List (Nat, Term n)) → (A : Term n) →
+  Either CompleteCaseError
+    (KernelCaseCongruenceCube kernel Γ s t P Q old new A)
+replay-open-case-cube Z _ _ _ _ _ _ _ _ _ _ _ = Left CCNoFuel
+replay-open-case-cube (S fuel) depth reductionFuel kernel Γ s t P Q old new A =
+  check-native-context fuel kernel Γ
+    | Left err → Left (CCInvalidContext err)
+    | Right valid →
+        recheck-original-case-endpoints fuel kernel Γ s t P Q old new A
+          | Left err → Left err
+          | Right (OriginalCaseEndpointsAccepted source destination) →
+              replay-motive-and-branches fuel depth reductionFuel kernel Γ
+                s P Q old new A
+                | Left err → Left (CCUpperMotiveMethods err)
+                | Right upper →
+                    check-neutral-case-conversion depth reductionFuel fuel
+                      kernel Γ (Case s Q new) (Case t Q new)
+                      (instantiate n Q s)
+                      | Left err → Left (CCRightNeutral err)
+                      | Right right →
+                          check-neutral-case-conversion depth reductionFuel fuel
+                            kernel Γ (Case s P old) (Case t P old)
+                            (instantiate n P s)
+                            | Left err → Left (CCLeftNeutral err)
+                            | Right left →
+                                replay-motive-and-branches fuel depth reductionFuel
+                                  kernel Γ t P Q old new (instantiate n P t)
+                                  | Left err → Left (CCLowerMotiveMethods err)
+                                  | Right lower →
+                                      native-sort fuel kernel Γ valid A
+                                        | Left err → Left (CCResultTypeNotFormed err)
+                                        | Right (SortInKernel ℓ Aformed) →
+                                            check-kernel-definitional depth reductionFuel fuel
+                                              kernel Γ A (instantiate n Q t) (U ℓ)
+                                              | Left err → Left (CCResultFibreNotConvertible err)
+                                              | Right equality →
+                                                  let targetAtA = KKernelConversion
+                                                        destination Aformed
+                                                        (KCSymmetric
+                                                          (checked-definition-conversion equality)) in
+                                                  Right (CaseCongruenceCube upper right left lower
+                                                    (checked-definition-conversion equality)
+                                                    targetAtA)
+
+
+;;; IV. Canonical routing: fixed scrutinee or independently verified cube
+
+| Identical scrutinees need not be neutral; this accepts certified
+| constructor-headed cases without disguising them as stuck terms.
+| Changing scrutinees demands both neutral edges of the square.
+replay-complete-case-congruence : (fuel depth reductionFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (source target A : Term n) →
+  Either CompleteCaseError
+    (CheckedCompleteCaseCongruence kernel Γ source target A)
+replay-complete-case-congruence Z _ _ _ _ _ _ _ = Left CCNoFuel
+replay-complete-case-congruence (S fuel) depth reductionFuel kernel Γ
+    (Case s P old) (Case t Q new) A =
+  same-scoped s t
+    | Just refl →
+        replay-motive-and-branches fuel depth reductionFuel kernel Γ
+          s P Q old new A
+          | Left err → Left (CCFixedMotiveMethods err)
+          | Right proof → Right (CaseCongruenceFixed proof)
+    | Nothing →
+        replay-open-case-cube fuel depth reductionFuel kernel Γ
+          s t P Q old new A
+          | Left err → Left err
+          | Right cube → Right (CaseCongruenceOpen cube)
+replay-complete-case-congruence _ _ _ _ _ _ _ = Left CCNotCases
+
+
+;;; V. Public report without authority leakage
+
+data CompleteCaseReport :: Set
+  CompleteCaseConvertible : CompleteCaseReport
+  CompleteCaseRejected : CompleteCaseError → CompleteCaseReport
+
+inspect-complete-case-congruence : (fuel depth reductionFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (left right A : Term n) → CompleteCaseReport
+inspect-complete-case-congruence fuel depth reductionFuel kernel Γ left right A =
+  replay-complete-case-congruence fuel depth reductionFuel kernel Γ left right A
+    | Left err → CompleteCaseRejected err
+    | Right _ → CompleteCaseConvertible

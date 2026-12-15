@@ -1,0 +1,151 @@
+;;; Graph.mon --- Finite def-use demand graphs for effect-ordered SSA
+
+:author   Laluxx
+:version  0.22.0
+:keywords compiler SSA demand dead-code elimination finite graphs
+
+;;; Commentary:
+
+ A demand edge runs from a definition to an operand on which its value
+ depends. Phi operands participate on exactly the same footing as ordinary
+ operands: the edge labels remain in the original SSA, not in this graph.
+ The roots are values demanded by terminators and observable instructions.
+
+ If D is the set of definitions and R the roots, the live set is
+
+                  L = μ X. R ∪ { u | v ∈ X, v → u }.
+
+ In particular, an unobserved strongly connected component is dead even
+ when each of its values has a use. No control-flow edge is removed here.
+ This module owns the abstraction used by the producer; the independent
+ audit reconstructs demand directly from the original SSA instead.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.CFG
+import Compiler.IR.Operation
+import Compiler.IR.EffectSSA
+import Compiler.Support.NatSet
+
+module Compiler.Analysis.Demand.Graph where
+
+
+;;; I. The removal contract is narrower than syntactic purity
+
+| Only total, non-allocating, non-trapping operations on admitted words
+| can be discarded. Do not infer this property from target support or
+| from the name PureEffect. In particular, future division, object and
+| field primitives are not automatically removable.
+removable-word? : Operation → Bool
+removable-word? Copy = True
+removable-word? Add = True
+removable-word? Sub = True
+removable-word? Mul = True
+removable-word? Negate = True
+removable-word? Equal = True
+removable-word? Less = True
+removable-word? BitAnd = True
+removable-word? BitOr = True
+removable-word? BitXor = True
+removable-word? _ = False
+
+
+observable-instruction? : EffectInstruction → Bool
+observable-instruction? (Invoke _ _ _) = True
+observable-instruction? (Compute _ operation _) = not (removable-word? operation)
+
+
+;;; II. Demand rows and the finite universe
+
+data DemandRow :: Set
+  Demand : ValueId → List ValueId → DemandRow
+
+
+data DemandGraph :: Set
+  DemandGraphOf : List DemandRow → List ValueId → DemandGraph
+
+
+demand-name : DemandRow → ValueId
+demand-name (Demand name _) = name
+
+
+demand-inputs : DemandRow → List ValueId
+demand-inputs (Demand _ inputs) = inputs
+
+
+demand-rows : DemandGraph → List DemandRow
+demand-rows (DemandGraphOf rows _) = rows
+
+
+demand-roots : DemandGraph → List ValueId
+demand-roots (DemandGraphOf _ roots) = roots
+
+
+demand-names : List DemandRow → List ValueId
+demand-names [] = []
+demand-names (row ∷ rest) = demand-name row ∷ demand-names rest
+
+
+find-demand : ValueId → List DemandRow → Maybe DemandRow
+find-demand _ [] = Nothing
+find-demand name (row ∷ rest) =
+  (_≡ᵇ_ name (demand-name row))
+    | True = Just row
+    | False = find-demand name rest
+
+
+;;; III. Def-use extraction; calls are roots even when their result is dead
+
+phi-demands : List Phi → List DemandRow
+phi-demands [] = []
+phi-demands (phi ∷ rest) =
+  Demand (phi-output phi) (phi-used-values phi) ∷ phi-demands rest
+
+
+instruction-demands : List EffectInstruction → List DemandRow
+instruction-demands [] = []
+instruction-demands (instruction ∷ rest) =
+  Demand (effect-definition instruction) (effect-instruction-uses instruction) ∷
+    instruction-demands rest
+
+
+block-demands : EffectBlock → List DemandRow
+block-demands block =
+  phi-demands (effect-phis block)
+  ++ instruction-demands (effect-instructions block)
+
+
+program-demands : List EffectBlock → List DemandRow
+program-demands [] = []
+program-demands (block ∷ rest) =
+  block-demands block ++ program-demands rest
+
+
+instruction-roots : List EffectInstruction → List ValueId
+instruction-roots [] = []
+instruction-roots (instruction ∷ rest) =
+  observable-instruction? instruction
+    | True = insertⁿ (effect-definition instruction) (instruction-roots rest)
+    | False = instruction-roots rest
+
+
+block-roots : EffectBlock → List ValueId
+block-roots block =
+  terminal-values (effect-terminal block)
+  ∪ instruction-roots (effect-instructions block)
+
+
+program-roots : List EffectBlock → List ValueId
+program-roots [] = []
+program-roots (block ∷ rest) = block-roots block ∪ program-roots rest
+
+
+extract-demand : EffectCFG → DemandGraph
+extract-demand graph =
+  DemandGraphOf (program-demands (effect-blocks graph))
+                (program-roots (effect-blocks graph))

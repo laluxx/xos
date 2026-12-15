@@ -1,0 +1,225 @@
+;;; Audit.mon --- Independent replay of bootstrap source and schedule identity
+
+:author Laluxx
+:version 0.14.0
+:keywords compiler selfhosting validator translation certificate replay
+
+;;; Commentary:
+
+| The scheduler is not permitted to mark its own output verified. This
+| verifier takes the ORIGINAL untrusted manifest, reconstructs interface
+| lookup, checks a proposed order as a full source-preserving permutation,
+| and checks the prerequisite relation against an independently accumulated
+| prefix. It does not call choose-ready or trust a recorded ScheduleStep.
+|
+| An attacker may supply a reordered, omitted, duplicated or modified
+| RuntimeFunction under the same exported name. Name equality alone is
+| insufficient: compare the full typed RuntimeHIR source, including block
+| bodies, parameters, branch arms and declared foreign signatures.
+|
+| The AuditResult carries the manifest and the proposed schedule, but its
+| public constructors are not an unforgeable theorem. The checked driver
+| reruns audit immediately before it releases compiled objects.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Bootstrap.Interface
+import Compiler.Bootstrap.Resolve
+import Compiler.Bootstrap.Schedule
+
+module Compiler.Bootstrap.Audit where
+
+
+;;; I. Independent validation errors reference original source units
+
+data ScheduleAuditError :: Set
+  AuditResolutionFailed : BootstrapResolutionError → ScheduleAuditError
+  AuditLengthMismatch : Nat → Nat → ScheduleAuditError
+  AuditUnknownUnit : String → ScheduleAuditError
+  AuditDuplicateUnit : String → ScheduleAuditError
+  AuditSourceModified : String → ScheduleAuditError
+  AuditDependencyNotReady : String → String → ScheduleAuditError
+  AuditMissingUnit : String → ScheduleAuditError
+  AuditReplayedImportMissing : String → String → ScheduleAuditError
+  AuditReplayedImportMismatch : String → String → ScheduleAuditError
+  AuditExpectedExternal : String → ScheduleAuditError
+
+
+data AuditedSchedule :: Set
+  ScheduleAudited : BootstrapManifest → List BootstrapUnit →
+                    List ResolvedImport → AuditedSchedule
+
+
+audited-manifest : AuditedSchedule → BootstrapManifest
+audited-manifest (ScheduleAudited manifest _ _) = manifest
+
+
+audited-order : AuditedSchedule → List BootstrapUnit
+audited-order (ScheduleAudited _ order _) = order
+
+
+audited-links : AuditedSchedule → List ResolvedImport
+audited-links (ScheduleAudited _ _ links) = links
+
+
+;;; II. Reconstruct dependency from the *original* foreign declarations
+
+check-one-audited-import : BootstrapManifest → List String →
+                           BootstrapUnit → RuntimeForeign →
+                           Either ScheduleAuditError ()
+check-one-audited-import manifest prefix user foreign =
+  find-unit (foreign-name foreign) (manifest-units manifest)
+    | Just provider =
+        if not (provider-matches? (unit-source provider) foreign)
+        then Left (AuditReplayedImportMismatch
+                    (unit-name user) (foreign-name foreign))
+        else if name-member? (unit-name provider) prefix
+             then Right ()
+             else Left (AuditDependencyNotReady
+                         (unit-name user) (unit-name provider))
+    | Nothing =
+        find-host (foreign-name foreign) (manifest-hosts manifest)
+          | Nothing = Left (AuditReplayedImportMissing
+                              (unit-name user) (foreign-name foreign))
+          | Just host =
+              if host-matches? host foreign
+              then Right ()
+              else Left (AuditReplayedImportMismatch
+                           (unit-name user) (foreign-name foreign))
+
+
+check-audited-imports : BootstrapManifest → List String →
+                        BootstrapUnit → List RuntimeForeign →
+                        Either ScheduleAuditError ()
+check-audited-imports _ _ _ [] = Right ()
+check-audited-imports manifest prefix user (foreign ∷ rest) =
+  check-one-audited-import manifest prefix user foreign
+    | Left err = Left err
+    | Right _ = check-audited-imports manifest prefix user rest
+
+
+;;; III. Full-source identity, never merely spelling or object bytes
+
+check-schedule-prefix : BootstrapManifest → List BootstrapUnit →
+                        List String → Either ScheduleAuditError ()
+check-schedule-prefix _ [] _ = Right ()
+check-schedule-prefix manifest (candidate ∷ rest) installed =
+  check-one-scheduled-unit manifest candidate installed
+    | Left err = Left err
+    | Right _ =
+        check-schedule-prefix manifest rest (unit-name candidate ∷ installed)
+
+
+check-one-scheduled-unit : BootstrapManifest → BootstrapUnit →
+                           List String → Either ScheduleAuditError ()
+check-one-scheduled-unit manifest candidate installed =
+  if name-member? (unit-name candidate) installed
+  then Left (AuditDuplicateUnit (unit-name candidate))
+  else find-unit (unit-name candidate) (manifest-units manifest)
+         | Nothing = Left (AuditUnknownUnit (unit-name candidate))
+         | Just original =
+             if not (runtime-source-identical?
+                        (unit-source original) (unit-source candidate))
+             then Left (AuditSourceModified (unit-name candidate))
+             else check-audited-imports manifest installed original
+                                               (unit-foreigns original)
+
+
+;;; IV. Explicit surjectivity: no unscheduled exports hidden by a prefix
+
+name-in-scheduled : String → List BootstrapUnit → Bool
+name-in-scheduled _ [] = False
+name-in-scheduled name (candidate ∷ rest) =
+  primStringEquality name (unit-name candidate) or
+  name-in-scheduled name rest
+
+
+check-schedule-complete : List BootstrapUnit → List BootstrapUnit →
+                          Either ScheduleAuditError ()
+check-schedule-complete [] _ = Right ()
+check-schedule-complete (source ∷ rest) scheduled =
+  if name-in-scheduled (unit-name source) scheduled
+  then check-schedule-complete rest scheduled
+  else Left (AuditMissingUnit (unit-name source))
+
+
+;;; V. Independent source replay preserves exact linker provenance
+
+replay-schedule : BootstrapManifest → List BootstrapUnit →
+                  Either ScheduleAuditError AuditedSchedule
+replay-schedule manifest proposed =
+  resolve-bootstrap manifest
+    | Left err = Left (AuditResolutionFailed err)
+    | Right resolved =
+        if not (length proposed == length (manifest-units manifest))
+        then Left (AuditLengthMismatch
+                    (length (manifest-units manifest)) (length proposed))
+        else check-schedule-prefix manifest proposed []
+               | Left err = Left err
+               | Right _ =
+                   check-schedule-complete (manifest-units manifest) proposed
+                     | Left err = Left err
+                     | Right _ =
+                         Right (ScheduleAudited manifest proposed
+                           (resolved-links resolved))
+
+
+;;; VI. Certificate trace readback is separately checked, not trusted
+
+trace-step-name : ScheduleStep → String
+trace-step-name (ChosenAfter name _ _) = name
+
+
+check-trace-steps : ResolvedBootstrap → List BootstrapUnit →
+                    List ScheduleStep → List String → Bool
+check-trace-steps _ [] [] _ = True
+check-trace-steps resolved (unit ∷ rest) (step ∷ steps) earlier =
+  primStringEquality (trace-step-name step) (unit-name unit) and
+  same-name-list? (step-installed-before step) earlier and
+  same-name-list? (step-required step)
+    (dependencies-of resolved unit) and
+  check-trace-steps resolved rest steps (unit-name unit ∷ earlier)
+check-trace-steps _ _ _ _ = False
+
+
+same-name-list? : List String → List String → Bool
+same-name-list? [] [] = True
+same-name-list? (a ∷ as) (b ∷ bs) =
+  primStringEquality a b and same-name-list? as bs
+same-name-list? _ _ = False
+
+
+replay-traced-schedule : ScheduleTrace →
+                         Either ScheduleAuditError AuditedSchedule
+replay-traced-schedule trace =
+  replay-schedule (resolved-original (trace-source trace))
+                  (trace-order trace)
+    | Left err = Left err
+    | Right checked =
+        if check-trace-steps (trace-source trace) (trace-order trace)
+                             (trace-steps trace) []
+        then Right checked
+        else Left (AuditExpectedExternal "schedule trace changed")
+
+
+;;; VII. Auditor's bounded guarantees are intentionally modest
+
+data ScheduleEvidenceLevel :: Set
+  SourceReplayed : ScheduleEvidenceLevel
+  NativeKernelTheoremStillRequired : ScheduleEvidenceLevel
+
+
+schedule-evidence-level : ScheduleEvidenceLevel
+schedule-evidence-level = SourceReplayed
+
+
+schedule-has-quantified-native-proof? : Bool
+schedule-has-quantified-native-proof? = False

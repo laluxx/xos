@@ -1,0 +1,222 @@
+;;; Gate.mon --- A checked, bounded CFG refinement ticket
+
+:author   Laluxx
+:version  0.15.0
+:keywords compiler verification provenance control flow authority bounded trace
+
+;;; Commentary:
+
+| The Cycle 14 gate checks instruction fragments under a valuation. This
+| gate additionally checks that those fragments execute in the correct
+| order across the chosen CFG path. No new machine code is emitted here.
+|
+| A caller must possess a VerifiedNative from the old independent backend
+| checker; using its public constructor is still not authority, because
+| the gate calls verify-native AGAIN. A checked CFG ticket can be forged
+| as a source value, but verification reconstructs its complete trace from
+| original source and selected machine semantics and compares all states,
+| edges, visible outcomes, and completion status.
+|
+| Bounded traces are NOT interchangeable with completed programs. An
+| execution that runs out of fuel returns an explicitly suspended prefix;
+| this is enough for prefix safety but not for termination correctness.
+| The ticket is deliberately not a new constructor of CompilationResult:
+| accepting one input's path cannot certify emitted ELF for every input.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Machine
+import Compiler.Pass.Allocate.Verify
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Verify
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.CFG.Shape
+import Compiler.Semantics.Word.X64.CFG.Native
+import Compiler.Semantics.Word.X64.CFG.Abstract
+import Compiler.Semantics.Word.X64.CFG.Bridge
+
+module Compiler.Semantics.Word.X64.CFG.Gate where
+
+
+;;; I. Strictly narrower acceptance than native code generation
+
+data CFGGateFault :: Set
+  OriginalNativeInvalid : NativeError → CFGGateFault
+  CFGTraversalInvalid : BridgeFault → CFGGateFault
+  CFGReplayedWithDifferentEdges : CFGGateFault
+  CFGReplayedWithDifferentSource : CFGGateFault
+  CFGReplayedWithDifferentTarget : CFGGateFault
+  CFGReplayedWithDifferentCompletion : CFGGateFault
+  CFGCannotClaimTermination : CFGGateFault
+  CFGMismatchedInputState : CFGGateFault
+  CFGMismatchedValuation : CFGGateFault
+  CFGAlreadyStopped : CFGGateFault
+
+
+data CFGTicket :: Set
+  CheckedPrefix : Nat → Valuation → VerifiedNative →
+                  MachineState → ConcreteState → CheckedCFGTrace → CFGTicket
+  CheckedCompletion : Nat → Valuation → VerifiedNative →
+                      MachineState → ConcreteState → CheckedCFGTrace → CFGTicket
+
+cfg-ticket-fuel : CFGTicket → Nat
+cfg-ticket-fuel (CheckedPrefix fuel _ _ _ _ _) = fuel
+cfg-ticket-fuel (CheckedCompletion fuel _ _ _ _ _) = fuel
+
+cfg-ticket-valuation : CFGTicket → Valuation
+cfg-ticket-valuation (CheckedPrefix _ rho _ _ _ _) = rho
+cfg-ticket-valuation (CheckedCompletion _ rho _ _ _ _) = rho
+
+cfg-ticket-native : CFGTicket → VerifiedNative
+cfg-ticket-native (CheckedPrefix _ _ native _ _ _) = native
+cfg-ticket-native (CheckedCompletion _ _ native _ _ _) = native
+
+cfg-ticket-symbolic : CFGTicket → MachineState
+cfg-ticket-symbolic (CheckedPrefix _ _ _ source _ _) = source
+cfg-ticket-symbolic (CheckedCompletion _ _ _ source _ _) = source
+
+cfg-ticket-concrete : CFGTicket → ConcreteState
+cfg-ticket-concrete (CheckedPrefix _ _ _ _ target _) = target
+cfg-ticket-concrete (CheckedCompletion _ _ _ _ target _) = target
+
+cfg-ticket-trace : CFGTicket → CheckedCFGTrace
+cfg-ticket-trace (CheckedPrefix _ _ _ _ _ trace) = trace
+cfg-ticket-trace (CheckedCompletion _ _ _ _ _ trace) = trace
+
+cfg-ticket-completed? : CFGTicket → Bool
+cfg-ticket-completed? (CheckedCompletion _ _ _ _ _ _) = True
+cfg-ticket-completed? _ = False
+
+cfg-ticket-observations : CFGTicket → List ControlAction
+cfg-ticket-observations ticket = cfg-observations (cfg-ticket-trace ticket)
+
+cfg-ticket-edge-count : CFGTicket → Nat
+cfg-ticket-edge-count ticket = length (cfg-squares (cfg-ticket-trace ticket))
+
+
+;;; II. Reuse the original allocated/selected verification authority
+
+native-ticket-bindings : VerifiedNative → List RegisterBinding
+native-ticket-bindings (NativeAccepted _ bindings _) = bindings
+
+native-ticket-machine : VerifiedNative → MachineCFG
+native-ticket-machine ticket =
+  accepted-machine (accepted-native-compiler ticket)
+
+replay-native-authority : VerifiedNative →
+                          Either CFGGateFault VerifiedNative
+replay-native-authority original =
+  verify-native (accepted-native-compiler original)
+                (native-ticket-bindings original)
+                (accepted-native original)
+    | Left err = Left (OriginalNativeInvalid err)
+    | Right verified = Right verified
+
+
+;;; III. Construct from an actual independently replayed CFG path
+
+check-cfg-ticket : Nat → Valuation → VerifiedNative →
+                   MachineState → ConcreteState →
+                   Either CFGGateFault CFGTicket
+check-cfg-ticket fuel rho proposed source target =
+  replay-native-authority proposed
+    | Left err = Left err
+    | Right native =
+        check-cfg-execution fuel rho
+          (native-ticket-bindings native)
+          (native-ticket-machine native)
+          (accepted-native native)
+          source target
+          | Left err = Left (CFGTraversalInvalid err)
+          | Right trace
+            | cfg-trace-complete? trace ->
+                Right (CheckedCompletion fuel rho native source target trace)
+            | otherwise ->
+                Right (CheckedPrefix fuel rho native source target trace)
+
+
+;;; IV. Readback always reconstructs the ORIGINAL inputs and path
+
+same-checked-cfg? : CheckedCFGTrace → CheckedCFGTrace → Bool
+same-checked-cfg? a b =
+  same-squares? (cfg-squares a) (cfg-squares b) and
+  abstract-configuration-equal? (cfg-final-source a) (cfg-final-source b) and
+  native-configuration-equal? (cfg-final-target a) (cfg-final-target b) and
+  (cfg-trace-complete? a == cfg-trace-complete? b)
+
+verify-cfg-ticket : CFGTicket → Either CFGGateFault CFGTicket
+verify-cfg-ticket proposed =
+  check-cfg-ticket (cfg-ticket-fuel proposed)
+    (cfg-ticket-valuation proposed)
+    (cfg-ticket-native proposed)
+    (cfg-ticket-symbolic proposed)
+    (cfg-ticket-concrete proposed)
+      | Left err = Left err
+      | Right actual
+        | not (same-checked-cfg? (cfg-ticket-trace proposed)
+                                 (cfg-ticket-trace actual)) =
+            Left CFGReplayedWithDifferentEdges
+        | cfg-ticket-completed? proposed /= cfg-ticket-completed? actual =
+            Left CFGReplayedWithDifferentCompletion
+        | otherwise -> Right actual
+
+
+;;; V. Completion is a separate proposition, not an inferred success
+
+require-cfg-termination : CFGTicket → Either CFGGateFault CFGTicket
+require-cfg-termination original =
+  verify-cfg-ticket original
+    | Left err = Left err
+    | Right checked
+      | cfg-ticket-completed? checked -> Right checked
+      | otherwise -> Left CFGCannotClaimTermination
+
+bounded-prefix-accepted? : CFGTicket → Bool
+bounded-prefix-accepted? ticket =
+  verify-cfg-ticket ticket
+    | Left _ = False
+    | Right _ = True
+
+completed-cfg-accepted? : CFGTicket → Bool
+completed-cfg-accepted? ticket =
+  require-cfg-termination ticket
+    | Left _ = False
+    | Right _ = True
+
+
+;;; VI. Observations remain available without promoting to universal law
+
+cfg-return-word : CFGTicket → Maybe Word64
+cfg-return-word ticket =
+  cfg-final-target (cfg-ticket-trace ticket)
+    | NativeAt (NativeReturned result) _ = Just result
+    | _ = Nothing
+
+cfg-trap-reason : CFGTicket → Maybe Nat
+cfg-trap-reason ticket =
+  cfg-final-target (cfg-ticket-trace ticket)
+    | NativeAt (NativeTrapped reason) _ = Just reason
+    | _ = Nothing
+
+cfg-observed-return? : CFGTicket → Bool
+cfg-observed-return? ticket =
+  cfg-return-word ticket
+    | Nothing = False
+    | Just _ = cfg-ticket-completed? ticket
+
+cfg-observed-trap? : CFGTicket → Bool
+cfg-observed-trap? ticket =
+  cfg-trap-reason ticket
+    | Nothing = False
+    | Just _ = cfg-ticket-completed? ticket
+
+;;; End of Gate.mon

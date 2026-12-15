@@ -1,0 +1,187 @@
+;;; KernelBinderProgram.mon --- Atomic source replay for dependent binder bridges
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core program-replay domain-transport atomic-compiler-work
+
+;;; Commentary:
+
+ This standalone source-to-proof vertical slice accepts raw signatures,
+ declarations, an original dependent context, and a list of untrusted
+ binder comparison requests. It reconstructs the ordinary signature,
+ admits the original KernelSignature, checks the context, and THEN checks
+ every domain/codomain bridge under that same kernel.
+
+ A successful transaction returns every proof indexed by the exact original
+ goal. A failed later comparison cannot publish an earlier prefix. The
+ separately inspectable report is only an observation, not a certificate.
+
+ This is an incremental API, not a replacement for KernelProgramAdmission
+ or a second language AST. In particular it never rebuilds a global from
+ its printed spelling, and cannot prove a Pi or Sigma conversion not
+ already present in KernelConverts.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelDomainTransport
+import Syntax.Agda.Core.Checkers.CertifiedSignature
+import Syntax.Agda.Core.Checkers.KernelAdmission
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelDomainTransportChecking
+
+module Syntax.Agda.Core.Checkers.KernelBinderProgram where
+
+
+;;; I. Raw requests carry syntax, never claimed derivations
+
+data KernelBinderGoal :: Nat → Set
+  GoalPiDomains : (A D : Term n) → (B C : Term (S n)) →
+                  KernelBinderGoal n
+  GoalSigmaDomains : (A D : Term n) → (B C : Term (S n)) →
+                     KernelBinderGoal n
+
+| The two following kinds of judgment are not merged into an untyped
+| Boolean: the proof constructor guarantees the corresponding binder.
+data CheckedBinderGoal :: KernelSignature Σ keys → Context n →
+                          KernelBinderGoal n → Set
+  HasPiAgreement : KernelPiDomainAgreement kernel Γ A D B C →
+                   CheckedBinderGoal kernel Γ (GoalPiDomains A D B C)
+  HasSigmaAgreement : KernelSigmaDomainAgreement kernel Γ A D B C →
+                      CheckedBinderGoal kernel Γ (GoalSigmaDomains A D B C)
+
+;;; II. List-indexed evidence for an entire atomic set of goals
+
+data CheckedBinderBatch :: KernelSignature Σ keys → Context n →
+                           List (KernelBinderGoal n) → Set
+  NoBinderGoals : CheckedBinderBatch kernel Γ []
+  MoreBinderGoals : CheckedBinderGoal kernel Γ request →
+                    CheckedBinderBatch kernel Γ rest →
+                    CheckedBinderBatch kernel Γ (request ∷ rest)
+
+binder-batch-count : CheckedBinderBatch kernel Γ goals → Nat
+binder-batch-count NoBinderGoals = Z
+binder-batch-count (MoreBinderGoals _ rest) = S (binder-batch-count rest)
+
+
+;;; III. Total indexed replay, with first-failure position
+
+data BinderGoalError :: Set
+  BinderGoalRejected : Nat → DomainBridgeError → BinderGoalError
+
+check-binder-goal : (comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (goal : KernelBinderGoal n) →
+  Either DomainBridgeError (CheckedBinderGoal kernel Γ goal)
+check-binder-goal comparisonFuel headBudget checkFuel kernel Γ
+    (GoalPiDomains A D B C) =
+  check-pi-domains comparisonFuel headBudget checkFuel kernel Γ A D B C
+    | Left err → Left err
+    | Right proof → Right (HasPiAgreement proof)
+check-binder-goal comparisonFuel headBudget checkFuel kernel Γ
+    (GoalSigmaDomains A D B C) =
+  check-sigma-domains comparisonFuel headBudget checkFuel kernel Γ A D B C
+    | Left err → Left err
+    | Right proof → Right (HasSigmaAgreement proof)
+
+check-binder-batch-from : (index comparisonFuel headBudget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (goals : List (KernelBinderGoal n)) →
+  Either BinderGoalError (CheckedBinderBatch kernel Γ goals)
+check-binder-batch-from _ _ _ _ _ _ [] = Right NoBinderGoals
+check-binder-batch-from index comparisonFuel headBudget checkFuel
+    kernel Γ (goal ∷ rest) =
+  check-binder-goal comparisonFuel headBudget checkFuel kernel Γ goal
+    | Left err → Left (BinderGoalRejected index err)
+    | Right head →
+        check-binder-batch-from (S index) comparisonFuel headBudget
+          checkFuel kernel Γ rest
+          | Left err → Left err
+          | Right tail → Right (MoreBinderGoals head tail)
+
+
+;;; IV. End-to-end atomic admission from raw source
+
+data KernelBinderProgram :: Nat → Set
+  BinderProgram : List KernelRequest → List (KernelBinderGoal n) →
+                  KernelBinderProgram n
+
+binder-program-declarations : KernelBinderProgram n → List KernelRequest
+binder-program-declarations (BinderProgram requests _) = requests
+
+binder-program-goals : KernelBinderProgram n → List (KernelBinderGoal n)
+binder-program-goals (BinderProgram _ goals) = goals
+
+| As in the original program admission, a compiler can only publish the
+| entire batch after the final goal has been independently checked.
+data VerifiedBinderProgram :: Signature k → Context n → Set
+  BinderProgramCommitted :
+    (requests : List KernelRequest) →
+    (goals : List (KernelBinderGoal n)) →
+    (keys : List Nat) →
+    (kernel : KernelSignature Σ keys) →
+    KernelValidContext kernel Γ →
+    CheckedBinderBatch kernel Γ goals →
+    VerifiedBinderProgram Σ Γ
+
+committed-binder-count : VerifiedBinderProgram Σ Γ → Nat
+committed-binder-count (BinderProgramCommitted _ _ _ _ _ proofs) =
+  binder-batch-count proofs
+
+committed-binder-keys : VerifiedBinderProgram Σ Γ → Nat
+committed-binder-keys (BinderProgramCommitted _ _ occupied _ _ _) =
+  length occupied
+
+
+;;; V. No shortcut around reconstructing the global signature
+
+data BinderProgramError :: Set
+  BinderGlobalRejected : CertificationError → BinderProgramError
+  BinderDeclarationsRejected : KernelAdmissionError → BinderProgramError
+  BinderContextRejected : NativeCheckError → BinderProgramError
+  BinderGoalsRejected : BinderGoalError → BinderProgramError
+
+replay-raw-binder-program : (comparisonFuel headBudget checkFuel : Nat) →
+  (Σ : Signature k) → (Γ : Context n) →
+  (program : KernelBinderProgram n) →
+  Either BinderProgramError (VerifiedBinderProgram Σ Γ)
+replay-raw-binder-program comparisonFuel headBudget checkFuel Σ Γ
+    (BinderProgram requests goals) =
+  certify checkFuel Σ
+    | Left err → Left (BinderGlobalRejected err)
+    | Right checked →
+        admit-kernel-batch checkFuel (start-kernel checked) requests
+          | Left err → Left (BinderDeclarationsRejected err)
+          | Right (Transaction occupied kernel) →
+              check-native-context checkFuel kernel Γ
+                | Left err → Left (BinderContextRejected err)
+                | Right context →
+                    check-binder-batch-from Z comparisonFuel headBudget
+                      checkFuel kernel Γ goals
+                      | Left err → Left (BinderGoalsRejected err)
+                      | Right certificates →
+                          Right (BinderProgramCommitted requests goals
+                            occupied kernel context certificates)
+
+
+;;; VI. A diagnostic status never becomes typing or conversion evidence
+
+data BinderProgramReport :: Set
+  BinderProgramAccepted : Nat → Nat → BinderProgramReport
+  BinderProgramRejected : BinderProgramError → BinderProgramReport
+
+inspect-binder-program : (comparisonFuel headBudget checkFuel : Nat) →
+  (Σ : Signature k) → (Γ : Context n) →
+  KernelBinderProgram n → BinderProgramReport
+inspect-binder-program comparisonFuel headBudget checkFuel Σ Γ program =
+  replay-raw-binder-program comparisonFuel headBudget checkFuel Σ Γ program
+    | Left err → BinderProgramRejected err
+    | Right accepted →
+        BinderProgramAccepted (committed-binder-keys accepted)
+          (committed-binder-count accepted)

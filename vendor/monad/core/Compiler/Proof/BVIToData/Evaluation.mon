@@ -1,0 +1,346 @@
+;;; Evaluation.mon --- Fuelled, explicit-frame DataLang symbolic semantics
+
+:author Laluxx
+:version 0.7.0
+:keywords CakeML dataSem finite state local frames return continuations FFI
+
+;;; Commentary:
+
+| This interpreter uses a TRAMPOLINE rather than Python-style or Monad-style
+| recursive calls on the host stack. DataRunning holds the active function
+| and a list of saved continuations. DInvoke saves the caller's lexical
+| variables and advances to a fresh callee activation. Returning restores
+| the original caller and deposits exactly one result in its designated
+| binder; only the ordered FFI log and its ordinal counter are shared.
+|
+| The machine has explicit, bounded fuel. Exhaustion is an error distinct
+| from both a completed program and a symbolic evaluation error. The
+| source-to-Data validator only evaluates the nonrecursive BVI subset;
+| manually authored nested calls can also execute, subject to enough fuel.
+|
+| This is a pure symbolic semantics for a restricted DataLang, not CakeML's
+| complete value/ref/heap/exceptions/global state semantics or a HOL4 proof.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Data
+import Compiler.Proof.FirstOrder.Symbolic
+
+module Compiler.Proof.BVIToData.Evaluation where
+
+
+;;; I. Immutable environment snapshots and explicit lookup failure
+
+data DataSaved :: Set
+  Snapshot : ClosureId → Nat → List SymbolicWord → DataSaved
+
+
+snapshot-identity : DataSaved → ClosureId
+snapshot-identity (Snapshot identity _ _) = identity
+
+
+snapshot-label : DataSaved → Nat
+snapshot-label (Snapshot _ label _) = label
+
+
+snapshot-values : DataSaved → List SymbolicWord
+snapshot-values (Snapshot _ _ values) = values
+
+
+lookup-snapshot : ClosureId → List DataSaved → Maybe DataSaved
+lookup-snapshot _ [] = Nothing
+lookup-snapshot owner (snapshot ∷ rest)
+  | nat-equal? owner (snapshot-identity snapshot) = Just snapshot
+  | otherwise = lookup-snapshot owner rest
+
+
+;;; II. Caller frames survive independently of callee-local storage
+
+| Every activation owns its formals and locals. The `returned` atom belongs
+| to THIS activation. A callee's locals never alias a suspended caller's.
+data DataActivation :: Set
+  Active : Nat → SymbolicMachine →
+           List DataInstruction → RuntimeAtom → DataActivation
+
+
+activation-label : DataActivation → Nat
+activation-label (Active label _ _ _) = label
+
+
+activation-words : DataActivation → SymbolicMachine
+activation-words (Active _ words _ _) = words
+
+
+activation-steps : DataActivation → List DataInstruction
+activation-steps (Active _ _ steps _) = steps
+
+
+activation-return : DataActivation → RuntimeAtom
+activation-return (Active _ _ _ returned) = returned
+
+
+| Continuations store the *unexecuted* suffix and the exact caller machine.
+| A function call does not eagerly evaluate any later caller instruction.
+data DataContinuation :: Set
+  ResumeAt : RuntimeBinder → Nat → SymbolicMachine →
+             List DataInstruction → RuntimeAtom → DataContinuation
+
+
+continuation-return-binder : DataContinuation → RuntimeBinder
+continuation-return-binder (ResumeAt binder _ _ _ _) = binder
+
+
+continuation-caller-label : DataContinuation → Nat
+continuation-caller-label (ResumeAt _ label _ _ _) = label
+
+
+continuation-caller-words : DataContinuation → SymbolicMachine
+continuation-caller-words (ResumeAt _ _ machine _ _) = machine
+
+
+continuation-remaining : DataContinuation → List DataInstruction
+continuation-remaining (ResumeAt _ _ _ steps _) = steps
+
+
+continuation-return-atom : DataContinuation → RuntimeAtom
+continuation-return-atom (ResumeAt _ _ _ _ returned) = returned
+
+
+;;; III. Machine states distinguish running, returning, and termination
+
+data DataState :: Set
+  DataRunning : DataActivation → List DataContinuation →
+                List DataSaved → DataState
+  DataFinished : SymbolicObservation → DataState
+
+
+data-state-running? : DataState → Bool
+data-state-running? (DataRunning _ _ _) = True
+data-state-running? (DataFinished _) = False
+
+
+data-state-complete? : DataState → Bool
+data-state-complete? (DataFinished _) = True
+data-state-complete? (DataRunning _ _ _) = False
+
+
+data-stack-depth : List DataContinuation → Nat
+data-stack-depth [] = 0
+data-stack-depth (_ ∷ rest) = S (data-stack-depth rest)
+
+
+data-state-depth : DataState → Nat
+data-state-depth (DataFinished _) = 0
+data-state-depth (DataRunning _ frames _) = data-stack-depth frames
+
+
+data-state-snapshots : DataState → Nat
+data-state-snapshots (DataFinished _) = 0
+data-state-snapshots (DataRunning _ _ captures) = length captures
+
+
+data-start : DataProgram → DataState
+data-start program =
+  DataRunning
+    (Active 0 (initial-symbolic-machine (data-parameters program))
+      (data-main program) (data-return program))
+    [] []
+
+
+;;; IV. Errors distinguish malformed programs from resource exhaustion
+
+data DataExecutionError :: Set
+  DataWordFailure : SymbolicError → DataExecutionError
+  DataUnknownEnvironment : ClosureId → DataExecutionError
+  DataDuplicateEnvironment : ClosureId → DataExecutionError
+  DataWrongCode : Nat → Nat → DataExecutionError
+  DataMissingCode : Nat → DataExecutionError
+  DataWrongArity : Nat → DataExecutionError
+  DataWrongResultType : Nat → DataExecutionError
+  DataOutOfFuel : DataExecutionError
+
+
+;;; V. One operational step never peeks at the producer or source language
+
+data-store-step : DataProgram → ClosureId → Nat → List RuntimeAtom →
+                  DataActivation → List DataContinuation →
+                  List DataSaved → List DataInstruction →
+                  Either DataExecutionError DataState
+data-store-step program owner label atoms
+  (Active active words _ returned) stack saved rest =
+  lookup-snapshot owner saved
+    | Just _ = Left (DataDuplicateEnvironment owner)
+    | Nothing =
+        find-data-code label (data-code-table program)
+          | Nothing = Left (DataMissingCode label)
+          | Just code
+            | not (length atoms == length (data-code-captures code)) =
+                Left (DataWrongArity label)
+            | otherwise =
+                machine-atoms words atoms
+                  | Left error = Left (DataWordFailure error)
+                  | Right values = Right
+                      (DataRunning (Active active words rest returned)
+                        stack (Snapshot owner label values ∷ saved))
+
+
+data-word-step : RuntimeInstruction → DataActivation →
+                 List DataContinuation → List DataSaved →
+                 List DataInstruction → Either DataExecutionError DataState
+data-word-step instruction (Active label words _ returned)
+  stack saved rest =
+  execute-symbolic-instruction instruction words
+    | Left error = Left (DataWordFailure error)
+    | Right updated =
+        Right (DataRunning (Active label updated rest returned)
+          stack saved)
+
+
+| The callee starts with fresh locals. Its formal bindings are created from
+| the captured snapshot followed by the arguments evaluated at call time.
+| The existing code-table body is not copied into the caller's syntax.
+data-call-step : DataProgram → RuntimeBinder → Nat → ClosureId →
+                 List RuntimeAtom → DataActivation →
+                 List DataContinuation → List DataSaved →
+                 List DataInstruction → Either DataExecutionError DataState
+data-call-step program binder label owner args
+  (Active callerLabel caller _ returned) stack saved rest =
+  lookup-snapshot owner saved
+    | Nothing = Left (DataUnknownEnvironment owner)
+    | Just captured
+      | not (nat-equal? label (snapshot-label captured)) =
+          Left (DataWrongCode label (snapshot-label captured))
+      | otherwise =
+          find-data-code label (data-code-table program)
+            | Nothing = Left (DataMissingCode label)
+            | Just code
+              | not (runtime-type=? (binder-representation binder)
+                     (data-code-result code)) =
+                  Left (DataWrongResultType label)
+              | not (length args == data-code-arity code) =
+                  Left (DataWrongArity label)
+              | not (length (snapshot-values captured) ==
+                     length (data-code-captures code)) =
+                  Left (DataWrongArity label)
+              | otherwise =
+                  machine-atoms caller args
+                    | Left error = Left (DataWordFailure error)
+                    | Right values =
+                        enter-symbolic-callee (data-code-formals code)
+                          (_++_ (snapshot-values captured) values) caller
+                          | Left error = Left (DataWordFailure error)
+                          | Right callee = Right
+                              (DataRunning
+                                (Active label callee (data-code-body code)
+                                  (data-code-return code))
+                                (ResumeAt binder callerLabel caller rest returned ∷ stack)
+                                saved)
+
+
+;;; VI. Returns transfer only one value plus the shared external trace
+
+data-return-step : DataActivation → List DataContinuation →
+                   List DataSaved → Either DataExecutionError DataState
+data-return-step (Active _ callee [] returned) [] _ =
+  observe-machine returned callee
+    | Left error = Left (DataWordFailure error)
+    | Right observation = Right (DataFinished observation)
+data-return-step (Active _ callee [] returned)
+  (ResumeAt binder label caller remaining returnAtom ∷ stack) saved =
+  machine-atom callee returned
+    | Left error = Left (DataWordFailure error)
+    | Right result =
+        Right (DataRunning
+          (Active label
+            (return-symbolic-callee binder result caller callee)
+            remaining returnAtom)
+          stack saved)
+
+
+data-return-step (Active _ _ (_ ∷ _) _) _ _ =
+  Left (DataWordFailure SymbolicMalformedBody)
+
+
+;;; VII. Small-step trampoline with explicit budget
+
+data-advance : DataProgram → DataState →
+               Either DataExecutionError DataState
+data-advance _ (DataFinished observation) =
+  Right (DataFinished observation)
+data-advance program
+  (DataRunning activation stack saved) =
+  activation-steps activation
+    | [] = data-return-step activation stack saved
+    | DSave owner label args ∷ rest =
+        data-store-step program owner label args activation stack saved rest
+    | DWord instruction ∷ rest =
+        data-word-step instruction activation stack saved rest
+    | DInvoke binder label owner args ∷ rest =
+        data-call-step program binder label owner args
+          activation stack saved rest
+
+
+data-evaluate-state : Nat → DataProgram → DataState →
+                      Either DataExecutionError DataState
+data-evaluate-state _ _ (DataFinished observation) =
+  Right (DataFinished observation)
+data-evaluate-state Z _ (DataRunning _ _ _) = Left DataOutOfFuel
+data-evaluate-state (S fuel) program running =
+  data-advance program running
+    | Left failure = Left failure
+    | Right next = data-evaluate-state fuel program next
+
+
+| For BVI-derived programs, functions do not themselves call other
+| functions. This conservative bound covers main steps, every possible
+| callee body for every main call, and one return per activation.
+| General nested calls require a caller-provided explicit fuel budget.
+data-default-fuel : DataProgram → Nat
+data-default-fuel program =
+  S ((S (data-instruction-count (data-main program))) *
+     (S (S (data-program-body-count program))))
+
+
+data-evaluate : Nat → DataProgram →
+                Either DataExecutionError SymbolicObservation
+data-evaluate fuel program =
+  data-evaluate-state fuel program (data-start program)
+    | Left failure = Left failure
+    | Right (DataFinished observation) = Right observation
+    | Right (DataRunning _ _ _) = Left DataOutOfFuel
+
+
+data-evaluate-bvi-fragment : DataProgram →
+                             Either DataExecutionError SymbolicObservation
+data-evaluate-bvi-fragment program =
+  data-evaluate (data-default-fuel program) program
+
+
+;;; VIII. Results are available without making the source proof circular
+
+data-evaluation-accepts? : Nat → DataProgram → Bool
+data-evaluation-accepts? fuel program =
+  data-evaluate fuel program
+    | Left _ = False
+    | Right _ = True
+
+
+data-evaluation-exhausted? : Nat → DataProgram → Bool
+data-evaluation-exhausted? fuel program =
+  data-evaluate fuel program
+    | Left DataOutOfFuel = True
+    | Left _ = False
+    | Right _ = False
+
+
+| A finished state carries a final observation, not the saved FFI oracle
+| or a numeric "success" flag that could confuse failure with termination.
+data-finished-observation : DataState → Maybe SymbolicObservation
+data-finished-observation (DataFinished observed) = Just observed
+data-finished-observation (DataRunning _ _ _) = Nothing

@@ -1,0 +1,384 @@
+;;; LevelConstraints.mon --- Predicative universe conversion without guesses
+
+:author   Laluxx
+:version  0.1.0
+:keywords universe-levels Agda predicativity normalization constraints metatheory
+
+;;; Commentary:
+
+ A universe level is not a general-purpose numerical expression. Its
+ equations are those of the free max/successor algebra over rigid Level
+ parameters. The constructor DCMeta is an ELABORATION HOLE, not a rigid
+ parameter and not a new object-language axiom.
+
+ A normalized rigid expression represents the function
+
+   ρ ↦ max (c, ρ(ℓ₁) + k₁, …, ρ(ℓₙ) + kₙ)
+
+ on assignments ρ : Parameter → ℕ. Each parameter appears at most once;
+ entries are sorted, and constants subsumed by a parameter offset vanish.
+ Conversion of closed rigid expressions is a decision procedure on these
+ polynomials, NOT a heuristic test on a few sample assignments.
+
+ Any unassigned meta, cyclic assignment, fuel exhaustion or malformed
+ parameter is UNKNOWN / ILL-FORMED; none authorizes a coercion or theorem.
+ Nor can arbitrary higher universe levels be collapsed into Set₀.
+
+ See docs/Derivation-Universe-Conversion.org for the equations and soundness
+ obligations, and tests/universe_constraints_reference.py for the independent
+ executable model. Monad source is the compiler's required syntax target.
+
+;;; Navigation:
+
+  LevelConstraints · predicative 𝒰 conversion
+  ├─ LevelAtom and canonical max-polynomials
+  ├─ rigid variables ℓ vs flexible metavariables ?α
+  ├─ normalization via successor and supremum
+  ├─ semantic comparison for all ℕ-assignments
+  ├─ explicit constraints: ℓ ≐ κ and ℓ ≼ κ
+  └─ checked admission: Solved / Rejected / Unknown
+
+;;; Code:
+
+import Logic.Derivation.DependentCore
+import Data.Either
+import Data.Bool
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Sequence
+
+module Logic.Derivation.LevelConstraints where
+  :types
+    LevelAtom LevelPolynomial LevelAssignment LevelExpansion
+    LevelConstraint LevelDecision
+  :constructors
+    ParameterOffset Supremum AssignLevel Expanded Unassigned Cyclic
+    MalformedLevel Exhausted SameLevel BelowLevel
+    Solved Rejected Unknown
+  :operations
+    add-offset max-polynomial successor-polynomial normalize-rigid?
+    rigid-level≤? rigid-level≡? expand-level decide-level-constraint
+    decide-with-assignments
+
+
+;;; I. Canonical max-plus polynomials over rigid universe parameters
+
+| Entries must be unique and ordered by the Unicode scalar sequence of
+| their parameter names. The constructor itself is RAW internal data:
+| callers cannot interpret Supremum as a certified normal form unless
+| constructed through the normalization equations below.
+data LevelAtom :: Set
+  ParameterOffset : String → Nat → LevelAtom
+
+
+data LevelPolynomial :: Set
+  Supremum : Nat → List LevelAtom → LevelPolynomial
+
+
+| Mathematical meaning: succ (max(c, ℓᵢ+kᵢ)) = max(c+1, ℓᵢ+kᵢ+1).
+successor-polynomial : LevelPolynomial → LevelPolynomial
+successor-polynomial (Supremum c terms) =
+  canonical-supremum (S c) (map increase-offset terms)
+
+increase-offset : LevelAtom → LevelAtom
+increase-offset (ParameterOffset ℓ k) = ParameterOffset ℓ (S k)
+
+insert-offset : List LevelAtom → LevelAtom → List LevelAtom
+insert-offset acc (ParameterOffset ℓ k) = add-offset ℓ k acc
+
+offset-reaches-constant? : Nat → LevelAtom → Bool
+offset-reaches-constant? c (ParameterOffset _ k) = not (_<ᵇ_ k c)
+
+
+| Canonical insertion uses MAX, not addition: ℓ ⊔ ℓ = ℓ.
+| This ordering and its equality relation must be stable under NFC.
+add-offset : String → Nat → List LevelAtom → List LevelAtom
+add-offset ℓ k [] = [ParameterOffset ℓ k]
+add-offset ℓ k (atom ∷ xs) = add-offset-atom ℓ k atom xs
+
+add-offset-atom : String → Nat → LevelAtom → List LevelAtom → List LevelAtom
+add-offset-atom ℓ k (ParameterOffset x j) xs =
+  add-offset-atom-same ℓ k x j xs (primStringEquality ℓ x)
+
+add-offset-atom-same : String → Nat → String → Nat → List LevelAtom →
+                       Bool → List LevelAtom
+add-offset-atom-same ℓ k x j xs True =
+  ParameterOffset ℓ (max-natural k j) ∷ xs
+add-offset-atom-same ℓ k x j xs False =
+  add-offset-atom-order ℓ k x j xs (unicode-before? ℓ x)
+
+add-offset-atom-order : String → Nat → String → Nat → List LevelAtom →
+                        Bool → List LevelAtom
+add-offset-atom-order ℓ k x j xs True =
+  ParameterOffset ℓ k ∷ ParameterOffset x j ∷ xs
+add-offset-atom-order ℓ k x j xs False =
+  ParameterOffset x j ∷ add-offset ℓ k xs
+
+
+canonical-supremum : Nat → List LevelAtom → LevelPolynomial
+canonical-supremum c terms =
+  def ordered (foldl insert-offset [] terms)
+  Supremum (if any? ordered (offset-reaches-constant? c) then Z else c)
+            ordered
+
+
+max-natural : Nat → Nat → Nat
+max-natural Z rhs = rhs
+max-natural (S lhs) Z = S lhs
+max-natural (S lhs) (S rhs) = S (max-natural lhs rhs)
+
+max-polynomial : LevelPolynomial → LevelPolynomial → LevelPolynomial
+max-polynomial (Supremum c xs) (Supremum d ys) =
+  canonical-supremum (max-natural c d) (xs ++ ys)
+
+
+;;; II. Rigid normalization is partial in the presence of unassigned holes
+
+| DCParameter is RIGID. DCMeta is FLEXIBLE and cannot be silently treated
+| as a symbolic parameter when testing kernel definitional equality.
+normalize-rigid? : DCLevel → LevelPolynomial?
+normalize-rigid? level =
+  optional-rigid-polynomial (normalize-rigid-result level)
+
+optional-rigid-polynomial : Either Bool LevelPolynomial → LevelPolynomial?
+optional-rigid-polynomial (Left _) = nil
+optional-rigid-polynomial (Right polynomial) = polynomial
+
+normalize-rigid-result : DCLevel → Either Bool LevelPolynomial
+normalize-rigid-result DCZero = Right (Supremum Z [])
+normalize-rigid-result (DCParameter "") = Left False
+normalize-rigid-result (DCParameter name) =
+  normalize-rigid-parameter name (valid-universe-name? name)
+normalize-rigid-result (DCMeta _) = Left False
+normalize-rigid-result (DCSuccessor level) =
+  normalize-successor-result (normalize-rigid-result level)
+normalize-rigid-result (DCMaximum left right) =
+  normalize-maximum-result (normalize-rigid-result left)
+                          (normalize-rigid-result right)
+
+normalize-rigid-parameter : String → Bool → Either Bool LevelPolynomial
+normalize-rigid-parameter name True =
+  Right (canonical-supremum Z [ParameterOffset name Z])
+normalize-rigid-parameter _ False = Left False
+
+normalize-successor-result : Either Bool LevelPolynomial →
+                             Either Bool LevelPolynomial
+normalize-successor-result (Left _) = Left False
+normalize-successor-result (Right polynomial) =
+  Right (successor-polynomial polynomial)
+
+normalize-maximum-result : Either Bool LevelPolynomial →
+                           Either Bool LevelPolynomial →
+                           Either Bool LevelPolynomial
+normalize-maximum-result (Right left) (Right right) =
+  Right (max-polynomial left right)
+normalize-maximum-result _ _ = Left False
+
+
+;;; IIa. Explicit elaboration substitution, with cycle and fuel checks
+
+| Assignments are elaborator proposals, not kernel proof evidence.
+| Their keys must be distinct and their fully expanded right-hand sides
+| must be rechecked after every assignment before any universe admission.
+data LevelAssignment :: Set
+  AssignLevel : Nat → DCLevel → LevelAssignment
+
+
+data LevelExpansion :: Set
+  Expanded       : DCLevel → LevelExpansion
+  Unassigned     : Nat → LevelExpansion
+  Cyclic         : Nat → LevelExpansion
+  MalformedLevel : LevelExpansion
+  Exhausted      : LevelExpansion
+
+assignment-level-index : LevelAssignment → Nat
+assignment-level-index (AssignLevel i _) = i
+
+assignment-level-value : LevelAssignment → DCLevel
+assignment-level-value (AssignLevel _ level) = level
+
+
+lookup-assignment? : Nat → List LevelAssignment → Maybe DCLevel
+lookup-assignment? _ [] = Nothing
+lookup-assignment? i (assignment ∷ rest) =
+  lookup-assignment-result i assignment rest
+    (_≡ᵇ_ i (assignment-level-index assignment))
+
+lookup-assignment-result : Nat → LevelAssignment → List LevelAssignment → Bool →
+                           Maybe DCLevel
+lookup-assignment-result _ assignment _ True =
+  Just (assignment-level-value assignment)
+lookup-assignment-result i _ rest False = lookup-assignment? i rest
+
+
+| A finite fuel budget protects the language server and interactive
+| elaborator. Running out of fuel is NOT a false equality judgment.
+| Structural cyclicity is rejected without unrolling forever.
+expand-level : Nat → List Nat → List LevelAssignment → DCLevel → LevelExpansion
+expand-level Z seen env level = Exhausted
+expand-level (S fuel) seen env DCZero = Expanded DCZero
+expand-level (S fuel) seen env (DCParameter name) =
+  expand-parameter name (valid-universe-name? name)
+expand-level (S fuel) seen env (DCMeta i) =
+  expand-meta fuel seen env i (contains? i seen)
+expand-level (S fuel) seen env (DCSuccessor level) =
+  expand-successor (expand-level fuel seen env level)
+expand-level (S fuel) seen env (DCMaximum left right) =
+  expand-maximum fuel seen env left right
+
+
+expand-parameter : String → Bool → LevelExpansion
+expand-parameter name True = Expanded (DCParameter name)
+expand-parameter _ False = MalformedLevel
+
+expand-successor : LevelExpansion → LevelExpansion
+expand-successor (Expanded value) = Expanded (DCSuccessor value)
+expand-successor other = other
+
+expand-maximum : Nat → List Nat → List LevelAssignment → DCLevel → DCLevel →
+                 LevelExpansion
+expand-maximum fuel seen env left right =
+  expand-maximum-left (expand-level fuel seen env left) fuel seen env right
+
+expand-maximum-left : LevelExpansion → Nat → List Nat →
+                      List LevelAssignment → DCLevel → LevelExpansion
+expand-maximum-left (Expanded lhs) fuel seen env right =
+  expand-maximum-right lhs (expand-level fuel seen env right)
+expand-maximum-left other fuel seen env right = other
+
+expand-maximum-right : DCLevel → LevelExpansion → LevelExpansion
+expand-maximum-right lhs (Expanded rhs) = Expanded (DCMaximum lhs rhs)
+expand-maximum-right lhs other = other
+
+expand-meta : Nat → List Nat → List LevelAssignment → Nat → Bool →
+              LevelExpansion
+expand-meta fuel seen env i True = Cyclic i
+expand-meta fuel seen env i False =
+  expand-meta-assignment fuel seen env i (lookup-assignment? i env)
+
+expand-meta-assignment : Nat → List Nat → List LevelAssignment → Nat →
+                         Maybe DCLevel → LevelExpansion
+expand-meta-assignment fuel seen env i Nothing = Unassigned i
+expand-meta-assignment fuel seen env i (Just rhs) =
+  expand-level fuel (i ∷ seen) env rhs
+
+
+data LevelConstraint :: Set
+  SameLevel  : DCLevel → DCLevel → LevelConstraint
+  BelowLevel : DCLevel → DCLevel → LevelConstraint
+
+
+data LevelDecision :: Set
+  Solved   : LevelDecision
+  Rejected : LevelDecision
+  Unknown  : LevelDecision
+
+
+| A closed substitution can now be checked against the *same* rigid
+| normalizer; there is no independent Boolean-based conversion engine.
+decide-with-assignments : Nat → List LevelAssignment → LevelConstraint → LevelDecision
+decide-with-assignments fuel env (SameLevel ℓ κ) =
+  decide-expanded fuel env ℓ κ True
+decide-with-assignments fuel env (BelowLevel ℓ κ) =
+  decide-expanded fuel env ℓ κ False
+
+
+decide-expanded : Nat → List LevelAssignment → DCLevel → DCLevel → Bool → LevelDecision
+decide-expanded fuel env ℓ κ equality? =
+  expand-level fuel [] env ℓ
+    | Expanded lhs → expand-level fuel [] env κ
+        | Expanded rhs =
+            if equality?
+              then decide-level-constraint (SameLevel lhs rhs)
+              else decide-level-constraint (BelowLevel lhs rhs)
+        | MalformedLevel = Rejected
+        | _ = Unknown
+    | MalformedLevel = Rejected
+    | _ = Unknown
+
+
+;;; III. Universally valid level order (not arbitrary metavariable solving)
+
+| For polynomials P and Q, P ≤ Q at ALL nonnegative parameter valuations
+| iff (a) P(0⃗) ≤ Q(0⃗), and (b) each ℓ+k in P is dominated by ℓ+j in Q
+| with k ≤ j. A high constant in Q does NOT dominate ℓ+k as ℓ → ∞.
+| Missing parameter entries on the right therefore fail the comparison.
+include-offset-in-maximum : Nat → LevelAtom → Nat
+include-offset-in-maximum current (ParameterOffset _ offset) =
+  max-natural current offset
+
+zero-valuation : LevelPolynomial → Nat
+zero-valuation (Supremum c xs) =
+  (foldl include-offset-in-maximum c xs)
+
+
+parameter-dominated? : LevelAtom → List LevelAtom → Bool
+parameter-dominated? (ParameterOffset ℓ k) [] = False
+parameter-dominated? (ParameterOffset ℓ k) (ParameterOffset x j :: xs)
+  | ℓ = x = not (_<ᵇ_ j k)
+  | otherwise = parameter-dominated? (ParameterOffset ℓ k) xs
+
+
+polynomial≤? : LevelPolynomial → LevelPolynomial → Bool
+polynomial≤? lhs (Supremum c rhs) =
+  and? (not (_<ᵇ_ (zero-valuation (Supremum c rhs)) (zero-valuation lhs)))
+    (all? (terms-of lhs) (λ term → parameter-dominated? term rhs))
+
+terms-of : LevelPolynomial → List LevelAtom
+terms-of (Supremum _ terms) = terms
+
+
+rigid-level≤? : DCLevel → DCLevel → Bool?
+rigid-level≤? ℓ κ =
+  normalize-rigid? ℓ
+    | nil = nil
+    | lhs → normalize-rigid? κ
+        | nil = nil
+        | rhs = polynomial≤? lhs rhs
+
+rigid-level≡? : DCLevel → DCLevel → Bool?
+rigid-level≡? ℓ κ =
+  rigid-level≤? ℓ κ
+    | nil = nil
+    | False = False
+    | True → rigid-level≤? κ ℓ
+
+
+;;; IV. Explicit constraints, with no solver-success-to-proof shortcut
+
+| A rigid parameter's spelling is an identifier, not an arbitrary
+| String: the reader must check canonical NFC and reject empty names.
+valid-universe-name? : String → Bool
+valid-universe-name? name = and? (!empty? name) (nfc? name)
+
+malformed-level? : DCLevel → Bool
+malformed-level? DCZero = False
+malformed-level? (DCParameter name) = !valid-universe-name? name
+malformed-level? (DCMeta _) = False
+malformed-level? (DCSuccessor ℓ) = malformed-level? ℓ
+malformed-level? (DCMaximum ℓ κ) =
+  or? (malformed-level? ℓ) (malformed-level? κ)
+
+
+| User-defined equality belongs to the mathematical theory; the presence
+| of an unknown elaboration meta makes admission UNKNOWN, not Solved.
+decide-level-constraint : LevelConstraint → LevelDecision
+decide-level-constraint (SameLevel ℓ κ)
+  | or? (malformed-level? ℓ) (malformed-level? κ) = Rejected
+  | otherwise = rigid-level≡? ℓ κ
+    | nil = Unknown
+    | True = Solved
+    | False = Rejected
+decide-level-constraint (BelowLevel ℓ κ)
+  | or? (malformed-level? ℓ) (malformed-level? κ) = Rejected
+  | otherwise = rigid-level≤? ℓ κ
+    | nil = Unknown
+    | True = Solved
+    | False = Rejected
+
+
+| IMPORTANT: `Solved` here is a recheckable conversion observation.
+| It is NEVER a proof of an arbitrary proposition, and no API in this
+| module constructs Derivation, Checked or a trusted Proof certificate.

@@ -1,0 +1,271 @@
+;;; StateRelation.mon --- CakeML-style Lab/target machine-state obligations
+
+:author Laluxx
+:version 0.13.0
+:keywords CakeML target_state_rel SysV frame memory call preservation
+
+;;; Commentary:
+
+| This relation distinguishes source-level live homes from actual physical
+| addresses. An admitted source slot s lives at RBP - 8*(s+1), inside a
+| specific physical activation. A call instruction pushes its successor
+| RIP; a tail call restores RSP and RBP before its jump.
+| The relation is intentionally framed around the current (scalar,
+| heap-free, FFI-free) activation. Environment interference and GC are
+| explicitly outside the domain until those are represented by Monad.
+| Structural GADTs describe proof obligations but do not manufacture them.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Compiler.IR.WordRecursive
+import Compiler.IR.LabRecursive
+import Compiler.IR.NativeLab
+import Compiler.IR.X64Execution
+import Compiler.Semantics.Word.Canonical
+import Compiler.X64.Object.Bytes
+import Compiler.Proof.LabToX64.MachineStep
+
+module Compiler.Proof.LabToX64.StateRelation where
+
+
+;;; I. Distinct logical and physical coordinates
+
+data PhysicalHome :: Set
+  RBPHome : WordSlot → Nat → Word64 → PhysicalHome
+
+
+home-slot : PhysicalHome → WordSlot
+home-slot (RBPHome slot _ _) = slot
+
+
+home-address : PhysicalHome → Nat
+home-address (RBPHome _ address _) = address
+
+
+home-value : PhysicalHome → Word64
+home-value (RBPHome _ _ value) = value
+
+
+home-offset : WordSlot → Nat
+home-offset slot = 8 * (S slot)
+
+
+home-address-at : Nat → WordSlot → Maybe Nat
+home-address-at rbp slot
+  | home-offset slot <= rbp = Just (rbp - home-offset slot)
+  | otherwise = Nothing
+
+
+home-in-frame? : Nat → Nat → WordSlot → Bool
+home-in-frame? rbp frame slot =
+  let offset = home-offset slot in
+  offset <= frame and offset <= rbp
+
+
+home-represents? : PhysicalHome → Nat → Nat → X64State → Bool
+home-represents? (RBPHome slot address value) rbp frame state =
+  home-address-at rbp slot
+    | Nothing = False
+    | Just expected
+      | not (home-in-frame? rbp frame slot) = False
+      | not (nat-equal? address expected) = False
+      | otherwise =
+          x64-read-memory expected state
+            | Nothing = False
+            | Just actual = word-equal? actual value
+
+
+homes-represent? : List PhysicalHome → Nat → Nat → X64State → Bool
+homes-represent? [] _ _ _ = True
+homes-represent? (head ∷ rest) rbp frame state =
+  home-represents? head rbp frame state and
+  homes-represent? rest rbp frame state
+
+
+unique-homes? : List PhysicalHome → Bool
+unique-homes? [] = True
+unique-homes? (head ∷ rest) =
+  not (home-member? (home-slot head) rest) and unique-homes? rest
+
+
+home-member? : WordSlot → List PhysicalHome → Bool
+home-member? _ [] = False
+home-member? slot (head ∷ rest) =
+  nat-equal? slot (home-slot head) or home-member? slot rest
+
+
+;;; II. Machine-state projection requires a valid ABI activation
+
+data ActivationBoundary :: Set
+  AtFunctionEntry : LabAddress → ActivationBoundary
+  InFunction : LabAddress → ActivationBoundary
+  AtFunctionReturn : LabAddress → ActivationBoundary
+
+
+data PhysicalActivation :: Set
+  Activated : LabAddress → Nat → Nat → Nat →
+              List PhysicalHome → PhysicalActivation
+
+
+activation-code : PhysicalActivation → LabAddress
+activation-code (Activated code _ _ _ _) = code
+
+
+activation-rbp : PhysicalActivation → Nat
+activation-rbp (Activated _ rbp _ _ _) = rbp
+
+
+activation-rsp : PhysicalActivation → Nat
+activation-rsp (Activated _ _ rsp _ _) = rsp
+
+
+activation-frame : PhysicalActivation → Nat
+activation-frame (Activated _ _ _ frame _) = frame
+
+
+activation-homes : PhysicalActivation → List PhysicalHome
+activation-homes (Activated _ _ _ _ homes) = homes
+
+
+activation-physical? : PhysicalActivation → X64State → Bool
+activation-physical? (Activated _ rbp rsp frame homes) machine =
+  x64-read-register X64RBP machine
+    | Nothing = False
+    | Just actualRBP =
+        x64-read-register X64RSP machine
+          | Nothing = False
+          | Just actualRSP =
+              word-unsigned actualRBP == rbp and
+              word-unsigned actualRSP == rsp and
+              rsp + frame == rbp and
+              x64-rsp-aligned? rsp and
+              unique-homes? homes and
+              homes-represent? homes rbp frame machine
+
+
+;;; III. ABI registers live in one of two explicitly different classes
+
+data PhysicalRegisterClass :: Set
+  CallerVolatile : PhysicalRegisterClass
+  CalleePreserved : PhysicalRegisterClass
+  FrameControl : PhysicalRegisterClass
+
+
+register-abi-class : X64Register → PhysicalRegisterClass
+register-abi-class X64RBP = FrameControl
+register-abi-class X64RSP = FrameControl
+register-abi-class _ = CallerVolatile
+
+
+register-is-argument? : X64Register → Bool
+register-is-argument? X64RDI = True
+register-is-argument? X64RSI = True
+register-is-argument? X64RDX = True
+register-is-argument? X64RCX = True
+register-is-argument? X64R8 = True
+register-is-argument? X64R9 = True
+register-is-argument? _ = False
+
+
+abi-arguments-represent? : Nat → List Word64 → X64State → Bool
+abi-arguments-represent? _ [] _ = True
+abi-arguments-represent? index (word ∷ rest) machine =
+  abi-argument-register index
+    | Nothing = False
+    | Just register =
+        x64-read-register register machine
+          | Nothing = False
+          | Just actual =
+              word-equal? word actual and
+              abi-arguments-represent? (S index) rest machine
+
+
+;;; IV. Physical return addresses must not collide with active homes
+
+data ReturnCell :: Set
+  SavedReturn : Nat → Nat → ReturnCell
+
+
+return-cell-address : ReturnCell → Nat
+return-cell-address (SavedReturn address _) = address
+
+
+return-cell-rip : ReturnCell → Nat
+return-cell-rip (SavedReturn _ rip) = rip
+
+
+return-cell-present? : ReturnCell → X64State → Bool
+return-cell-present? (SavedReturn address target) machine =
+  x64-read-memory address machine
+    | Nothing = False
+    | Just value = nat-equal? target (word-unsigned value)
+
+
+return-outside-homes? : ReturnCell → List PhysicalHome → Bool
+return-outside-homes? cell [] = True
+return-outside-homes? cell (head ∷ rest) =
+  not (nat-equal? (return-cell-address cell) (home-address head)) and
+  return-outside-homes? cell rest
+
+
+call-entry-alignment? : Nat → Bool
+call-entry-alignment? rsp =
+  let before = rsp + 8 in
+  x64-rsp-aligned? before and not (x64-rsp-aligned? rsp)
+
+
+tail-restores-caller-pointer? : Nat → Nat → Bool
+tail-restores-caller-pointer? beforeRBP afterRSP =
+  nat-equal? afterRSP (beforeRBP + 8)
+
+
+;;; V. Separating the proof-relevant obligations
+
+| Call proofs must show the physical return cell and the caller's exact
+| continuation homes are preserved. None is extracted from a Boolean.
+data CallFramePreserves :: ReturnCell → List PhysicalHome →
+                           X64State → Nat → Nat → Set
+  CallFrameWitness :
+    return-cell-present? cell state ≡ True →
+    return-outside-homes? cell homes ≡ True →
+    homes-represent? homes rbp frame state ≡ True →
+    CallFramePreserves cell homes state rbp frame
+
+
+data TailFramePreserves :: Nat → Nat → Set
+  TailFrameWitness : nat-equal? after (rbp + 8) ≡ True →
+                     TailFramePreserves rbp after
+
+
+data EntryArgumentsOf :: List Word64 → X64State → Set
+  EntryArgumentsPresent :
+    abi-arguments-represent? 0 arguments state ≡ True →
+    EntryArgumentsOf arguments state
+
+
+data PhysicalWordRel :: WordAtom → Word64 → Set
+  LiteralWordRel : (constant : Int) →
+                   PhysicalWordRel (WConstant constant) (word-of-int constant)
+  FormalWordRel : (name slot : Nat) → (value : Word64) →
+                  PhysicalWordRel (WParameter name slot) value
+  LocalWordRel : (name slot : Nat) → (value : Word64) →
+                 PhysicalWordRel (WLocal name slot) value
+
+
+;;; VI. Scope of the theorem, not silently lifted to unsupported features
+
+state-relation-supports-heap? : Bool
+state-relation-supports-heap? = False
+
+
+state-relation-supports-interference? : Bool
+state-relation-supports-interference? = False
+
+
+state-relation-has-universal-proof? : Bool
+state-relation-has-universal-proof? = False

@@ -1,0 +1,357 @@
+;;; Refinement.mon --- First-class open proof states with checked closure
+
+:author   Laluxx
+:version  0.1.0
+:keywords proof-state goal-refinement dependent-GADT tactic-soundness checked-closure
+
+;;; Commentary:
+
+ Abstract
+
+ A proof assistant must distinguish an *unfinished derivation* from a proof.
+ This module represents partial derivations as =Refinement Π Γ e A=; the
+ indices identify the exact premise telescope, context, expression and
+ expected type of every open goal. Refining a goal does not establish it.
+ Only =complete= can extract a =RulePlan Π Γ e A=, and only after all holes
+ have been filled with plans built from admitted constructors.
+
+ The trusted boundary is deliberately narrow. =auto-refine= is an untrusted
+ search tactic: a bug may leave goals open or return an unsuitable candidate,
+ but cannot add a constructor to =RulePlan=. The finalizer sends completed
+ plans through =check-discovered-plan=, which executes their premises and
+ invokes the independent derivation checker. It does NOT create Monad's
+ sealed ambient =Proof=, extend definitional equality, or admit an axiom.
+
+ Typed refinement
+
+                     Π ; Γ ⊢ ?g : A
+               ─────────────────────────  Goal
+                 Refinement Π Γ e A
+
+           Π ; Γ ⊢ ?l : Int     Π ; Γ ⊢ ?r : Int
+          ───────────────────────────────────────  RefinePlus
+                    Π ; Γ ⊢ l + r : Int
+
+                     Π ; Γ ▷ A ⊢ ?b : B
+          ───────────────────────────────────────  RefineLambda
+                    Π ; Γ ⊢ λx. b : A → B
+
+ An explicit application refinement requires a chosen domain type; this is
+ a legitimate elaboration decision, not an assertion of an arbitrary typing
+ judgment. The two subgoals become =f : A → B= and =x : A= in the same Γ.
+
+ Goal counting and completion are structurally recursive on the refinement
+ tree. =complete= returns nil at the first open goal. Thus *no incomplete
+ state can yield a closed plan*. =auto-refine= is fuel bounded, and a failed
+ search leaves the corresponding hole intact; it never reports a theorem
+ disproved. The user may refine a partial tree further at any time.
+
+ Presentation is a pure, deterministic projection. A partial state draws
+ =?goal= leaves; after certification the existing =Derivation= renderer draws
+ the complete proof. Display text has no authority in the proof calculus.
+
+ Limitations
+
+ This is an indexed object-language proof-state calculus, not yet a general
+ tactic framework for arbitrary dependent Monad propositions. In particular,
+ universe constraints, meta-variable unification, coercions, and the native
+ graphical =schema= reader require separate compiler engineering. The
+ provided source needs production =monadc= typechecking: reference tests
+ check the model and contracts, not native compiler acceptance.
+
+;;; Navigation:
+
+  Refinement · typed incomplete proofs and sound closure
+  ├─ Partial plans with exactly indexed goal holes
+  ├─ Constructor-directed introductions and application refinement
+  ├─ Fuel-bounded, evidence-preserving automatic refinement
+  ├─ Structural completion and independently checked certification
+  └─ Pure Unicode rendering and an executable-paper example
+
+;;; Code:
+
+import Data.Tuple
+import Text.Show
+import Logic.Derivation
+import Logic.Derivation.Indexed
+import Logic.Derivation.Judgment
+import Logic.Derivation.Admissibility
+import Logic.Derivation.ConcreteSearch
+
+module Logic.Derivation.Refinement where
+  :types
+    Refinement RefinementResult
+  :constructors
+    OpenGoal ExactGoal RefinePlus RefineLambda RefineApplication
+    GoalsOpen GoalsCertified CertificateInvalid
+  :refinement
+    introduce refine-application auto-refine
+  :checking
+    pending-goals complete certify-refinement
+  :presentation
+    render-refinement
+  :examples
+    example-open-derivation example-completed-derivation
+  :unexported
+    render-branch render-children refinement-label
+
+
+;;; An incomplete proof is not a =RulePlan=
+
+| Each constructor fixes the complete conclusion judgment. Only =ExactGoal=
+| contains an admissible proof; =OpenGoal= carries no evidence whatsoever.
+| Recursive constructors preserve the premise telescope without silently
+| weakening it when the object-language context changes under a binder.
+;;; I. Mathematical declarations and constructors
+
+data Refinement :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  OpenGoal          : Refinement tel gamma expression ty
+  ExactGoal         : RulePlan tel gamma expression ty →
+                      Refinement tel gamma expression ty
+  RefinePlus        : (left : JudgedExpr gamma) → (right : JudgedExpr gamma) →
+                      Refinement tel gamma left TInt →
+                      Refinement tel gamma right TInt →
+                      Refinement tel gamma (Sum left right) TInt
+  RefineLambda      : (domain : Ty) →
+                      (body : JudgedExpr (Push domain gamma)) →
+                      (codomain : Ty) →
+                      Refinement tel (Push domain gamma) body codomain →
+                      Refinement tel gamma (Binder domain body) (Arrow domain codomain)
+  RefineApplication : (function : JudgedExpr gamma) →
+                      (argument : JudgedExpr gamma) →
+                      (domain : Ty) → (codomain : Ty) →
+                      Refinement tel gamma function (Arrow domain codomain) →
+                      Refinement tel gamma argument domain →
+                      Refinement tel gamma (Call function argument) codomain
+
+
+;;; Typed refinement rules
+
+| A goal is decomposed only when its expression and required type justify
+| the corresponding introduction rule. A mismatched request stays open.
+introduce : (tel : PremiseTel) → (gamma : Scope) →
+                    (expression : JudgedExpr gamma) → (ty : Ty) →
+                    Refinement tel gamma expression ty
+introduce _ _ (Sum left right) TInt = RefinePlus left right OpenGoal OpenGoal
+introduce _ gamma (Binder domain body) (Arrow expected codomain) =
+    decide-type domain expected
+      | ReflTy -> RefineLambda domain body codomain OpenGoal
+      _ -> OpenGoal
+introduce _ _ _ _ = OpenGoal
+
+
+| Application elimination needs its domain as an explicit, checkable input.
+| Its subgoals carry precisely the arrow and argument judgments; choosing a
+| domain cannot produce an =ExactGoal= or a proof without these premises.
+refine-application : (tel : PremiseTel) → (gamma : Scope) →
+                             (function : JudgedExpr gamma) →
+                             (argument : JudgedExpr gamma) →
+                             (domain : Ty) → (codomain : Ty) →
+                             Refinement tel gamma (Call function argument) codomain
+refine-application _ _ function argument domain codomain =
+    RefineApplication function argument domain codomain OpenGoal OpenGoal
+
+
+;;; Search may fill holes, but can never certify an unfinished proof
+
+| Every successful search returns a dependently indexed =RulePlan=.
+| Impossible and out-of-fuel are deliberately treated alike *here*:
+| either leaves the goal open. The underlying search API retains the
+| distinction for clients that need detailed diagnostics.
+auto-refine : (tel : PremiseTel) → (gamma : Scope) →
+                      (expression : JudgedExpr gamma) → (ty : Ty) →
+                      Int → Refinement tel gamma expression ty →
+                      Refinement tel gamma expression ty
+auto-refine _ _ _ _ fuel state | fuel <= 0 = state
+auto-refine tel gamma expression ty fuel OpenGoal =
+    discover-plan tel gamma expression ty fuel
+      | PlanFound plan -> ExactGoal plan
+      _ -> OpenGoal
+auto-refine _ _ _ _ _ (ExactGoal plan) = ExactGoal plan
+auto-refine tel gamma _ _ fuel (RefinePlus left right lhs rhs) =
+    RefinePlus left right
+      (auto-refine tel gamma left TInt (fuel - 1) lhs)
+      (auto-refine tel gamma right TInt (fuel - 1) rhs)
+auto-refine tel gamma _ _ fuel (RefineLambda domain body codomain premise) =
+    RefineLambda domain body codomain
+      (auto-refine tel (Push domain gamma) body codomain (fuel - 1) premise)
+auto-refine tel gamma _ _ fuel (RefineApplication function argument domain codomain f x) =
+    RefineApplication function argument domain codomain
+      (auto-refine tel gamma function (Arrow domain codomain) (fuel - 1) f)
+      (auto-refine tel gamma argument domain (fuel - 1) x)
+
+
+;;; A finite proof state has exactly as many goals as its open leaves
+
+define (pending-goals [tel : PremiseTel] [gamma : Scope] [expression : JudgedExpr gamma] [ty : Ty] [state : Refinement tel gamma expression ty] -> Int)
+  (match state with
+    OpenGoal -> Int 1
+    (ExactGoal _) -> Int 0
+    (RefinePlus left right lhs rhs) ->
+      (pending-goals tel gamma left TInt lhs +
+        pending-goals tel gamma right TInt rhs)
+    (RefineLambda domain body codomain premise) ->
+      pending-goals tel (Push domain gamma) body codomain premise
+    (RefineApplication function argument domain codomain f x) ->
+      (pending-goals tel gamma function (Arrow domain codomain) f +
+        pending-goals tel gamma argument domain x))
+
+
+| This is the only forgetful projection from a partial refinement into an
+| executable plan. =nil= is not a failed proof, only an unfinished state.
+| Every successful branch reconstructs a native =RulePlan= constructor.
+define (complete [tel : PremiseTel] [gamma : Scope] [expression : JudgedExpr gamma] [ty : Ty] [state : Refinement tel gamma expression ty] -> RulePlan tel gamma expression ty?)
+  (match state with
+    OpenGoal -> nil
+    (ExactGoal plan) -> plan
+    (RefinePlus left right lhs rhs) ->
+      (match (complete tel gamma left TInt lhs) with
+        nil -> nil
+        left-plan ->
+          (match (complete tel gamma right TInt rhs) with
+            nil -> nil
+            right-plan -> RPlus left right left-plan right-plan))
+    (RefineLambda domain body codomain premise) ->
+      (match (complete tel (Push domain gamma) body codomain premise) with
+        nil -> nil
+        plan -> RLambda domain body codomain plan)
+    (RefineApplication function argument domain codomain f x) ->
+      (match (complete tel gamma function (Arrow domain codomain) f) with
+        nil -> nil
+        function-plan ->
+          (match (complete tel gamma argument domain x) with
+            nil -> nil
+            argument-plan ->
+              RApplication function argument domain codomain
+                function-plan argument-plan)))
+
+
+;;; The sole certificate-export boundary
+
+data RefinementResult :: PremiseTel → (gamma : Scope) → JudgedExpr gamma → Ty → Set
+  GoalsOpen          : Int → RefinementResult tel gamma expression ty
+  GoalsCertified     : RulePlan tel gamma expression ty →
+                       Derives gamma expression ty → Derivation →
+                       RefinementResult tel gamma expression ty
+  CertificateInvalid : RefinementResult tel gamma expression ty
+
+
+| Closing an open proof is impossible. The successful branch additionally
+| checks the instantiated evidence with the existing independent checker.
+| Neither this function nor =auto-refine= can construct sealed =Proof=.
+certify-refinement : (tel : PremiseTel) → (gamma : Scope) →
+                             (expression : JudgedExpr gamma) → (ty : Ty) →
+                             PremiseEvidence tel →
+                             Refinement tel gamma expression ty →
+                             RefinementResult tel gamma expression ty
+certify-refinement values state =
+    (match (complete tel gamma expression ty state) with
+      nil -> GoalsOpen (pending-goals tel gamma expression ty state)
+      plan ->
+        (match (evaluate-schema
+                  (ClosedSchema tel gamma expression ty plan)
+                  (SupplyPremises values)) with
+          (SchemaAccepted _ _ _ witness certificate) ->
+            GoalsCertified plan witness certificate
+          SchemaInvalid -> CertificateInvalid))
+
+
+;;; The open proof is displayed as a tree; only certificates have authority
+
+define (refinement-label [tel : PremiseTel] [gamma : Scope] [expression : JudgedExpr gamma] [ty : Ty] [state : Refinement tel gamma expression ty] -> String)
+  (match state with
+    OpenGoal -> "?goal"
+    (ExactGoal _) -> "Exact"
+    (RefinePlus _ _ _ _) -> "Plus"
+    (RefineLambda _ _ _ _) -> "Lambda"
+    (RefineApplication _ _ _ _ _ _) -> "Application")
+
+
+define (render-children [tel : PremiseTel] [gamma : Scope] [expression : JudgedExpr gamma] [ty : Ty] [state : Refinement tel gamma expression ty] [prefix : String] -> String)
+  (match state with
+    OpenGoal -> ""
+    (ExactGoal _) -> ""
+    (RefinePlus left right lhs rhs) ->
+      (render-branch tel gamma left TInt lhs
+        (prefix ++ "├── ") (prefix ++ "│   ") ++
+        render-branch tel gamma right TInt rhs
+          (prefix ++ "└── ") (prefix ++ "    "))
+    (RefineLambda domain body codomain premise) ->
+      render-branch tel (Push domain gamma) body codomain premise
+        (prefix ++ "└── ") (prefix ++ "    ")
+    (RefineApplication function argument domain codomain f x) ->
+      (render-branch tel gamma function (Arrow domain codomain) f
+        (prefix ++ "├── ") (prefix ++ "│   ") ++
+        render-branch tel gamma argument domain x
+          (prefix ++ "└── ") (prefix ++ "    ")))
+
+
+define (render-branch [tel : PremiseTel] [gamma : Scope] [expression : JudgedExpr gamma] [ty : Ty] [state : Refinement tel gamma expression ty] [line-prefix : String] [child-prefix : String] -> String)
+  (line-prefix ++
+    refinement-label tel gamma expression ty state ++ "\n" ++
+    render-children tel gamma expression ty state
+      child-prefix)
+
+
+define (render-refinement [tel : PremiseTel] [gamma : Scope] [expression : JudgedExpr gamma] [ty : Ty] [state : Refinement tel gamma expression ty] -> String)
+  ("Derivation\n" ++
+    render-branch tel gamma expression ty state "└── " "    ")
+
+
+;;; Example: split the rule, then fill exactly indexed subgoals
+
+define [example-open-derivation ::
+        Refinement NoPremises Empty
+          (Binder TInt (Sum (At TInt Here) (Constant 3))) (Arrow TInt TInt)]
+  RefineLambda TInt (Sum (At TInt Here) (Constant 3)) TInt
+    (RefinePlus (At TInt Here) (Constant 3) OpenGoal OpenGoal)
+
+
+define [example-completed-derivation ::
+        Refinement NoPremises Empty
+          (Binder TInt (Sum (At TInt Here) (Constant 3))) (Arrow TInt TInt)]
+  auto-refine NoPremises Empty
+    (Binder TInt (Sum (At TInt Here) (Constant 3))) (Arrow TInt TInt)
+    16 example-open-derivation
+
+
+define [open-refinement-is-pending? :: String]
+  (match (certify-refinement NoPremises Empty
+          (Binder TInt (Sum (At TInt Here) (Constant 3))) (Arrow TInt TInt)
+          EvidenceNil example-open-derivation) with
+    (GoalsOpen 2) -> "open"
+    _ -> "unexpected")
+
+define [completed-refinement-is-certified? :: String]
+  (match (certify-refinement NoPremises Empty
+          (Binder TInt (Sum (At TInt Here) (Constant 3))) (Arrow TInt TInt)
+          EvidenceNil example-completed-derivation) with
+    (GoalsCertified _ _ _) -> "certified"
+    _ -> "unexpected")
+
+
+tests
+  :open-state
+    assert-eq
+      (pending-goals NoPremises Empty
+        (Binder TInt (Sum (At TInt Here) (Constant 3))) (Arrow TInt TInt)
+        example-open-derivation)
+      2
+      "Open refinement retains exactly two goals"
+    assert-eq
+      (pending-goals NoPremises Empty
+        (Binder TInt (Sum (At TInt Here) (Constant 3))) (Arrow TInt TInt)
+        example-completed-derivation)
+      0
+      "Automatic refinement discharges every goal"
+    assert-eq
+      (render-refinement NoPremises Empty
+        (Binder TInt (Sum (At TInt Here) (Constant 3))) (Arrow TInt TInt)
+        example-open-derivation)
+      "Derivation\n└── Lambda\n    └── Plus\n        ├── ?goal\n        └── ?goal\n"
+      "Open refinement rendering preserves both holes"
+  :certification
+    assert-eq open-refinement-is-pending? "open"
+      "An open refinement cannot be certified"
+    assert-eq completed-refinement-is-certified? "certified"
+      "A completed refinement yields checked evidence"

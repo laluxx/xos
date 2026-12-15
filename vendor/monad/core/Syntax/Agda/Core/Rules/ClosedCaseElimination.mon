@@ -1,0 +1,199 @@
+;;; ClosedCaseElimination.mon --- Total proof-producing elimination of admitted ADTs
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core dependent-elimination intrinsic-typing mutaform
+
+;;; Commentary:
+
+ This is the first kernel-owned bridge between ordinary proof-relevant typing
+ and automatically generated case syntax. A closed family can be eliminated
+ only after recovery of its CERTIFIED entry from KernelSignature. The
+ scrutinee, motive, and every branch carry typing derivations. Branches are
+ indexed by the exact constructor list stored in that entry; no user-supplied
+ inventory or Boolean coverage result may substitute for this evidence.
+
+ This is a nonrecursive dependent case eliminator, not a general recursion
+ principle. Induction hypotheses and termination evidence for recursive
+ eliminators are distinct obligations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.CanonicalHeads
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Checkers.Derivations
+import Syntax.Agda.Core.Checkers.CanonicalValues
+import Syntax.Agda.Core.Checkers.DependentBranches
+import Syntax.Agda.Core.Rules.DependentCaseTyping
+
+module Syntax.Agda.Core.Rules.ClosedCaseElimination where
+
+
+;;; I. One original inventory, lifted into the scrutinee context
+
+rename-closed-constructors : (n : Nat) → List (Constructor 0) →
+                             List (Constructor n)
+rename-closed-constructors n [] = []
+rename-closed-constructors n (c ∷ rest) =
+  rename-constructor (empty-renaming n) c ∷
+  rename-closed-constructors n rest
+
+| The family is recognized by its original numerical identity, never by a
+| re-exported string or a source-generated spelling.
+closed-family-type : (n : Nat) → DataFamily 0 → Term n
+closed-family-type n family = Global (family-id family)
+
+
+;;; II. Both variables and canonical values are valid scrutinees
+
+| A canonical constructor is typed by the kernel's inductive signature,
+| NOT by the ordinary global definition signature. Both cases retain
+| their real typing evidence; a raw Con or raw global name proves nothing.
+data ClosedScrutineeEvidence ::
+  KernelSignature Σ keys → Context n → DataFamily 0 → Term n → Set
+  OldScrutinee         :
+                         HasType Σ Γ term (closed-family-type n family) →
+                         ClosedScrutineeEvidence kernel Γ family term
+  ConstructorScrutinee :
+                         CanonicalValue kernel Γ (Con id args) (closed-family-type n family) →
+                         ClosedScrutineeEvidence kernel Γ family (Con id args)
+
+data ScrutineeError :: Set
+  OrdinaryScrutineeRejected    : DerivationError → ScrutineeError
+  ConstructorScrutineeRejected : CanonicalValueError → ScrutineeError
+  WrongConstructorFamily       : Nat → ScrutineeError
+
+check-closed-scrutinee :
+  Nat → (kernel : KernelSignature Σ keys) → Context n →
+  (family : DataFamily 0) → (term : Term n) →
+  Either ScrutineeError (ClosedScrutineeEvidence kernel Γ family term)
+check-closed-scrutinee fuel kernel Γ family (Con id args) =
+  check-canonical-value fuel kernel Γ (family-id family) id args
+    | Left err → Left (ConstructorScrutineeRejected err)
+    | Right (FoundCanonicalValue (Con _ _) (Global result) proof) →
+        equal-nat result (family-id family)
+          | Just refl → Right (ConstructorScrutinee proof)
+          | Nothing → Left (WrongConstructorFamily result)
+    | Right _ → Left (WrongConstructorFamily (family-id family))
+check-closed-scrutinee fuel kernel Γ family term =
+  check-proof fuel (kernel-globals kernel) Γ term
+    (closed-family-type n family)
+    | Left err → Left (OrdinaryScrutineeRejected err)
+    | Right (Done evidence) → Right (OldScrutinee evidence)
+
+
+;;; III. The case rule's independent premises
+
+| A certificate for family formation is retained alongside its membership
+| in the SAME kernel. The motive and branch derivations are in the global
+| signature owned by that kernel. Exact coverage is intrinsic to
+| CheckedBranchTelescope, rather than an extrinsic list-length test.
+data ClosedEliminator :: KernelSignature Σ keys → Context n → Set
+  ClosedEliminatorRule :
+                         (family : DataFamily 0) →
+                         DataMember kernel family →
+                         CertifiedInductive Σ family →
+                         (scrutinee : Term n) →
+                         (motive : Term (S n)) →
+                         ClosedScrutineeEvidence kernel Γ family scrutinee →
+                         CheckedMotive Σ Γ (closed-family-type n family) motive →
+                         CheckedBranchTelescope Σ Γ
+                           (rename-closed-constructors n (closed-constructors family)) motive →
+                         ClosedEliminator kernel Γ
+
+| The result type depends on the very scrutinee that was checked.
+closed-case-term : ClosedEliminator kernel Γ → Term n
+closed-case-term (ClosedEliminatorRule family _ _ scrutinee motive _ _ branches) =
+  Case scrutinee motive (checked-alternatives branches)
+
+closed-case-type : ClosedEliminator kernel Γ → Term n
+closed-case-type (ClosedEliminatorRule _ _ _ scrutinee motive _ _ _) =
+  instantiate n motive scrutinee
+
+closed-case-branches :
+  (case : ClosedEliminator kernel Γ) →
+  CheckedBranchTelescope Σ Γ (closed-case-constructor-list case)
+    (closed-case-motive case)
+closed-case-branches (ClosedEliminatorRule _ _ _ _ _ _ _ branches) = branches
+
+closed-case-arms : ClosedEliminator kernel Γ → List (Nat, Term n)
+closed-case-arms (ClosedEliminatorRule _ _ _ _ _ _ _ branches) =
+  checked-alternatives branches
+
+closed-case-family-declaration : ClosedEliminator kernel Γ → DataFamily 0
+closed-case-family-declaration (ClosedEliminatorRule family _ _ _ _ _ _ _) = family
+
+closed-case-motive : ClosedEliminator kernel Γ → Term (S n)
+closed-case-motive (ClosedEliminatorRule _ _ _ _ P _ _ _) = P
+
+closed-case-constructor-list : ClosedEliminator kernel Γ → List (Constructor n)
+closed-case-constructor-list c =
+  rename-closed-constructors n (closed-constructors (closed-case-family-declaration c))
+
+closed-case-family : ClosedEliminator kernel Γ → Nat
+closed-case-family (ClosedEliminatorRule family _ _ _ _ _ _ _) =
+  family-id family
+
+closed-case-count : ClosedEliminator kernel Γ → Nat
+closed-case-count case = length (closed-case-arms case)
+
+
+;;; III. Executable bidirectional elaboration, with no unchecked exit
+
+data ClosedEliminationError :: Set
+  MissingAdmittedFamily : Nat → ClosedEliminationError
+  InvalidScrutinee      : ScrutineeError → ClosedEliminationError
+  InvalidMotive         : MotiveError → ClosedEliminationError
+  InvalidBranches       : BranchError → ClosedEliminationError
+
+| This procedure is total. It checks the scrutinee against the exact family
+| type, checks the motive in the extended context, then checks the entire
+| original constructor telescope. No branch may be omitted, duplicated,
+| borrowed from another family, or left unchecked.
+check-closed-eliminator :
+  (fuel : Nat) → (kernel : KernelSignature Σ keys) →
+  (Γ : Context n) → (family : Nat) →
+  (scrutinee : Term n) → (motive : Term (S n)) →
+  List (Nat, Term n) →
+  Either ClosedEliminationError (ClosedEliminator kernel Γ)
+check-closed-eliminator fuel kernel Γ id scrutinee motive alternatives =
+  lookup-kernel-data kernel id
+    | Nothing → Left (MissingAdmittedFamily id)
+    | Just (FoundData family formed membership) →
+        let checked = kernel-globals kernel
+            A = closed-family-type n family
+            constructors = rename-closed-constructors n (closed-constructors family)
+        in check-closed-scrutinee fuel kernel Γ family scrutinee
+          | Left err → Left (InvalidScrutinee err)
+          | Right scrutinee-proof →
+              check-dependent-motive fuel checked Γ A motive
+                | Left err → Left (InvalidMotive err)
+                | Right motive-proof →
+                    check-exact-branches fuel checked Γ constructors motive alternatives
+                      | Left err → Left (InvalidBranches err)
+                      | Right branch-proofs →
+                          Right (ClosedEliminatorRule family membership formed
+                            scrutinee motive scrutinee-proof motive-proof branch-proofs)
+
+
+;;; IV. Well-typed construction is closed under context reindexing
+
+| Syntax renaming preserves the original family identity. The algorithm
+| below is total on the source, while its typing-preservation theorem is
+| an explicit dependent substitution obligation: it is never inferred
+| from successful renaming of the AST alone.
+closed-case-renaming : (n m : Nat) → Ren n m → ClosedEliminator kernel Γ → Term m
+closed-case-renaming n m ρ certified =
+  rename ρ (closed-case-term certified)
+
+| Native compiler requirement: implement a transport of ClosedEliminator
+| along ValidContext/TypedContextMap, using subject substitution and
+| weakening for BOTH the motive binder and all constructor field binders.

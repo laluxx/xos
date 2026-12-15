@@ -1,0 +1,251 @@
+;;; Reconstruction.mon --- Checked fold/unfold equality for actual Word64 bits
+
+:author Laluxx
+:version 0.21.0
+:keywords compiler bit reconstruction little endian fold correctness
+
+;;; Commentary:
+
+| One definition of bit assembly: Canonical.build-word-bits.
+| One denotation of binary wire lists: AdderInduction.value-little.
+| In general, for any list of natural digits, the two equalities agree:
+|
+|   build-word-bits scale acc xs = acc + scale * value-little xs.
+|
+| The checker evaluates both independently, while the proof-producing
+| reflection function obtains a genuine indexed identity witness. It does
+| not infer a theorem from a bare equality Boolean. The universal
+| structural proof needs the existing Nat semiring laws; its remaining
+| distributive step is recorded as an explicit mathematical obligation.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Support.ReflectedNat
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.AdderInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.NatAlgebra
+import Compiler.Semantics.Word.Representation.Bits
+
+module Compiler.Semantics.Word.Representation.Reconstruction where
+
+
+;;; I. Canonical weight and assembly operations, imported not repeated
+
+fold-bits : Wires → Nat
+fold-bits xs = build-word-bits 1 0 xs
+
+interpret-bits : Wires → Nat
+interpret-bits xs = value-little xs
+
+||| The exact equation for arbitrary initial scale and accumulator.
+fold-equation : (scale acc : Nat) → (xs : Wires) → Set
+fold-equation scale acc xs =
+  build-word-bits scale acc xs ≡ acc + scale * value-little xs
+
+||| The base case has no new arithmetic assumptions beyond +0 and *0.
+fold-empty : (scale acc : Nat) →
+  build-word-bits scale acc [] ≡ acc
+fold-empty scale acc = refl
+
+interpret-empty : value-little [] ≡ 0
+interpret-empty = refl
+
+interpret-cons : (bit : Nat) → (rest : Wires) →
+  value-little (bit ∷ rest) ≡ bit + 2 * value-little rest
+interpret-cons bit rest = refl
+
+fold-cons : (scale acc bit : Nat) → (rest : Wires) →
+  build-word-bits scale acc (bit ∷ rest) ≡
+    build-word-bits (scale + scale) (acc + bit * scale) rest
+fold-cons scale acc bit rest = refl
+
+||| Closed examples give definitional sanity checks without an optimizer.
+fold-zero-bit : fold-bits [0] ≡ 0
+fold-zero-bit = refl
+
+fold-one-bit : fold-bits [1] ≡ 1
+fold-one-bit = refl
+
+fold-example-101 : fold-bits [1,0,1] ≡ 5
+fold-example-101 = refl
+
+fold-example-111 : fold-bits [1,1,1] ≡ 7
+fold-example-111 = refl
+
+
+;;; II. Reflected numerical equality, producing indexed identities
+
+data Reconstructed (xs : Wires) :: Set
+  ReconstructionVerified :
+    build-word-bits 1 0 xs ≡ value-little xs → Reconstructed xs
+
+reconstruction-proof : {xs : Wires} → Reconstructed xs →
+  build-word-bits 1 0 xs ≡ value-little xs
+reconstruction-proof (ReconstructionVerified proof) = proof
+
+||| Equality reflection constructs proofs on demand, with a separate
+||| negative branch. It cannot return Just if the equality is false.
+construct-reconstruction : (xs : Wires) → Maybe (Reconstructed xs)
+construct-reconstruction xs =
+  reflect-nat (fold-bits xs) (interpret-bits xs)
+    | SameNat proof _ = Just (ReconstructionVerified proof)
+    | OtherNat _ _ = Nothing
+
+||| General scale and accumulator: the strongest useful fold contract.
+data AccumulatorLaw (scale acc : Nat) (xs : Wires) :: Set
+  ExactAccumulator : fold-equation scale acc xs →
+                     AccumulatorLaw scale acc xs
+
+construct-accumulator : (scale acc : Nat) → (xs : Wires) →
+  Maybe (AccumulatorLaw scale acc xs)
+construct-accumulator scale acc xs =
+  reflect-nat (build-word-bits scale acc xs)
+              (acc + scale * value-little xs)
+    | SameNat proof _ = Just (ExactAccumulator proof)
+    | OtherNat _ _ = Nothing
+
+accumulator-proof : {scale acc : Nat} {xs : Wires} →
+  AccumulatorLaw scale acc xs → fold-equation scale acc xs
+accumulator-proof (ExactAccumulator proof) = proof
+
+||| The final conversion itself is the original conversion definition.
+word-from-original-fold : (xs : Wires) →
+  word-from-bits xs ≡ canonical-word (build-word-bits 1 0 xs)
+word-from-original-fold xs = refl
+
+
+;;; III. Inspect each prefix's accumulating scale and value
+
+data FoldTrace :: Set
+  FoldFinished : Nat → Nat → FoldTrace
+  FoldAdvance : Nat → Nat → Nat → FoldTrace → FoldTrace
+
+trace-prefix-count : FoldTrace → Nat
+trace-prefix-count (FoldFinished _ _) = 0
+trace-prefix-count (FoldAdvance _ _ _ rest) = S (trace-prefix-count rest)
+
+trace-final-scale : FoldTrace → Nat
+trace-final-scale (FoldFinished scale _) = scale
+trace-final-scale (FoldAdvance _ _ _ rest) = trace-final-scale rest
+
+trace-final-value : FoldTrace → Nat
+trace-final-value (FoldFinished _ value) = value
+trace-final-value (FoldAdvance _ _ _ rest) = trace-final-value rest
+
+||| A trace is built from the original fold's exact recursive arguments.
+trace-fold : Nat → Nat → Wires → FoldTrace
+trace-fold scale acc [] = FoldFinished scale acc
+trace-fold scale acc (head ∷ rest) =
+  FoldAdvance scale acc head
+    (trace-fold (scale + scale) (acc + head * scale) rest)
+
+||| The validator replays EVERY transition, not just the terminal value.
+readback-fold : Nat → Nat → Wires → FoldTrace → Bool
+readback-fold scale acc [] (FoldFinished observedScale observedValue) =
+  scale == observedScale and acc == observedValue
+readback-fold scale acc (head ∷ rest)
+  (FoldAdvance observedScale observedAcc observedHead continuation) =
+  scale == observedScale and acc == observedAcc and
+  head == observedHead and
+  readback-fold (scale + scale) (acc + head * scale) rest continuation
+readback-fold _ _ _ _ = False
+
+||| The canonical fold and denotation are checked by separate evaluations.
+readback-accumulator : Nat → Nat → Wires → FoldTrace → Bool
+readback-accumulator scale acc bits trace =
+  readback-fold scale acc bits trace and
+  trace-prefix-count trace == length bits and
+  trace-final-value trace == build-word-bits scale acc bits and
+  trace-final-value trace == acc + scale * value-little bits
+
+
+;;; IV. Bit-to-word conversion with an independently auditable trace
+
+data ReconstructionFault :: Set
+  NonBinaryReconstruction : Nat → ReconstructionFault
+  ReconstructionWidthMismatch : Nat → ReconstructionFault
+  FoldTraceCorrupted : ReconstructionFault
+  InterpretMismatch : Nat → Nat → ReconstructionFault
+  WordNormalizationMismatch : ReconstructionFault
+  NoncanonicalResult : Nat → ReconstructionFault
+
+data WordReconstruction :: Set
+  ReconstructedWord : Wires → Nat → Word64 → FoldTrace → WordReconstruction
+
+reconstructed-bits : WordReconstruction → Wires
+reconstructed-bits (ReconstructedWord bits _ _ _) = bits
+
+reconstructed-magnitude : WordReconstruction → Nat
+reconstructed-magnitude (ReconstructedWord _ magnitude _ _) = magnitude
+
+reconstructed-word : WordReconstruction → Word64
+reconstructed-word (ReconstructedWord _ _ word _) = word
+
+check-reconstruct : Wires → Either ReconstructionFault WordReconstruction
+check-reconstruct bits
+  | length bits /= 64 -> Left (ReconstructionWidthMismatch (length bits))
+check-reconstruct bits
+  | not (wires-valid? bits) -> Left (NonBinaryReconstruction (length bits))
+check-reconstruct bits =
+  trace-fold 1 0 bits
+    | trace
+      | not (readback-accumulator 1 0 bits trace)  ->
+          Left FoldTraceCorrupted
+      | fold-bits bits /= interpret-bits bits  ->
+          Left (InterpretMismatch (fold-bits bits) (interpret-bits bits))
+      | otherwise ->
+          Right (ReconstructedWord bits (fold-bits bits)
+                  (word-from-bits bits) trace)
+
+readback-reconstruction : WordReconstruction → Bool
+readback-reconstruction (ReconstructedWord bits magnitude word trace) =
+  length bits == 64 and wires-valid? bits and
+  readback-accumulator 1 0 bits trace and
+  magnitude == fold-bits bits and magnitude == interpret-bits bits and
+  word-equal? word (word-from-bits bits) and
+  word-unsigned word == reduce-mod-word magnitude
+
+
+;;; V. Exact bit-to-word and word-to-bit normalization boundaries
+
+||| This pair of checks establishes two *concrete* round-trip identities:
+||| (a) every canonical 64-bit word decodes then re-encodes to itself;
+||| (b) every 64-element binary vector encodes then decodes to itself.
+||| They do not assert either universally without proof of division.
+word-roundtrip? : Word64 → Bool
+word-roundtrip? word =
+  word-in-range? word and
+  word-equal? (word-from-bits (wires-of word)) word
+
+bits-roundtrip? : Wires → Bool
+bits-roundtrip? bits =
+  length bits == 64 and wires-valid? bits and
+  wires-equal? (wires-of (word-from-bits bits)) bits
+
+||| A validated bitvector carries its exact original wires and conversion.
+||| No endpoint-only equality can substitute for readback-fold.
+validated-roundtrip : WordReconstruction → Bool
+validated-roundtrip reconstruction =
+  readback-reconstruction reconstruction and
+  bits-roundtrip? (reconstructed-bits reconstruction)
+
+
+;;; VI. The universal algebraic induction remains an explicit target
+
+| fold-cons reduces the desired induction to
+|
+|   acc + bit*scale + (scale+scale)*value(rest)
+|       = acc + scale*(bit+2*value(rest)).
+|
+| This follows from Nat distributivity, associativity and commutativity;
+| the underlying NatAlgebra contains addition but not all multiplicative
+| semiring lemmas. The reflected proof constructs the indexed equation for
+| every accepted input. The *totality* of that constructor still awaits
+| a closed induction over arbitrary lists, rather than passing tests.

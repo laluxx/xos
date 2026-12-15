@@ -1,0 +1,231 @@
+;;; Bits.mon --- Proof-indexed binary decomposition of the existing quotient
+
+:author Laluxx
+:version 0.21.0
+:keywords compiler bit extraction Euclidean division binary representation
+
+;;; Commentary:
+
+| The executable bit source is Canonical.word-bits-little. Its mathematical
+| decomposition is driven by the SAME Compiler.Support.Bytes.divide-positive
+| at divisor two. This module gives a dependent trace where each bit is the
+| bounded remainder and the next state is exactly the quotient. No free bit
+| arithmetic, approximate conversion, or new Word64 representation.
+|
+| In Lean 4 the corresponding fact is Nat.testBit_div_two, which shifts the
+| bit index after division. In Agda the DivMod witness states n = r + q*d.
+| Every step here packages that exact equation for d=2; the whole trace
+| is an inductive sequence of those equations.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.Representation.Euclidean
+import Compiler.Semantics.Word.Representation.Reflection
+
+module Compiler.Semantics.Word.Representation.Bits where
+
+
+;;; I. Proof-relevant little-endian quotient chain
+
+data QuotientBits (n : Nat) :: Nat → Set
+  ZeroBits : QuotientBits n 0
+  NextBit : {k : Nat} → (split : Euclidean n 2) →
+    QuotientBits (quotient-proof split) k → QuotientBits n (S k)
+
+||| Each NextBit is a proof of n = bit + 2*next, and bit < 2.
+||| There is no constructor accepting an arbitrary bit without division.
+bit-trace : (n width : Nat) → Maybe (QuotientBits n width)
+bit-trace n Z = Just ZeroBits
+bit-trace n (S count) =
+  construct-division n 2
+    | Nothing = Nothing
+    | Just split =
+        bit-trace (quotient-proof split) count
+          | Nothing = Nothing
+          | Just tail = Just (NextBit split tail)
+
+trace-bits : {n width : Nat} → QuotientBits n width → Wires
+trace-bits ZeroBits = []
+trace-bits (NextBit split tail) = remainder-proof split ∷ trace-bits tail
+
+trace-final-quotient : {n width : Nat} → QuotientBits n width → Nat
+trace-final-quotient {n} ZeroBits = n
+trace-final-quotient (NextBit _ tail) = trace-final-quotient tail
+
+trace-length : {n width : Nat} →
+  (trace : QuotientBits n width) → length (trace-bits trace) ≡ width
+trace-length ZeroBits = refl
+trace-length (NextBit split tail) = cong S (trace-length tail)
+
+||| The head bit is provably either 0 or 1 because LessThan r 2.
+bit-lt-two? : Nat → Bool
+bit-lt-two? 0 = True
+bit-lt-two? 1 = True
+bit-lt-two? _ = False
+
+all-bits-binary? : Wires → Bool
+all-bits-binary? [] = True
+all-bits-binary? (bit ∷ rest) = bit-lt-two? bit and all-bits-binary? rest
+
+||| A proof of the per-bit equation is extracted, not re-inferred.
+trace-head-equation : {n : Nat} → (split : Euclidean n 2) →
+  n ≡ remainder-proof split + quotient-proof split * 2
+trace-head-equation (EuclideanResult _ _ equation _) = equation
+
+trace-head-bound : {n : Nat} → (split : Euclidean n 2) →
+  LessThan (remainder-proof split) 2
+trace-head-bound (EuclideanResult _ _ _ bound) = bound
+
+
+;;; II. A compact observable trace with exact readback
+
+data BitObservation :: Set
+  ObservedLast : Nat → BitObservation
+  ObservedStep : Nat → Nat → Nat → BitObservation → BitObservation
+
+||| Each observed step carries (numerator, low-bit, quotient).
+observe-trace : {n width : Nat} → QuotientBits n width → BitObservation
+observe-trace {n} ZeroBits = ObservedLast n
+observe-trace {n} (NextBit split tail) =
+  ObservedStep n (remainder-proof split) (quotient-proof split)
+    (observe-trace tail)
+
+observation-bits : BitObservation → Wires
+observation-bits (ObservedLast _) = []
+observation-bits (ObservedStep _ bit _ rest) = bit ∷ observation-bits rest
+
+observation-depth : BitObservation → Nat
+observation-depth (ObservedLast _) = 0
+observation-depth (ObservedStep _ _ _ rest) = S (observation-depth rest)
+
+observation-tail : BitObservation → Nat
+observation-tail (ObservedLast tail) = tail
+observation-tail (ObservedStep _ _ _ rest) = observation-tail rest
+
+||| The independent consumer does not call bit-trace. Instead it audits
+||| every supplied quotient and remainder against the original division.
+readback-observation : Nat → Nat → BitObservation → Bool
+readback-observation n Z (ObservedLast recorded) = n == recorded
+readback-observation n (S count) (ObservedStep recorded bit quotient rest) =
+  recorded == n and bit < 2 and n == bit + 2 * quotient and
+  quotient == quotient-2 n and bit == remainder-2 n and
+  readback-observation quotient count rest
+readback-observation _ _ _ = False
+
+||| The stronger exact-original version ensures the result is not merely
+||| an alternative mathematically valid decomposition with altered trace.
+readback-original-bits : Word64 → BitObservation → Bool
+readback-original-bits word observation =
+  word-in-range? word and observation-depth observation == 64 and
+  readback-observation (word-unsigned word) 64 observation and
+  wires-equal? (observation-bits observation) (wires-of word)
+
+
+;;; III. Word64-sized observations and explicit admitted normal form
+
+data WordBitFault :: Set
+  InvalidOriginalWord : Nat → WordBitFault
+  MissingEuclideanStep : Nat → Nat → WordBitFault
+  FailedBitTraceReadback : Nat → WordBitFault
+  WrongBitWidth : Nat → WordBitFault
+  NonBinaryBit : Nat → Nat → WordBitFault
+  LostUpperBits : Nat → WordBitFault
+  ReconstructedNumberMismatch : Nat → Nat → WordBitFault
+
+||| Contains a full 64-position independently replayable quotient chain.
+data CheckedWordDecomposition :: Set
+  CheckedDecomposition : Word64 → Wires → Nat → BitObservation →
+                         CheckedWordDecomposition
+
+checked-decomposition-word : CheckedWordDecomposition → Word64
+checked-decomposition-word (CheckedDecomposition word _ _ _) = word
+
+checked-decomposition-bits : CheckedWordDecomposition → Wires
+checked-decomposition-bits (CheckedDecomposition _ bits _ _) = bits
+
+checked-decomposition-tail : CheckedWordDecomposition → Nat
+checked-decomposition-tail (CheckedDecomposition _ _ tail _) = tail
+
+checked-decomposition-observation : CheckedWordDecomposition → BitObservation
+checked-decomposition-observation (CheckedDecomposition _ _ _ obs) = obs
+
+||| Runtime 64-step decomposition follows the original quotient/remainder.
+||| This path avoids a linear Peano equality proof for magnitudes near 2^64.
+||| The indexed QuotientBits proof is available separately for proof use.
+observe-original-division : Nat → Nat → BitObservation
+observe-original-division n Z = ObservedLast n
+observe-original-division n (S count) =
+  divide-positive n 2
+    | Divided quotient remainder =
+        ObservedStep n remainder quotient
+          (observe-original-division quotient count)
+
+||| A practical admission path; replay checks every original division.
+check-word-decomposition : Word64 →
+  Either WordBitFault CheckedWordDecomposition
+check-word-decomposition word
+  | not (word-in-range? word)  ->
+      Left (InvalidOriginalWord (word-magnitude word))
+check-word-decomposition word =
+  observe-original-division (word-unsigned word) 64
+    | observation
+      | not (readback-original-bits word observation)  ->
+          Left (FailedBitTraceReadback (observation-depth observation))
+      | observation-tail observation /= 0  ->
+          Left (LostUpperBits (observation-tail observation))
+      | otherwise ->
+          Right (CheckedDecomposition word
+                  (observation-bits observation)
+                  (observation-tail observation) observation)
+
+||| Rejects mutations of any intermediate quotient, even if the final
+||| word accidentally agrees by a different arithmetic path.
+readback-word-decomposition : CheckedWordDecomposition → Bool
+readback-word-decomposition (CheckedDecomposition word bits tail observation) =
+  word-in-range? word and tail == 0 and observation-tail observation == 0 and
+  wires-equal? bits (wires-of word) and
+  wires-equal? bits (observation-bits observation) and
+  readback-original-bits word observation
+
+
+;;; IV. Finite-width bit projection and high-bit truncation
+
+||| Index 0 reads the least significant bit. The original bit-at is the
+||| baseline; the checker compares it with the trace's exact nth element.
+bit-at-list : Nat → Wires → Maybe Nat
+bit-at-list _ [] = Nothing
+bit-at-list Z (head ∷ _) = Just head
+bit-at-list (S i) (_ ∷ tail) = bit-at-list i tail
+
+check-bit-projection : Nat → CheckedWordDecomposition → Bool
+check-bit-projection index (CheckedDecomposition word bits _ _)
+  | index >= 64 -> False
+check-bit-projection index (CheckedDecomposition word bits _ _) =
+  bit-at-list index bits
+    | Nothing = False
+    | Just bit = bit == bit-at index word
+
+||| Every accepted decomposition must have 64 bits and no remaining high
+||| quotient: this is the no-information-loss condition for n < 2^64.
+complete-word-boundary? : CheckedWordDecomposition → Bool
+complete-word-boundary? decomposition =
+  length (checked-decomposition-bits decomposition) == 64 and
+  checked-decomposition-tail decomposition == 0 and
+  word-in-range? (checked-decomposition-word decomposition)
+
+;;; V. Proof scope
+
+| The dependent QuotientBits trace proves the identity and bound for each
+| bit, provided `construct-division` succeeds. The 64-bit endpoint `tail=0`
+| is checked independently. The remaining universal theorem that this
+| endpoint is always zero for every n<2^64 requires the exact power-of-two
+| quotient bound, not merely 64 successful decomposition steps.

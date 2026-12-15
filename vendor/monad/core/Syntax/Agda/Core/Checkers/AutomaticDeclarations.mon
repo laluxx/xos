@@ -1,0 +1,274 @@
+;;; AutomaticDeclarations.mon --- Atomic installation of first-class ADT syntax
+
+:author Laluxx
+:version 0.2.0
+:keywords monad selfhost datatype language-declarations executable-syntax
+
+;;; Commentary:
+
+ A declaration is a mathematical value, not an instruction to inject
+ arbitrary parser rules into the compiler. It determines its generated
+ names and syntax, while an immutable transaction checks positivity,
+ nominal collisions and scope before publishing an elaboration view.
+
+ A parameterized family remains an ordinary first-class DataFamily value.
+ It is not rejected simply because there are unapplied binders. Applying
+ a checked dependent argument eliminates exactly one binder and preserves
+ all constructor origins. A complete application derives its concrete
+ executable constructor grammar without handwritten glue.
+
+ NOTE: These are PRE-ADMISSION views. Independent sort, constructor type,
+ termination, and indexed elimination proofs must still be constructed
+ before the resulting terms can be trusted as theorems.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Unit
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.GeneratedGrammar
+import Syntax.Agda.Core.Syntax.Globals
+import Syntax.Agda.Core.Checkers.FamilyAdmission
+import Syntax.Agda.Core.Checkers.GlobalTypeCheck
+import Syntax.Agda.Core.Syntax.InductiveSignature
+import Syntax.Agda.Core.Checkers.InductiveAdmission
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Checkers.KernelAdmission
+
+module Syntax.Agda.Core.Checkers.AutomaticDeclarations where
+
+
+;;; I. Raw declarations and staged well-formed names are distinct types
+
+data SourceADT :: Nat → Set
+  DeclareData   : DataFamily n → SourceADT n
+  DeclareRecord : RecordFamily n → SourceADT n
+
+data InstalledADT :: Nat → Set
+  InstalledData   : (family : DataFamily n) → StagedFamily family → InstalledADT n
+  InstalledRecord : RecordFamily n → InstalledADT n
+
+installed-origin : InstalledADT n → Nat
+installed-origin (InstalledData family proof) = family-id family
+installed-origin (InstalledRecord record) = record-id record
+
+| A transaction's result contains ALL installed templates, including
+| parameterized ones, plus the concrete grammar that can run immediately.
+data StagedLanguage :: Nat → Set
+  Language : Globals → List (InstalledADT n) → GeneratedGrammar n →
+             StagedLanguage n
+
+language-globals : StagedLanguage n → Globals
+language-globals (Language globals _ _) = globals
+
+language-grammar : StagedLanguage n → GeneratedGrammar n
+language-grammar (Language _ _ syntax) = syntax
+
+language-templates : StagedLanguage n → List (InstalledADT n)
+language-templates (Language _ templates _) = templates
+
+empty-language : StagedLanguage n
+empty-language = Language GlobalNil [] empty-grammar
+
+
+data DeclarationFailure :: Set
+  UnsafeData        : Nat → DeclarationFailure
+  CollidingName     : ScopeError → DeclarationFailure
+  IncorrectTemplate : GrammarError → DeclarationFailure
+  MissingData       : Nat → DeclarationFailure
+  MissingRecord     : Nat → DeclarationFailure
+  BadDataArgument   : TypeError → DeclarationFailure
+  BadRecordArgument : TypeError → DeclarationFailure
+
+| A partial family has no immediate executable rules, but is NOT rejected:
+| it remains a first-class template until application has discharged all
+| of its dependent parameters.
+precompiled-data : DataFamily n → GeneratedGrammar n
+precompiled-data (DataBind _ rest) = empty-grammar
+precompiled-data (DataBody id mid name level constructors) =
+  Grammar (DataSymbol id name ∷ generated-constructors id constructors)
+
+precompiled-record : RecordFamily n → GeneratedGrammar n
+precompiled-record (RecordBind _ rest) = empty-grammar
+precompiled-record (RecordBody id mid name constructor level fields) =
+  Grammar (RecordSymbol id name ∷
+    generated-record-symbols id constructor name fields)
+
+| The only state transition constructs an entirely new immutable Language.
+| No prefix is returned when a later declaration fails.
+stage-declaration : StagedLanguage n → SourceADT n →
+                    Either DeclarationFailure (StagedLanguage n)
+stage-declaration (Language globals templates grammar) (DeclareData family) =
+  stage-family family
+    | Nothing → Left (UnsafeData (family-id family))
+    | Just safe →
+        register-family globals family
+          | Left err → Left (CollidingName err)
+          | Right next →
+              Right (Language next
+                (templates ++ [InstalledData family safe])
+                (combine-grammars grammar (precompiled-data family)))
+stage-declaration (Language globals templates grammar) (DeclareRecord record) =
+  register-record globals record
+    | Left err → Left (CollidingName err)
+    | Right next →
+        Right (Language next
+          (templates ++ [InstalledRecord record])
+          (combine-grammars grammar (precompiled-record record)))
+
+stage-language : StagedLanguage n → List (SourceADT n) →
+                 Either DeclarationFailure (StagedLanguage n)
+stage-language language [] = Right language
+stage-language language (declaration ∷ rest) = do
+  advanced ← stage-declaration language declaration
+  stage-language advanced rest
+
+
+;;; II. Dependent application, with field-by-field type validation
+
+| This is deliberately the same check-in and single substitution used by
+| constructor elaboration, modules, Π, Σ and the environment machine.
+| A partial application is a valid data FAMILY, but has no concrete
+| constructor grammar until its last parameter is instantiated.
+apply-data : (fuel : Nat) → Signature k → (n : Nat) → Context n →
+             DataFamily n → List (Term n) →
+             Either DeclarationFailure (DataFamily n)
+apply-data fuel Σ n Γ family [] = Right family
+apply-data fuel Σ n Γ (DataBody id mid name level cs) (_ ∷ _) =
+  Left (MissingData id)
+apply-data fuel Σ n Γ (DataBind p rest) (argument ∷ args) =
+  check-in fuel Σ n Γ argument (parameter-type p)
+    | Left err → Left (BadDataArgument err)
+    | Right _ →
+        apply-data fuel Σ n Γ
+          (substitute-family (single n argument) rest) args
+
+apply-record : (fuel : Nat) → Signature k → (n : Nat) → Context n →
+               RecordFamily n → List (Term n) →
+               Either DeclarationFailure (RecordFamily n)
+apply-record fuel Σ n Γ record [] = Right record
+apply-record fuel Σ n Γ (RecordBody id mid name ctor level fields) (_ ∷ _) =
+  Left (MissingRecord id)
+apply-record fuel Σ n Γ (RecordBind p rest) (argument ∷ args) =
+  check-in fuel Σ n Γ argument (parameter-type p)
+    | Left err → Left (BadRecordArgument err)
+    | Right _ →
+        apply-record fuel Σ n Γ
+          (substitute-record (single n argument) rest) args
+
+
+;;; III. Instantiation generates executable syntax as a consequence
+
+find-data-template : Nat → List (InstalledADT n) → Maybe (DataFamily n)
+find-data-template _ [] = Nothing
+find-data-template id (InstalledData family safe ∷ rest) =
+  if same-id id (family-id family) then Just family
+  else find-data-template id rest
+find-data-template id (_ ∷ rest) = find-data-template id rest
+
+find-record-template : Nat → List (InstalledADT n) → Maybe (RecordFamily n)
+find-record-template _ [] = Nothing
+find-record-template id (InstalledRecord record ∷ rest) =
+  if same-id id (record-id record) then Just record
+  else find-record-template id rest
+find-record-template id (_ ∷ rest) = find-record-template id rest
+
+instantiate-data-syntax : (fuel : Nat) → Signature k → (n : Nat) → Context n →
+  StagedLanguage n → Nat → List (Term n) →
+  Either DeclarationFailure (GeneratedGrammar n)
+instantiate-data-syntax fuel Σ n Γ (Language globals templates grammar) id args =
+  find-data-template id templates
+    | Nothing → Left (MissingData id)
+    | Just family → do
+        instantiated ← apply-data fuel Σ n Γ family args
+        compile-data-grammar instantiated
+          | Left err → Left (IncorrectTemplate err)
+          | Right syntax → Right syntax
+
+instantiate-record-syntax : (fuel : Nat) → Signature k → (n : Nat) → Context n →
+  StagedLanguage n → Nat → List (Term n) →
+  Either DeclarationFailure (GeneratedGrammar n)
+instantiate-record-syntax fuel Σ n Γ (Language globals templates grammar) id args =
+  find-record-template id templates
+    | Nothing → Left (MissingRecord id)
+    | Just record → do
+        instantiated ← apply-record fuel Σ n Γ record args
+        compile-record-grammar instantiated
+          | Left err → Left (IncorrectTemplate err)
+          | Right syntax → Right syntax
+
+| All constructor IDs survive instantiation; the resulting grammar may
+| be passed directly to AutomaticSyntax.elaborate-literal.
+| Compiler integration should connect this total operation to its actual
+| Unicode reader and preserve the immutable registered signature.
+
+
+;;; IV. Legacy restricted data-only admission (compatibility API)
+
+| The original source-level staging remains useful for IDEs. It MUST NOT
+| serve as the proof of admission. In the supported closed-data fragment,
+| this operation instead consumes the checked signature and returns an
+| inductive-world extension with constructor formation evidence.
+data CertifiedDeclarationError :: Set
+  CannotAdmitRecordYet : Nat → CertifiedDeclarationError
+  InductiveRejected    : InductiveError → CertifiedDeclarationError
+
+admit-source-declaration : (fuel : Nat) → SomeInductiveWorld Σ →
+                           SourceADT 0 →
+                           Either CertifiedDeclarationError (SomeInductiveWorld Σ)
+admit-source-declaration fuel world (DeclareData family) =
+  admit-into fuel world family
+    | Left err → Left (InductiveRejected err)
+    | Right certified → Right certified
+admit-source-declaration fuel world (DeclareRecord record) =
+  Left (CannotAdmitRecordYet (record-id record))
+
+| Pure all-or-nothing batch. The result carries the full checked world's
+| nominal index; an error exposes no partially extended certificate.
+admit-source-batch : (fuel : Nat) → SomeInductiveWorld Σ →
+                     List (SourceADT 0) →
+                     Either CertifiedDeclarationError (SomeInductiveWorld Σ)
+admit-source-batch fuel world [] = Right world
+admit-source-batch fuel world (first ∷ rest) = do
+  next ← admit-source-declaration fuel world first
+  admit-source-batch fuel next rest
+
+
+;;; V. The canonical kernel signature replaces separate data/record admission
+
+| Existing StagedLanguage remains a *source presentation*. The only route
+| to typed constructor authority consumes the unified kernel transaction,
+| not the provisional grammar or the mutable name display.
+| Record declarations can now be checked for field formation; they still do
+| not acquire a dependent projection conversion theorem automatically.
+
+source-kernel-request : SourceADT 0 → KernelRequest
+source-kernel-request (DeclareData family) = DeclareClosedData family
+source-kernel-request (DeclareRecord record) = DeclareClosedRecord record
+
+admit-unified-source : (fuel : Nat) → KernelTransaction Σ → SourceADT 0 →
+                       Either KernelAdmissionError (KernelTransaction Σ)
+admit-unified-source fuel kernel source =
+  admit-one fuel kernel (source-kernel-request source)
+
+admit-unified-batch : (fuel : Nat) → KernelTransaction Σ →
+                      List (SourceADT 0) →
+                      Either KernelAdmissionError (KernelTransaction Σ)
+admit-unified-batch fuel kernel [] = Right kernel
+admit-unified-batch fuel kernel (source ∷ remaining) = do
+  next ← admit-unified-source fuel kernel source
+  admit-unified-batch fuel next remaining
+
+| Indexed families use the same transaction type, but require the distinct
+| FormedIndexed judgment until certified indexed elimination is available.
+admit-unified-indexed : (fuel : Nat) → KernelTransaction Σ →
+                        AppliedIndexedFamily 0 →
+                        Either KernelAdmissionError (KernelTransaction Σ)
+admit-unified-indexed fuel kernel family =
+  admit-one fuel kernel (DeclareIndexedData family)

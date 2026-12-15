@@ -1,0 +1,233 @@
+;;; Frame.mon --- Executable frame laws for immutable ELF rel32 code edits
+
+:author Laluxx
+:version 0.16.0
+:keywords compiler proof byte frame relocation disjoint patches
+
+;;; Commentary:
+
+| A relocation is a local modification of a precisely four-byte interval.
+| Before relying on whole-image masking, verify each generated edit also
+| preserves the original prefix, suffix and byte-vector length. This makes
+| the frame condition an actual code check in the public linker, rather
+| than a comment. A disjointness check additionally permits independent
+| relocation orders to be compared for commutation.
+|
+| These are decidable *finite* byte properties. The universal frame,
+| register-state simulation, no-new-control-flow and loader correctness
+| theorems are not supplied by these functions. Their missing Agda proof
+| obligations are documented explicitly in this module.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Bool
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Verify
+
+module Compiler.Proof.ELFLink.Frame where
+
+
+;;; I. Endpoints, nonoverlap, and exact four-byte ownership
+
+rel32-span-valid? : Nat → ByteVector → Bool
+rel32-span-valid? site bytes = nat-leq? (nat-add site 4) (length bytes)
+
+
+rel32-spans-disjoint? : Nat → Nat → Bool
+rel32-spans-disjoint? first second =
+  or? (nat-leq? (nat-add first 4) second)
+      (nat-leq? (nat-add second 4) first)
+
+
+rel32-unchanged-prefix? : Nat → ByteVector → ByteVector → Bool
+rel32-unchanged-prefix? site old new =
+  byte-vector=? (take-octets site old) (take-octets site new)
+
+
+rel32-unchanged-suffix? : Nat → ByteVector → ByteVector → Bool
+rel32-unchanged-suffix? site old new =
+  byte-vector=? (drop-octets (nat-add site 4) old)
+                 (drop-octets (nat-add site 4) new)
+
+
+;;; II. Every patch carries a decidable frame-condition readback
+
+rel32-field-equals? : Nat → Int → ByteVector → Bool
+rel32-field-equals? site desired linked =
+  read-signed32-at site linked
+    | Nothing = False
+    | Just actual = actual == desired
+
+
+rel32-patch-framed? : Nat → Int → ByteVector → ByteVector → Bool
+rel32-patch-framed? site desired original linked =
+  and? (rel32-span-valid? site original)
+    (and? (nat-equal? (length original) (length linked))
+      (and? (rel32-unchanged-prefix? site original linked)
+        (and? (rel32-unchanged-suffix? site original linked)
+          (rel32-field-equals? site desired linked))))
+
+
+;;; III. Checked constructor: no malformed edit escapes an Either result
+
+framed-signed32-write : Nat → Int → ByteVector →
+                        Either ByteError ByteVector
+framed-signed32-write site desired original =
+  framed-signed32-write-validity
+    (rel32-span-valid? site original) site desired original
+
+framed-signed32-write-validity : Bool → Nat → Int → ByteVector →
+                                Either ByteError ByteVector
+framed-signed32-write-validity False site _ _ =
+  Left (InvalidPatch site 4)
+framed-signed32-write-validity True site desired original =
+  framed-signed32-write-result site desired original
+    (patch-signed32 site desired original)
+
+framed-signed32-write-result : Nat → Int → ByteVector →
+                               Either ByteError ByteVector →
+                               Either ByteError ByteVector
+framed-signed32-write-result _ _ _ (Left err) = Left err
+framed-signed32-write-result site desired original (Right linked) =
+  if rel32-patch-framed? site desired original linked
+  then Right linked
+  else Left (InvalidPatch site 4)
+
+
+;;; IV. The explicit finite commutation test for two disjoint call patches
+
+patch-two-orders : Nat → Int → Nat → Int → ByteVector →
+                   Either ByteError (ByteVector, ByteVector)
+patch-two-orders first a second b original =
+  patch-two-orders-after-first first a second b original
+    (framed-signed32-write first a original)
+
+patch-two-orders-after-first :
+  Nat → Int → Nat → Int → ByteVector →
+  Either ByteError ByteVector →
+  Either ByteError (ByteVector, ByteVector)
+patch-two-orders-after-first _ _ _ _ _ (Left err) = Left err
+patch-two-orders-after-first first a second b original
+                              (Right firstUpdated) =
+  patch-two-orders-after-second first a second b original firstUpdated
+    (framed-signed32-write second b firstUpdated)
+
+patch-two-orders-after-second :
+  Nat → Int → Nat → Int → ByteVector → ByteVector →
+  Either ByteError ByteVector →
+  Either ByteError (ByteVector, ByteVector)
+patch-two-orders-after-second _ _ _ _ _ _ (Left err) = Left err
+patch-two-orders-after-second first a second b original firstUpdated
+                               (Right firstThenSecond) =
+  patch-two-orders-after-third first a second b original firstThenSecond
+    (framed-signed32-write second b original)
+
+patch-two-orders-after-third :
+  Nat → Int → Nat → Int → ByteVector → ByteVector →
+  Either ByteError ByteVector →
+  Either ByteError (ByteVector, ByteVector)
+patch-two-orders-after-third _ _ _ _ _ _ (Left err) = Left err
+patch-two-orders-after-third first a second b original firstThenSecond
+                              (Right secondUpdated) =
+  patch-two-orders-after-fourth firstThenSecond
+    (framed-signed32-write first a secondUpdated)
+
+patch-two-orders-after-fourth :
+  ByteVector → Either ByteError ByteVector →
+  Either ByteError (ByteVector, ByteVector)
+patch-two-orders-after-fourth _ (Left err) = Left err
+patch-two-orders-after-fourth firstThenSecond (Right secondThenFirst) =
+  Right (firstThenSecond, secondThenFirst)
+
+
+rel32-patches-commute? : Nat → Int → Nat → Int → ByteVector → Bool
+rel32-patches-commute? first a second b original =
+  rel32-patches-commute-validity
+    (and? (rel32-spans-disjoint? first second)
+      (and? (rel32-span-valid? first original)
+        (rel32-span-valid? second original)))
+    first a second b original
+
+rel32-patches-commute-validity :
+  Bool → Nat → Int → Nat → Int → ByteVector → Bool
+rel32-patches-commute-validity False _ _ _ _ _ = False
+rel32-patches-commute-validity True first a second b original =
+  patch-two-orders-equal? (patch-two-orders first a second b original)
+
+patch-two-orders-equal? :
+  Either ByteError (ByteVector, ByteVector) → Bool
+patch-two-orders-equal? (Left _) = False
+patch-two-orders-equal? (Right (left, right)) =
+  byte-vector=? left right
+
+
+;;; V. All other bytes remain identical on both sides of an edit interval
+
+rel32-preserves-disjoint-window? : Nat → Nat → Nat → Int →
+                                    ByteVector → Bool
+rel32-preserves-disjoint-window? start count site desired original =
+  rel32-preserves-window-validity
+    (and? (rel32-span-valid? site original)
+      (and? (nat-leq? (nat-add start count) (length original))
+        (or? (nat-leq? (nat-add start count) site)
+          (nat-leq? (nat-add site 4) start))))
+    start count site desired original
+
+rel32-preserves-window-validity :
+  Bool → Nat → Nat → Nat → Int → ByteVector → Bool
+rel32-preserves-window-validity False _ _ _ _ _ = False
+rel32-preserves-window-validity True start count site desired original =
+  rel32-preserves-patch-result start count original
+    (framed-signed32-write site desired original)
+
+rel32-preserves-patch-result :
+  Nat → Nat → ByteVector → Either ByteError ByteVector → Bool
+rel32-preserves-patch-result _ _ _ (Left _) = False
+rel32-preserves-patch-result start count original (Right modified) =
+  rel32-preserves-before-read start count original modified
+    (read-range start count original)
+
+rel32-preserves-before-read :
+  Nat → Nat → ByteVector → ByteVector → Either ByteError ByteVector → Bool
+rel32-preserves-before-read _ _ _ _ (Left _) = False
+rel32-preserves-before-read start count original modified (Right before) =
+  rel32-preserves-after-read before
+    (read-range start count modified)
+
+rel32-preserves-after-read :
+  ByteVector → Either ByteError ByteVector → Bool
+rel32-preserves-after-read _ (Left _) = False
+rel32-preserves-after-read before (Right after) =
+  byte-vector=? before after
+
+
+;;; VI. Distinct proofs needed to lift local frame checking to execution
+
+data ELFPreservationObligation :: Set
+  FiniteRel32FrameCondition : ELFPreservationObligation
+  EveryEmittedPatchReadbackAccepted : ELFPreservationObligation
+  DisjointPatchesCommute : ELFPreservationObligation
+  PCRelativeArithmeticMatchesX64Semantics : ELFPreservationObligation
+  NonRelocatedInstructionsPreserveMachineMeaning : ELFPreservationObligation
+  CallABIRespectsStackAndCallerSavedRegisters : ELFPreservationObligation
+  InstalledELFCodeRefinesObjectCode : ELFPreservationObligation
+
+
+elf-preservation-obligations : List ELFPreservationObligation
+elf-preservation-obligations =
+  [ FiniteRel32FrameCondition
+  , EveryEmittedPatchReadbackAccepted
+  , DisjointPatchesCommute
+  , PCRelativeArithmeticMatchesX64Semantics
+  , NonRelocatedInstructionsPreserveMachineMeaning
+  , CallABIRespectsStackAndCallerSavedRegisters
+  , InstalledELFCodeRefinesObjectCode
+  ]

@@ -1,0 +1,145 @@
+;;; InductiveShape.mon --- Total syntactic safety gate for GADT declarations
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core constructors indexed-family positivity structural
+
+;;; Commentary:
+
+ Before the trusted kernel can admit a new inductive family, its fields,
+ return indices and constructor telescope must be checked. This module is
+ a fail-closed SHAPE GATE for a deliberately restricted strictly-positive
+ fragment. It does not promote a syntactic Bool into a positivity theorem.
+ It rejects higher-order self occurrences and unsupported mutual recursion.
+ Later inductive admission must construct the stronger typed occurrence
+ derivation after independently checking the constructor telescopes.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.List
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Parameters
+import Syntax.Agda.Core.Syntax.Inductives
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Rules.FamilySafety
+
+module Syntax.Agda.Core.Checkers.InductiveShape where
+
+
+;;; I. Occurrence is binder-aware and total over the canonical term grammar
+
+mutual
+  occurs-global : Nat → Term n → Bool
+  occurs-global id (Global other) = same-id id other
+  occurs-global _ (V _) = False
+  occurs-global _ (U _) = False
+  occurs-global id (Pi A B) = occurs-global id A or occurs-global id B
+  occurs-global id (Sigma A B) = occurs-global id A or occurs-global id B
+  occurs-global id (Lam A t) = occurs-global id A or occurs-global id t
+  occurs-global id (App f x) = occurs-global id f or occurs-global id x
+  occurs-global id (Pair a b A) =
+    occurs-global id a or occurs-global id b or occurs-global id A
+  occurs-global id (First p) = occurs-global id p
+  occurs-global id (Second p) = occurs-global id p
+  occurs-global _ Unit = False
+  occurs-global _ Trivial = False
+  occurs-global id (Equal A x y) =
+    occurs-global id A or occurs-global id x or occurs-global id y
+  occurs-global id (Refl A x) = occurs-global id A or occurs-global id x
+  occurs-global id (ElimJ A x P d y p) =
+    occurs-global id A or occurs-global id x or occurs-global id P or
+    occurs-global id d or occurs-global id y or occurs-global id p
+  occurs-global id (Let A x body) =
+    occurs-global id A or occurs-global id x or occurs-global id body
+  occurs-global id (Ascribe t A) =
+    occurs-global id t or occurs-global id A
+  occurs-global id (Con _ arguments) = occurs-in-terms id arguments
+  occurs-global id (Record _ fields) = occurs-in-fields id fields
+  occurs-global id (Proj _ record) = occurs-global id record
+  occurs-global id (Case scrutinee motive branches) =
+    occurs-global id scrutinee or occurs-global id motive or
+    occurs-in-fields id branches
+
+  occurs-in-terms : Nat → List (Term n) → Bool
+  occurs-in-terms _ [] = False
+  occurs-in-terms id (term ∷ rest) =
+    occurs-global id term or occurs-in-terms id rest
+
+  occurs-in-fields : Nat → List (Nat, Term n) → Bool
+  occurs-in-fields _ [] = False
+  occurs-in-fields id ((_ , term) ∷ rest) =
+    occurs-global id term or occurs-in-fields id rest
+
+
+;;; II. Constructor targets are family heads applied to safe indices
+
+result-head : Nat → Term n → Bool
+result-head family (Global id) = same-id family id
+result-head family (App head index) =
+  result-head family head and not (occurs-global family index)
+result-head _ _ = False
+
+
+data ShapeError :: Set
+  NegativeOrHigherOrderOccurrence : Nat → ShapeError
+  WrongConstructorTarget          : Nat → ShapeError
+  UncheckedFamilyParameter        : ShapeError
+
+| Direct recursive fields I or I indices are admitted to the shape
+| fragment only if their indices contain no further occurrence of I.
+| General strictly-positive functors are intentionally not assumed safe.
+direct-recursive-field : Nat → Term n → Bool
+direct-recursive-field family term = result-head family term
+
+check-constructor-shape : Nat → Constructor n → Either ShapeError Nat
+check-constructor-shape family (Returns id name target) =
+  if result-head family target then Right Z
+  else Left (WrongConstructorTarget id)
+check-constructor-shape family (Takes parameter body) =
+  let A = parameter-type parameter
+  in if occurs-global family A and not (direct-recursive-field family A)
+     then Left (NegativeOrHigherOrderOccurrence family)
+     else
+       check-constructor-shape family body
+         | Left err → Left err
+         | Right recursive-fields →
+             if direct-recursive-field family A
+                then Right (S recursive-fields)
+                else Right recursive-fields
+
+check-constructors-shape : Nat → List (Constructor n) →
+                           Either ShapeError (List Nat)
+check-constructors-shape _ [] = Right []
+check-constructors-shape family (c ∷ cs) = do
+  count ← check-constructor-shape family c
+  rest ← check-constructors-shape family cs
+  Right (count ∷ rest)
+
+check-family-shape : DataFamily n → Either ShapeError (List Nat)
+check-family-shape (DataBody id _ _ _ constructors) =
+  check-constructors-shape id constructors
+check-family-shape (DataBind parameter body) =
+  | The family must not appear in its own parameter types. Full
+  | well-formedness is checked in the certified signature phase.
+  if occurs-global (family-id body) (parameter-type parameter)
+     then Left UncheckedFamilyParameter
+     else check-family-shape body
+
+| A ShapeError contains no partially admitted datatype and no certified
+| positivity evidence. A Right value is only a structural observation.
+
+
+;;; III. Proof-producing strict positivity, not a Boolean admission gate
+
+| Cycle 71 replaces the last opaque use of positivity observations with
+| intrinsic evidence from the exact SCExpr / Constructor syntax.
+| The older shape result remains an explanatory diagnostic; it is not
+| treated as kernel authority or cast to a proof.
+
+prove-family-shape : (family : DataFamily n) → Maybe (SafeFamily family)
+prove-family-shape = prove-safe-family
+
+prove-constructor-shape : (family : Nat) → (constructor : Constructor n) →
+                          Maybe (SafeConstructor family constructor)
+prove-constructor-shape = prove-safe-constructor

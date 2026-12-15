@@ -1,0 +1,159 @@
+;;; Queries.mon --- Derived loop interfaces and dominance frontiers
+
+:author   Laluxx
+:version  0.27.0
+:keywords compiler loop nesting preheaders exits dominance frontier SSA placement
+
+;;; Commentary:
+
+ A region describes membership; it does not by itself authorize a code
+ motion. Loop clients additionally need to know the unique entry edge,
+ whether that edge originates in a dedicated preheader, and the exact
+ occurrences which cross the region boundary. In particular, two arms
+ from one predecessor are not one insertion point.
+
+ These queries are derived from the audited forest and the actual source
+ revision, not stored as a second cache of potentially stale facts. A
+ preheader must have a single outgoing occurrence to the header and be
+ the unique external incoming occurrence. An entry-header loop has no
+ preheader, because an implicit function entry is also an entrance.
+
+ We also expose the classical dominance frontier:
+
+   DF(x) = { y | exists p -> y. x dominates p
+                                and x does not strictly dominate y }.
+
+ This relation is the foundation of iterated phi placement and later
+ SSA repair. A self-frontier at a loop header is intentional. These
+ functions describe graph structure only; they do not establish that
+ moved code is speculatable, invariant, or legal in a new lexical scope.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.NatSet
+import Compiler.Analysis.Control.Index
+import Compiler.Analysis.Control.Dominance
+import Compiler.Analysis.Loop.Natural
+
+module Compiler.Analysis.Loop.Queries where
+
+
+;;; I. The nearest containing region defines the loop forest parent
+
+strictly-contains? : NaturalLoop → NaturalLoop → Bool
+strictly-contains? outer inner =
+  _⊆?_ (loop-members inner) (loop-members outer) and
+  not (set=? (loop-members inner) (loop-members outer))
+
+
+choose-container : NaturalLoop → Maybe NaturalLoop → Maybe NaturalLoop
+choose-container candidate Nothing = Just candidate
+choose-container candidate (Just current) =
+  strictly-contains? current candidate
+    | True = Just candidate
+    | False = Just current
+
+
+nearest-container : NaturalLoop → List NaturalLoop → Maybe NaturalLoop → Maybe NaturalLoop
+nearest-container _ [] best = best
+nearest-container child (candidate ∷ rest) best =
+  strictly-contains? candidate child
+    | True = nearest-container child rest (choose-container candidate best)
+    | False = nearest-container child rest best
+
+
+loop-parent : LoopForest → NaturalLoop → Maybe BlockId
+loop-parent forest child =
+  nearest-container child (forest-loops forest) Nothing
+    | Nothing = Nothing
+    | Just parent = Just (loop-header parent)
+
+
+find-loop : BlockId → List NaturalLoop → Maybe NaturalLoop
+find-loop _ [] = Nothing
+find-loop header (row ∷ rest) =
+  nat-equal? header (loop-header row)
+    | True = Just row
+    | False = find-loop header rest
+
+
+;;; II. Boundary occurrences are filtered without collapsing branch arms
+
+external-entries : List BlockId → List TransferOccurrence → List TransferOccurrence
+external-entries _ [] = []
+external-entries members (edge ∷ rest) =
+  not (_∈?_ (occurrence-source edge) members) and _∈?_ (occurrence-destination edge) members
+    | True = edge ∷ external-entries members rest
+    | False = external-entries members rest
+
+
+external-exits : List BlockId → List TransferOccurrence → List TransferOccurrence
+external-exits _ [] = []
+external-exits members (edge ∷ rest) =
+  _∈?_ (occurrence-source edge) members and not (_∈?_ (occurrence-destination edge) members)
+    | True = edge ∷ external-exits members rest
+    | False = external-exits members rest
+
+
+loop-entry-edges : RuntimeFunction → NaturalLoop → List TransferOccurrence
+loop-entry-edges source row =
+  external-entries (loop-members row) (all-occurrences (runtime-blocks source))
+
+
+loop-exit-edges : RuntimeFunction → NaturalLoop → List TransferOccurrence
+loop-exit-edges source row =
+  external-exits (loop-members row) (all-occurrences (runtime-blocks source))
+
+
+outgoing-from : BlockId → List TransferOccurrence → List TransferOccurrence
+outgoing-from _ [] = []
+outgoing-from owner (edge ∷ rest) =
+  nat-equal? owner (occurrence-source edge)
+    | True = edge ∷ outgoing-from owner rest
+    | False = outgoing-from owner rest
+
+
+preheader-candidate : RuntimeFunction → NaturalLoop → List TransferOccurrence → Maybe BlockId
+preheader-candidate source row [edge] =
+  nat-equal? (loop-header row) (occurrence-destination edge) and
+  nat-equal? 1 (length (outgoing-from (occurrence-source edge)
+    (all-occurrences (runtime-blocks source))))
+    | True = Just (occurrence-source edge)
+    | False = Nothing
+preheader-candidate _ _ _ = Nothing
+
+
+loop-preheader : RuntimeFunction → NaturalLoop → Maybe BlockId
+loop-preheader source row =
+  nat-equal? (runtime-entry source) (loop-header row)
+    | True = Nothing
+    | False = preheader-candidate source row (loop-entry-edges source row)
+
+
+;;; III. The frontier is a local edge relation, not a transitive closure
+
+frontier-edge? : Dominance → BlockId → TransferOccurrence → Bool
+frontier-edge? dom vertex edge =
+  dominates-block? dom vertex (occurrence-source edge) and
+  (nat-equal? vertex (occurrence-destination edge) or
+    not (dominates-block? dom vertex (occurrence-destination edge)))
+
+
+frontier-destinations : Dominance → BlockId → List TransferOccurrence → List BlockId
+frontier-destinations _ _ [] = []
+frontier-destinations dom vertex (edge ∷ rest) =
+  frontier-edge? dom vertex edge
+    | True = insertⁿ (occurrence-destination edge) (frontier-destinations dom vertex rest)
+    | False = frontier-destinations dom vertex rest
+
+
+dominance-frontier : RuntimeFunction → Dominance → BlockId → List BlockId
+dominance-frontier source dom vertex =
+  frontier-destinations dom vertex (all-occurrences (runtime-blocks source))

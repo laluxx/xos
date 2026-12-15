@@ -1,0 +1,469 @@
+;;; ConversionEvidence.mon --- Derivation-producing computational head reduction
+
+:author Laluxx
+:version 0.2.0
+:keywords agda-core conversion-derivation beta zeta J correct-by-construction
+
+;;; Commentary:
+
+ Agda Core's checker does not derive propositions from a Boolean answer.
+ This is the executable bridge between structural reduction and the
+ proof-relevant Converts judgment: every successful step constructs the
+ rule that justifies precisely that step. This cycle covers head β, ζ,
+ projections, J on reflexivity, annotations, and congruence into their
+ evaluation positions. Full normal-form conversion and δ evidence require
+ the signature-validity judgment, so δ is intentionally not fabricated.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Maybe
+import Data.Either
+import Data.Fin
+import Logic.Derivation.DependentCore
+ (import Logic.Derivation.ScopedKernel hiding [refl])
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Signature
+import Syntax.Agda.Core.Rules.Typing
+import Syntax.Agda.Core.Rules.SignatureMembership
+import Syntax.Agda.Core.Checkers.StructuralEquality
+
+module Syntax.Agda.Core.Rules.ConversionEvidence where
+
+
+;;; I. A computation step carries its source-indexed conversion proof
+
+data StepResult :: (Σ : Signature k) → (Γ : Context n) → (t : Term n) → Set
+  StepTo : (u : Term n) → Converts Σ Γ t u → StepResult Σ Γ t
+
+| Every rule below mirrors an executable reduction rule. J contracts only
+| after proof-carrying structural equality aligns its endpoint, carrier and
+| reflexivity witness with the eliminator's anchor.
+j-refl-build : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) →
+  (base : Term n) → (endpoint : Term n) →
+  (proof-type : Term n) → (witness : Term n) →
+  Maybe (anchor ≡ endpoint) → Maybe (annotation ≡ proof-type) →
+  Maybe (anchor ≡ witness) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness)))
+j-refl-build annotation anchor motive base endpoint proof-type witness
+    (Just endpoint-proof) carrier-proof witness-proof =
+  j-refl-after-endpoint annotation anchor motive base endpoint proof-type
+    witness endpoint-proof carrier-proof witness-proof
+j-refl-build _ _ _ _ _ _ _ Nothing _ _ = Nothing
+
+j-refl-after-endpoint : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) →
+  (base : Term n) → (endpoint : Term n) →
+  (proof-type : Term n) → (witness : Term n) →
+  anchor ≡ endpoint → Maybe (annotation ≡ proof-type) →
+  Maybe (anchor ≡ witness) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness)))
+j-refl-after-endpoint annotation anchor motive base endpoint proof-type
+    witness refl carrier-proof witness-proof =
+  j-refl-after-carrier annotation anchor motive base proof-type witness
+    carrier-proof witness-proof
+
+j-refl-after-carrier : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) → (base : Term n) →
+  (proof-type : Term n) → (witness : Term n) →
+  Maybe (annotation ≡ proof-type) → Maybe (anchor ≡ witness) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base anchor
+      (Refl proof-type witness)))
+j-refl-after-carrier annotation anchor motive base proof-type witness
+    (Just carrier-proof) witness-proof =
+  j-refl-after-carrier-proof annotation anchor motive base proof-type witness
+    carrier-proof witness-proof
+j-refl-after-carrier _ _ _ _ _ _ Nothing _ = Nothing
+
+j-refl-after-carrier-proof : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) → (base : Term n) →
+  (proof-type : Term n) → (witness : Term n) →
+  annotation ≡ proof-type → Maybe (anchor ≡ witness) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base anchor
+      (Refl proof-type witness)))
+j-refl-after-carrier-proof annotation anchor motive base proof-type witness
+    refl witness-proof =
+  j-refl-after-witness annotation anchor motive base witness witness-proof
+
+j-refl-after-witness : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) → (base : Term n) →
+  (witness : Term n) → Maybe (anchor ≡ witness) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base anchor
+      (Refl annotation witness)))
+j-refl-after-witness annotation anchor motive base witness
+    (Just refl) =
+  Just (StepTo base ConvJ)
+j-refl-after-witness _ _ _ _ _ Nothing = Nothing
+
+step-j-endpoint : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) → (base : Term n) →
+  (endpoint : Term n) → (proof-type : Term n) → (witness : Term n) →
+  Maybe (StepResult Σ Γ endpoint) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness))) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness)))
+step-j-endpoint annotation anchor motive base endpoint proof-type witness
+    (Just (StepTo target target-conversion)) _ =
+  Just (StepTo (ElimJ annotation anchor motive base target
+      (Refl proof-type witness))
+    (ConvJCongruence ConvRefl ConvRefl ConvRefl ConvRefl
+      target-conversion ConvRefl))
+step-j-endpoint _ _ _ _ _ _ _ Nothing fallback = fallback
+
+step-j-anchor : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) → (base : Term n) →
+  (endpoint : Term n) → (proof-type : Term n) → (witness : Term n) →
+  Maybe (StepResult Σ Γ anchor) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness))) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness)))
+step-j-anchor annotation anchor motive base endpoint proof-type witness
+    (Just (StepTo anchor2 anchor-conversion)) _ =
+  Just (StepTo
+    (ElimJ annotation anchor2 motive base endpoint
+      (Refl proof-type witness))
+    (ConvJCongruence ConvRefl anchor-conversion
+      ConvRefl ConvRefl ConvRefl ConvRefl))
+step-j-anchor _ _ _ _ _ _ _ Nothing fallback = fallback
+
+step-j-witness : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) → (base : Term n) →
+  (endpoint : Term n) → (proof-type : Term n) → (witness : Term n) →
+  Maybe (StepResult Σ Γ witness) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness))) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness)))
+step-j-witness annotation anchor motive base endpoint proof-type witness
+    (Just (StepTo reflexivity-endpoint endpoint-conversion)) _ =
+  Just (StepTo
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type reflexivity-endpoint))
+    (ConvJCongruence ConvRefl ConvRefl ConvRefl
+      ConvRefl ConvRefl
+      (ConvReflexivity ConvRefl endpoint-conversion)))
+step-j-witness _ _ _ _ _ _ _ Nothing fallback = fallback
+
+step-j-carrier : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) → (base : Term n) →
+  (endpoint : Term n) → (proof-type : Term n) → (witness : Term n) →
+  Maybe (StepResult Σ Γ annotation) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness))) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness)))
+step-j-carrier annotation anchor motive base endpoint proof-type witness
+    (Just (StepTo carrier carrier-conversion)) _ =
+  Just (StepTo
+    (ElimJ carrier anchor motive base endpoint
+      (Refl proof-type witness))
+    (ConvJCongruence carrier-conversion
+      ConvRefl ConvRefl ConvRefl ConvRefl ConvRefl))
+step-j-carrier _ _ _ _ _ _ _ Nothing fallback = fallback
+
+step-j-proof-type : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) → (base : Term n) →
+  (endpoint : Term n) → (proof-type : Term n) → (witness : Term n) →
+  Maybe (StepResult Σ Γ proof-type) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness))) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness)))
+step-j-proof-type annotation anchor motive base endpoint proof-type witness
+    (Just (StepTo proof-carrier carrier-conversion)) _ =
+  Just (StepTo
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-carrier witness))
+    (ConvJCongruence ConvRefl ConvRefl
+      ConvRefl ConvRefl ConvRefl
+      (ConvReflexivity carrier-conversion ConvRefl)))
+step-j-proof-type _ _ _ _ _ _ _ Nothing fallback = fallback
+
+step-j-components : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) → (base : Term n) →
+  (endpoint : Term n) → (proof-type : Term n) → (witness : Term n) →
+  Maybe (StepResult Σ Γ endpoint) →
+  Maybe (StepResult Σ Γ anchor) →
+  Maybe (StepResult Σ Γ witness) →
+  Maybe (StepResult Σ Γ annotation) →
+  Maybe (StepResult Σ Γ proof-type) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness)))
+step-j-components annotation anchor motive base endpoint proof-type witness
+    endpoint-step anchor-step witness-step annotation-step proof-type-step =
+  step-j-endpoint annotation anchor motive base endpoint proof-type witness
+    endpoint-step
+    (step-j-anchor annotation anchor motive base endpoint proof-type witness
+      anchor-step
+      (step-j-witness annotation anchor motive base endpoint proof-type witness
+        witness-step
+        (step-j-carrier annotation anchor motive base endpoint proof-type witness
+          annotation-step
+          (step-j-proof-type annotation anchor motive base endpoint proof-type
+            witness proof-type-step (Nothing)))))
+
+step-j-refl : {k n : Nat} {Σ : Signature k} {Γ : Context n} →
+  (annotation : Term n) → (anchor : Term n) →
+  (motive : Term (S (S n))) → (base : Term n) →
+  (endpoint : Term n) → (proof-type : Term n) → (witness : Term n) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness))) →
+  Maybe (StepResult Σ Γ endpoint) →
+  Maybe (StepResult Σ Γ anchor) →
+  Maybe (StepResult Σ Γ witness) →
+  Maybe (StepResult Σ Γ annotation) →
+  Maybe (StepResult Σ Γ proof-type) →
+  Maybe (StepResult Σ Γ
+    (ElimJ annotation anchor motive base endpoint
+      (Refl proof-type witness)))
+step-j-refl _ _ _ _ _ _ _ (Just exact-step) _ _ _ _ _ =
+  Just exact-step
+step-j-refl annotation anchor motive base endpoint proof-type witness
+    Nothing endpoint-step anchor-step witness-step annotation-step proof-type-step =
+  step-j-components annotation anchor motive base endpoint proof-type witness
+    endpoint-step anchor-step witness-step annotation-step proof-type-step
+
+step-evidence : {k n : Nat} {Σ : Signature k} →
+  (valid : CheckedSignature Σ) → (Γ : Context n) → (t : Term n) →
+  Maybe (StepResult Σ Γ t)
+step-evidence valid Γ (Global id) =
+  transparent-checked valid id
+    | Just (TransparentMember _ body membership) →
+        Just (StepTo (embed-closed n body) (ConvDelta valid membership))
+    | Nothing → Nothing
+step-evidence valid Γ (App (Lam annotation body) arg) =
+  Just (StepTo (instantiate n body arg) ConvBeta)
+step-evidence valid Γ (App f arg) =
+  step-evidence valid Γ f
+    | Just (StepTo g proof) → Just (StepTo (App g arg) (ConvApp proof ConvRefl))
+    | Nothing → Nothing
+step-evidence valid Γ (First (Pair a b pair-type)) = Just (StepTo a ConvFirst)
+step-evidence valid Γ (First p) =
+  step-evidence valid Γ p
+    | Just (StepTo q proof) → Just (StepTo (First q) (ConvFirstCongruence proof))
+    | Nothing → Nothing
+step-evidence valid Γ (Second (Pair a b pair-type)) = Just (StepTo b ConvSecond)
+step-evidence valid Γ (Second p) =
+  step-evidence valid Γ p
+    | Just (StepTo q proof) → Just (StepTo (Second q) (ConvSecondCongruence proof))
+    | Nothing → Nothing
+step-evidence valid Γ (Let annotation a body) = Just (StepTo (instantiate n body a) ConvZeta)
+step-evidence valid Γ (Ascribe term annotation) = Just (StepTo term ConvAscription)
+step-evidence valid Γ (ElimJ annotation anchor motive base endpoint
+    (Refl proof-type witness)) =
+  step-j-refl annotation anchor motive base endpoint proof-type witness
+    (j-refl-build annotation anchor motive base endpoint proof-type witness
+      (same-scoped-at anchor endpoint)
+      (same-scoped-at annotation proof-type)
+      (same-scoped-at anchor witness))
+    (step-evidence valid Γ endpoint)
+    (step-evidence valid Γ anchor)
+    (step-evidence valid Γ witness)
+    (step-evidence valid Γ annotation)
+    (step-evidence valid Γ proof-type)
+step-evidence valid Γ (ElimJ annotation anchor motive base endpoint proof) =
+  step-evidence valid Γ proof
+    | Just (StepTo q proof-conversion) →
+        Just (StepTo (ElimJ annotation anchor motive base endpoint q)
+          (ConvJPath proof-conversion))
+    | Nothing → Nothing
+step-evidence _ _ _ = Nothing
+
+
+;;; II. Fuel-bounded reduction traces are actual proof objects
+
+data ReductionPath :: (Σ : Signature k) → (Γ : Context n) → (a : Term n) → (b : Term n) → Set
+  PathRefl : ReductionPath Σ Γ a a
+  PathStep : Converts Σ Γ a b → ReductionPath Σ Γ b c → ReductionPath Σ Γ a c
+
+;;; IV. Eliminate paths into their conversion derivation
+
+path-conversion : {k : Nat} {n : Nat} {signature : Signature k}
+                  {context : Context n} →
+  ReductionPath signature context a b →
+  Converts signature context a b
+path-conversion PathRefl = ConvRefl
+path-conversion (PathStep step rest) =
+  ConvTrans step (path-conversion rest)
+
+
+data HeadResult :: (Σ : Signature k) → (Γ : Context n) → (t : Term n) → Set
+  Head : (result : Term n) → ReductionPath Σ Γ t result → HeadResult Σ Γ t
+
+data ReductionFailure :: Set
+  FuelExhausted : ReductionFailure
+
+prepend-step : {k : Nat} {n : Nat} {Σ : Signature k} {Γ : Context n}
+               {a b : Term n} →
+  Converts Σ Γ a b →
+  Either ReductionFailure (HeadResult Σ Γ b) →
+  Either ReductionFailure (HeadResult Σ Γ a)
+prepend-step proof (Right (Head final trace)) =
+  Right (Head final (PathStep proof trace))
+prepend-step _ (Left FuelExhausted) = Left FuelExhausted
+
+head-evidence : {k n : Nat} {Σ : Signature k} → (fuel : Nat) →
+  (valid : CheckedSignature Σ) → (Γ : Context n) → (t : Term n) →
+  Either ReductionFailure (HeadResult Σ Γ t)
+head-evidence fuel valid Γ t =
+  step-evidence valid Γ t
+    | Nothing → Right (Head t PathRefl)
+    | Just (StepTo next proof) →
+        fuel
+          | Z → Left FuelExhausted
+          | S smaller →
+              prepend-step proof (head-evidence smaller valid Γ next)
+
+
+;;; III. Conversion witnesses, unlike observation Booleans, compose
+
+sym-path : {k : Nat} {n : Nat} {signature : Signature k}
+           {context : Context n} →
+  ReductionPath signature context a b →
+  Converts signature context b a
+sym-path PathRefl = ConvRefl
+sym-path (PathStep step rest) =
+  ConvTrans (sym-path rest) (ConvSym step)
+
+join-path : {k : Nat} {n : Nat} {signature : Signature k}
+            {context : Context n} →
+  ReductionPath signature context a c →
+  ReductionPath signature context b c →
+  Converts signature context a b
+join-path PathRefl right = sym-path right
+join-path (PathStep step rest) right =
+  ConvTrans step (join-path rest right)
+
+
+test-fuel : Nat
+test-fuel = S (S (S (S (S (S (S (S Z)))))))
+
+
+tests
+  :cycle88-j-endpoint-computation:
+  assert-eq (match (head-evidence test-fuel CheckedNil Empty
+    (ElimJ Unit Trivial Unit Trivial Trivial (Refl Unit Trivial))) with
+      | Right (Head Trivial (PathStep ConvJ PathRefl)) → True
+      | _ → False) True
+    "J endpoint computation returns proof evidence"
+  assert-eq (match (head-evidence test-fuel CheckedNil
+    (Extend (Extend Empty Unit)
+      (Equal Unit Trivial (V FZ)))
+    (ElimJ Unit Trivial Unit Trivial
+      (V (FS FZ)) (V FZ))) with
+      | Right (Head
+          (ElimJ Unit Trivial Unit Trivial (V (FS FZ)) (V FZ))
+          PathRefl) → True
+      | _ → False) True
+    "J does not compute for a neutral equality proof"
+  assert-eq (match (head-evidence Z CheckedNil Empty
+    (ElimJ Unit Trivial Unit Trivial
+      (Ascribe Trivial Unit) (Refl Unit Trivial))) with
+      | Left FuelExhausted → True
+      | _ → False) True
+    "J endpoint normalization preserves the reduction fuel bound"
+  :cycle88-j-endpoint-computation:
+  :cycle89-j-anchor-computation:
+  assert-eq (match (head-evidence test-fuel CheckedNil Empty
+    (ElimJ Unit (Ascribe Trivial Unit) Unit Trivial Trivial
+      (Refl Unit (Ascribe Trivial Unit)))) with
+      | Right (Head Trivial
+          (PathStep
+            (ConvJCongruence ConvRefl ConvAscription _
+              _ ConvRefl ConvRefl)
+            (PathStep
+              (ConvJCongruence ConvRefl ConvRefl _ _
+                ConvRefl (ConvReflexivity ConvRefl ConvAscription))
+              (PathStep ConvJ PathRefl)))) → True
+      | _ → False) True
+    "J computation transports reflexivity when its anchor reduces to the target"
+  assert-eq (match (head-evidence Z CheckedNil Empty
+    (ElimJ Unit (Ascribe Trivial Unit) Unit Trivial Trivial
+      (Refl Unit (Ascribe Trivial Unit)))) with
+      | Left FuelExhausted → True
+      | _ → False) True
+    "J anchor normalization preserves the reduction fuel bound"
+  :cycle89-j-anchor-computation:
+  :cycle90-j-reflexivity-endpoint:
+  assert-eq (match (head-evidence test-fuel CheckedNil Empty
+    (ElimJ Unit Trivial Unit Trivial Trivial
+      (Refl Unit (Ascribe Trivial Unit)))) with
+      | Right (Head Trivial
+          (PathStep
+            (ConvJCongruence ConvRefl ConvRefl _ _ ConvRefl
+              (ConvReflexivity ConvRefl ConvAscription))
+            (PathStep ConvJ PathRefl))) → True
+      | _ → False) True
+    "J computation normalizes the reflexivity witness with evidence"
+  assert-eq (match (head-evidence Z CheckedNil Empty
+    (ElimJ Unit Trivial Unit Trivial Trivial
+      (Refl Unit (Ascribe Trivial Unit)))) with
+      | Left FuelExhausted → True
+      | _ → False) True
+    "J reflexivity-witness normalization preserves the fuel bound"
+  :cycle90-j-reflexivity-endpoint:
+  :cycle91-j-carrier-computation:
+  assert-eq (match (head-evidence test-fuel CheckedNil Empty
+    (ElimJ (Ascribe Unit (U DCZero)) Trivial Unit Trivial Trivial
+      (Refl Unit Trivial))) with
+      | Right (Head Trivial
+          (PathStep
+            (ConvJCongruence ConvAscription ConvRefl _ _
+              ConvRefl ConvRefl)
+            (PathStep ConvJ PathRefl))) → True
+      | _ → False) True
+    "J computation normalizes its eliminator carrier with evidence"
+  assert-eq (match (head-evidence test-fuel CheckedNil Empty
+    (ElimJ Unit Trivial Unit Trivial Trivial
+      (Refl (Ascribe Unit (U DCZero)) Trivial))) with
+      | Right (Head Trivial
+          (PathStep
+            (ConvJCongruence ConvRefl ConvRefl _ _ ConvRefl
+              (ConvReflexivity ConvAscription ConvRefl))
+            (PathStep ConvJ PathRefl))) → True
+      | _ → False) True
+    "J computation aligns the reflexivity proof carrier"
+  assert-eq (match (head-evidence Z CheckedNil Empty
+    (ElimJ (Ascribe Unit (U DCZero)) Trivial Unit Trivial Trivial
+      (Refl Unit Trivial))) with
+      | Left FuelExhausted → True
+      | _ → False) True
+    "J carrier normalization preserves the reduction fuel bound"
+  :cycle91-j-carrier-computation:

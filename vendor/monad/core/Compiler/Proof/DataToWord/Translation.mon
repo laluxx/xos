@@ -1,0 +1,221 @@
+;;; Translation.mon --- Source-directed Data-to-Word translation audit
+
+:author Laluxx
+:version 0.9.0
+:keywords CakeML data_to_wordProof independent code_rel cutset
+
+;;; Commentary:
+
+| This checker imports neither lower-word-program nor producer liveness.
+| It validates the complete first-order code table, typed interfaces,
+| name encodings, branch structure, word operations, foreign effects,
+| call argument order and the *exact* live-out set at each ordinary call.
+| A changed call frame, forged slot, or silently dropped FFI operation
+| cannot be certified by this structural gate. Semantic preservation
+| remains a separate interpreter relation, not a consequence of a Bool.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.DataRecursive
+import Compiler.IR.WordRecursive
+import Compiler.Proof.DataToWord.Liveness
+
+module Compiler.Proof.DataToWord.Translation where
+
+
+;;; I. Independent decoding of source-indexed names and types
+
+word-integer-agrees : Int → Int → Bool
+word-integer-agrees (pos x) (pos y) = nat-equal? x y
+word-integer-agrees (negsuc x) (negsuc y) = nat-equal? x y
+word-integer-agrees _ _ = False
+
+
+word-atom-agrees : RuntimeAtom → WordAtom → Bool
+word-atom-agrees (ParamAtom name) (WParameter source slot) =
+  nat-equal? name source and nat-equal? slot (4 * name + 2)
+word-atom-agrees (LocalAtom name) (WLocal source slot) =
+  nat-equal? name source and nat-equal? slot (4 * name + 4)
+word-atom-agrees (LiteralAtom value) (WConstant target) =
+  word-integer-agrees value target
+word-atom-agrees _ _ = False
+
+
+word-atoms-agree : List RuntimeAtom → List WordAtom → Bool
+word-atoms-agree [] [] = True
+word-atoms-agree (atom ∷ rest) (target ∷ others) =
+  word-atom-agrees atom target and word-atoms-agree rest others
+word-atoms-agree _ _ = False
+
+
+word-formal-agrees : RuntimeParameter → WordFormal → Bool
+word-formal-agrees (RuntimeParam name ty) (WordFormalAt source slot other) =
+  nat-equal? name source and nat-equal? slot (4 * name + 2) and
+  runtime-type=? ty other
+
+
+word-formals-agree : List RuntimeParameter → List WordFormal → Bool
+word-formals-agree [] [] = True
+word-formals-agree (formal ∷ rest) (target ∷ others) =
+  word-formal-agrees formal target and word-formals-agree rest others
+word-formals-agree _ _ = False
+
+
+word-binder-agrees : RuntimeBinder → WordBinder → Bool
+word-binder-agrees (RuntimeBind name ty) (WordBoundAt source slot other) =
+  nat-equal? name source and nat-equal? slot (4 * name + 4) and
+  runtime-type=? ty other
+
+
+word-instruction-agrees : RuntimeInstruction → WordInstruction → Bool
+word-instruction-agrees (HPrimitive binder op args)
+                         (WPrimitive target other values) =
+  word-binder-agrees binder target and operation-equal op other and
+  word-atoms-agree args values
+word-instruction-agrees (HCall binder name args)
+                         (WForeign target other values) =
+  word-binder-agrees binder target and primStringEquality name other and
+  word-atoms-agree args values
+word-instruction-agrees _ _ = False
+
+
+;;; II. Source-driven suffix liveness; no producer output is trusted
+
+word-steps-agree : List DataRecStep → List WordStep →
+                   List WordSlot → Bool
+word-steps-agree [] [] _ = True
+word-steps-agree (source ∷ rest) (candidate ∷ target) following =
+  word-step-agrees source candidate
+    (proof-before-steps rest following) and
+  word-steps-agree rest target following
+word-steps-agree _ _ _ = False
+
+
+word-step-agrees : DataRecStep → WordStep → List WordSlot → Bool
+word-step-agrees (DRSave owner code args) (WSave other label values) _ =
+  nat-equal? owner other and nat-equal? code label and
+  word-atoms-agree args values
+word-step-agrees (DRWord word) (WExecute translated) _ =
+  word-instruction-agrees word translated
+word-step-agrees (DRCall binder label owner args)
+                 (WCall target code saved values cutset) following =
+  word-binder-agrees binder target and nat-equal? label code and
+  nat-equal? owner saved and word-atoms-agree args values and
+  proof-valid-cutset cutset and
+  proof-exact-set cutset (proof-call-save binder following)
+word-step-agrees (DRIfZero test yes no)
+                 (WIfZero candidate left right) following =
+  word-atom-agrees test candidate and
+  word-steps-agree yes left following and
+  word-steps-agree no right following
+word-step-agrees _ _ _ = False
+
+
+word-exit-agrees : DataRecExit result → WordExit other → Bool
+word-exit-agrees (DRReturn atom) (WReturn target) =
+  word-atom-agrees atom target
+word-exit-agrees (DRTail label owner args) (WTail code saved values) =
+  nat-equal? label code and nat-equal? owner saved and
+  word-atoms-agree args values
+word-exit-agrees (DRExitIfZero test yes no)
+                 (WExitIfZero target left right) =
+  word-atom-agrees test target and word-exit-agrees yes left and
+  word-exit-agrees no right
+word-exit-agrees _ _ = False
+
+
+;;; III. All function and program fields participate in the audit
+
+word-code-agrees : DataRecCode → WordCode → Bool
+word-code-agrees (DRCode source label captures args result steps exit)
+                 (WCode other target formals values out body finish) =
+  nat-equal? source other and nat-equal? label target and
+  word-formals-agree captures formals and
+  word-formals-agree args values and runtime-type=? result out and
+  word-steps-agree steps body (proof-exit-used exit) and
+  word-exit-agrees exit finish
+
+
+word-codes-agree : List DataRecCode → List WordCode → Bool
+word-codes-agree [] [] = True
+word-codes-agree (code ∷ rest) (target ∷ remaining) =
+  word-code-agrees code target and word-codes-agree rest remaining
+word-codes-agree _ _ = False
+
+
+word-foreign-agrees : RuntimeForeign → RuntimeForeign → Bool
+word-foreign-agrees (ForeignWord name args result)
+                    (ForeignWord other values out) =
+  primStringEquality name other and
+  word-type-list-agrees args values and runtime-type=? result out
+
+
+word-type-list-agrees : List RuntimeType → List RuntimeType → Bool
+word-type-list-agrees [] [] = True
+word-type-list-agrees (left ∷ rest) (right ∷ others) =
+  runtime-type=? left right and word-type-list-agrees rest others
+word-type-list-agrees _ _ = False
+
+
+word-foreigns-agree : List RuntimeForeign → List RuntimeForeign → Bool
+word-foreigns-agree [] [] = True
+word-foreigns-agree (left ∷ rest) (right ∷ others) =
+  word-foreign-agrees left right and word-foreigns-agree rest others
+word-foreigns-agree _ _ = False
+
+
+word-program-agrees : DataRecProgram → WordProgram → Bool
+word-program-agrees (DRProgram name params foreigns result codes main exit)
+                    (WProgram other args calls out table body finish) =
+  primStringEquality name other and word-formals-agree params args and
+  word-foreigns-agree foreigns calls and runtime-type=? result out and
+  word-codes-agree codes table and
+  word-steps-agree main body (proof-exit-used exit) and
+  word-exit-agrees exit finish
+
+
+;;; IV. Evidence contains both source and target; no implicit authorization
+
+data WordTranslationFailure :: Set
+  WordDifferentProgram : WordTranslationFailure
+
+
+data WordTranslationEvidence :: Set
+  WordTranslationAccepted : DataRecProgram → WordProgram → Nat →
+                            WordTranslationEvidence
+
+
+word-evidence-source : WordTranslationEvidence → DataRecProgram
+word-evidence-source (WordTranslationAccepted source _ _) = source
+
+
+word-evidence-target : WordTranslationEvidence → WordProgram
+word-evidence-target (WordTranslationAccepted _ target _) = target
+
+
+word-evidence-code-count : WordTranslationEvidence → Nat
+word-evidence-code-count (WordTranslationAccepted _ _ count) = count
+
+
+verify-word-translation : DataRecProgram → WordProgram →
+                          Either WordTranslationFailure WordTranslationEvidence
+verify-word-translation source target =
+  if word-program-agrees source target
+  then Right (WordTranslationAccepted source target
+                (word-code-count target))
+  else Left WordDifferentProgram
+
+
+word-translation-accepts? : DataRecProgram → WordProgram → Bool
+word-translation-accepts? source target =
+  verify-word-translation source target
+    | Left _ = False
+    | Right _ = True

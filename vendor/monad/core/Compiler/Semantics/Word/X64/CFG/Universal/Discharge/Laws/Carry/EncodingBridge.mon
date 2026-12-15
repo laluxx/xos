@@ -1,0 +1,237 @@
+;;; EncodingBridge.mon --- Exact 64-bit decoding and modular bridge obligations
+
+:author Laluxx
+:version 0.20.0
+:keywords compiler Word64 circuit bit encoding decoding modulo refinement
+
+;;; Commentary:
+
+| The abstract ripple theorem is independent of machine representation.
+| To use it for Canonical.add-word, the compiler needs three additional
+| facts: bit decomposition of a canonical Word64, interpretation of the
+| little-endian circuit result, and reduction modulo 2^64.  This module
+| makes those three obligations visible rather than silently identifying
+| the Nat denotation with an untrusted host-sized integer.
+|
+| One part is already constructive: word-bits-little produces exactly the
+| requested number of bits, by structural recursion on its length.
+| The full value correspondence is currently checked by an independent
+| arithmetic replay.  It is never converted into an equality proof solely
+| because its Boolean result was True.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Circuit
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.AdderInduction
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.RippleComplete
+
+module Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Carry.EncodingBridge where
+
+
+;;; I. Closed length-preservation theorem for the ORIGINAL word decoder
+
+canonical-bit-length : (n : Nat) → (word : Word64) →
+  length (word-bits-little n word) ≡ n
+canonical-bit-length Z word = refl
+canonical-bit-length (S n) word =
+  cong S (canonical-bit-length n
+            (Word (quotient-2 (word-unsigned word))))
+
+original-word-has-64-wires : (word : Word64) →
+  length (wires-of word) ≡ 64
+original-word-has-64-wires word = canonical-bit-length 64 word
+
+original-word-has-8-wires : (word : Word64) →
+  length (word-bits-little 8 word) ≡ 8
+original-word-has-8-wires word = canonical-bit-length 8 word
+
+original-word-has-1-wire : (word : Word64) →
+  length (word-bits-little 1 word) ≡ 1
+original-word-has-1-wire word = canonical-bit-length 1 word
+
+
+;;; II. The width relationship for actual circuit-produced sums
+
+original-sum-preserves-width :
+  (carry : Wire) → (xs ys : Wires) →
+  AdderSpine carry xs ys →
+  length (added-bits (add-wires-with-carry carry xs ys)) ≡ length xs
+original-sum-preserves-width = adder-vector-output-length
+
+sum-has-64-wires :
+  (carry : Wire) → (xs ys : Wires) →
+  length xs ≡ 64 → AdderSpine carry xs ys →
+  length (added-bits (add-wires-with-carry carry xs ys)) ≡ 64
+sum-has-64-wires = ripple-64-width
+
+
+;;; III. Explicit representation correspondence, with full proof endpoints
+
+data WordEncodingLaw (word : Word64) :: Set
+  ExactEncoding :
+    length (wires-of word) ≡ 64 →
+    value-little (wires-of word) ≡ word-unsigned word →
+    WordEncodingLaw word
+
+word-encoding-length : {word : Word64} →
+  WordEncodingLaw word → length (wires-of word) ≡ 64
+word-encoding-length (ExactEncoding width _) = width
+
+word-encoding-value : {word : Word64} →
+  WordEncodingLaw word →
+  value-little (wires-of word) ≡ word-unsigned word
+word-encoding-value (ExactEncoding _ value) = value
+
+word-encoding-requires-value : (word : Word64) →
+  value-little (wires-of word) ≡ word-unsigned word →
+  WordEncodingLaw word
+word-encoding-requires-value word value =
+  ExactEncoding (original-word-has-64-wires word) value
+
+
+;;; IV. A separate result interpretation to prevent hidden quotient axioms
+
+data WordResultLaw (xs : Wires) (expected : Word64) :: Set
+  ExactWordResult :
+    length xs ≡ 64 →
+    word-from-bits xs ≡ expected →
+    WordResultLaw xs expected
+
+word-result-width : {xs : Wires} {expected : Word64} →
+  WordResultLaw xs expected → length xs ≡ 64
+word-result-width (ExactWordResult width _) = width
+
+word-result-value : {xs : Wires} {expected : Word64} →
+  WordResultLaw xs expected → word-from-bits xs ≡ expected
+word-result-value (ExactWordResult _ proof) = proof
+
+
+;;; V. Checked binary admission without manufacturing indexed evidence
+
+data EncodingFailure :: Set
+  NoncanonicalWord : Nat → EncodingFailure
+  UnexpectedWordBits : Nat → EncodingFailure
+  NonBinaryExpansion : Nat → EncodingFailure
+  MismatchedInputLengths : Nat → Nat → EncodingFailure
+  DecodedValueMismatch : EncodingFailure
+  WrongCircuitBitWidth : Nat → EncodingFailure
+  IncorrectResultValue : EncodingFailure
+  WrongCarryEquation : EncodingFailure
+  ForgedEncodingWitness : EncodingFailure
+
+data CheckedWordBits :: Set
+  CanonicalBits : Word64 → Wires → CheckedWordBits
+
+check-original-word-bits : Word64 → Either EncodingFailure CheckedWordBits
+check-original-word-bits word
+  | not (word-in-range? word) =
+      Left (NoncanonicalWord (word-magnitude word))
+check-original-word-bits word =
+  wires-of word
+    | bits
+      | length bits /= 64 = Left (UnexpectedWordBits (length bits))
+      | not (wires-valid? bits) =
+          Left (NonBinaryExpansion (length bits))
+      | value-little bits /= word-unsigned word =
+          Left DecodedValueMismatch
+      | otherwise = Right (CanonicalBits word bits)
+
+check-word-bits-readback : CheckedWordBits → Wires → Bool
+check-word-bits-readback (CanonicalBits word _) claimed =
+  length claimed == 64 and wires-valid? claimed and
+  wires-equal? claimed (wires-of word) and
+  value-little claimed == word-unsigned word
+
+
+;;; VI. Actual source-to-circuit addition witness (concrete, not universal)
+
+data WordAdditionReplay :: Set
+  ReplayedWordAddition :
+    Word64 → Word64 → Wires → Wires → Wires → Wire →
+    Word64 → WordAdditionReplay
+
+replay-left : WordAdditionReplay → Word64
+replay-left (ReplayedWordAddition left _ _ _ _ _ _) = left
+
+replay-right : WordAdditionReplay → Word64
+replay-right (ReplayedWordAddition _ right _ _ _ _ _) = right
+
+replay-result : WordAdditionReplay → Word64
+replay-result (ReplayedWordAddition _ _ _ _ _ _ result) = result
+
+replay-carry : WordAdditionReplay → Wire
+replay-carry (ReplayedWordAddition _ _ _ _ _ carry _) = carry
+
+replay-sum-bits : WordAdditionReplay → Wires
+replay-sum-bits (ReplayedWordAddition _ _ _ _ sum _ _) = sum
+
+check-word-addition : Word64 → Word64 →
+                      Either EncodingFailure WordAdditionReplay
+check-word-addition left right =
+  check-original-word-bits left
+    | Left err = Left err
+    | Right (CanonicalBits _ leftBits) =
+        check-original-word-bits right
+          | Left err = Left err
+          | Right (CanonicalBits _ rightBits) =
+              add-wires-with-carry 0 leftBits rightBits
+                | Added resultBits carry
+                  | length resultBits /= 64 =
+                      Left (WrongCircuitBitWidth (length resultBits))
+                  | not (wires-valid? resultBits and wire-valid? carry) =
+                      Left (NonBinaryExpansion (length resultBits))
+                  | not (value-little leftBits + value-little rightBits ==
+                         value-little resultBits + word-modulus * carry) =
+                      Left WrongCarryEquation
+                  | not (word-equal? (word-from-bits resultBits)
+                                      (add-word left right)) =
+                      Left IncorrectResultValue
+                  | otherwise =
+                      Right (ReplayedWordAddition left right
+                               leftBits rightBits resultBits carry
+                               (add-word left right))
+
+
+;;; VII. Independent readback rejects fabricated bits, words and carries
+
+replay-readback : WordAdditionReplay → Bool
+replay-readback (ReplayedWordAddition left right
+                   leftBits rightBits sumBits carry result) =
+  word-in-range? left and word-in-range? right and
+  wires-equal? leftBits (wires-of left) and
+  wires-equal? rightBits (wires-of right) and
+  wires-equal? sumBits (add-wires leftBits rightBits) and
+  carry == final-carry (add-wires-with-carry 0 leftBits rightBits) and
+  word-equal? result (add-word left right) and
+  word-equal? (word-from-bits sumBits) result and
+  value-little leftBits + value-little rightBits ==
+    value-little sumBits + word-modulus * carry
+
+check-replayed-addition : WordAdditionReplay →
+                          Either EncodingFailure WordAdditionReplay
+check-replayed-addition replay
+  | replay-readback replay -> Right replay
+check-replayed-addition replay = Left ForgedEncodingWitness
+
+
+;;; VIII. Honest proof boundary
+
+| canonical-bit-length is a fully constructive theorem (subject to native
+| kernel acceptance).  The returned WordAdditionReplay is an independently
+| read-back executable certificate, NOT a theorem that
+|       word-from-bits (add-wires ...) ≡ add-word left right
+| for arbitrary Word64 inputs.
+|
+| To turn this into universal compiler correctness, the prover must also
+| establish the representation lemmas required by WordEncodingLaw and
+| WordResultLaw and prove the quotient/remainder contract of
+| Support.Bytes.divide-positive.  The ripple-induction theorem itself
+| no longer needs to assume its own inductive conclusion.

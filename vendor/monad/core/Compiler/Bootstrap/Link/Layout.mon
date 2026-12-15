@@ -1,0 +1,208 @@
+;;; Layout.mon --- Deterministic, immutable placement of checked ELF64 code
+
+:author Laluxx
+:version 0.16.0
+:keywords compiler ELF linker layout source provenance deterministic
+
+;;; Commentary:
+
+| ELF64 ET_REL exports are indexed by their original kernel-checked names.
+| This pass allocates each complete .text section once, aligned to 16 bytes.
+| The entry trampoline occupies 14 bytes, and its CALL displacement is left
+| zero pending relocation. The input order is the kernel-replayed schedule.
+| No map with last-write-wins semantics is allowed: duplicate names, empty
+| code and disagreement between expected source and actual object are errors.
+|
+| Offsets use natural numbers, not unchecked machine widths. The executable
+| serializer and relocation pass separately check bounded field widths.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.Bytes
+import Compiler.Driver.RuntimeHIR
+import Compiler.Format.ELF64.Write
+import Compiler.Bootstrap.ObjectLink
+import Compiler.Bootstrap.Kernel.Source
+import Compiler.Bootstrap.Kernel.Plan
+import Compiler.Bootstrap.Kernel.Compile
+import Compiler.Frontend.Kernel.Driver
+import Compiler.Bootstrap.Link.Model
+
+module Compiler.Bootstrap.Link.Layout where
+
+
+;;; I. Standard Linux _start: call main; exit(low32(main()))
+
+| E8 rel32             call main
+| 89 C7                mov edi,eax
+| B8 3C 00 00 00       mov eax,60
+| 0F 05                syscall
+| The process exit status is interpreted by Linux as low 8 bits.
+| This startup code is suitable only for an arity-zero machine-word entry.
+linux-entry-trampoline : ByteVector
+linux-entry-trampoline =
+  [ 232, 0, 0, 0, 0, 137, 199, 184, 60, 0, 0, 0, 15, 5 ]
+
+
+linux-trampoline-shape? : ByteVector → Bool
+linux-trampoline-shape? bytes =
+  byte-vector=? (take-octets 5 bytes) [232, 0, 0, 0, 0] and
+  byte-vector=? (drop-octets 5 bytes)
+    [137, 199, 184, 60, 0, 0, 0, 15, 5]
+
+
+;;; II. A linker cannot repair a failed source->object provenance audit
+
+check-link-source-object : KernelCompiledObject Σ Γ → Either LinkError ()
+check-link-source-object object =
+  let original = projected-runtime (kernel-compiled-projection object) in
+  if not (runtime-source-identical? original (kernel-compiled-runtime object))
+  then Left (LinkBundleSourceChanged (kernel-compiled-name object))
+  else check-bootstrap-object original
+          (kernel-object-backend (kernel-compiled-native object))
+         | Left error = Left
+             (LinkBundleObjectRejected (kernel-compiled-name object) error)
+         | Right _ = Right ()
+
+
+check-link-objects : List (KernelCompiledObject Σ Γ) → Either LinkError ()
+check-link-objects [] = Right ()
+check-link-objects (object ∷ rest) =
+  check-link-source-object object
+    | Left error = Left error
+    | Right _ = check-link-objects rest
+
+
+;;; III. Place full .text objects; do not rewrite their private block edges
+
+layout-one : KernelCompiledObject Σ Γ → ByteVector →
+             Either LinkError (LinkUnit, ByteVector)
+layout-one object current =
+  pad-to linux-function-alignment current
+    | Left err = Left (LinkLayoutFailed err)
+    | Right prefix =
+        let file = object-elf (kernel-object-backend
+                                (kernel-compiled-native object)) in
+        let code = elf-text-bytes file in
+        if length code == 0
+        then Left (LinkCodeOutsideText (kernel-compiled-name object))
+        else if not (valid-octets? code)
+             then Left (LinkCodeOutsideText (kernel-compiled-name object))
+             else Right
+               ( PositionedObject (kernel-compiled-name object)
+                 (kernel-compiled-runtime object) code
+                 (elf-relocations file) (length prefix)
+               , prefix ++ code )
+
+
+layout-many : List (KernelCompiledObject Σ Γ) → ByteVector →
+              Either LinkError LinkLayout
+layout-many [] code = Right (TextLayout [] code)
+layout-many (object ∷ rest) current =
+  layout-one object current
+    | Left err = Left err
+    | Right (unit, extended) =
+        layout-many rest extended
+          | Left err = Left err
+          | Right (TextLayout later bytes) =
+              Right (TextLayout (unit ∷ later) bytes)
+
+
+layout-kernel-objects : List (KernelCompiledObject Σ Γ) →
+                        Either LinkError LinkLayout
+layout-kernel-objects objects =
+  check-link-objects objects
+    | Left err = Left err
+    | Right _ =
+        layout-many objects linux-entry-trampoline
+          | Left err = Left err
+          | Right layout =
+              first-duplicate-link-unit (layout-units layout)
+                | Just duplicate = Left (LinkNameConflict duplicate)
+                | Nothing = Right layout
+
+
+;;; IV. Source-invariant layout certificates checked by recomputation
+
+same-positioned-unit? : LinkUnit → LinkUnit → Bool
+same-positioned-unit? expected actual =
+  primStringEquality (positioned-name expected) (positioned-name actual) and
+  positioned-offset expected == positioned-offset actual and
+  runtime-source-identical? (positioned-runtime expected)
+                            (positioned-runtime actual) and
+  byte-vector=? (positioned-code expected) (positioned-code actual) and
+  same-relocation-lists? (positioned-relocations expected)
+                          (positioned-relocations actual)
+
+
+same-relocation-lists? : List ExternalRelocation → List ExternalRelocation → Bool
+same-relocation-lists? [] [] = True
+same-relocation-lists? (ReferenceAt at name kind addend ∷ rest)
+                       (ReferenceAt at2 name2 kind2 addend2 ∷ remaining) =
+  at == at2 and primStringEquality name name2 and
+  relocation-kind=? kind kind2 and addend == addend2 and
+  same-relocation-lists? rest remaining
+same-relocation-lists? _ _ = False
+
+
+relocation-kind=? : RelocationKind → RelocationKind → Bool
+relocation-kind=? Absolute64 Absolute64 = True
+relocation-kind=? PCRelative32 PCRelative32 = True
+relocation-kind=? PLTRelative32 PLTRelative32 = True
+relocation-kind=? _ _ = False
+
+
+same-positioned-units? : List LinkUnit → List LinkUnit → Bool
+same-positioned-units? [] [] = True
+same-positioned-units? (one ∷ rest) (other ∷ remaining) =
+  same-positioned-unit? one other and
+  same-positioned-units? rest remaining
+same-positioned-units? _ _ = False
+
+
+same-layout? : LinkLayout → LinkLayout → Bool
+same-layout? first second =
+  byte-vector=? (layout-unpatched-text first)
+                 (layout-unpatched-text second) and
+  same-positioned-units? (layout-units first) (layout-units second)
+
+
+;;; V. Readback enforces nonoverlap, alignment and exact payload placement
+
+layout-interval-valid? : LinkUnit → ByteVector → Bool
+layout-interval-valid? unit image =
+  aligned? (positioned-offset unit) linux-function-alignment and
+  positioned-end unit <= length image and
+  positioned-offset unit >= linux-stub-size and
+  (read-range (positioned-offset unit) (length (positioned-code unit)) image
+    | Left _ = False
+    | Right observed = byte-vector=? observed (positioned-code unit))
+
+
+layout-intervals-valid? : List LinkUnit → ByteVector → Bool
+layout-intervals-valid? [] _ = True
+layout-intervals-valid? (unit ∷ remaining) image =
+  layout-interval-valid? unit image and
+  all-after? (positioned-end unit) remaining and
+  layout-intervals-valid? remaining image
+
+
+all-after? : Nat → List LinkUnit → Bool
+all-after? _ [] = True
+all-after? end (unit ∷ rest) =
+  positioned-offset unit >= end and all-after? end rest
+
+
+layout-readback-valid? : LinkLayout → Bool
+layout-readback-valid? layout =
+  let text = layout-unpatched-text layout in
+  length text >= linux-stub-size and
+  linux-trampoline-shape? (take-octets linux-stub-size text) and
+  layout-intervals-valid? (layout-units layout) text

@@ -1,0 +1,194 @@
+;;; Control.mon --- Untrusted proposals for decreasing CFG transformations
+
+:author   Laluxx
+:version  0.26.0
+:keywords compiler branch tunneling block fusion CFG normalization
+
+;;; Commentary:
+
+ We normalize the block-argument form of SSA using two local reductions.
+
+   Tunneling: p --a--> q(x) --b(x)--> r
+                         becomes p --b[a/x]--> r.
+
+   Fusion:    p : P ; jump q(a)    q(x) : Q ; T
+                         becomes p : P ; Q[a/x] ; T[a/x].
+
+ The latter requires q to have exactly one incoming edge, from p. No
+ instruction is duplicated or moved across an alternative control path.
+ Calls, traps and the order of all retained instructions are unchanged.
+ The former removes a silent transition only, and never removes a
+ self-loop or the function entry. Cycles can shrink but cannot vanish.
+
+ Fusion queries a revision-local incidence index built once per search.
+ The independent audit never consumes this producer-side index.
+
+ This IR's erasure represents phi inputs by predecessor labels. A branch
+ whose two rewritten arms target the same label must have identical
+ argument vectors before it can become a jump. Otherwise we decline that
+ proposal, retaining a necessary edge discriminator. We do not speculate
+ or introduce select instructions.
+
+ A proposal contains the edit and the entire candidate. It carries no
+ authority. The independent checker validates each edit against its actual
+ predecessor graph and lexical definitions. Each accepted edit removes
+ exactly one block, giving a natural structural convergence measure.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.RuntimeHIR
+import Compiler.Driver.RuntimeHIR
+import Compiler.Analysis.Control.Index
+import Compiler.Analysis.Control.Edge
+import Compiler.Analysis.Control.Contract
+
+module Compiler.Pass.Optimize.Control where
+
+
+;;; I. Certificates describe an edit, not an arbitrary sequence of rewrites
+
+with-blocks : RuntimeFunction → List RuntimeBlock → RuntimeFunction
+with-blocks (HFunction name entry parameters foreigns result _) blocks =
+  HFunction name entry parameters foreigns result blocks
+
+
+;;; II. Redirect every occurrence of an eliminated target
+
+redirect-target : BlockId → List RuntimeBinder → RuntimeTarget →
+                  RuntimeTarget → Maybe RuntimeTarget
+redirect-target removed formals outgoing (HTarget destination actuals) =
+  nat-equal? removed destination
+    | False = Just (HTarget destination actuals)
+    | True = compose-edge formals actuals outgoing
+
+
+choose-branch : RuntimeAtom → RuntimeTarget → RuntimeTarget → Maybe RuntimeTerminator
+choose-branch test yes no =
+  nat-equal? (runtime-target-name yes) (runtime-target-name no)
+    | False = Just (HBranch test yes no)
+    | True =
+        same-runtime-target? yes no
+          | True = Just (HJump yes)
+          | False = Nothing
+
+
+redirect-terminal : BlockId → List RuntimeBinder → RuntimeTarget →
+                    RuntimeTerminator → Maybe RuntimeTerminator
+redirect-terminal removed formals outgoing (HJump target) =
+  redirect-target removed formals outgoing target
+    | Nothing = Nothing
+    | Just moved = Just (HJump moved)
+redirect-terminal removed formals outgoing (HBranch test yes no) =
+  redirect-target removed formals outgoing yes
+    | Nothing = Nothing
+    | Just left =
+        redirect-target removed formals outgoing no
+          | Nothing = Nothing
+          | Just right = choose-branch test left right
+redirect-terminal _ _ _ terminal = Just terminal
+
+
+redirect-blocks : BlockId → List RuntimeBinder → RuntimeTarget →
+                  List RuntimeBlock → Maybe (List RuntimeBlock)
+redirect-blocks _ _ _ [] = Just []
+redirect-blocks removed formals outgoing (HBlock name binders body terminal ∷ rest) =
+  redirect-blocks removed formals outgoing rest
+    | Nothing = Nothing
+    | Just tail =
+        nat-equal? removed name
+          | True = Just tail
+          | False =
+              redirect-terminal removed formals outgoing terminal
+                | Nothing = Nothing
+                | Just moved = Just (HBlock name binders body moved ∷ tail)
+
+
+propose-tunnel : RuntimeFunction → RuntimeBlock → Maybe ControlProposal
+propose-tunnel source (HBlock name formals [] (HJump outgoing)) =
+  nat-equal? name (runtime-entry source) or
+  nat-equal? name (runtime-target-name outgoing)
+    | True = Nothing
+    | False =
+        redirect-blocks name formals outgoing (runtime-blocks source)
+          | Nothing = Nothing
+          | Just blocks = Just (ProposeControl (Tunnel name) (with-blocks source blocks))
+propose-tunnel _ _ = Nothing
+
+
+;;; III. Fuse a linear edge by lexical extension, without cloning a body
+
+splice-blocks : BlockId → BlockId → RuntimeBlock → List RuntimeBlock → List RuntimeBlock
+splice-blocks _ _ _ [] = []
+splice-blocks predecessor removed merged (block ∷ rest) =
+  nat-equal? removed (runtime-block-name block)
+    | True = splice-blocks predecessor removed merged rest
+    | False =
+        nat-equal? predecessor (runtime-block-name block)
+          | True = merged ∷ splice-blocks predecessor removed merged rest
+          | False = block ∷ splice-blocks predecessor removed merged rest
+
+
+fuse-blocks : RuntimeFunction → BlockId → List RuntimeBinder → List RuntimeInstruction →
+              List RuntimeAtom → RuntimeBlock → Maybe ControlProposal
+fuse-blocks source predecessor parameters prefix actuals (HBlock name formals body terminal) =
+  bind-edge formals actuals
+    | Nothing = Nothing
+    | Just bindings =
+        HBlock predecessor parameters
+          (_++_ prefix (extend-body bindings body)) (extend-terminal bindings terminal)
+          | merged = Just (ProposeControl (Fuse predecessor name)
+              (with-blocks source (splice-blocks predecessor name merged (runtime-blocks source))))
+
+
+propose-indexed-fusion : ControlIndex → RuntimeFunction → RuntimeBlock →
+                         Maybe ControlProposal
+propose-indexed-fusion index source
+  (HBlock predecessor parameters body (HJump (HTarget name actuals))) =
+  nat-equal? predecessor name or nat-equal? name (runtime-entry source) or
+  not (nat-equal? 1 (indexed-incoming-count name index))
+    | True = Nothing
+    | False =
+        find-runtime-block name (runtime-blocks source)
+          | Nothing = Nothing
+          | Just successor = fuse-blocks source predecessor parameters body actuals successor
+propose-indexed-fusion _ _ _ = Nothing
+
+
+propose-fusion : RuntimeFunction → RuntimeBlock → Maybe ControlProposal
+propose-fusion source block = propose-indexed-fusion (build-control-index source) source block
+
+
+;;; IV. Determinism follows from the original block-list order
+
+first-tunnel : RuntimeFunction → List RuntimeBlock → Maybe ControlProposal
+first-tunnel _ [] = Nothing
+first-tunnel source (block ∷ rest) =
+  propose-tunnel source block
+    | Just proposal = Just proposal
+    | Nothing = first-tunnel source rest
+
+
+first-indexed-fusion : ControlIndex → RuntimeFunction → List RuntimeBlock → Maybe ControlProposal
+first-indexed-fusion _ _ [] = Nothing
+first-indexed-fusion index source (block ∷ rest) =
+  propose-indexed-fusion index source block
+    | Just proposal = Just proposal
+    | Nothing = first-indexed-fusion index source rest
+
+
+first-fusion : RuntimeFunction → List RuntimeBlock → Maybe ControlProposal
+first-fusion source blocks = first-indexed-fusion (build-control-index source) source blocks
+
+
+propose-control : RuntimeFunction → Maybe ControlProposal
+propose-control source =
+  first-tunnel source (runtime-blocks source)
+    | Just proposal = Just proposal
+    | Nothing = first-fusion source (runtime-blocks source)

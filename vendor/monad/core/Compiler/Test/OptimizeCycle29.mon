@@ -1,0 +1,155 @@
+;;; OptimizeCycle29.mon --- Invariance, speculative safety and transport regression laws
+
+:author   Laluxx
+:version  0.29.0
+:keywords compiler LICM regression invariant induction certificate readback
+
+;;; Commentary:
+
+ The loop has a varying counter and a conserved value. Its recurrence
+ passes through a distinct lexical body, so merely comparing header
+ actuals with the header's original names would miss the invariant.
+ Two dependent computations should move out of the header; the latter
+ is discovered only after the first introduces a conserved result slot.
+ The foreign call must remain in the header, and the counter comparison
+ must remain variant. The exit still observes the original result name.
+
+ These are native-source canaries. Running the independent Python model
+ is not a substitute for checking this module with the Monad kernel.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Compiler.Driver.RuntimeHIR
+import Compiler.Analysis.Loop.Invariant
+import Compiler.Analysis.Loop.InvariantContract
+import Compiler.Analysis.Loop.Natural
+import Compiler.Analysis.Loop.Snapshot
+import Compiler.Pass.Loop.MotionContract
+import Compiler.Pass.Loop.Motion
+import Compiler.Pass.Loop.MotionAudit
+import Compiler.Pass.Loop.MotionPipeline
+
+module Compiler.Test.OptimizeCycle29 where
+
+
+motion-fixture : RuntimeFunction
+motion-fixture = HFunction "invariant_loop" 0
+  [RuntimeParam 0 Signed64, RuntimeParam 1 Signed64]
+  [ForeignWord "observe" [Signed64] Signed64] Signed64
+  [ HBlock 0 [] [] (HJump (HTarget 10 [ParamAtom 0, ParamAtom 1]))
+  , HBlock 10 [RuntimeBind 100 Signed64, RuntimeBind 101 Signed64]
+      [ HCall (RuntimeBind 102 Signed64) "observe" [LocalAtom 101]
+      , HPrimitive (RuntimeBind 103 Signed64) Add [LocalAtom 101, LiteralAtom 7]
+      , HPrimitive (RuntimeBind 104 Signed64) Mul [LocalAtom 103, LiteralAtom 3]
+      , HPrimitive (RuntimeBind 105 Boolean64) Equal [LocalAtom 100, LiteralAtom 0] ]
+      (HBranch (LocalAtom 105) (HTarget 90 [LocalAtom 104])
+        (HTarget 20 [LocalAtom 100, LocalAtom 101]))
+  , HBlock 20 [RuntimeBind 110 Signed64, RuntimeBind 111 Signed64]
+      [HPrimitive (RuntimeBind 112 Signed64) Sub [LocalAtom 110, LiteralAtom 1]]
+      (HJump (HTarget 10 [LocalAtom 112, LocalAtom 111]))
+  , HBlock 90 [RuntimeBind 120 Signed64] [] (HReturn (LocalAtom 120)) ]
+
+
+;;; I. Separate recurrence invariance from syntactic purity
+
+invariant-slot-law : Bool
+invariant-slot-law =
+  prove-transport motion-fixture (LoopRegion 10 [20] [10, 20]) 101
+    | Just [101, 111] = True
+    | _ = False
+
+
+variant-slot-law : Bool
+variant-slot-law =
+  prove-transport motion-fixture (LoopRegion 10 [20] [10, 20]) 100
+    | Nothing = True
+    | _ = False
+
+
+speculation-law : Bool
+speculation-law = speculatable-word? Add and speculatable-word? Mul and
+  not (speculatable-word? Quot) and not (speculatable-word? Copy)
+
+
+;;; II. The chain reaches a stable header-only normal form
+
+motion-chain-law : Bool
+motion-chain-law =
+  move-loop-words 512 4 motion-fixture
+    | Left _ = False
+    | Right motion = same-motion-stop? MotionStable (motion-stop motion) and
+        nat-equal? 2 (length (motion-history motion)) and
+        nat-equal? 5 (runtime-program-instruction-count (runtime-blocks (motion-target motion)))
+
+
+motion-budget-law : Bool
+motion-budget-law =
+  move-loop-words 512 1 motion-fixture
+    | Left _ = False
+    | Right motion = same-motion-stop? MotionLimit (motion-stop motion) and
+        nat-equal? 1 (length (motion-history motion))
+
+
+motion-zero-law : Bool
+motion-zero-law =
+  move-loop-words 512 0 motion-fixture
+    | Left _ = False
+    | Right motion = same-motion-stop? MotionLimit (motion-stop motion) and
+        runtime-source-identical? motion-fixture (motion-target motion)
+
+
+motion-readback-law : Bool
+motion-readback-law =
+  move-loop-words 512 4 motion-fixture
+    | Left _ = False
+    | Right motion =
+        readback-motion 512 4 motion-fixture motion
+          | Left _ = False
+          | Right _ = True
+
+
+forged-stop-law : Bool
+forged-stop-law =
+  readback-motion 512 4 motion-fixture (MovedLoopWords motion-fixture motion-fixture [] MotionStable)
+    | Left MotionHistoryMismatch = True
+    | _ = False
+
+
+;;; III. A public proposal is not an admitted semantic witness
+
+forged-origin-law : Bool
+forged-origin-law =
+  capture-loops motion-fixture
+    | Left _ = False
+    | Right snapshot =
+        choose-motion motion-fixture (forest-loops (loop-snapshot-forest snapshot))
+          | Just (MotionCandidate (HoistWord h p old fresh _ slots) target) =
+              not (motion-relation? snapshot (HoistWord h p old fresh
+                [Origin (ParamAtom 1) [101], Origin (LiteralAtom 7) []] slots) target)
+          | Nothing = False
+
+
+unchanged-candidate-law : Bool
+unchanged-candidate-law =
+  capture-loops motion-fixture
+    | Left _ = False
+    | Right snapshot =
+        choose-motion motion-fixture (forest-loops (loop-snapshot-forest snapshot))
+          | Just (MotionCandidate edit _) = not (motion-relation? snapshot edit motion-fixture)
+          | Nothing = False
+
+
+motion-cycle29-laws : List Bool
+motion-cycle29-laws =
+  [ invariant-slot-law, variant-slot-law, speculation-law, motion-chain-law
+  , motion-budget-law, motion-zero-law, motion-readback-law, forged-stop-law
+  , forged-origin-law, unchanged-candidate-law ]

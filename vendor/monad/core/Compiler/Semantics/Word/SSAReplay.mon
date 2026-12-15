@@ -1,0 +1,316 @@
+;;; SSAReplay.mon --- Concrete cross-phase simulation for effect-bearing SSA
+
+:author Laluxx
+:version 0.12.0
+:keywords compiler SSA phi simulation trace-preservation word semantics
+
+;;; Commentary:
+
+| This module makes Cycle 9's word-HIR-to-EffectSSA connection executable.
+| It checks the original source/SSA relation using the INDEPENDENT erasure
+| auditor and then runs *two separate interpreters* on the same arguments
+| and external reply schedule. Both use canonical Word64 operations, but
+| they traverse different syntax and implement different edge semantics:
+|
+|   RuntimeHIR : named destination block arguments
+|   EffectSSA  : predecessor-selected simultaneous Phi assignments
+|
+| The SSA interpreter re-reads the actual Merge input associated with the
+| traversed predecessor. It cannot rely on the HIR target's argument list
+| to synthesize missing Phi values. This exposes swapped predecessor keys,
+| broken edge copies, altered call order and arithmetic mismatches.
+|
+| The theorem being APPROXIMATED is a bounded concrete simulation, not a
+| universal Agda typing or native x86-64 correctness theorem. Both runs
+| reject exhaustion instead of treating a partial execution as success.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.CFG
+import Compiler.IR.Operation
+import Compiler.IR.EffectSSA
+import Compiler.IR.RuntimeHIR
+import Compiler.Analysis.Validate.RuntimeHIR
+import Compiler.Pass.Erasure.Verify
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.Refinement
+import Compiler.Semantics.Word.Execute
+
+module Compiler.Semantics.Word.SSAReplay where
+
+
+;;; I. Replay violations carry their original CFG identity
+
+data SSAReplayError :: Set
+  SSANotAValidErasure : RuntimeAuditError → SSAReplayError
+  SSABadInput : ExecutionError → SSAReplayError
+  SSAMissingBlock : BlockId → SSAReplayError
+  SSAMissingSourceType : ValueId → SSAReplayError
+  SSAMissingSourceForeign : String → SSAReplayError
+  SSAWrongOperand : BlockId → WordError → SSAReplayError
+  SSAMissingRegister : BlockId → ValueId → SSAReplayError
+  SSAMissingParameter : BlockId → ParamId → SSAReplayError
+  SSAMissingIncoming : BlockId → BlockId → ValueId → SSAReplayError
+  SSAWrongPhiType : BlockId → ValueId → SSAReplayError
+  SSAWordFailure : BlockId → RefinementError → SSAReplayError
+  SSAForeignFailure : BlockId → ExecutionError → SSAReplayError
+  SSAUnsupportedSwitch : BlockId → SSAReplayError
+  SSAWrongBranch : BlockId → SSAReplayError
+  SSAMalformedReturn : BlockId → SSAReplayError
+  SSAFuelExhausted : BlockId → SSAReplayError
+  SSAUnconsumedReply : String → SSAReplayError
+  SSADifferentResult : SSAReplayError
+  SSADifferentEffects : SSAReplayError
+
+
+;;; II. SSA operand reader, independent of RuntimeAtom translation
+
+read-ssa-word : WordState → RuntimeType → SSAOperand →
+                Either SSAReplayError TypedWord
+read-ssa-word state typ (Constant value) =
+  check-word-literal typ value
+    | Left err = Left (SSAWrongOperand (state-location state) err)
+    | Right word = Right word
+read-ssa-word state typ (Register value) =
+  lookup-word value (state-locals state)
+    | Nothing = Left (SSAMissingRegister (state-location state) value)
+    | Just word
+      | runtime-type=? typ (typed-kind word) -> Right word
+      | otherwise -> Left (SSAWrongPhiType (state-location state) value)
+read-ssa-word state typ (Parameter value) =
+  lookup-word value (state-parameters state)
+    | Nothing = Left (SSAMissingParameter (state-location state) value)
+    | Just word
+      | runtime-type=? typ (typed-kind word) -> Right word
+      | otherwise -> Left (SSAWrongPhiType (state-location state) value)
+
+read-ssa-words : WordState → List RuntimeType → List SSAOperand →
+                 Either SSAReplayError (List TypedWord)
+read-ssa-words _ [] [] = Right []
+read-ssa-words state (typ ∷ types) (operand ∷ operands) =
+  read-ssa-word state typ operand
+    | Left err = Left err
+    | Right word =
+        read-ssa-words state types operands
+          | Left err = Left err
+          | Right rest = Right (word ∷ rest)
+read-ssa-words state _ _ =
+  Left (SSAWrongBranch (state-location state))
+
+ssa-local-type : RuntimeFunction → LocalId → Maybe RuntimeType
+ssa-local-type function id =
+  find-runtime-binder id (runtime-all-binders (runtime-blocks function))
+    | Nothing = Nothing
+    | Just binder = Just (binder-representation binder)
+
+
+;;; III. Phi predecessor selection, never phi-use in successor block
+
+select-phi-incoming : BlockId → List (BlockId, SSAOperand) →
+                      Maybe SSAOperand
+select-phi-incoming _ [] = Nothing
+select-phi-incoming predecessor ((block , operand) ∷ rest)
+  | block == predecessor -> Just operand
+select-phi-incoming predecessor (_ ∷ rest) =
+  select-phi-incoming predecessor rest
+
+| Staging ensures that a -> b and b -> a on the same edge is a swap,
+| not a destructive pair of sequential assignments.
+stage-ssa-phis : RuntimeFunction → BlockId → WordState → List Phi →
+  Either SSAReplayError (List (LocalId, TypedWord))
+stage-ssa-phis _ _ _ [] = Right []
+stage-ssa-phis function predecessor state (phi ∷ rest) =
+  ssa-local-type function (phi-output phi)
+    | Nothing = Left (SSAMissingSourceType (phi-output phi))
+    | Just typ =
+        select-phi-incoming predecessor (phi-inputs phi)
+          | Nothing = Left (SSAMissingIncoming
+                             (state-location state)
+                             predecessor (phi-output phi))
+          | Just operand =
+              read-ssa-word state typ operand
+                | Left err = Left err
+                | Right word =
+                    stage-ssa-phis function predecessor state rest
+                      | Left err = Left err
+                      | Right remaining =
+                          Right ((phi-output phi , word) ∷ remaining)
+
+execute-ssa-phis : RuntimeFunction → BlockId → EffectBlock → WordState →
+                   Either SSAReplayError WordState
+execute-ssa-phis function predecessor block state =
+  stage-ssa-phis function predecessor state (effect-phis block)
+    | Left err = Left err
+    | Right bindings = Right (write-locals bindings state)
+
+
+;;; IV. Real effect-SSA instruction evaluation
+
+execute-ssa-instruction : RuntimeFunction → EffectInstruction →
+                          WordState → Either SSAReplayError WordState
+execute-ssa-instruction function (Compute id operation inputs) state =
+  ssa-local-type function id
+    | Nothing = Left (SSAMissingSourceType id)
+    | Just kind =
+        primitive-signature kind operation
+          | Nothing = Left (SSAWordFailure (state-location state)
+                         (WordModelRejected
+                           (UnsupportedWordOperation kind operation)))
+          | Just signature =
+              read-ssa-words state (signature-arguments signature) inputs
+                | Left err = Left err
+                | Right words =
+                    check-primitive-step kind operation words
+                      | Left err = Left (SSAWordFailure
+                                          (state-location state) err)
+                      | Right step =
+                          Right (write-local id (checked-result step) state)
+execute-ssa-instruction function (Invoke id name inputs) state =
+  find-runtime-foreign name (runtime-foreigns function)
+    | Nothing = Left (SSAMissingSourceForeign name)
+    | Just foreign =
+        read-ssa-words state (foreign-arguments foreign) inputs
+          | Left err = Left err
+          | Right arguments =
+              foreign-call state name arguments (foreign-result foreign)
+                | Left err = Left (SSAForeignFailure
+                                   (state-location state) err)
+                | Right (value , next) = Right (write-local id value next)
+
+execute-ssa-instructions : RuntimeFunction → List EffectInstruction →
+                           WordState → Either SSAReplayError WordState
+execute-ssa-instructions _ [] state = Right state
+execute-ssa-instructions function (head ∷ rest) state =
+  execute-ssa-instruction function head state
+    | Left err = Left err
+    | Right next = execute-ssa-instructions function rest next
+
+
+;;; V. Actual SSA control flow, including rejected switches
+
+ssa-transfer : Nat → RuntimeFunction → EffectCFG →
+               BlockId → BlockId → WordState →
+               Either SSAReplayError ConcreteOutcome
+ssa-transfer fuel function graph predecessor destination state =
+  find-effect-block destination (effect-blocks graph)
+    | Nothing = Left (SSAMissingBlock destination)
+    | Just block =
+        state-with-location destination state
+          | moved =
+              execute-ssa-phis function predecessor block moved
+                | Left err = Left err
+                | Right entered = run-ssa-block fuel function graph entered
+
+ssa-terminator : Nat → RuntimeFunction → EffectCFG →
+                 SSATerminator → WordState →
+                 Either SSAReplayError ConcreteOutcome
+ssa-terminator fuel function graph (SSAJump destination) state =
+  ssa-transfer fuel function graph (state-location state)
+               destination state
+ssa-terminator fuel function graph (SSABranch condition yes no) state =
+  read-ssa-word state Boolean64 condition
+    | Left _ = Left (SSAWrongBranch (state-location state))
+    | Right word =
+        word-bool (typed-bits word)
+          | Just True =
+              ssa-transfer fuel function graph (state-location state)
+                           yes state
+          | Just False =
+              ssa-transfer fuel function graph (state-location state)
+                           no state
+          | Nothing = Left (SSAWrongBranch (state-location state))
+ssa-terminator _ _ _ (SSASwitch _ _ _) state =
+  Left (SSAUnsupportedSwitch (state-location state))
+ssa-terminator _ function _ (SSAReturn value) state =
+  read-ssa-word state (runtime-result function) value
+    | Left _ = Left (SSAMalformedReturn (state-location state))
+    | Right result =
+        check-no-leftover-replies state
+          | Left (UnconsumedReply name) = Left (SSAUnconsumedReply name)
+          | Left _ = Left (SSAMalformedReturn (state-location state))
+          | Right _ = Right (Complete result (state-events state))
+ssa-terminator _ _ _ (SSATrap code) state =
+  check-no-leftover-replies state
+    | Left (UnconsumedReply name) = Left (SSAUnconsumedReply name)
+    | Left _ = Left (SSAMalformedReturn (state-location state))
+    | Right _ = Right (Aborted code (state-events state))
+
+run-ssa-block : Nat → RuntimeFunction → EffectCFG → WordState →
+                Either SSAReplayError ConcreteOutcome
+run-ssa-block Z _ _ state = Left (SSAFuelExhausted (state-location state))
+run-ssa-block (S fuel) function graph state =
+  find-effect-block (state-location state) (effect-blocks graph)
+    | Nothing = Left (SSAMissingBlock (state-location state))
+    | Just block =
+        execute-ssa-instructions function (effect-instructions block) state
+          | Left err = Left err
+          | Right next =
+              ssa-terminator fuel function graph (effect-terminal block) next
+
+
+;;; VI. Validation and bounded source/SSA simulation
+
+| We recompute the actual source-to-SSA erasure audit. The caller cannot
+| pass a fabricated VerifiedRuntimeLowering with its public constructor.
+execute-ssa-words : Nat → RuntimeFunction → EffectCFG →
+  List TypedWord → List ExternalReply →
+  Either SSAReplayError ConcreteOutcome
+execute-ssa-words fuel function graph inputs replies =
+  verify-runtime-lowering fuel function graph
+    | Left err = Left (SSANotAValidErasure err)
+    | Right _ =
+        bind-entry-parameters 0 (runtime-parameters function) inputs
+          | Left err = Left (SSABadInput err)
+          | Right params =
+              run-ssa-block fuel function graph
+                (State (effect-entry graph) params [] replies [])
+
+| Source and SSA interpreters independently execute their OWN instructions,
+| edges and calls, while observing the same external sequence and result.
+| A difference never produces success or a silently chosen outcome.
+check-concrete-erasure : Nat → RuntimeFunction → EffectCFG →
+  List TypedWord → List ExternalReply →
+  Either SSAReplayError ConcreteOutcome
+check-concrete-erasure fuel function graph inputs replies =
+  execute-runtime-words fuel function inputs replies
+    | Left err = Left (SSABadInput err)
+    | Right sourceOutcome =
+        execute-ssa-words fuel function graph inputs replies
+          | Left err = Left err
+          | Right targetOutcome
+            | same-outcome? sourceOutcome targetOutcome ->
+                Right sourceOutcome
+            | external-events=? (outcome-events sourceOutcome)
+                                (outcome-events targetOutcome) ->
+                Left SSADifferentResult
+            | otherwise -> Left SSADifferentEffects
+
+concrete-erasure-accepts? : Nat → RuntimeFunction → EffectCFG →
+  List TypedWord → List ExternalReply → Bool
+concrete-erasure-accepts? fuel source graph inputs replies =
+  check-concrete-erasure fuel source graph inputs replies
+    | Left _ = False
+    | Right _ = True
+
+concrete-erasure-rejects? : Nat → RuntimeFunction → EffectCFG →
+  List TypedWord → List ExternalReply → Bool
+concrete-erasure-rejects? fuel source graph inputs replies =
+  not (concrete-erasure-accepts? fuel source graph inputs replies)
+
+
+;;; VII. Simulation scope
+
+| VerifiedRuntimeLowering is still checked by the original, independent
+| structural SSA verifier. The two executions provide an additional
+| concrete relational test. Neither a bounded number of runs nor a
+| conditional host interpretation establishes universal refinement.
+| Future backend work must interpret the actual x86-64 object bytes and
+| prove a simulation relation to this WordState semantics.

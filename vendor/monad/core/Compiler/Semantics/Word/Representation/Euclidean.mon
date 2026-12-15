@@ -1,0 +1,322 @@
+;;; Euclidean.mon --- Auditable Euclidean division for the canonical Nat
+
+:author Laluxx
+:version 0.21.0
+:keywords compiler arithmetic Euclidean quotient remainder bounded division
+
+;;; Commentary:
+
+| One Euclidean abstraction, not a replacement for divide-positive.
+| Compiler.Support.Bytes is the sole owner of the executable algorithm;
+| this module independently accepts or rejects its output by the defining
+| equation and the strict remainder bound. An accepted certificate has a
+| unique numerical interpretation when the divisor is positive.
+|
+| Agda's Data.Nat.DivMod packs q, r : Fin d, and n ≡ r + q*d.
+| Lean 4's BitVec.ofNat quotients by 2^w. Both insist that *boundedness*
+| accompanies the equation: n = q*d+r alone is not Euclidean division.
+|
+| IMPORTANT TRUST BOUNDARY: checking two Nat Booleans creates a replay
+| certificate, NOT an equality proof nor an inhabitant of LessThan. Where
+| an indexed theorem is required, it takes those propositions explicitly.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.Equality
+import Builtin.Empty
+import Data.Nat
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Support.ReflectedNat
+
+module Compiler.Semantics.Word.Representation.Euclidean where
+
+
+;;; I. The specification, distinct from the executable producer
+
+| A proof-relevant comparison for Nat, intentionally unrelated to Bool.
+data LessThan (m : Nat) :: Nat → Set
+  ZeroLess : {n : Nat} → LessThan 0 (S n)
+  SucLess : {m n : Nat} → LessThan m n → LessThan (S m) (S n)
+
+less-after-successor : {a b : Nat} →
+  LessThan (S a) (S b) → LessThan a b
+less-after-successor (SucLess witness) = witness
+
+less-suc-right : {a b : Nat} → LessThan a b → LessThan a (S b)
+less-suc-right ZeroLess = ZeroLess
+less-suc-right (SucLess witness) = SucLess (less-suc-right witness)
+
+less-zero-positive : (n : Nat) → LessThan 0 (S n)
+less-zero-positive n = ZeroLess
+
+less-step-both : {a b : Nat} →
+  LessThan a b → LessThan (S a) (S b)
+less-step-both proof = SucLess proof
+
+less-boolean : Nat → Nat → Bool
+less-boolean x y = _<ᵇ_ x y
+
+| A complete positive Euclidean specification; q and r are NOT guessed.
+data Euclidean (n : Nat) (d : Nat) :: Set
+  EuclideanResult : (q : Nat) → (r : Nat) →
+    n ≡ nat-add r (nat-mul q d) → LessThan r d → Euclidean n d
+
+quotient-proof : {n d : Nat} → Euclidean n d → Nat
+quotient-proof (EuclideanResult quotient remainder-value equation bound) =
+  quotient
+
+remainder-proof : {n d : Nat} → Euclidean n d → Nat
+remainder-proof (EuclideanResult quotient residue equation bound) = residue
+
+division-equation : (n : Nat) → (d : Nat) → (q : Nat) → (r : Nat) → Set
+division-equation n d q r = n ≡ nat-add r (nat-mul q d)
+
+remainder-bound : (d : Nat) → (r : Nat) → Set
+remainder-bound d r = LessThan r d
+
+| Compositional proof use: the bound is not erasable metadata.
+euclidean-equation : {n d : Nat} → (e : Euclidean n d) →
+  division-equation n d (quotient-proof e) (remainder-proof e)
+euclidean-equation (EuclideanResult _ _ equation _) = equation
+
+euclidean-bound : {n d : Nat} → (e : Euclidean n d) →
+  remainder-bound d (remainder-proof e)
+euclidean-bound (EuclideanResult _ _ _ bound) = bound
+
+
+;;; II. Numerically independent certificates of exact specification
+
+data DivisionFault :: Set
+  ZeroDivisor : DivisionFault
+  ReconstructedNumberMismatch : Nat → Nat → DivisionFault
+  RemainderOutsideDivisor : Nat → Nat → DivisionFault
+  SourceDivisionMismatch : Nat → Nat → DivisionFault
+  AlteredQuotient : Nat → Nat → DivisionFault
+  AlteredRemainder : Nat → Nat → DivisionFault
+  CorruptedDivisionTrace : Nat → DivisionFault
+  InsufficientTraceFuel : Nat → DivisionFault
+
+data DivisionEvidence :: Set
+  DivisionEvidenceOf : Nat → Nat → Nat → Nat → DivisionEvidence
+
+numerator : DivisionEvidence → Nat
+numerator (DivisionEvidenceOf n _ _ _) = n
+
+denominator : DivisionEvidence → Nat
+denominator (DivisionEvidenceOf _ d _ _) = d
+
+numerical-quotient : DivisionEvidence → Nat
+numerical-quotient (DivisionEvidenceOf _ _ q _) = q
+
+numerical-remainder : DivisionEvidence → Nat
+numerical-remainder (DivisionEvidenceOf _ _ _ r) = r
+
+reconstructed-number : DivisionEvidence → Nat
+reconstructed-number (DivisionEvidenceOf _ d q r) =
+  nat-add r (nat-mul q d)
+
+specification-holds? : DivisionEvidence → Bool
+specification-holds? (DivisionEvidenceOf n d q r) =
+  not (_≡ᵇ_ d Z) and _<ᵇ_ r d and
+  _≡ᵇ_ n (nat-add r (nat-mul q d))
+
+| No division is computed here. The supplied result must justify itself.
+check-division-result : Nat → Nat → Division →
+  Either DivisionFault DivisionEvidence
+check-division-result n Z _ = Left ZeroDivisor
+check-division-result n d (Divided q r) =
+  check-remainder-bound n d q r (_<ᵇ_ r d)
+
+check-remainder-bound : Nat → Nat → Nat → Nat → Bool →
+                       Either DivisionFault DivisionEvidence
+check-remainder-bound n d q r False =
+  Left (RemainderOutsideDivisor r d)
+check-remainder-bound n d q r True =
+  check-reconstructed-number n d q r
+    (_≡ᵇ_ n (nat-add r (nat-mul q d)))
+
+check-reconstructed-number : Nat → Nat → Nat → Nat → Bool →
+                            Either DivisionFault DivisionEvidence
+check-reconstructed-number n d q r False =
+  Left (ReconstructedNumberMismatch n (nat-add r (nat-mul q d)))
+check-reconstructed-number n d q r True =
+  Right (DivisionEvidenceOf n d q r)
+
+| This is the only connection to the compiler's original divider.
+check-original-division : Nat → Nat → Either DivisionFault DivisionEvidence
+check-original-division n Z = Left ZeroDivisor
+check-original-division n d =
+  check-division-result n d (divide-positive n d)
+
+| Re-reading the *original* algorithm rejects a forged but otherwise
+| well-formed certificate purporting to describe a different calculation.
+readback-division : DivisionEvidence → Either DivisionFault DivisionEvidence
+readback-division (DivisionEvidenceOf n d q r) =
+  readback-division-result n d q r (check-original-division n d)
+
+readback-division-result : Nat → Nat → Nat → Nat →
+                          Either DivisionFault DivisionEvidence →
+                          Either DivisionFault DivisionEvidence
+readback-division-result _ _ _ _ (Left fault) = Left fault
+readback-division-result n d q r (Right original) =
+  readback-division-quotient-result n d q r
+    (numerical-quotient original) (numerical-remainder original)
+    (_≡ᵇ_ q (numerical-quotient original))
+
+readback-division-quotient-result : Nat → Nat → Nat → Nat → Nat → Nat →
+                                   Bool →
+                                   Either DivisionFault DivisionEvidence
+readback-division-quotient-result _ _ q _ originalQ _ False =
+  Left (AlteredQuotient q originalQ)
+readback-division-quotient-result n d q r _ originalR True =
+  readback-division-remainder-result n d q r originalR
+    (_≡ᵇ_ r originalR)
+
+readback-division-remainder-result : Nat → Nat → Nat → Nat → Nat → Bool →
+                                    Either DivisionFault DivisionEvidence
+readback-division-remainder-result _ _ _ r originalR False =
+  Left (AlteredRemainder r originalR)
+readback-division-remainder-result n d q r _ True =
+  Right (DivisionEvidenceOf n d q r)
+
+| Local arithmetic contract checked without invoking divide-positive.
+check-arbitrary-euclidean : DivisionEvidence → Bool
+check-arbitrary-euclidean = specification-holds?
+
+
+;;; III. Exact doubled-multiple replay, parameterized by fuel
+
+| The producer's unbounded-Nat divider doubles d until the next doubled
+| multiple is larger than the residual n. An auditor may reconstruct
+| this single bounded search without relying on the producer's metadata.
+| The witness stores the *entire* doubling chain, not only the endpoint.
+
+data DoublingTrace :: Set
+  DoublingDone : Nat → Nat → DoublingTrace
+  DoublingStep : Nat → Nat → DoublingTrace → DoublingTrace
+
+trace-chunk : DoublingTrace → Nat
+trace-chunk (DoublingDone chunk _) = chunk
+trace-chunk (DoublingStep _ _ rest) = trace-chunk rest
+
+trace-factor : DoublingTrace → Nat
+trace-factor (DoublingDone _ factor) = factor
+trace-factor (DoublingStep _ _ rest) = trace-factor rest
+
+trace-steps : DoublingTrace → Nat
+trace-steps (DoublingDone _ _) = Z
+trace-steps (DoublingStep _ _ rest) = S (trace-steps rest)
+
+| The search is bounded by fuel; an exhausted search is not success.
+trace-largest : Nat → Nat → Nat → Nat →
+  Either DivisionFault DoublingTrace
+trace-largest Z limit candidate factor =
+  trace-largest-zero limit candidate factor
+    (nat-less? limit (nat-add candidate candidate))
+trace-largest (S fuel) limit candidate factor =
+  trace-largest-successor fuel limit candidate factor
+    (nat-less? limit (nat-add candidate candidate))
+
+trace-largest-zero : Nat → Nat → Nat → Bool →
+                    Either DivisionFault DoublingTrace
+trace-largest-zero limit candidate factor True =
+  Right (DoublingDone candidate factor)
+trace-largest-zero limit _ _ False = Left (InsufficientTraceFuel limit)
+
+trace-largest-successor : Nat → Nat → Nat → Nat → Bool →
+                          Either DivisionFault DoublingTrace
+trace-largest-successor _ _ candidate factor True =
+  Right (DoublingDone candidate factor)
+trace-largest-successor fuel limit candidate factor False =
+  trace-largest-step-result candidate factor
+    (trace-largest fuel limit (nat-add candidate candidate)
+      (nat-add factor factor))
+
+trace-largest-step-result : Nat → Nat →
+  Either DivisionFault DoublingTrace → Either DivisionFault DoublingTrace
+trace-largest-step-result _ _ (Left fault) = Left fault
+trace-largest-step-result candidate factor (Right trail) =
+  Right (DoublingStep candidate factor trail)
+
+| Every transition must double BOTH the represented value and the factor.
+replay-doubling : Nat → Nat → Nat → DoublingTrace → Bool
+replay-doubling limit chunk factor (DoublingDone observedChunk observedFactor) =
+  _≡ᵇ_ chunk observedChunk and _≡ᵇ_ factor observedFactor and
+  nat-leq? chunk limit and nat-less? limit (nat-add chunk chunk)
+replay-doubling limit chunk factor
+  (DoublingStep observedChunk observedFactor rest) =
+  _≡ᵇ_ chunk observedChunk and _≡ᵇ_ factor observedFactor and
+  nat-leq? (nat-add chunk chunk) limit and
+  replay-doubling limit (nat-add chunk chunk) (nat-add factor factor) rest
+
+| A doubled chunk is exactly factor × divisor. This holds at every
+| node, not only after doubling ends.
+trace-scale-invariant? : Nat → Nat → Nat → DoublingTrace → Bool
+trace-scale-invariant? divisor chunk factor (DoublingDone c f) =
+  _≡ᵇ_ chunk c and _≡ᵇ_ factor f and _≡ᵇ_ c (nat-mul f divisor)
+trace-scale-invariant? divisor chunk factor (DoublingStep c f rest) =
+  _≡ᵇ_ c chunk and _≡ᵇ_ f factor and
+  _≡ᵇ_ c (nat-mul f divisor) and
+  trace-scale-invariant? divisor (nat-add chunk chunk)
+    (nat-add factor factor) rest
+
+
+;;; IV. Certified quotient peeling; each subtraction decreases residual
+
+data DivisionPeel :: Set
+  PeelDone : Nat → DivisionPeel
+  PeelStep : Nat → Nat → Nat → DoublingTrace → DivisionPeel → DivisionPeel
+
+peel-value : DivisionPeel → Nat
+peel-value (PeelDone residual) = residual
+peel-value (PeelStep _ _ _ _ rest) = peel-value rest
+
+peel-quotient : DivisionPeel → Nat
+peel-quotient (PeelDone _) = Z
+peel-quotient (PeelStep _ _ factor _ rest) =
+  nat-add factor (peel-quotient rest)
+
+peel-count : DivisionPeel → Nat
+peel-count (PeelDone _) = Z
+peel-count (PeelStep _ _ _ _ rest) = S (peel-count rest)
+
+| Replay requires the original residual and divisor at each recursive
+| stage, and proves numerical progress by checking 0 < chunk <= n.
+peel-readback : Nat → Nat → DivisionPeel → Bool
+peel-readback residual divisor (PeelDone result) =
+  _≡ᵇ_ residual result and _<ᵇ_ result divisor
+peel-readback residual divisor (PeelStep prior chunk factor trail rest) =
+  _≡ᵇ_ residual prior and not (_≡ᵇ_ divisor Z) and
+  not (_≡ᵇ_ chunk Z) and nat-leq? chunk residual and
+  not (_≡ᵇ_ factor Z) and _≡ᵇ_ chunk (nat-mul factor divisor) and
+  replay-doubling residual divisor (S Z) trail and
+  _≡ᵇ_ (trace-chunk trail) chunk and
+  _≡ᵇ_ (trace-factor trail) factor and
+  peel-readback (nat-sub residual chunk) divisor rest
+
+| A bounded independent replay is distinct from constructing the raw
+| Euclidean proof: it protects against incorrect doubled factors and
+| nondecreasing recursive arguments.
+check-peel : Nat → Nat → DivisionPeel → Bool
+check-peel residual divisor peel =
+  peel-readback residual divisor peel and
+  specification-holds?
+    (DivisionEvidenceOf residual divisor (peel-quotient peel)
+      (peel-value peel))
+
+;;; V. The algebraic proof obligations left for the native kernel
+
+| Each peeling step is justified by:
+|   residual = chunk + (residual - chunk),  chunk <= residual;
+|   chunk = factor * divisor;
+|   recursively residual-chunk = r + q*divisor;
+| hence residual = r + (factor+q)*divisor.
+|
+| To instantiate Euclidean n d (not merely DivisionEvidence), one must
+| construct the equalities and the strict remainder proof in the kernel.
+| No Boolean-to-identity coercion is exported by this module.

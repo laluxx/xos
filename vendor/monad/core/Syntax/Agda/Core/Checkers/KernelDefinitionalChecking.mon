@@ -1,0 +1,636 @@
+;;; KernelDefinitionalChecking.mon --- Finite typed equality by joins and neutrals
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core bidirectional-conversion typed-neutral-terms dependent-congruence
+
+;;; Commentary:
+
+ The interface accepts two untrusted SCExpr terms and their demanded type,
+ not a comparison derivation. Independent native typing and weak-head replay
+ must succeed BEFORE a conversion is constructed. At a common head the
+ certificate is obtained by a literal scoped equality proof. At distinct
+ neutral heads the checker proceeds by typed congruence on smaller terms.
+
+ An application f x is compared with g y only when f and g inhabit the
+ SAME Π A B and x and y inhabit the SAME A. Both complete applications
+ must separately inhabit the caller's result type. In particular a change
+ in dependent argument is not allowed to silently change B[x] to B[y].
+
+ The algorithm bounds congruence depth and typed head computation. It
+ constructs evidence in the supported judgments; source checks alone do
+ not establish metatheoretic soundness or completeness. Unsupported forms
+ reject; no η, rewriting, postulates or meta-solving is synthesized.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Maybe
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Context
+import Syntax.Agda.Core.Syntax.KernelSignature
+import Syntax.Agda.Core.Rules.KernelCaseTyping
+import Syntax.Agda.Core.Rules.KernelDefinitionalEquality
+import Syntax.Agda.Core.Rules.KernelPiContextTransport
+import Syntax.Agda.Core.Checkers.KernelBidirectional
+import Syntax.Agda.Core.Checkers.KernelTypeFormation
+import Syntax.Agda.Core.Checkers.KernelWeakHeadNormalization
+import Syntax.Agda.Core.Checkers.StructuralEquality
+import Syntax.Agda.Core.Checkers.KernelFibreTransportChecking
+import Syntax.Agda.Core.Checkers.KernelPiContextTransportChecking
+
+module Syntax.Agda.Core.Checkers.KernelDefinitionalChecking where
+
+
+;;; I. Errors distinguish typed failure, normality and congruence
+
+data DefinitionError :: Set
+  DefinitionFuelExhausted : DefinitionError
+  DefinitionContextRejected : NativeCheckError → DefinitionError
+  DefinitionLeftRejected : NativeCheckError → DefinitionError
+  DefinitionRightRejected : NativeCheckError → DefinitionError
+  DefinitionLeftNormalization : WeakHeadError → DefinitionError
+  DefinitionRightNormalization : WeakHeadError → DefinitionError
+  DefinitionNoCommonHead : DefinitionError
+  DefinitionNotAFunction : DefinitionError
+  DefinitionRecordField : DefinitionError
+  DefinitionRecordReceiver : DefinitionError → DefinitionError
+  DefinitionNotASigma : DefinitionError
+  DefinitionDomainMismatch : DefinitionError
+  DefinitionWrongBinder : DefinitionError
+  DefinitionPiDomain : DefinitionError → DefinitionError
+  DefinitionPiTransport : PiContextError → DefinitionError
+  DefinitionLambdaDomain : DefinitionError → DefinitionError
+  DefinitionLambdaTransport : LambdaBodyError → DefinitionError
+  DefinitionFunction : DefinitionError → DefinitionError
+  DefinitionArgument : DefinitionError → DefinitionError
+  DefinitionProjection : DefinitionError → DefinitionError
+  DefinitionBody : DefinitionError → DefinitionError
+  DefinitionCodomain : DefinitionError → DefinitionError
+  DefinitionSigmaDomainComparison : DefinitionError → DefinitionError
+  DefinitionSigmaTransport : PiContextError → DefinitionError
+  DefinitionSigmaDomain : DefinitionError
+  DefinitionSigmaCodomain : DefinitionError → DefinitionError
+  DefinitionPairAnnotation : DefinitionError
+  DefinitionPairFirst : DefinitionError
+  DefinitionPairFirstConversion : DefinitionError → DefinitionError
+  DefinitionPairFibre : FibreTransportError → DefinitionError
+  DefinitionPairSecond : DefinitionError → DefinitionError
+  DefinitionIdentityCarrier : DefinitionError
+  DefinitionIdentityLeft : DefinitionError → DefinitionError
+  DefinitionIdentityRight : DefinitionError → DefinitionError
+  DefinitionReflexivity : DefinitionError → DefinitionError
+  DefinitionAnnotationMismatch : DefinitionError
+  DefinitionAnnotationBody : DefinitionError → DefinitionError
+
+
+;;; II. The recursive algorithm only consumes independently typed premises
+
+mutual
+  compare-native-from : (fuel budget checkFuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (left right A : Term n) →
+    KernelHasType kernel Γ left A →
+    KernelHasType kernel Γ right A →
+    Either DefinitionError (KernelDefinitionalEquality kernel Γ left right A)
+  compare-native-from Z _ _ _ _ _ _ _ _ _ _ = Left DefinitionFuelExhausted
+  compare-native-from (S fuel) budget checkFuel kernel Γ valid left right A lt rt =
+    normalize-head-from budget checkFuel kernel Γ left A lt
+      | Left err → Left (DefinitionLeftNormalization err)
+      | Right left-normal →
+          normalize-head-from budget checkFuel kernel Γ right A rt
+            | Left err → Left (DefinitionRightNormalization err)
+            | Right right-normal →
+                same-scoped (weak-head-target left-normal)
+                  (weak-head-target right-normal)
+                  | Just refl →
+                      Right (KDCommonHead left-normal right-normal refl)
+                  | Nothing →
+                      compare-neutral-from fuel budget checkFuel kernel Γ valid
+                        (weak-head-target left-normal)
+                        (weak-head-target right-normal) A
+                        (weak-head-type left-normal) (weak-head-type right-normal)
+                        | Left err → Left err
+                        | Right neutral →
+                            Right (KDThroughHeads left-normal right-normal neutral)
+
+
+  ;;; III. Application congruence checks the ORIGINAL dependent Π
+
+  compare-neutral-from : (fuel budget checkFuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (left right A : Term n) →
+    KernelHasType kernel Γ left A →
+    KernelHasType kernel Γ right A →
+    Either DefinitionError (KernelDefinitionalEquality kernel Γ left right A)
+  compare-neutral-from Z _ _ _ _ _ _ _ _ _ _ = Left DefinitionFuelExhausted
+
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      (App f x) (App g y) T left-proof right-proof =
+    synth-native checkFuel kernel Γ valid f
+      | Left _ → Left DefinitionNotAFunction
+      | Right (NativeInferred (Pi D B) typed-f) →
+          check-native checkFuel kernel Γ valid g (Pi D B)
+            | Left _ → Left DefinitionDomainMismatch
+            | Right (NativeDone typed-g) →
+                check-native checkFuel kernel Γ valid x D
+                  | Left _ → Left DefinitionDomainMismatch
+                  | Right (NativeDone typed-x) →
+                      check-native checkFuel kernel Γ valid y D
+                        | Left _ → Left DefinitionDomainMismatch
+                        | Right (NativeDone typed-y) →
+                            compare-native-from fuel budget checkFuel
+                              kernel Γ valid f g (Pi D B) typed-f typed-g
+                              | Left err → Left (DefinitionFunction err)
+                              | Right equal-f →
+                                  compare-native-from fuel budget checkFuel
+                                    kernel Γ valid x y D typed-x typed-y
+                                    | Left err → Left (DefinitionArgument err)
+                                    | Right equal-x →
+                                        Right (KDNeutralApplication D B
+                                          equal-f equal-x left-proof right-proof)
+      | Right _ → Left DefinitionNotAFunction
+
+
+  ;;; IV. Dependent binder congruence
+
+  | Identical domains retain direct body/codomain comparison. Distinct
+  | annotations or Pi domains require the mutual checked transport paths.
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      (Lam D body) (Lam E other) (Pi A B) left-proof right-proof =
+    same-scoped D A
+      | Nothing →
+          compare-lambda-domains-from fuel budget checkFuel kernel Γ valid
+            D E A body other B left-proof right-proof
+      | Just refl →
+          same-scoped E A
+            | Nothing →
+                compare-lambda-domains-from fuel budget checkFuel kernel Γ valid
+                  A E A body other B left-proof right-proof
+            | Just refl →
+                native-sort checkFuel kernel Γ valid A
+                  | Left _ → Left DefinitionWrongBinder
+                  | Right (SortInKernel _ formed) →
+                      let extended = KernelContextExtend valid formed
+                      in check-native checkFuel kernel (Extend Γ A)
+                          extended body B
+                          | Left _ → Left DefinitionWrongBinder
+                          | Right (NativeDone typed-body) →
+                              check-native checkFuel kernel (Extend Γ A)
+                                extended other B
+                                | Left _ → Left DefinitionWrongBinder
+                                | Right (NativeDone typed-other) →
+                                    compare-native-from fuel budget checkFuel
+                                      kernel (Extend Γ A) extended
+                                      body other B typed-body typed-other
+                                      | Left err → Left (DefinitionBody err)
+                                      | Right bodies →
+                                          Right (KDAnnotatedLambda A B bodies
+                                            left-proof right-proof)
+
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      (Pi D B) (Pi E C) T left-proof right-proof =
+    same-scoped D E
+      | Nothing →
+          compare-pi-domains-from fuel budget checkFuel kernel Γ valid
+            D E B C T left-proof right-proof
+      | Just refl →
+          native-sort checkFuel kernel Γ valid D
+            | Left _ → Left DefinitionWrongBinder
+            | Right (SortInKernel _ formed) →
+                let extended = KernelContextExtend valid formed
+                in native-sort checkFuel kernel (Extend Γ D) extended B
+                  | Left _ → Left DefinitionWrongBinder
+                  | Right (SortInKernel k typed-B) →
+                      check-native checkFuel kernel (Extend Γ D) extended C (U k)
+                        | Left _ → Left DefinitionWrongBinder
+                        | Right (NativeDone typed-C) →
+                            compare-native-from fuel budget checkFuel kernel
+                              (Extend Γ D) extended B C (U k) typed-B typed-C
+                              | Left err → Left (DefinitionCodomain err)
+                              | Right eq →
+                                  Right (KDFixedPiCodomain D B C eq
+                                    left-proof right-proof)
+
+
+  ;;; V. Neutral dependent projections reuse the same pair witness
+
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      (Proj field receiver) (Proj other target) A left-proof right-proof =
+    equal-nat field other
+      | Nothing → Left DefinitionRecordField
+      | Just refl →
+          synth-native checkFuel kernel Γ valid receiver
+            | Left err → Left (DefinitionLeftRejected err)
+            | Right (NativeInferred R typedReceiver) →
+                check-native checkFuel kernel Γ valid target R
+                  | Left err → Left (DefinitionRightRejected err)
+                  | Right (NativeDone typedTarget) →
+                      compare-native-from fuel budget checkFuel kernel Γ valid
+                        receiver target R typedReceiver typedTarget
+                        | Left err → Left (DefinitionRecordReceiver err)
+                        | Right same → Right (KDNamedProjection field same
+                            left-proof right-proof)
+
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      (First p) (First q) T left-proof right-proof =
+    synth-native checkFuel kernel Γ valid p
+      | Left _ → Left DefinitionNotASigma
+      | Right (NativeInferred (Sigma D B) typed-p) →
+          check-native checkFuel kernel Γ valid q (Sigma D B)
+            | Left _ → Left DefinitionNotASigma
+            | Right (NativeDone typed-q) →
+                compare-native-from fuel budget checkFuel kernel Γ valid
+                  p q (Sigma D B) typed-p typed-q
+                  | Left err → Left (DefinitionProjection err)
+                  | Right equal-p →
+                      Right (KDNeutralFirst D B equal-p left-proof right-proof)
+      | Right _ → Left DefinitionNotASigma
+
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      (Second p) (Second q) T left-proof right-proof =
+    synth-native checkFuel kernel Γ valid p
+      | Left _ → Left DefinitionNotASigma
+      | Right (NativeInferred (Sigma D B) typed-p) →
+          check-native checkFuel kernel Γ valid q (Sigma D B)
+            | Left _ → Left DefinitionNotASigma
+            | Right (NativeDone typed-q) →
+                compare-native-from fuel budget checkFuel kernel Γ valid
+                  p q (Sigma D B) typed-p typed-q
+                  | Left err → Left (DefinitionProjection err)
+                  | Right equal-p →
+                      Right (KDNeutralSecond D B equal-p left-proof right-proof)
+      | Right _ → Left DefinitionNotASigma
+
+  ;;; VI. Fixed-domain Σ congruence: the binder is a real dependency
+
+  | Comparing B and C underneath Σ(x : D) cannot be done in Γ.
+  | The original checked domain D extends Γ and both codomains must
+  | independently form types at exactly the same universe k.
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      (Sigma D B) (Sigma E C) (U ℓ) left-proof right-proof =
+    same-scoped D E
+      | Nothing → compare-sigma-domains-from fuel budget checkFuel
+          kernel Γ valid D E B C (U ℓ) left-proof right-proof
+      | Just refl →
+          native-sort checkFuel kernel Γ valid D
+            | Left _ → Left DefinitionSigmaDomain
+            | Right (SortInKernel _ formed) →
+                let extended = KernelContextExtend valid formed
+                in native-sort checkFuel kernel (Extend Γ D) extended B
+                  | Left _ → Left DefinitionSigmaDomain
+                  | Right (SortInKernel k typed-B) →
+                      check-native checkFuel kernel (Extend Γ D) extended C (U k)
+                        | Left _ → Left DefinitionSigmaDomain
+                        | Right (NativeDone typed-C) →
+                            compare-native-from fuel budget checkFuel
+                              kernel (Extend Γ D) extended B C (U k)
+                              typed-B typed-C
+                              | Left err → Left (DefinitionSigmaCodomain err)
+                              | Right equality →
+                                  Right (KDFixedSigmaCodomain D B C equality
+                                    left-proof right-proof)
+
+
+  ;;; VII. Dependent pair comparison: identity or genuine fibre transport
+
+  | Two introduction forms must carry the identical Σ annotation. Their
+  | first fields need NOT be syntactically equal: when x ≡ y : A, we
+  | construct B[x] ≡ B[y] from the formation of B under Γ,x:A.
+  |
+  | The checker then moves the second target field from B[y] to B[x]
+  | using KKernelConversion and compares both fields in that SAME fibre.
+  | This is precisely the dependency absent from the fixed-first rule.
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      (Pair x b (Sigma D B)) (Pair y c (Sigma E C))
+      (Sigma A F) left-proof right-proof =
+    same-scoped (Sigma D B) (Sigma A F)
+      | Nothing → Left DefinitionPairAnnotation
+      | Just refl →
+          same-scoped (Sigma E C) (Sigma A F)
+            | Nothing → Left DefinitionPairAnnotation
+            | Just refl →
+                same-scoped x y
+                  | Just refl →
+                      check-native checkFuel kernel Γ valid x A
+                        | Left _ → Left DefinitionPairFirst
+                        | Right (NativeDone _) →
+                            check-native checkFuel kernel Γ valid b
+                              (instantiate n F x)
+                              | Left _ → Left DefinitionPairFirst
+                              | Right (NativeDone typed-b) →
+                                  check-native checkFuel kernel Γ valid c
+                                    (instantiate n F x)
+                                    | Left _ → Left DefinitionPairFirst
+                                    | Right (NativeDone typed-c) →
+                                        compare-native-from fuel budget checkFuel
+                                          kernel Γ valid b c (instantiate n F x)
+                                          typed-b typed-c
+                                          | Left err → Left (DefinitionPairSecond err)
+                                          | Right second →
+                                              Right (KDPairFixedFirst A F x second
+                                                left-proof right-proof)
+                  | Nothing →
+                      native-sort checkFuel kernel Γ valid A
+                        | Left _ → Left DefinitionPairFirst
+                        | Right (SortInKernel _ domain-formed) →
+                            check-native checkFuel kernel Γ valid x A
+                              | Left _ → Left DefinitionPairFirst
+                              | Right (NativeDone typed-x) →
+                                  check-native checkFuel kernel Γ valid y A
+                                    | Left _ → Left DefinitionPairFirst
+                                    | Right (NativeDone typed-y) →
+                                        compare-native-from fuel budget checkFuel
+                                          kernel Γ valid x y A typed-x typed-y
+                                          | Left err → Left (DefinitionPairFirstConversion err)
+                                          | Right equal-first →
+                                              check-native checkFuel kernel Γ valid b
+                                                (instantiate n F x)
+                                                | Left _ → Left DefinitionPairFirst
+                                                | Right (NativeDone typed-b) →
+                                                    check-native checkFuel kernel Γ valid c
+                                                      (instantiate n F y)
+                                                      | Left _ → Left DefinitionPairFirst
+                                                      | Right (NativeDone typed-c) →
+                                                          check-fibre-bridge checkFuel
+                                                            kernel Γ valid A F x y b c
+                                                            domain-formed typed-x typed-y
+                                                            equal-first typed-b typed-c
+                                                            | Left err → Left (DefinitionPairFibre err)
+                                                            | Right bridge →
+                                                                compare-native-from fuel budget checkFuel
+                                                                  kernel Γ valid b c (instantiate n F x)
+                                                                  (fibre-bridge-left bridge)
+                                                                  (fibre-bridge-right-in-left bridge)
+                                                                  | Left err → Left (DefinitionPairSecond err)
+                                                                  | Right same-second →
+                                                                      Right (KDPairTransportedFirst A F
+                                                                        x y bridge same-second
+                                                                        left-proof right-proof)
+
+
+  ;;; VIII. Identity endpoints at an identical, well-formed carrier
+
+  | Both endpoints are independently typed at D before constructing
+  | congruence of Equal D x y. No use is made of equality reflection.
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      (Equal D x y) (Equal E u v) (U ℓ) left-proof right-proof =
+    same-scoped D E
+      | Nothing → Left DefinitionIdentityCarrier
+      | Just refl →
+          native-sort checkFuel kernel Γ valid D
+            | Left _ → Left DefinitionIdentityCarrier
+            | Right (SortInKernel _ _) →
+                check-native checkFuel kernel Γ valid x D
+                  | Left _ → Left DefinitionIdentityCarrier
+                  | Right (NativeDone typed-x) →
+                      check-native checkFuel kernel Γ valid u D
+                        | Left _ → Left DefinitionIdentityCarrier
+                        | Right (NativeDone typed-u) →
+                            check-native checkFuel kernel Γ valid y D
+                              | Left _ → Left DefinitionIdentityCarrier
+                              | Right (NativeDone typed-y) →
+                                  check-native checkFuel kernel Γ valid v D
+                                    | Left _ → Left DefinitionIdentityCarrier
+                                    | Right (NativeDone typed-v) →
+                                        compare-native-from fuel budget checkFuel
+                                          kernel Γ valid x u D typed-x typed-u
+                                          | Left err → Left (DefinitionIdentityLeft err)
+                                          | Right first →
+                                              compare-native-from fuel budget checkFuel
+                                                kernel Γ valid y v D typed-y typed-v
+                                                | Left err → Left (DefinitionIdentityRight err)
+                                                | Right second →
+                                                    Right (KDIdentityFixedCarrier D
+                                                      first second left-proof right-proof)
+
+
+  ;;; IX. Refl congruence is not proof irrelevance
+
+  | The caller's common type T has been checked on both sides; the
+  | reflected arguments still have to compare at the same carrier.
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      (Refl D x) (Refl E y) T left-proof right-proof =
+    same-scoped D E
+      | Nothing → Left DefinitionIdentityCarrier
+      | Just refl →
+          native-sort checkFuel kernel Γ valid D
+            | Left _ → Left DefinitionIdentityCarrier
+            | Right (SortInKernel _ _) →
+                check-native checkFuel kernel Γ valid x D
+                  | Left _ → Left DefinitionIdentityCarrier
+                  | Right (NativeDone typed-x) →
+                      check-native checkFuel kernel Γ valid y D
+                        | Left _ → Left DefinitionIdentityCarrier
+                        | Right (NativeDone typed-y) →
+                            compare-native-from fuel budget checkFuel
+                              kernel Γ valid x y D typed-x typed-y
+                              | Left err → Left (DefinitionReflexivity err)
+                              | Right same →
+                                  Right (KDReflFixedCarrier D same
+                                    left-proof right-proof)
+
+  ;;; X. Ascriptions compare their contents under the checked annotation
+
+  | The annotation is inert for computation, but its type must agree
+  | with the demanded type and with the other original annotation.
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      (Ascribe t D) (Ascribe u E) A left-proof right-proof =
+    same-scoped D E
+      | Nothing → Left DefinitionAnnotationMismatch
+      | Just refl →
+          same-scoped D A
+            | Nothing → Left DefinitionAnnotationMismatch
+            | Just refl →
+                check-native checkFuel kernel Γ valid t A
+                  | Left _ → Left DefinitionAnnotationMismatch
+                  | Right (NativeDone typed-t) →
+                      check-native checkFuel kernel Γ valid u A
+                        | Left _ → Left DefinitionAnnotationMismatch
+                        | Right (NativeDone typed-u) →
+                            compare-native-from fuel budget checkFuel
+                              kernel Γ valid t u A typed-t typed-u
+                              | Left err → Left (DefinitionAnnotationBody err)
+                              | Right same → Right (KDAscription A same
+                                  left-proof right-proof)
+
+  compare-neutral-from (S fuel) budget checkFuel kernel Γ valid
+      _ _ _ _ _ = Left DefinitionNoCommonHead
+
+
+  ;;; XI. Converted Pi domains recurse inside the original bounded checker
+
+  | Keep this helper mutual: importing the standalone Pi checker would
+  | import this converter back through domain-bridge replay.
+  compare-pi-domains-from : (fuel budget checkFuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (D E : Term n) →
+    (B C : Term (S n)) → (T : Term n) →
+    KernelHasType kernel Γ (Pi D B) T →
+    KernelHasType kernel Γ (Pi E C) T →
+    Either DefinitionError
+      (KernelDefinitionalEquality kernel Γ (Pi D B) (Pi E C) T)
+  compare-pi-domains-from Z _ _ _ _ _ _ _ _ _ _ _ _ =
+    Left DefinitionFuelExhausted
+  compare-pi-domains-from (S fuel) budget checkFuel kernel Γ valid
+      D E B C T left-proof right-proof =
+    native-sort checkFuel kernel Γ valid D
+      | Left err → Left (DefinitionLeftRejected err)
+      | Right (SortInKernel ℓ formed-D) →
+          check-native checkFuel kernel Γ valid E (U ℓ)
+            | Left err → Left (DefinitionRightRejected err)
+            | Right (NativeDone formed-E) →
+                compare-native-from fuel budget checkFuel kernel Γ valid
+                  D E (U ℓ) formed-D formed-E
+                  | Left err → Left (DefinitionPiDomain err)
+                  | Right domains →
+                      let extended = KernelContextExtend valid formed-D
+                      in native-sort checkFuel kernel (Extend Γ D) extended B
+                        | Left err → Left (DefinitionLeftRejected err)
+                        | Right (SortInKernel k typed-B) →
+                            check-pi-context-transport checkFuel kernel Γ D E C k
+                              | Left err → Left (DefinitionPiTransport err)
+                              | Right transport →
+                                  compare-native-from fuel budget checkFuel kernel
+                                    (Extend Γ D) extended B C (U k) typed-B
+                                    (pi-context-common transport)
+                                    | Left err → Left (DefinitionCodomain err)
+                                    | Right codomains →
+                                        Right (KDConvertedPi D E B C ℓ k
+                                          domains transport codomains
+                                          left-proof right-proof)
+
+
+  | Σ uses the same finite common-context search, with original Σ endpoints.
+  compare-sigma-domains-from : (fuel budget checkFuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (D E : Term n) →
+    (B C : Term (S n)) → (T : Term n) →
+    KernelHasType kernel Γ (Sigma D B) T →
+    KernelHasType kernel Γ (Sigma E C) T →
+    Either DefinitionError
+      (KernelDefinitionalEquality kernel Γ (Sigma D B) (Sigma E C) T)
+  compare-sigma-domains-from Z _ _ _ _ _ _ _ _ _ _ _ _ =
+    Left DefinitionFuelExhausted
+  compare-sigma-domains-from (S fuel) budget checkFuel kernel Γ valid
+      D E B C T left-proof right-proof =
+    native-sort checkFuel kernel Γ valid D
+      | Left err → Left (DefinitionLeftRejected err)
+      | Right (SortInKernel ℓ formed-D) →
+          check-native checkFuel kernel Γ valid E (U ℓ)
+            | Left err → Left (DefinitionRightRejected err)
+            | Right (NativeDone formed-E) →
+                compare-native-from fuel budget checkFuel kernel Γ valid
+                  D E (U ℓ) formed-D formed-E
+                  | Left err → Left (DefinitionSigmaDomainComparison err)
+                  | Right domains →
+                      let extended = KernelContextExtend valid formed-D
+                      in native-sort checkFuel kernel (Extend Γ D) extended B
+                        | Left err → Left (DefinitionLeftRejected err)
+                        | Right (SortInKernel k typed-B) →
+                            check-pi-context-transport checkFuel kernel Γ D E C k
+                              | Left err → Left (DefinitionSigmaTransport err)
+                              | Right transport →
+                                  compare-native-from fuel budget checkFuel kernel
+                                    (Extend Γ D) extended B C (U k) typed-B
+                                    (pi-context-common transport)
+                                    | Left err → Left (DefinitionSigmaCodomain err)
+                                    | Right codomains →
+                                        Right (KDConvertedSigma D E B C ℓ k
+                                          domains transport codomains
+                                          left-proof right-proof)
+
+
+  ;;; XII. Annotated lambda domains compare to one checked expected domain
+
+  compare-lambda-domains-from : (fuel budget checkFuel : Nat) →
+    (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+    KernelValidContext kernel Γ → (D E A : Term n) →
+    (body other B : Term (S n)) →
+    KernelHasType kernel Γ (Lam D body) (Pi A B) →
+    KernelHasType kernel Γ (Lam E other) (Pi A B) →
+    Either DefinitionError
+      (KernelDefinitionalEquality kernel Γ (Lam D body) (Lam E other) (Pi A B))
+  compare-lambda-domains-from Z _ _ _ _ _ _ _ _ _ _ _ _ _ =
+    Left DefinitionFuelExhausted
+  compare-lambda-domains-from (S fuel) budget checkFuel kernel Γ valid
+      D E A body other B left-proof right-proof =
+    native-sort checkFuel kernel Γ valid A
+      | Left _ → Left DefinitionWrongBinder
+      | Right (SortInKernel ℓ formed-A) →
+          check-native checkFuel kernel Γ valid D (U ℓ)
+            | Left err → Left (DefinitionLeftRejected err)
+            | Right (NativeDone formed-D) →
+                check-native checkFuel kernel Γ valid E (U ℓ)
+                  | Left err → Left (DefinitionRightRejected err)
+                  | Right (NativeDone formed-E) →
+                      compare-native-from fuel budget checkFuel kernel Γ valid
+                        D A (U ℓ) formed-D formed-A
+                        | Left err → Left (DefinitionLambdaDomain err)
+                        | Right leftDomain →
+                            compare-native-from fuel budget checkFuel kernel Γ valid
+                              E A (U ℓ) formed-E formed-A
+                              | Left err → Left (DefinitionLambdaDomain err)
+                              | Right rightDomain →
+                                  let extended = KernelContextExtend valid formed-A
+                                  in native-sort checkFuel kernel (Extend Γ A) extended B
+                                    | Left _ → Left DefinitionWrongBinder
+                                    | Right (SortInKernel k _) →
+                                        check-lambda-body-transport checkFuel kernel Γ
+                                          D A body B k
+                                          | Left err → Left (DefinitionLambdaTransport err)
+                                          | Right leftBody →
+                                              check-lambda-body-transport checkFuel kernel Γ
+                                                E A other B k
+                                                | Left err → Left (DefinitionLambdaTransport err)
+                                                | Right rightBody →
+                                                    compare-native-from fuel budget checkFuel kernel
+                                                      (Extend Γ A) extended body other B
+                                                      (lambda-body-common leftBody)
+                                                      (lambda-body-common rightBody)
+                                                      | Left err → Left (DefinitionBody err)
+                                                      | Right bodies →
+                                                          Right (KDConvertedLambda D E A
+                                                            body other B ℓ k
+                                                            leftDomain rightDomain
+                                                            leftBody rightBody bodies
+                                                            left-proof right-proof)
+
+
+;;; VI. Atomic public interface; untyped equality cannot satisfy a goal
+
+check-kernel-definitional : (fuel budget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (left right A : Term n) →
+  Either DefinitionError (CheckedKernelDefinition kernel Γ left right A)
+check-kernel-definitional Z _ _ _ _ _ _ _ = Left DefinitionFuelExhausted
+check-kernel-definitional (S fuel) budget checkFuel kernel Γ left right A =
+  check-native-context checkFuel kernel Γ
+    | Left err → Left (DefinitionContextRejected err)
+    | Right valid →
+        check-native checkFuel kernel Γ valid left A
+          | Left err → Left (DefinitionLeftRejected err)
+          | Right (NativeDone typed-left) →
+              check-native checkFuel kernel Γ valid right A
+                | Left err → Left (DefinitionRightRejected err)
+                | Right (NativeDone typed-right) →
+                    compare-native-from fuel budget checkFuel kernel Γ valid
+                      left right A typed-left typed-right
+                      | Left err → Left err
+                      | Right witness → Right (DefinitionAccepted witness)
+
+
+;;; VII. The diagnostic surface is not a derivation constructor
+
+data KernelDefinitionReport :: Set
+  DefinitionAcceptedReport : KernelDefinitionReport
+  DefinitionRejectedReport : DefinitionError → KernelDefinitionReport
+
+inspect-definition : (fuel budget checkFuel : Nat) →
+  (kernel : KernelSignature Σ keys) → (Γ : Context n) →
+  (left right A : Term n) → KernelDefinitionReport
+inspect-definition fuel budget checkFuel kernel Γ left right A =
+  check-kernel-definitional fuel budget checkFuel kernel Γ left right A
+    | Left err → DefinitionRejectedReport err
+    | Right _ → DefinitionAcceptedReport

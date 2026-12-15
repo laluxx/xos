@@ -1,0 +1,233 @@
+;;; Provenance.mon --- Independent source → ELF call-edge and ABI ledger
+:author Laluxx
+:version 0.21.0
+:keywords compiler ELF relocation nominal identity translation-validation
+
+;;; Commentary:
+|
+| An x86 rel32 field is not merely four bytes: it denotes a call to one
+| specific original source global. This module reconstructs a ledger from
+| every original RuntimeHIR HCall and every installed relocation in the
+| finished image. Provider identity, ABI, displacement, code bounds and
+| multiplicity are independently checked; no name-only symbol linking.
+|
+| Linker's relocation proof obligations differ from source reduction proof
+| obligations. The ledger audits installed *static edges* and cannot infer
+| that a generated machine instruction simulates its RuntimeHIR operation.
+
+;;; Code:
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Bootstrap.Interface
+import Compiler.Bootstrap.ObjectLink
+import Compiler.Bootstrap.Link.Model
+import Compiler.Bootstrap.Link.Layout
+import Compiler.Bootstrap.Link.Relocate
+import Compiler.Bootstrap.Link.Readback
+import Compiler.Bootstrap.CoreText.Word.Model
+import Compiler.Bootstrap.CoreText.Word.Executable.Model
+import Compiler.Bootstrap.CoreText.Word.Executable.Layout
+
+module Compiler.Bootstrap.CoreText.Word.Executable.Provenance where
+
+
+;;; I. A call edge is justified by the original checked source function
+
+source-global-id : String → List UnitWordFunction → Maybe Nat
+source-global-id _ [] = Nothing
+source-global-id requested (first ∷ rest) =
+  if primStringEquality requested
+       (runtime-owner (UnitWordFunction.runtime-function first))
+  then Just (UnitWordFunction.source-global-id first)
+  else source-global-id requested rest
+
+find-source-runtime : String → List UnitWordFunction → Maybe RuntimeFunction
+find-source-runtime requested sources =
+  lookup-original-function requested sources
+    | Nothing = Nothing
+    | Just found = Just (UnitWordFunction.runtime-function found)
+
+source-provider-contract : RuntimeFunction → String →
+  List UnitWordFunction → Bool
+source-provider-contract caller callee originals =
+  find-runtime-foreign callee (runtime-foreigns caller)
+    | Nothing = False
+    | Just foreign =
+        find-source-runtime callee originals
+          | Nothing = False
+          | Just provider = provider-matches? provider foreign
+
+
+;;; II. Relocation fields must still be exactly the source-directed calls
+
+installed-call-site : LinkUnit → List LinkUnit → List UnitWordFunction →
+  ByteVector → ExternalRelocation → Either UnitExecutableError UnitCallSite
+installed-call-site caller all sources text
+  (ReferenceAt field callee PLTRelative32 addend) =
+  let name = positioned-name caller in
+  if not (addend == negsuc 3)
+  then Left (ExecutableABIChanged name callee)
+  else lookup-original-function name sources
+    | Nothing = Left (ExecutableMissingFunction name)
+    | Just source =
+        if not (source-provider-contract
+                  (UnitWordFunction.runtime-function source) callee sources)
+        then Left (ExecutableABIChanged name callee)
+        else lookup-target-offset callee all
+          | Nothing = Left (ExecutableMissingFunction callee)
+          | Just target =
+              let place = positioned-offset caller + field in
+              if not (linked-call-correct? caller all text
+                         (ReferenceAt field callee PLTRelative32 addend))
+              then Left (ExecutableCodeChanged name)
+              else read-signed32-at place text
+                | Nothing = Left (ExecutableCodeChanged name)
+                | Just displacement =
+                    if not (displacement == call-displacement target place)
+                    then Left (ExecutableCodeChanged name)
+                    else find-source-runtime callee sources
+                      | Nothing = Left (ExecutableMissingFunction callee)
+                      | Just provider = Right
+                          (InstalledUnitCall name callee
+                            (UnitWordFunction.source-global-id source)
+                            place displacement
+                            (length (runtime-parameters provider)))
+installed-call-site caller _ _ _ _ =
+  Left (ExecutableABIChanged (positioned-name caller) "relocation-kind")
+
+
+;;; III. Every relocated call is consumed once, in the installed code order
+
+installed-unit-call-sites : LinkUnit → List LinkUnit →
+  List UnitWordFunction → ByteVector → List ExternalRelocation →
+  Either UnitExecutableError (List UnitCallSite)
+installed-unit-call-sites _ _ _ _ [] = Right []
+installed-unit-call-sites caller all sources text (first ∷ rest) =
+  installed-call-site caller all sources text first
+    | Left error = Left error
+    | Right accepted =
+        installed-unit-call-sites caller all sources text rest
+          | Left error = Left error
+          | Right remaining = Right (accepted ∷ remaining)
+
+all-unit-call-sites : List LinkUnit → List LinkUnit →
+  List UnitWordFunction → ByteVector →
+  Either UnitExecutableError (List UnitCallSite)
+all-unit-call-sites [] _ _ _ = Right []
+all-unit-call-sites (first ∷ rest) all sources text =
+  installed-unit-call-sites first all sources text
+    (positioned-relocations first)
+    | Left error = Left error
+    | Right current =
+        all-unit-call-sites rest all sources text
+          | Left error = Left error
+          | Right remaining = Right (current ++ remaining)
+
+
+;;; IV. Compare every source HCall, not just the total number of calls
+
+calls-for-owner : String → List UnitCallSite → List String
+calls-for-owner _ [] = []
+calls-for-owner owner (first ∷ rest) =
+  if primStringEquality owner (UnitCallSite.caller-symbol first)
+  then UnitCallSite.callee-symbol first ∷ calls-for-owner owner rest
+  else calls-for-owner owner rest
+
+source-edge-multiset? : RuntimeFunction → List UnitCallSite → Bool
+source-edge-multiset? source all =
+  same-call-multiset (source-function-calls source)
+    (calls-for-owner (runtime-owner source) all)
+
+all-source-edge-multisets? : List UnitWordFunction →
+  List UnitCallSite → Bool
+all-source-edge-multisets? [] _ = True
+all-source-edge-multisets? (first ∷ rest) edges =
+  source-edge-multiset? (UnitWordFunction.runtime-function first) edges and
+  all-source-edge-multisets? rest edges
+
+source-call-total : List UnitWordFunction → Nat
+source-call-total [] = 0
+source-call-total (first ∷ rest) =
+  length (source-function-calls (UnitWordFunction.runtime-function first)) +
+  source-call-total rest
+
+
+;;; V. Reconstruct symbol identity independently of the linker's graph
+
+unique-source-identity? : Nat → List UnitWordFunction → Bool
+unique-source-identity? _ [] = True
+unique-source-identity? expected (first ∷ rest) =
+  UnitWordFunction.source-global-id first == expected and
+  unique-source-identity? (S expected) rest
+
+source-exists-in-image? : String → List LinkUnit → Bool
+source-exists-in-image? name units =
+  lookup-link-unit name units
+    | Nothing = False
+    | Just _ = True
+
+all-originals-installed? : List UnitWordFunction → List LinkUnit → Bool
+all-originals-installed? [] _ = True
+all-originals-installed? (first ∷ rest) installed =
+  source-exists-in-image?
+    (runtime-owner (UnitWordFunction.runtime-function first)) installed and
+  all-originals-installed? rest installed
+
+
+;;; VI. Publication readback covers the bytes, static edges, and manifests
+
+replay-unit-image-provenance : UnitWordProgram → ExecutableReadback →
+  Either UnitExecutableError (List UnitCallSite)
+replay-unit-image-provenance original (ReadbackAccepted candidate) =
+  verify-executable-image candidate
+    | Left error = Left (ExecutableImageRejected error)
+    | Right _ =
+        let sources = UnitWordProgram.source-functions original in
+        let layout = executable-layout candidate in
+        let units = layout-units layout in
+        let text = executable-text candidate in
+        if not (length sources == length units and
+                unique-source-identity? 1 sources and
+                all-originals-installed? sources units and
+                all-positioned-source-units? units sources)
+        then Left (ExecutableWrongSource "installed-source-inventory")
+        else all-unit-call-sites units units sources text
+          | Left error = Left error
+          | Right edges =
+              if not (source-call-total sources == length edges and
+                      all-source-edge-multisets? sources edges)
+              then Left (ExecutableCallLedgerMismatch "original-hcalls")
+              else Right edges
+
+
+;;; VII. A footprint is metadata reconstructed from final accepted bytes
+
+footprint-unit-image : UnitWordProgram → ExecutableReadback →
+  Either UnitExecutableError UnitImageFootprint
+footprint-unit-image source accepted =
+  replay-unit-image-provenance source accepted
+    | Left error = Left error
+    | Right edges =
+        accepted
+          | ReadbackAccepted image =
+              Right (ImageFootprint (executable-owner image)
+                (length (UnitWordProgram.source-functions source))
+                (source-call-total (UnitWordProgram.source-functions source))
+                (length edges) (length (executable-text image))
+                (length (executable-bytes image)))
+
+
+;;; VIII. The installed-edge invariant is intentionally not execution-aware
+|
+| With a symbol name collision, altered call opcode, bad rel32, missing
+| provider, mismatched argument types or duplicated reference, this audit
+| rejects before exposing an ELF image. A source-level HCall is still not a
+| proof that the emitted machine sequence uses SysV registers correctly.

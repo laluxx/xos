@@ -1,0 +1,330 @@
+;;; Admission.mon --- Closed pure-scalar LabLang subset for native x86-64
+
+:author Laluxx
+:version 0.12.0
+:keywords CakeML lab_to_target call admission owner provenance ABI
+
+;;; Commentary:
+
+| This gate is independent of the instruction selector. A logical closure
+| may be erased only when it captures no values and was installed in the
+| unconditional entry prelude. Its owner identifier must resolve to exactly
+| one statically known code label. Such an owner has no runtime heap state.
+| It is unsound to erase arbitrary LSave or to treat a dynamic owner as a
+| direct x86 CALL; all cases not proved to satisfy this restriction fail.
+| The accepted source has no foreign imports, caller parameters, managed
+| pointers, external effects, or operations outside the selected word set.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.WordRecursive
+import Compiler.IR.StackRecursive
+import Compiler.IR.LabRecursive
+import Compiler.Pass.LabToX64.Frame
+import Compiler.X64.Object.Bytes
+
+module Compiler.Proof.LabToX64.Admission where
+
+
+;;; I. Owner manifests are proven to originate from a linear main prelude
+
+data NativeOwner :: Set
+  OwnerFor : Nat → Nat → NativeOwner
+
+
+native-owner-name : NativeOwner → Nat
+native-owner-name (OwnerFor owner _) = owner
+
+
+native-owner-label : NativeOwner → Nat
+native-owner-label (OwnerFor _ label) = label
+
+
+native-owner-lookup : Nat → List NativeOwner → Maybe Nat
+native-owner-lookup _ [] = Nothing
+native-owner-lookup owner (OwnerFor name label ∷ rest)
+  | nat-equal? owner name = Just label
+  | otherwise = native-owner-lookup owner rest
+
+
+native-owner-unique? : List NativeOwner → Bool
+native-owner-unique? [] = True
+native-owner-unique? (OwnerFor owner _ ∷ rest) =
+  native-owner-lookup owner rest
+    | Nothing = native-owner-unique? rest
+    | Just _ = False
+
+
+native-count-saves : List LabBlock → Nat
+native-count-saves [] = 0
+native-count-saves (LabBasic _ (LNext (LSave _ _ _) _) ∷ rest) =
+  S (native-count-saves rest)
+native-count-saves (_ ∷ rest) = native-count-saves rest
+
+
+native-owners-prefix : Nat → LabProgram → LabAddress →
+                       List NativeOwner → Maybe (List NativeOwner)
+native-owners-prefix Z _ _ _ = Nothing
+native-owners-prefix (S fuel) program at already =
+  lab-lookup program at
+    | Nothing = Nothing
+    | Just (LNext (LSave owner label []) next)
+      | lab-in-section? MainSection next =
+          native-owners-prefix fuel program next
+            (_++_ already [OwnerFor owner label])
+      | otherwise = Nothing
+    | Just (LNext (LSave _ _ _) _) = Nothing
+    | Just _ = Just already
+
+
+native-static-owners : LabProgram → Maybe (List NativeOwner)
+native-static-owners program =
+  native-owners-prefix (S (length (lab-main-blocks program)))
+    program (lab-main-entry program) []
+    | Nothing = Nothing
+    | Just owners
+      | not (native-owner-unique? owners) = Nothing
+      | not (nat-equal? (length owners)
+             (native-count-saves (lab-main-blocks program))) = Nothing
+      | otherwise = Just owners
+
+
+;;; II. Every parameter and binder must use canonical word slots
+
+native-scalar-type? : RuntimeType → Bool
+native-scalar-type? Signed64 = True
+native-scalar-type? Unsigned64 = True
+native-scalar-type? Boolean64 = True
+native-scalar-type? Pointer64 = False
+
+
+native-valid-formal? : WordFormal → Bool
+native-valid-formal? (WordFormalAt source slot representation) =
+  nat-equal? slot (word-parameter-slot source) and
+  native-slot-allowed? slot and native-scalar-type? representation
+
+
+native-valid-formals? : List WordFormal → Bool
+native-valid-formals? [] = True
+native-valid-formals? (head ∷ rest) =
+  native-valid-formal? head and native-valid-formals? rest
+
+
+native-valid-binder? : WordBinder → Bool
+native-valid-binder? (WordBoundAt source slot representation) =
+  nat-equal? slot (word-local-slot source) and
+  native-slot-allowed? slot and native-scalar-type? representation
+
+
+native-valid-atom? : WordAtom → Bool
+native-valid-atom? (WParameter source slot) =
+  nat-equal? slot (word-parameter-slot source) and
+  native-slot-allowed? slot
+native-valid-atom? (WLocal source slot) =
+  nat-equal? slot (word-local-slot source) and
+  native-slot-allowed? slot
+native-valid-atom? (WConstant constant) =
+  i64 constant
+    | Left _ = False
+    | Right _ = True
+
+
+native-valid-atoms? : List WordAtom → Bool
+native-valid-atoms? [] = True
+native-valid-atoms? (head ∷ rest) =
+  native-valid-atom? head and native-valid-atoms? rest
+
+
+native-supported-op? : Operation → Bool
+native-supported-op Copy = True
+native-supported-op Add = True
+native-supported-op Sub = True
+native-supported-op Mul = True
+native-supported-op Negate = True
+native-supported-op Equal = True
+native-supported-op Less = False
+native-supported-op BitAnd = True
+native-supported-op BitOr = True
+native-supported-op BitXor = True
+native-supported-op _ = False
+
+
+native-op-result-ok? : Operation → RuntimeType → Bool
+native-op-result-ok Equal Boolean64 = True
+native-op-result-ok Less Boolean64 = True
+native-op-result-ok Equal _ = False
+native-op-result-ok Less _ = False
+native-op-result-ok _ type = native-scalar-type? type
+
+
+native-valid-primitive? : StackInstruction → Bool
+native-valid-primitive? (SForeign _ _ _) = False
+native-valid-primitive? (SPrimitive binder operation args) =
+  native-valid-binder? binder and
+  native-supported-op? operation and
+  nat-equal? (length args) (operation-arity operation) and
+  native-op-result-ok? operation (word-binder-type binder) and
+  native-valid-atoms? args
+
+
+;;; III. Calls resolve to exact code labels without an allocated closure
+
+native-code-valid? : LabCode → Bool
+native-code-valid? code =
+  nat-equal? (length (lab-code-captures code)) 0 and
+  length (lab-code-arguments code) <= 6 and
+  native-scalar-type? (lab-code-result code) and
+  native-valid-formals? (lab-code-arguments code) and
+  native-code-frame-safe? code and
+  lab-in-section? (FunctionSection (lab-code-label code))
+    (lab-code-entry code)
+
+
+native-codes-valid? : List LabCode → Bool
+native-codes-valid? [] = True
+native-codes-valid? (head ∷ rest) =
+  native-code-valid? head and
+  not (native-code-label-member? (lab-code-label head) rest) and
+  native-codes-valid? rest
+
+
+native-code-label-member? : Nat → List LabCode → Bool
+native-code-label-member? _ [] = False
+native-code-label-member? label (head ∷ rest) =
+  nat-equal? label (lab-code-label head) or
+  native-code-label-member? label rest
+
+
+native-target-matches? : LabProgram → List NativeOwner → Nat → Nat →
+                         List WordAtom → Bool
+native-target-matches? program owners label owner args =
+  native-owner-lookup owner owners
+    | Nothing = False
+    | Just installed
+      | not (nat-equal? label installed) = False
+      | otherwise =
+          lab-find-code label (lab-program-code-table program)
+            | Nothing = False
+            | Just code =
+                nat-equal? (length args) (length (lab-code-arguments code))
+                  and native-valid-atoms? args
+
+
+native-call-valid? : LabProgram → List NativeOwner → WordBinder →
+                     Nat → Nat → List WordAtom → StackLayout → Bool
+native-call-valid? program owners binder label owner args layout =
+  lab-find-code label (lab-program-code-table program)
+    | Nothing = False
+    | Just code =
+        native-valid-binder? binder and
+        native-target-matches? program owners label owner args and
+        native-valid-layout? (stack-layout-locations layout) and
+        runtime-type=? (word-binder-type binder) (lab-code-result code)
+
+
+native-valid-layout? : List StackLocation → Bool
+native-valid-layout? [] = True
+native-valid-layout? (StackAt slot _ ∷ rest) =
+  native-slot-allowed? slot and native-valid-layout? rest
+
+
+native-action-valid? : LabProgram → List NativeOwner →
+                       LabSection → LabAction → Bool
+native-action-valid? _ owners MainSection (LSave owner code []) =
+  native-owner-lookup owner owners
+    | Nothing = False
+    | Just installed = nat-equal? installed code
+native-action-valid? _ _ _ (LSave _ _ _) = False
+native-action-valid? _ _ _ (LExecute instruction) =
+  native-valid-primitive? instruction
+native-action-valid? program owners _ (LCall binder label owner args layout) =
+  native-call-valid? program owners binder label owner args layout
+
+
+native-transfer-valid? : LabProgram → List NativeOwner → LabSection →
+                         LabTransfer → Bool
+native-transfer-valid? program owners section (LNext action next) =
+  lab-in-section? section next and
+  native-action-valid? program owners section action
+native-transfer-valid? _ _ section (LBranchZero atom yes no) =
+  native-valid-atom? atom and lab-in-section? section yes and
+  lab-in-section? section no
+native-transfer-valid? _ _ _ (LReturn atom) = native-valid-atom? atom
+native-transfer-valid? program owners _ (LTail label owner args) =
+  native-target-matches? program owners label owner args
+
+
+native-blocks-valid? : LabProgram → List NativeOwner → LabSection →
+                       List LabBlock → Bool
+native-blocks-valid? _ _ _ [] = True
+native-blocks-valid? program owners section (LabBasic address transfer ∷ rest) =
+  lab-in-section? section address and
+  native-transfer-valid? program owners section transfer and
+  native-blocks-valid? program owners section rest
+
+
+native-code-bodies-valid? : LabProgram → List NativeOwner →
+                            List LabCode → Bool
+native-code-bodies-valid? _ _ [] = True
+native-code-bodies-valid? program owners (code ∷ rest) =
+  native-blocks-valid? program owners
+    (FunctionSection (lab-code-label code)) (lab-code-blocks code) and
+  native-code-bodies-valid? program owners rest
+
+
+;;; IV. This is an admission decision, not evidence of semantic equivalence
+
+data NativeAdmissionFailure :: Set
+  UnsupportedMainArguments : NativeAdmissionFailure
+  UnsupportedForeignDeclarations : NativeAdmissionFailure
+  InvalidPhysicalFrames : NativeAdmissionFailure
+  InvalidNativeCodeTable : NativeAdmissionFailure
+  MissingStaticOwnerManifest : NativeAdmissionFailure
+  UnsupportedControlOrEffects : NativeAdmissionFailure
+
+
+data NativeAdmission :: Set
+  AdmittedPureLab : LabProgram → List NativeOwner → NativeAdmission
+
+
+native-admit : LabProgram → Either NativeAdmissionFailure NativeAdmission
+native-admit program
+  | not (nat-equal? (length (lab-program-parameters program)) 0) =
+      Left UnsupportedMainArguments
+  | not (native-no-foreigns? program) =
+      Left UnsupportedForeignDeclarations
+  | not (native-program-frame-safe? program) =
+      Left InvalidPhysicalFrames
+  | not (native-codes-valid? (lab-program-code-table program)) =
+      Left InvalidNativeCodeTable
+  | otherwise =
+      native-static-owners program
+        | Nothing = Left MissingStaticOwnerManifest
+        | Just owners
+          | not (native-blocks-valid? program owners MainSection
+                   (lab-main-blocks program)) =
+              Left UnsupportedControlOrEffects
+          | not (native-code-bodies-valid? program owners
+                   (lab-program-code-table program)) =
+              Left UnsupportedControlOrEffects
+          | otherwise = Right (AdmittedPureLab program owners)
+
+
+native-no-foreigns? : LabProgram → Bool
+native-no-foreigns? (LabModule _ _ foreigns result _ _ _) =
+  nat-equal? (length foreigns) 0 and native-scalar-type? result
+
+
+native-admission-accepts? : LabProgram → Bool
+native-admission-accepts? program =
+  native-admit program
+    | Left _ = False
+    | Right _ = True

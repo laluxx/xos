@@ -1,0 +1,407 @@
+;;; Evaluation.mon --- A concrete logical-stack target machine
+
+:author Laluxx
+:version 0.10.0
+:keywords CakeML stackSem word_to_stack frame restoration foreign traces
+
+;;; Commentary:
+
+| The StackLang interpreter is independent of the WordLang evaluator.
+| In particular, an ordinary call serializes live words into a dense
+| vector; the continuation stores no caller variable environment.
+| On return it reconstructs only the saved formals and locals. A wrong
+| layout therefore fails to restore a needed value and can change the
+| observable output. Foreign-call effects are accumulated in the callee
+| machine and threaded through the restored caller.
+|
+| The stack is still logical: offsets are word indices. Native RSP,
+| callee-save registers, spill slots, GC roots and return addresses are
+| excluded from the current theorem statement. The fuel bound also
+| prevents a finite test from certifying a diverging recursive program.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.WordRecursive
+import Compiler.IR.StackRecursive
+import Compiler.Proof.FirstOrder.Symbolic
+
+module Compiler.Proof.WordToStack.Evaluation where
+
+
+;;; I. Saved cells carry origin tags instead of relying on slot arithmetic
+
+data StackCell :: Set
+  StackFormalCell : Nat → Nat → SymbolicWord → StackCell
+  StackLocalCell : Nat → Nat → SymbolicWord → StackCell
+
+
+stack-cell-offset : StackCell → Nat
+stack-cell-offset (StackFormalCell _ offset _) = offset
+stack-cell-offset (StackLocalCell _ offset _) = offset
+
+
+stack-cell-word : StackCell → SymbolicWord
+stack-cell-word (StackFormalCell _ _ value) = value
+stack-cell-word (StackLocalCell _ _ value) = value
+
+
+stack-cell-is-formal? : StackCell → Bool
+stack-cell-is-formal? (StackFormalCell _ _ _) = True
+stack-cell-is-formal? (StackLocalCell _ _ _) = False
+
+
+stack-cell-formal : StackCell → List SymbolicFormal
+stack-cell-formal (StackFormalCell name _ value) = [ SymbolicParam name value ]
+stack-cell-formal (StackLocalCell _ _ _) = []
+
+
+stack-cell-local : StackCell → List SymbolicLocal
+stack-cell-local (StackFormalCell _ _ _) = []
+stack-cell-local (StackLocalCell name _ value) = [ SymbolicBind name value ]
+
+
+stack-cell-formals : List StackCell → List SymbolicFormal
+stack-cell-formals [] = []
+stack-cell-formals (cell ∷ rest) =
+  _++_ (stack-cell-formal cell) (stack-cell-formals rest)
+
+
+stack-cell-locals : List StackCell → List SymbolicLocal
+stack-cell-locals [] = []
+stack-cell-locals (cell ∷ rest) =
+  _++_ (stack-cell-local cell) (stack-cell-locals rest)
+
+
+stack-cell-value-at : Nat → List StackCell → Maybe SymbolicWord
+stack-cell-value-at _ [] = Nothing
+stack-cell-value-at offset (cell ∷ rest)
+  | nat-equal? offset (stack-cell-offset cell) =
+      Just (stack-cell-word cell)
+  | otherwise = stack-cell-value-at offset rest
+
+
+;;; II. Stack snapshot and explicit suspended call continuation
+
+data StackSnapshot :: Set
+  StackCaptured : Nat → Nat → List SymbolicWord → StackSnapshot
+
+
+data StackActivation :: Set
+  StackActive : (result : RuntimeType) → Nat → SymbolicMachine →
+                List StackStep → StackExit result → StackActivation
+
+
+data StackContinuation :: Set
+  StackResume : WordBinder → (result : RuntimeType) → Nat →
+                List StackStep → StackExit result → List StackCell →
+                List SymbolicEffect → Nat → StackContinuation
+
+
+data StackMachine :: Set
+  StackRunning : StackActivation → List StackContinuation →
+                 List StackSnapshot → Nat → StackMachine
+  StackHalted : SymbolicObservation → Nat → StackMachine
+
+
+stack-snapshot-owner : StackSnapshot → Nat
+stack-snapshot-owner (StackCaptured owner _ _) = owner
+
+
+stack-snapshot-code : StackSnapshot → Nat
+stack-snapshot-code (StackCaptured _ code _) = code
+
+
+stack-snapshot-values : StackSnapshot → List SymbolicWord
+stack-snapshot-values (StackCaptured _ _ values) = values
+
+
+stack-find-snapshot : Nat → List StackSnapshot → Maybe StackSnapshot
+stack-find-snapshot _ [] = Nothing
+stack-find-snapshot owner (snapshot ∷ rest)
+  | nat-equal? owner (stack-snapshot-owner snapshot) = Just snapshot
+  | otherwise = stack-find-snapshot owner rest
+
+
+stack-depth : List StackContinuation → Nat
+stack-depth [] = 0
+stack-depth (_ ∷ rest) = S (stack-depth rest)
+
+
+stack-maximum : Nat → Nat → Nat
+stack-maximum Z other = other
+stack-maximum n Z = n
+stack-maximum (S n) (S other) = S (stack-maximum n other)
+
+
+stack-input-parameters : List WordFormal → List SymbolicFormal
+stack-input-parameters [] = []
+stack-input-parameters (WordFormalAt name slot ty ∷ rest) =
+  SymbolicParam slot (SymbolicInput name) ∷ stack-input-parameters rest
+
+
+stack-initial-state : StackProgram → StackMachine
+stack-initial-state (SProgram _ params _ result _ main exit) =
+  StackRunning (StackActive result 0
+    (SymbolicAt (stack-input-parameters params) [] [] 0)
+    main exit) [] [] 0
+
+
+;;; III. Failure states do not silently invent missing frame contents
+
+data StackEvalFailure :: Set
+  StackMissingWord : Nat → StackEvalFailure
+  StackWrongOffset : Nat → StackEvalFailure
+  StackDuplicateOffset : Nat → StackEvalFailure
+  StackBadAtom : SymbolicError → StackEvalFailure
+  StackMissingCode : Nat → StackEvalFailure
+  StackMissingEnvironment : Nat → StackEvalFailure
+  StackDuplicateEnvironment : Nat → StackEvalFailure
+  StackEnvironmentCodeMismatch : Nat → StackEvalFailure
+  StackArgumentCountMismatch : Nat → StackEvalFailure
+  StackResultTypeMismatch : Nat → StackEvalFailure
+  StackIndeterminateBranch : StackEvalFailure
+  StackOutOfFuel : StackEvalFailure
+
+
+stack-lookup-formal-by-slot : Nat → List SymbolicFormal →
+                              Maybe SymbolicFormal
+stack-lookup-formal-by-slot _ [] = Nothing
+stack-lookup-formal-by-slot slot (formal ∷ rest)
+  | nat-equal? slot (formal-name formal) = Just formal
+  | otherwise = stack-lookup-formal-by-slot slot rest
+
+
+stack-lookup-local-by-slot : Nat → List SymbolicLocal →
+                             Maybe SymbolicLocal
+stack-lookup-local-by-slot _ [] = Nothing
+stack-lookup-local-by-slot slot (binding ∷ rest)
+  | nat-equal? slot (local-name binding) = Just binding
+  | otherwise = stack-lookup-local-by-slot slot rest
+
+
+stack-encode-cell : Nat → Nat → SymbolicMachine →
+                    Either StackEvalFailure StackCell
+stack-encode-cell slot offset machine =
+  stack-lookup-formal-by-slot slot (machine-formals machine)
+    | Just (SymbolicParam name value) =
+        Right (StackFormalCell name offset value)
+    | Nothing =
+        stack-lookup-local-by-slot slot (machine-locals machine)
+          | Just (SymbolicBind name value) =
+              Right (StackLocalCell name offset value)
+          | Nothing = Left (StackMissingWord slot)
+
+
+stack-encode-locations : List StackLocation → SymbolicMachine → Nat →
+                         Either StackEvalFailure (List StackCell)
+stack-encode-locations [] _ _ = Right []
+stack-encode-locations (StackAt word offset ∷ rest) machine next
+  | not (nat-equal? next offset) = Left (StackWrongOffset offset)
+  | otherwise =
+      stack-encode-cell word offset machine
+        | Left failure = Left failure
+        | Right cell =
+            stack-encode-locations rest machine (S next)
+              | Left failure = Left failure
+              | Right cells = Right (cell ∷ cells)
+
+
+stack-encode-frame : StackLayout → SymbolicMachine →
+                     Either StackEvalFailure (List StackCell)
+stack-encode-frame (StackSlots size places) machine
+  | not (nat-equal? size (length places)) = Left (StackWrongOffset size)
+  | otherwise = stack-encode-locations places machine 0
+
+
+stack-decoded-machine : List StackCell → List SymbolicEffect → Nat →
+                        SymbolicMachine
+stack-decoded-machine cells effects next =
+  SymbolicAt (stack-cell-formals cells) (stack-cell-locals cells)
+    effects next
+
+
+;;; IV. The operational target executes a reusable function code table
+
+stack-as-runtime-instruction : StackInstruction → RuntimeInstruction
+stack-as-runtime-instruction (SPrimitive binder op operands) =
+  HPrimitive (word-binder-to-runtime binder) op
+    (word-atoms-to-runtime operands)
+stack-as-runtime-instruction (SForeign binder symbol operands) =
+  HCall (word-binder-to-runtime binder) symbol
+    (word-atoms-to-runtime operands)
+
+
+stack-guard : SymbolicMachine → WordAtom → a → a →
+              Either StackEvalFailure a
+stack-guard machine atom yes no =
+  machine-atom machine (word-atom-to-runtime atom)
+    | Left failure = Left (StackBadAtom failure)
+    | Right (SymbolicLiteral (pos Z)) = Right yes
+    | Right (SymbolicLiteral (pos (S _))) = Right no
+    | Right (SymbolicLiteral (negsuc _)) = Right no
+    | Right _ = Left StackIndeterminateBranch
+
+
+stack-normalize-exit : SymbolicMachine → StackExit result →
+                       Either StackEvalFailure (StackExit result)
+stack-normalize-exit machine (SExitIfZero test yes no) =
+  stack-guard machine test yes no
+    | Left failure = Left failure
+    | Right branch = stack-normalize-exit machine branch
+stack-normalize-exit _ exit = Right exit
+
+
+stack-enter-function : StackProgram → Nat → Nat → List WordAtom →
+                       SymbolicMachine → List StackSnapshot →
+                       Either StackEvalFailure StackActivation
+stack-enter-function program label owner args caller heap =
+  stack-find-snapshot owner heap
+    | Nothing = Left (StackMissingEnvironment owner)
+    | Just saved
+      | not (nat-equal? label (stack-snapshot-code saved)) =
+          Left (StackEnvironmentCodeMismatch label)
+      | otherwise =
+          find-stack-code label (stack-program-code-table program)
+            | Nothing = Left (StackMissingCode label)
+            | Just (SCode _ _ captures parameters result steps exit)
+              | not (length args == length parameters) =
+                  Left (StackArgumentCountMismatch label)
+              | not (length captures == length (stack-snapshot-values saved)) =
+                  Left (StackArgumentCountMismatch label)
+              | otherwise =
+                  machine-atoms caller (word-atoms-to-runtime args)
+                    | Left failure = Left (StackBadAtom failure)
+                    | Right arguments =
+                        enter-symbolic-callee
+                          (word-formals-to-runtime (_++_ captures parameters))
+                          (_++_ (stack-snapshot-values saved) arguments) caller
+                          | Left failure = Left (StackBadAtom failure)
+                          | Right activated =
+                              Right (StackActive result label activated steps exit)
+
+
+;;; V. Return reconstructs caller locals only from stored stack cells
+
+stack-complete-return : SymbolicMachine → WordAtom →
+                        List StackContinuation → List StackSnapshot → Nat →
+                        Either StackEvalFailure StackMachine
+stack-complete-return machine atom [] _ peak =
+  observe-machine (word-atom-to-runtime atom) machine
+    | Left failure = Left (StackBadAtom failure)
+    | Right observation = Right (StackHalted observation peak)
+stack-complete-return machine atom
+  (StackResume binder result label steps exit cells effects next ∷ rest)
+  heap peak =
+  machine-atom machine (word-atom-to-runtime atom)
+    | Left failure = Left (StackBadAtom failure)
+    | Right value =
+        Right (StackRunning
+          (StackActive result label
+            (return-symbolic-callee (word-binder-to-runtime binder)
+              value (stack-decoded-machine cells effects next) machine)
+            steps exit)
+          rest heap peak)
+
+
+;;; VI. Small-step semantics with stack allocation only on normal calls
+
+stack-next : StackProgram → StackMachine →
+             Either StackEvalFailure StackMachine
+stack-next _ (StackHalted observation peak) =
+  Right (StackHalted observation peak)
+stack-next program (StackRunning
+  (StackActive result label machine (step ∷ rest) exit) stack heap peak) =
+  step
+    | SExecute instruction =
+        execute-symbolic-instruction
+          (stack-as-runtime-instruction instruction) machine
+          | Left failure = Left (StackBadAtom failure)
+          | Right updated = Right (StackRunning
+              (StackActive result label updated rest exit) stack heap peak)
+    | SSave owner code atoms =
+        stack-find-snapshot owner heap
+          | Just _ = Left (StackDuplicateEnvironment owner)
+          | Nothing =
+              machine-atoms machine (word-atoms-to-runtime atoms)
+                | Left failure = Left (StackBadAtom failure)
+                | Right values = Right (StackRunning
+                    (StackActive result label machine rest exit) stack
+                    (StackCaptured owner code values ∷ heap) peak)
+    | SIfZero test yes no =
+        stack-guard machine test yes no
+          | Left failure = Left failure
+          | Right selected = Right (StackRunning
+              (StackActive result label machine (_++_ selected rest) exit)
+              stack heap peak)
+    | SCall binder code owner args layout =
+        find-stack-code code (stack-program-code-table program)
+          | Nothing = Left (StackMissingCode code)
+          | Just callee
+            | not (runtime-type=? (word-binder-type binder)
+                     (stack-code-result callee)) =
+                Left (StackResultTypeMismatch code)
+            | otherwise =
+                stack-encode-frame layout machine
+                  | Left failure = Left failure
+                  | Right cells =
+                      stack-enter-function program code owner args machine heap
+                        | Left failure = Left failure
+                        | Right activated =
+                            Right (StackRunning activated
+                              (StackResume binder result label rest exit cells
+                                (machine-effects-reversed machine)
+                                (machine-next-event machine) ∷ stack)
+                              heap (stack-maximum peak (S (stack-depth stack))))
+stack-next program (StackRunning
+  (StackActive result _ machine [] exit) stack heap peak) =
+  stack-normalize-exit machine exit
+    | Left failure = Left failure
+    | Right (SReturn atom) =
+        stack-complete-return machine atom stack heap peak
+    | Right (STail code owner args) =
+        find-stack-code code (stack-program-code-table program)
+          | Nothing = Left (StackMissingCode code)
+          | Just target
+            | not (runtime-type=? result (stack-code-result target)) =
+                Left (StackResultTypeMismatch code)
+            | otherwise =
+                stack-enter-function program code owner args machine heap
+                  | Left failure = Left failure
+                  | Right activated =
+                      Right (StackRunning activated stack heap peak)
+    | Right (SExitIfZero _ _ _) = Left StackIndeterminateBranch
+
+
+;;; VII. Fuel exhaustion is an explicit non-success outcome
+
+stack-evaluate-state : Nat → StackProgram → StackMachine →
+                       Either StackEvalFailure StackMachine
+stack-evaluate-state _ _ (StackHalted result peak) =
+  Right (StackHalted result peak)
+stack-evaluate-state Z _ (StackRunning _ _ _ _) = Left StackOutOfFuel
+stack-evaluate-state (S fuel) program machine =
+  stack-next program machine
+    | Left failure = Left failure
+    | Right next = stack-evaluate-state fuel program next
+
+
+stack-evaluate : Nat → StackProgram → Either StackEvalFailure StackMachine
+stack-evaluate fuel program =
+  stack-evaluate-state fuel program (stack-initial-state program)
+
+
+stack-machine-observation : StackMachine → Maybe SymbolicObservation
+stack-machine-observation (StackHalted value _) = Just value
+stack-machine-observation (StackRunning _ _ _ _) = Nothing
+
+
+stack-machine-peak : StackMachine → Nat
+stack-machine-peak (StackHalted _ peak) = peak
+stack-machine-peak (StackRunning _ _ _ peak) = peak

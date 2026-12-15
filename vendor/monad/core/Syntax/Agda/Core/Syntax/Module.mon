@@ -1,0 +1,375 @@
+;;; Module.mon --- First-class modules as telescope-indexed mathematical objects
+
+:author Laluxx
+:version 0.1.0
+:keywords agda-core mutaform module-as-value telescope scope composition
+
+;;; Commentary:
+
+ A module is not a stringly typed collection nor an alternate parser AST.
+ It is a dependent telescope ending in declarations over the canonical
+ Term n, and can be instantiated by the SAME scoped substitution that
+ acts on expressions and dependent contexts. Source module syntax is its
+ presentation. Opening alters visible names, never declaration identities.
+
+ This representation is intentionally structural and total. Constructing
+ Module does not grant HasType or signature authority. A proof-relevant
+ module elaborator remains an implementation obligation; this module
+ supplies structural operations, not a checked module-admission judgment.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.Maybe
+import Builtin.List
+import Builtin.String
+import Data.Maybe
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.Substitute
+import Syntax.Agda.Core.Syntax.Parameters
+
+module Syntax.Agda.Core.Syntax.Module where
+
+
+;;; I. Namespaces and first-class declarations
+
+data Namespace :: Set
+  ObjectSpace      : Namespace
+  ModuleSpace      : Namespace
+  ConstructorSpace : Namespace
+  FieldSpace       : Namespace
+
+
+data Access :: Set
+  Public  : Access
+  Private : Access
+
+
+data Member :: Nat → Set
+  Value           : Nat → String → Term n → Term n → Access → Member n
+  Abstract        : Nat → String → Term n → Access → Member n
+  ConstructorName : Nat → String → Term n → Access → Member n
+  FieldName       : Nat → String → Term n → Access → Member n
+
+member-identity : Member n → Nat
+member-identity (Value id _ _ _ _) = id
+member-identity (Abstract id _ _ _) = id
+member-identity (ConstructorName id _ _ _) = id
+member-identity (FieldName id _ _ _) = id
+
+member-name : Member n → String
+member-name (Value _ name _ _ _) = name
+member-name (Abstract _ name _ _) = name
+member-name (ConstructorName _ name _ _) = name
+member-name (FieldName _ name _ _) = name
+
+member-type : Member n → Term n
+member-type (Value _ _ memberType _ _) = memberType
+member-type (Abstract _ _ memberType _) = memberType
+member-type (ConstructorName _ _ memberType _) = memberType
+member-type (FieldName _ _ memberType _) = memberType
+
+member-access : Member n → Access
+member-access (Value _ _ _ _ access) = access
+member-access (Abstract _ _ _ access) = access
+member-access (ConstructorName _ _ _ access) = access
+member-access (FieldName _ _ _ access) = access
+
+member-space : Member n → Namespace
+member-space (Value _ _ _ _ _) = ObjectSpace
+member-space (Abstract _ _ _ _) = ObjectSpace
+member-space (ConstructorName _ _ _ _) = ConstructorSpace
+member-space (FieldName _ _ _ _) = FieldSpace
+
+substitute-member : Sub n m → Member n → Member m
+substitute-member σ (Value id name memberType body access) =
+  Value id name (reindex σ memberType) (reindex σ body) access
+substitute-member σ (Abstract id name memberType access) =
+  Abstract id name (reindex σ memberType) access
+substitute-member σ (ConstructorName id name memberType access) =
+  ConstructorName id name (reindex σ memberType) access
+substitute-member σ (FieldName id name memberType access) =
+  FieldName id name (reindex σ memberType) access
+
+substitute-members : Sub n m → List (Member n) → List (Member m)
+substitute-members _ [] = []
+substitute-members σ (entry ∷ rest) =
+  substitute-member σ entry ∷ substitute-members σ rest
+
+
+;;; II. The module datatype IS the dependent source module form
+
+| A module with no parameters is a body; Bind introduces one dependent
+| parameter. No scope erasure is needed to partially instantiate Bind.
+| This allows a module to be passed as a value to another module operation.
+data Module :: Nat → Set
+  Body : Nat → String → List (Member n) → Module n
+  Bind : Parameter n → Module (S n) → Module n
+
+| A module may have zero, one or arbitrarily many dependent parameters.
+module-arity : Module n → Nat
+module-arity (Body _ _ _) = Z
+module-arity (Bind _ rest) = S (module-arity rest)
+
+module-identity : Module n → Nat
+module-identity (Body id _ _) = id
+module-identity (Bind _ rest) = module-identity rest
+
+module-name : Module n → Maybe String
+module-name (Body _ name _) = Just name
+module-name (Bind _ rest) = module-name rest
+
+| Capture-avoiding substitution descends through each module parameter.
+| The module is NOT flattened, and the original nominal identities persist.
+substitute-module : Sub n m → Module n → Module m
+substitute-module σ (Body id name declarations) =
+  Body id name (substitute-members σ declarations)
+substitute-module σ (Bind parameter rest) =
+  Bind (substitute-parameter σ parameter)
+       (substitute-module (lift σ) rest)
+
+| A partial application is just one binder elimination. A *checked* module
+| application additionally needs a proof of the parameter's dependent type.
+data ApplyError :: Set
+  NoRemainingParameter : ApplyError
+
+apply-one : (n : Nat) → Module n → Term n → Either ApplyError (Module n)
+apply-one n (Body _ _ _) _ = Left NoRemainingParameter
+apply-one n (Bind parameter rest) argument =
+  Right (substitute-module (single n argument) rest)
+
+| Total application of an explicit argument vector. Excess arguments fail;
+| missing arguments preserve a first-class partially instantiated Module.
+apply-many : (n : Nat) → Module n → List (Term n) →
+             Either ApplyError (Module n)
+apply-many n module [] = Right module
+apply-many n module (argument ∷ arguments) =
+  apply-many-result n arguments (apply-one n module argument)
+
+apply-many-result : (n : Nat) → List (Term n) →
+                    Either ApplyError (Module n) →
+                    Either ApplyError (Module n)
+apply-many-result _ _ (Left err) = Left err
+apply-many-result n arguments (Right residual) =
+  apply-many n residual arguments
+
+
+;;; III. Observable source presentations (distinct from proof authority)
+
+data QualifiedName :: Set
+  QName : List String → String → QualifiedName
+
+data Selector :: Set
+  AllNames : Selector
+  Only     : List String → Selector
+  Except   : List String → Selector
+
+data Rename :: Set
+  RenameName : Namespace → String → String → Rename
+
+data ExportView :: Set
+  View : Selector → List Rename → Access → ExportView
+
+
+data Presented :: Nat → Set
+  Present : String → Namespace → Nat → Term n → Access → Presented n
+
+presentation-origin : Presented n → Nat
+presentation-origin (Present _ _ id _ _) = id
+
+presentation-name : Presented n → String
+presentation-name (Present name _ _ _ _) = name
+
+presentation-space : Presented n → Namespace
+presentation-space (Present _ space _ _ _) = space
+
+presentation-type : Presented n → Term n
+presentation-type (Present _ _ _ presentedType _) = presentedType
+
+presentation-access : Presented n → Access
+presentation-access (Present _ _ _ _ access) = access
+
+present : Member n → Presented n
+present member =
+  Present (member-name member) (member-space member)
+          (member-identity member) (member-type member) (member-access member)
+
+same-space : Namespace → Namespace → Bool
+same-space ObjectSpace ObjectSpace = True
+same-space ModuleSpace ModuleSpace = True
+same-space ConstructorSpace ConstructorSpace = True
+same-space FieldSpace FieldSpace = True
+same-space _ _ = False
+
+contains-name : String → List String → Bool
+contains-name _ [] = False
+contains-name x (y ∷ ys) =
+  primStringEquality x y or contains-name x ys
+
+selected : Selector → String → Bool
+selected AllNames _ = True
+selected (Only names) name = contains-name name names
+selected (Except names) name = not (contains-name name names)
+
+rename-once : Rename → Presented n → Presented n
+rename-once (RenameName space old new) (Present name current id presentedType access) =
+  if same-space space current and primStringEquality old name
+     then Present new current id presentedType access
+     else Present name current id presentedType access
+
+rename-all : List Rename → Presented n → Presented n
+rename-all [] entry = entry
+rename-all (step ∷ steps) entry =
+  | A renaming acts on the ORIGINAL name. It is not an ordered rewrite
+  | system; hence (a to b; b to c) must not accidentally turn a into c.
+  rename-once step entry
+    | Present newName newSpace id shownType access →
+        if primStringEquality newName (presentation-name entry) then
+          rename-all steps entry
+        else Present newName newSpace id shownType access
+
+| The view only changes the presentation; it cannot choose a new global ID
+| or change a dependent type. Private declarations never escape by opening.
+| Agda's `using (x) renaming (y to z)` exposes BOTH x and z. Renaming
+| is independent of the using-selection, and is simultaneous.
+explicitly-renamed : List Rename → Namespace → String → Bool
+explicitly-renamed [] _ _ = False
+explicitly-renamed (step ∷ rest) expected name =
+  explicitly-renamed-entry step rest expected name
+
+explicitly-renamed-entry : Rename → List Rename → Namespace → String → Bool
+explicitly-renamed-entry (RenameName space old _) rest expected name =
+  if same-space space expected and primStringEquality old name
+     then True
+     else explicitly-renamed rest expected name
+
+view-member : ExportView → Member n → Maybe (Presented n)
+view-member (View selector names visibility) member =
+  view-member-access selector names visibility member (member-access member)
+
+view-member-access : Selector → List Rename → Access → Member n → Access →
+                     Maybe (Presented n)
+view-member-access _ _ _ _ Private = Nothing
+view-member-access selector names visibility member Public =
+  view-member-selection selector names visibility member
+    (or (selected selector (member-name member))
+        (explicitly-renamed names (member-space member) (member-name member)))
+
+view-member-selection : Selector → List Rename → Access → Member n → Bool →
+                        Maybe (Presented n)
+view-member-selection _ _ _ _ False = Nothing
+view-member-selection _ names visibility member True =
+  view-member-presentation names visibility (rename-all names (present member))
+
+view-member-presentation : List Rename → Access → Presented n →
+                          Maybe (Presented n)
+view-member-presentation _ visibility shown =
+  Just (Present (presentation-name shown)
+                (presentation-space shown)
+                (presentation-origin shown)
+                (presentation-type shown) visibility)
+
+view-members : ExportView → List (Member n) → List (Presented n)
+view-members _ [] = []
+view-members spec (entry ∷ rest) =
+  view-member spec entry
+    | Nothing → view-members spec rest
+    | Just candidate → candidate ∷ view-members spec rest
+
+
+data LookupResult :: Nat → Set
+  Absent    : LookupResult n
+  Unique    : Presented n → LookupResult n
+  Ambiguous : List (Presented n) → LookupResult n
+
+lookup-presented : Namespace → String → List (Presented n) → LookupResult n
+lookup-presented space name entries =
+  lookup-candidates space name entries []
+
+lookup-candidates : Namespace → String → List (Presented n) →
+                    List (Presented n) → LookupResult n
+lookup-candidates _ _ [] [] = Absent
+lookup-candidates _ _ [] [one] = Unique one
+lookup-candidates _ _ [] duplicates = Ambiguous duplicates
+lookup-candidates space name (entry ∷ rest) matches =
+  if same-space space (presentation-space entry) and
+     primStringEquality name (presentation-name entry)
+     then lookup-candidates space name rest (entry ∷ matches)
+     else lookup-candidates space name rest matches
+
+| Agda permits ambiguity to enter a scope. Only USE must reject it.
+| Qualified imports and openings can therefore be composed without an
+| arbitrary left-biased choice of a declaration.
+
+
+;;; IV. Typed scope diagnostics for simultaneous renaming
+
+data ViewError :: Set
+  RepeatedSource : Namespace → String → ViewError
+  RepeatedTarget : Namespace → String → ViewError
+
+same-rename-source : Rename → Rename → Bool
+same-rename-source (RenameName a source _) (RenameName b other _) =
+  same-space a b and primStringEquality source other
+
+same-rename-target : Rename → Rename → Bool
+same-rename-target (RenameName a _ target) (RenameName b _ other) =
+  same-space a b and primStringEquality target other
+
+check-renames : List Rename → Either ViewError (List Rename)
+check-renames [] = Right []
+check-renames (step ∷ rest) =
+  check-renames-result step rest (check-renames rest)
+
+check-renames-result : Rename → List Rename →
+                       Either ViewError (List Rename) →
+                       Either ViewError (List Rename)
+check-renames-result _ _ (Left err) = Left err
+check-renames-result step rest (Right checked) =
+  check-source-collision step checked (collision-source step checked)
+
+check-source-collision : Rename → List Rename → Maybe Rename →
+                         Either ViewError (List Rename)
+check-source-collision step checked Nothing =
+  check-target-collision step checked (collision-target step checked)
+check-source-collision _ _ (Just collision) =
+  source-collision-error collision
+
+source-collision-error : Rename → Either ViewError (List Rename)
+source-collision-error (RenameName space original _) =
+  Left (RepeatedSource space original)
+
+check-target-collision : Rename → List Rename → Maybe Rename →
+                         Either ViewError (List Rename)
+check-target-collision step checked Nothing = Right (step ∷ checked)
+check-target-collision _ _ (Just collision) =
+  target-collision-error collision
+
+target-collision-error : Rename → Either ViewError (List Rename)
+target-collision-error (RenameName space _ target) =
+  Left (RepeatedTarget space target)
+
+collision-source : Rename → List Rename → Maybe Rename
+collision-source _ [] = Nothing
+collision-source request (other ∷ rest) =
+  if same-rename-source request other then Just request
+  else collision-source request rest
+
+collision-target : Rename → List Rename → Maybe Rename
+collision-target _ [] = Nothing
+collision-target request (other ∷ rest) =
+  if same-rename-target request other then Just request
+  else collision-target request rest
+
+validate-view : ExportView → Either ViewError ExportView
+validate-view (View selector renames access) =
+  validate-view-result selector access (check-renames renames)
+
+validate-view-result : Selector → Access →
+                       Either ViewError (List Rename) →
+                       Either ViewError ExportView
+validate-view-result _ _ (Left err) = Left err
+validate-view-result selector access (Right checked) =
+  Right (View selector checked access)

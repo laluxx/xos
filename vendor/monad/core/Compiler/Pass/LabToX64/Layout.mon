@@ -1,0 +1,279 @@
+;;; Layout.mon --- Two-pass section placement and checked rel32 fixups
+
+:author Laluxx
+:version 0.12.0
+:keywords CakeML lab_to_target rel32 branch displacement relocations
+
+;;; Commentary:
+
+| A direct call is compiled to an E8 with an unresolved signed 32-bit
+| displacement. The first pass computes the exact size of every block
+| without patching it. The second pass patches all relative transfers
+| using target_offset - (displacement_site + 4). Every unresolved label,
+| signed overflow, repeated block and out-of-range patch is rejected.
+| No address is derived from the order of source labels; qualified labels
+| are resolved through the complete placement table.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.LabRecursive
+import Compiler.IR.NativeLab
+import Compiler.Pass.LabToX64.Frame
+import Compiler.Pass.LabToX64.Encode
+import Compiler.X64.Object.Bytes
+
+module Compiler.Pass.LabToX64.Layout where
+
+
+;;; I. Separate label placement from local machine encoding
+
+data NativeLayoutFailure :: Set
+  NativeSelectionFailure : NativeEncodeError → NativeLayoutFailure
+  MissingPlacedAddress : LabAddress → NativeLayoutFailure
+  RepeatedPlacedAddress : LabAddress → NativeLayoutFailure
+  RelativeOverflow : Nat → LabAddress → NativeLayoutFailure
+  NativePatchFailure : ByteError → NativeLayoutFailure
+  MalformedLinkSite : Nat → NativeLayoutFailure
+  NonzeroEntrypoint : Nat → NativeLayoutFailure
+
+
+native-move-entry-first : LabAddress → List LabBlock → List LabBlock
+native-move-entry-first entry blocks =
+  native-find-entry entry blocks
+    | Nothing = blocks
+    | Just first = first ∷ native-remove-entry entry blocks
+
+
+native-find-entry : LabAddress → List LabBlock → Maybe LabBlock
+native-find-entry _ [] = Nothing
+native-find-entry entry (block ∷ rest)
+  | lab-address-equal? entry (lab-block-address block) = Just block
+  | otherwise = native-find-entry entry rest
+
+
+native-remove-entry : LabAddress → List LabBlock → List LabBlock
+native-remove-entry _ [] = []
+native-remove-entry entry (block ∷ rest)
+  | lab-address-equal? entry (lab-block-address block) =
+      native-remove-entry entry rest
+  | otherwise = block ∷ native-remove-entry entry rest
+
+
+native-select-main : LabProgram →
+                     Either NativeLayoutFailure NativeSection
+native-select-main program =
+  native-compile-blocks program (lab-main-entry program)
+    (native-main-frame program) (lab-program-parameters program)
+    (native-move-entry-first (lab-main-entry program)
+      (lab-main-blocks program))
+    | Left failure = Left (NativeSelectionFailure failure)
+    | Right blocks =
+        Right (CompiledSection MainSection (lab-main-entry program)
+          (native-main-frame program) blocks)
+
+
+native-select-code : LabProgram → LabCode →
+                     Either NativeLayoutFailure NativeSection
+native-select-code program code =
+  native-compile-blocks program (lab-code-entry code)
+    (native-code-frame code)
+    (_++_ (lab-code-captures code) (lab-code-arguments code))
+    (native-move-entry-first (lab-code-entry code)
+      (lab-code-blocks code))
+    | Left failure = Left (NativeSelectionFailure failure)
+    | Right blocks =
+        Right (CompiledSection (FunctionSection (lab-code-label code))
+          (lab-code-entry code) (native-code-frame code) blocks)
+
+
+native-select-codes : LabProgram → List LabCode →
+                      Either NativeLayoutFailure (List NativeSection)
+native-select-codes _ [] = Right []
+native-select-codes program (code ∷ rest) =
+  native-select-code program code
+    | Left failure = Left failure
+    | Right selected =
+        native-select-codes program rest
+          | Left failure = Left failure
+          | Right tail = Right (selected ∷ tail)
+
+
+native-select-program : LabProgram →
+                        Either NativeLayoutFailure NativeProgram
+native-select-program program =
+  native-select-main program
+    | Left failure = Left failure
+    | Right main =
+        native-select-codes program (lab-program-code-table program)
+          | Left failure = Left failure
+          | Right functions =
+              Right (NativeModule "monad_entry" (main ∷ functions))
+
+
+;;; II. Machine positions accumulate exact emitted lengths
+
+native-position-member? : LabAddress → List NativePosition → Bool
+native-position-member? _ [] = False
+native-position-member? address (PlacedBlock at _ _ ∷ rest) =
+  lab-address-equal? address at or native-position-member? address rest
+
+
+native-place-blocks : Nat → List NativePosition → List NativeBlock →
+                      Either NativeLayoutFailure (List NativePosition)
+native-place-blocks _ positions [] = Right positions
+native-place-blocks start positions (block ∷ rest)
+  | native-position-member? (native-block-address block) positions =
+      Left (RepeatedPlacedAddress (native-block-address block))
+  | otherwise =
+      native-place-blocks
+        (start + fragment-length (native-block-fragment block))
+        (_++_ positions [PlacedBlock (native-block-address block) start
+           (fragment-length (native-block-fragment block))]) rest
+
+
+native-place-sections : Nat → List NativePosition → List NativeSection →
+                        Either NativeLayoutFailure (List NativePosition)
+native-place-sections _ positions [] = Right positions
+native-place-sections start positions (section ∷ rest) =
+  native-place-blocks start positions (native-section-blocks section)
+    | Left failure = Left failure
+    | Right placed =
+        native-place-sections (start + native-section-size section)
+          placed rest
+
+
+native-layout : NativeProgram →
+                Either NativeLayoutFailure (List NativePosition)
+native-layout program =
+  native-place-sections 0 [] (native-program-sections program)
+
+
+;;; III. Patch every displacement site, rejecting signed overflows
+
+native-patch-one : Nat → NativePosition → Link32 →
+                   List NativePosition → ByteVector →
+                   Either NativeLayoutFailure (ByteVector × NativePatch)
+native-patch-one start placement (LinkAt local target kind) positions bytes =
+  native-lookup-position target positions
+    | Nothing = Left (MissingPlacedAddress target)
+    | Just destination =
+        let site = start + local in
+        let delta = signed-difference destination (site + 4) in
+        i32 delta
+          | Left _ = Left (RelativeOverflow site target)
+          | Right _ =
+              patch-signed32 site delta bytes
+                | Left failure = Left (NativePatchFailure failure)
+                | Right patched =
+                    Right (patched , ResolvedLink site target destination kind)
+
+
+native-patch-links : Nat → NativePosition → List Link32 →
+                     List NativePosition → ByteVector →
+                     Either NativeLayoutFailure (ByteVector × List NativePatch)
+native-patch-links _ _ [] _ bytes = Right (bytes , [])
+native-patch-links start placement (head ∷ rest) positions bytes =
+  native-patch-one start placement head positions bytes
+    | Left failure = Left failure
+    | Right (patched , evidence) =
+        native-patch-links start placement rest positions patched
+          | Left failure = Left failure
+          | Right (complete , tail) = Right (complete , evidence ∷ tail)
+
+
+native-patch-block : NativeBlock → List NativePosition →
+                     ByteVector →
+                     Either NativeLayoutFailure (ByteVector × List NativePatch)
+native-patch-block block positions bytes =
+  native-lookup-position (native-block-address block) positions
+    | Nothing = Left (MissingPlacedAddress (native-block-address block))
+    | Just start =
+        native-patch-links start
+          (PlacedBlock (native-block-address block) start
+            (fragment-length (native-block-fragment block)))
+          (fragment-links (native-block-fragment block)) positions bytes
+
+
+native-patch-blocks : List NativeBlock → List NativePosition →
+                      ByteVector →
+                      Either NativeLayoutFailure (ByteVector × List NativePatch)
+native-patch-blocks [] _ bytes = Right (bytes , [])
+native-patch-blocks (block ∷ rest) positions bytes =
+  native-patch-block block positions bytes
+    | Left failure = Left failure
+    | Right (patched , first) =
+        native-patch-blocks rest positions patched
+          | Left failure = Left failure
+          | Right (final , further) = Right (final , _++_ first further)
+
+
+native-patch-sections : List NativeSection → List NativePosition →
+                        ByteVector →
+                        Either NativeLayoutFailure (ByteVector × List NativePatch)
+native-patch-sections [] _ bytes = Right (bytes , [])
+native-patch-sections (section ∷ rest) positions bytes =
+  native-patch-blocks (native-section-blocks section) positions bytes
+    | Left failure = Left failure
+    | Right (patched , first) =
+        native-patch-sections rest positions patched
+          | Left failure = Left failure
+          | Right (final , further) = Right (final , _++_ first further)
+
+
+;;; IV. Combine raw fragments in layout order, then install image
+
+native-raw-blocks : List NativeBlock → ByteVector
+native-raw-blocks [] = []
+native-raw-blocks (block ∷ rest) =
+  _++_ (fragment-bytes (native-block-fragment block))
+    (native-raw-blocks rest)
+
+
+native-raw-sections : List NativeSection → ByteVector
+native-raw-sections [] = []
+native-raw-sections (section ∷ rest) =
+  _++_ (native-raw-blocks (native-section-blocks section))
+    (native-raw-sections rest)
+
+
+native-install-program : NativeProgram →
+                         Either NativeLayoutFailure NativeImage
+native-install-program program =
+  native-layout program
+    | Left failure = Left failure
+    | Right positions =
+        native-lookup-position (LabAt MainSection 0) positions
+          | Just 0 = native-finish-image program positions
+          | Just offset = Left (NonzeroEntrypoint offset)
+          | Nothing =
+              native-first-main-entry (native-program-sections program)
+                | Nothing = Left (MissingPlacedAddress (LabAt MainSection 0))
+                | Just entry =
+                    native-lookup-position entry positions
+                      | Just 0 = native-finish-image program positions
+                      | Just offset = Left (NonzeroEntrypoint offset)
+                      | Nothing = Left (MissingPlacedAddress entry)
+
+
+native-first-main-entry : List NativeSection → Maybe LabAddress
+native-first-main-entry [] = Nothing
+native-first-main-entry (CompiledSection MainSection entry _ _ ∷ _) = Just entry
+native-first-main-entry (_ ∷ rest) = native-first-main-entry rest
+
+
+native-finish-image : NativeProgram → List NativePosition →
+                      Either NativeLayoutFailure NativeImage
+native-finish-image program positions =
+  native-patch-sections (native-program-sections program) positions
+    (native-raw-sections (native-program-sections program))
+    | Left failure = Left failure
+    | Right (bytes , patches) =
+        Right (InstalledImage (native-program-symbol program) bytes
+          positions patches)
