@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import signal
 
 from .backend import boot_vm, build, nix_command, state_dir, system_plan
 from .config import ROOT
@@ -237,6 +238,19 @@ def dispatch(args):
 
 
 def main(argv=None):
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        return _main(argv)
+    except KeyboardInterrupt:
+        print("\nXOS / interrupted", file=sys.stderr)
+        return 130
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
     args = parse_arguments(arguments)
     if args.command == "doctor" or (args.command == "run" and (args.build_profile or args.disks)):
