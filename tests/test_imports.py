@@ -17,7 +17,8 @@ class ImportTests(unittest.TestCase):
         for name in ["history", ".authinfo", "secrets.json", "token.json", "fish_variables",
                      "places.eld", "test.elc", "#init.el#", "init.el~", ".env",
                      "private.key", "cookies.sqlite", ".git/config", "elpa/package.el",
-                     ".terminal-python/bin/python", "__pycache__/test.pyc"]:
+                     ".terminal-python/bin/python", "__pycache__/test.pyc",
+                     "build/report.json", ".build/reports/check.xml", "dist/app.js", "CMakeFiles/generated.c"]:
             with self.subTest(name=name):
                 self.assertFalse(allowed_file(Path(name)))
 

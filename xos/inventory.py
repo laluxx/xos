@@ -12,7 +12,8 @@ GROUPS = ("hypr", "quickshell", "kitty", "emacs", "fish", "ghostty", "niri",
           "mpv", "fuzzel", "yazi", "btop", "cava", "gtk-3.0", "gtk-4.0", "qt6ct")
 SKIP_DIRS = {".git", ".cache", "cache", "__pycache__", "node_modules", "elpa",
              "eln-cache", "straight", "auto-save-list", "url", "request", "eshell",
-             "multisession", "transient", "luau-lsp", ".terminal-python", "venv", ".venv"}
+             "multisession", "transient", "luau-lsp", ".terminal-python", "venv", ".venv",
+             "build", ".build", "dist", "CMakeFiles"}
 EXTENSIONS = {".qml", ".js", ".mjs", ".cjs", ".py", ".sh", ".bash", ".fish", ".lua", ".fnl", ".c", ".h",
               ".el", ".scm", ".conf", ".ini", ".toml", ".json", ".yaml", ".yml",
               ".css", ".rasi", ".svg", ".png", ".webp", ".jpg", ".jpeg", ".glsl",
