@@ -17,6 +17,14 @@ class CommitPolicyTests(unittest.TestCase):
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, valid, result.stderr)
 
+    def test_hook_needs_only_bash_on_minimal_runners(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            message = Path(tmp)/'message'
+            message.write_text('fix(ci): run without optional host search tools\n\nValidation: portable regression passed\n')
+            result = subprocess.run(['/bin/bash', str(ROOT/'.githooks/commit-msg'), str(message)],
+                                    env={'PATH': tmp}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
