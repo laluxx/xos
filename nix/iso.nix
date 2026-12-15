@@ -27,10 +27,14 @@ in {
     description = "XOS live media readiness";
     wantedBy = [ (if manifest.desktop then "graphical.target" else "multi-user.target") ];
     after = map (name: "${name}.service") readyUnits;
+    requires = map (name: "${name}.service") readyUnits;
     serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
     script = ''
       for unit in ${lib.concatStringsSep " " readyUnits}; do
-        ${pkgs.systemd}/bin/systemctl is-active --quiet "$unit.service" || exit 1
+        ${pkgs.systemd}/bin/systemctl is-active --quiet "$unit.service" || {
+          echo "XOS / readiness failed: $unit.service" >&2
+          exit 1
+        }
       done
       test -r /etc/xos/dependencies.json || exit 1
       echo XOS_LIVE_READY_V1

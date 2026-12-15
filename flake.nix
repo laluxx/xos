@@ -74,6 +74,12 @@
         (lib.nameValuePair "playground-${id}" families.${id}.playground)
       ]) (builtins.attrNames families));
       checks.${system} = {
+        iso-service-policy = let
+          readiness = defaultFamily.iso.config.systemd.services.xos-live-ready;
+          activated = readiness.requires ++ readiness.wants;
+        in assert lib.assertMsg (builtins.all (unit: builtins.elem unit activated) readiness.after)
+          "XOS readiness must activate the services it checks, including D-Bus-activated services";
+          pkgs.writeText "xos-iso-service-policy" "checked services are explicit boot dependencies";
         container-smoke = pkgs.writeText "xos-container-smoke" "XOS pinned builder readiness";
         unit = pkgs.runCommand "xos-regressions" {
           nativeBuildInputs = [ pkgs.python3 pkgs.gnumake pkgs.nix ];
