@@ -81,6 +81,7 @@ def parser():
     tests = commands.add_parser("test", help="headless regression and Wayland integration tests")
     tests.add_argument("--pattern", default="test_*.py", help="unittest file pattern for a focused regression run")
     choices = tests.add_mutually_exclusive_group()
+    choices.add_argument("--runtime-package", action="store_true", help="execute the pinned packaged CLI against read-only source")
     choices.add_argument("--source-cache", action="store_true", help="verify actual locked ISO derivation identity under source changes")
     choices.add_argument("--unit", action="store_true", help="portable regression suite only")
     choices.add_argument("--web", action="store_true", help="native HTTP and headless browser profile regression")
@@ -114,6 +115,9 @@ def playground(local=False):
 
 
 def tests(args):
+    if args.runtime_package:
+        from .source_inputs import verify_runtime
+        return verify_runtime()
     if args.installer_ui:
         from .installer_test import run
         return run()

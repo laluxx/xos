@@ -115,6 +115,26 @@ def evaluate_drv(command, root, profile, system):
     return output
 
 
+def verify_runtime():
+    """Execute the actual packaged CLI against its read-only filtered source."""
+    from .backend import nix_command, selected_builder, selected_manifest
+    profile = selected_manifest()['profile']
+    command = nix_command()
+    if selected_builder() == 'container':
+        command[2:2] = ['--env', f'XOS_PROFILE={profile}']
+    command += ['run', '--no-update-lock-file', f'path:{ROOT}#default', '--']
+    for action in (['run', '--plan', '--json'], ['check', '--offline']):
+        result = subprocess.run(command+action, capture_output=True, text=True, timeout=600)
+        if result.returncode:
+            raise ValueError('Packaged runtime failed:\n'+result.stderr[-6000:]+'\n'+result.stdout[-3000:])
+        if action[0] == 'run':
+            data = json.loads(result.stdout)
+            if data.get('profile') != profile or data.get('host_changes') != []:
+                raise ValueError('Packaged CLI selected the wrong profile or reported host changes')
+        status_line('PASS', 'Packaged runtime: '+' '.join(action), 'actual pinned CLI in read-only Nix store')
+    return 0
+
+
 def verify_cache():
     """Compare actual locked derivation identities without realizing an ISO."""
     from .backend import nix_command, selected_builder, selected_manifest, state_dir
