@@ -41,7 +41,10 @@ def parser():
     actions.add_argument("--build-why", nargs=2, metavar=("OUTPUT", "DERIVATION"), help="explain a build-time dependency path")
     actions.add_argument("--build-timings", action="store_true", help="summarize observed build journal timings")
     actions.add_argument("--benchmark-plan", type=int, metavar="RUNS", help="measure repeated fresh read-only plan processes (1–20)")
+    actions.add_argument("--install-targets", action="store_true", help="read-only laptop disk suggestions")
+    actions.add_argument("--configure-installer", action="store_true", help="compile Monad installation policy")
     actions.add_argument("--ci-status", action="store_true", help="latest CI ID and gate result")
+    actions.add_argument("--install-demo", action="store_true", help="visible disposable live installation; no host disk")
     actions.add_argument("--build-profile", action="store_true", help="read the versioned build performance journal")
     actions.add_argument("--recipe-plan", choices=["minimal", "details"], help="compile and inspect an experimental Monad source recipe")
     actions.add_argument("--recipe-build", choices=["minimal", "details"], help="realize and check a pinned source recipe without installation")
@@ -86,6 +89,8 @@ def parser():
     choices.add_argument("--iso-uefi", action="store_true", help="boot the verified ISO with private OVMF firmware")
     choices.add_argument("--emacs", action="store_true", help="run the editor integration ERT suite")
     choices.add_argument("--docker", action="store_true", help="run the pinned Docker builder smoke test")
+    choices.add_argument("--installer-ui", action="store_true", help="headless installation island protocol test")
+    choices.add_argument("--installer-live", action="store_true", help="actual disposable installation retaining live desktop")
     choices.add_argument("--install-vm", action="store_true", help="install and reboot a fresh disposable BIOS VM")
     choices.add_argument("--vm", action="store_true", help="build the full NixOS boot regression")
     serve = commands.add_parser("serve", help="serve the Monad profile website locally")
@@ -109,6 +114,12 @@ def playground(local=False):
 
 
 def tests(args):
+    if args.installer_ui:
+        from .installer_test import run
+        return run()
+    if args.installer_live:
+        from .install_lab import run
+        return run("live")
     if args.source_cache:
         from .source_inputs import verify_cache
         return verify_cache()
@@ -163,6 +174,12 @@ def run(args):
     if args.ci_status:
         from .ci import status
         return status(args.json)
+    if args.install_targets or args.configure_installer:
+        from .installer import configure, report
+        return configure() if args.configure_installer else report(args.json)
+    if args.install_demo:
+        from .install_lab import run
+        return run("demo")
     if args.source_inputs:
         from .source_inputs import report
         return report(args.json)
@@ -290,7 +307,7 @@ def parse_arguments(argv=None):
     argument_parser = parser()
     args = argument_parser.parse_args(argv)
     if args.command == "run":
-        if args.json and not (args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.record_install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
+        if args.json and not (args.install_targets or args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.record_install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
             argument_parser.error("--json requires a read-only report action")
         if args.local and not args.playground:
             argument_parser.error("--local requires --playground")
@@ -348,7 +365,7 @@ def _main(argv=None):
         return dispatch(args)
     # The dashboard is idle until a choice is made. Each selected workflow
     # acquires its own guard instead of holding a shared lock while prompting.
-    if args.command == "run" and not mutates_workspace(arguments) and not (args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.build_preview or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
+    if args.command == "run" and not mutates_workspace(arguments) and not (args.install_targets or args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.build_preview or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
         return dispatch(args)
     from .runtime import workspace_guard
     try:
@@ -364,8 +381,8 @@ def mutates_workspace(arguments):
     if arguments[0] == "clean":
         return "--dry-run" not in arguments
     if arguments[0] == "test":
-        return bool({"--iso-boot", "--iso-uefi", "--install-vm"} & set(arguments[1:]))
+        return bool({"--iso-boot", "--iso-uefi", "--install-vm", "--installer-live"} & set(arguments[1:]))
     if arguments[0] != "run":
         return False
     flags = {arg.split("=", 1)[0] for arg in arguments[1:]}
-    return bool(flags & {"--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})
+    return bool(flags & {"--install-demo", "--configure-installer", "--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})

@@ -1,8 +1,18 @@
 # Guest-only script: called exclusively by the dedicated lab NixOS module.
 set -Eeuo pipefail
 step=preflight
-trap 'rc=$?; printf "XOS lab failed at %s (line %s, exit %s)\n" "$step" "$LINENO" "$rc" >&2; exit "$rc"' ERR
-progress() { step=$1; printf 'XOS lab stage: %s\n' "$step"; }
+completed=0
+trap 'rc=$?; xos-install-progress failed "$step" "$completed" 8 || true; printf "XOS lab failed at %s (line %s, exit %s)\n" "$step" "$LINENO" "$rc" >&2; exit "$rc"' ERR
+progress() {
+    step=$1
+    case "$step" in
+        partition) completed=1 ;; filesystem) completed=2 ;; mount) completed=3 ;;
+        realize-system) completed=4 ;; write-generation-evidence) completed=5 ;;
+        sync-and-unmount) completed=6 ;;
+    esac
+    xos-install-progress installing "$step" "$completed" 8
+    printf 'XOS lab stage: %s\n' "$step"
+}
 phase_file=/sys/firmware/qemu_fw_cfg/by_name/opt/xos/install-lab/raw
 progress virtual-machine
 systemd-detect-virt --vm --quiet
@@ -56,5 +66,10 @@ progress sync-and-unmount
 sync
 umount -R /mnt
 trap - EXIT
+xos-install-progress complete ready-to-reboot 8 8
 printf 'XOS_LAB_INSTALLED_V1\n' > /dev/ttyS0
-systemctl --no-block poweroff
+completion_file=/sys/firmware/qemu_fw_cfg/by_name/opt/xos/install-ui/raw
+completion=poweroff
+if [[ -r "$completion_file" ]]; then completion=$(tr -d '\000' < "$completion_file"); fi
+# An ignored completion == offer keeps the live desktop running indefinitely.
+xos-install-complete "$completion"

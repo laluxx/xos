@@ -152,7 +152,9 @@ def exercise(state, image, profile, timeout):
         print(f'XOS / install lab evidence: {record}',flush=True)
 
 
-def run():
+def run(mode='regression'):
+    if mode not in ('regression', 'live', 'demo'):
+        raise ValueError('Unknown installation lab mode')
     if not shutil.which('qemu-img') or not shutil.which('qemu-system-x86_64'):
         raise ValueError('QEMU and qemu-img are required for the install lab')
     builder=selected_builder()
@@ -167,7 +169,9 @@ def run():
     images=(export_container_iso(link,state,destination=state/'install-lab-media'/profile)
             if builder == 'container' else list((link/'iso').glob('*.iso')))
     if len(images)!=1: raise ValueError('Expected exactly one dedicated installation lab ISO')
-    return run_logged([sys.executable,'-u','-B','-m','xos.install_lab',str(images[0])], 'INSTALL / REBOOT LAB',state/'logs/install-lab.log',cwd=ROOT)
+    module = 'xos.install_lab' if mode == 'regression' else 'xos.live_install'
+    extra = ['--visible'] if mode == 'demo' else []
+    return run_logged([sys.executable,'-u','-B','-m',module,str(images[0]),*extra], 'INSTALL / REBOOT LAB',state/'logs/install-lab.log',cwd=ROOT)
 
 
 if __name__=='__main__':

@@ -12,6 +12,7 @@ let
   assets = pkgs.runCommand "xos-desktop-${manifest.version}" { } ''
     mkdir -p $out/emacs
     cp ${pkgs.writeText "shell.qml" (render "shell.qml.in")} $out/shell.qml
+    cp ${pkgs.writeText "InstallIsland.qml" (render "InstallIsland.qml.in")} $out/InstallIsland.qml
     cp ${pkgs.writeText "kitty.conf" (render "kitty.conf.in")} $out/kitty.conf
     cp ${pkgs.writeText "hyprland.lua" (render "hyprland.lua.in")} $out/hyprland.lua
     cp ${pkgs.writeText "hyprland.conf" (render "hyprland.conf.in")} $out/hyprland.conf
@@ -30,15 +31,20 @@ let
       exec python3 -B -m xos "$@"
     '';
   };
+  launchTerminal = pkgs.writeShellScript "xos-open-terminal" ''
+    if [ "''${XOS_SILENT_INSTALL:-0}" != 1 ]; then
+      exec ${pkgs.kitty}/bin/kitty --config ${assets}/kitty.conf --directory ${source} -e ${pkgs.gnumake}/bin/make run
+    fi
+  '';
   sessionConfig = pkgs.writeText configName ((render "${configName}.in") +
     (if lua then ''
       hl.on("hyprland.start", function()
         hl.exec_cmd("${pkgs.quickshell}/bin/quickshell -p ${assets}/shell.qml")
-        hl.exec_cmd("${pkgs.kitty}/bin/kitty --config ${assets}/kitty.conf --directory ${source} -e ${pkgs.gnumake}/bin/make run")
+        hl.exec_cmd("${launchTerminal}")
       end)
     '' else ''
       exec-once = ${pkgs.quickshell}/bin/quickshell -p ${assets}/shell.qml
-      exec-once = ${pkgs.kitty}/bin/kitty --config ${assets}/kitty.conf --directory ${source} -e ${pkgs.gnumake}/bin/make run
+      exec-once = ${launchTerminal}
     ''));
   session = pkgs.writeShellApplication {
     name = "xos-session";
@@ -46,6 +52,8 @@ let
     text = ''
       export XDG_CURRENT_DESKTOP=Hyprland
       export XDG_SESSION_TYPE=wayland
+      export PYTHONPATH=${source}
+      export PYTHONDONTWRITEBYTECODE=1
       exec start-hyprland --no-nixgl -- --config ${sessionConfig}
     '';
   };

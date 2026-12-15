@@ -43,6 +43,7 @@ def isolated_environment(directory):
                 "QT_QPA_PLATFORM": "wayland", "XDG_SESSION_TYPE": "wayland",
                 "XDG_CURRENT_DESKTOP": "Hyprland", "HYPRLAND_NO_SD_NOTIFY": "1", "HYPRLAND_NO_SD_VARS": "1",
                 "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"})
+    env['XOS_INSTALL_PROGRESS'] = str(directory / 'install/progress.json')
     return env
 
 
@@ -51,6 +52,7 @@ def prepare_config(directory):
     config = directory / "config"
     config.mkdir(parents=True, exist_ok=True)
     for source, target in [("shell.qml.in", "quickshell/shell.qml"),
+                           ("InstallIsland.qml.in", "quickshell/InstallIsland.qml"),
                            ("kitty.conf.in", "kitty/kitty.conf"),
                            ("init.el.in", "emacs/init.el"),
                            ("hyprland.lua.in", "hypr/hyprland.lua"),

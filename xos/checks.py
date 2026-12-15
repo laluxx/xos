@@ -48,7 +48,13 @@ def source_lanes():
             if result.returncode: errors.append(result.stderr.strip())
         return errors
 
-    return [('Python syntax', python), ('Manifest + theme templates', templates), ('Dependency inventory + JSON', ledger), ('Nix syntax', nix)]
+    def installer():
+        from .installer import policy
+        policy()
+        return []
+
+    return [('Python syntax', python), ('Manifest + theme templates', templates), ('Dependency inventory + JSON', ledger),
+            ('Monad installation policy', installer), ('Nix syntax', nix)]
 
 
 def offline_checks(report=False):
@@ -73,6 +79,8 @@ def offline_checks(report=False):
 
 def check(offline=False):
     print(f'XOS / SOURCE CHECK  ·  up to {budget()} workers', flush=True)
+    if not (ROOT / 'tests').is_dir():
+        status_line('SKIP', 'Developer test sources', 'runtime payload; use the full workshop checkout')
     errors = offline_checks(report=True)
     for error in errors: status_line('FAIL', error)
     if errors: return 1

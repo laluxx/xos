@@ -1,0 +1,186 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import Quickshell.Wayland
+
+Rectangle {
+    id: island
+    property var progress: null
+    property var screen
+    property bool menuOpen: false
+    property var targets: []
+    property string selectedTarget: ""
+    property string targetMessage: "Finding internal storage…"
+    readonly property bool reducedMotion: Quickshell.env("XOS_REDUCED_MOTION") === "1"
+    readonly property bool complete: progress !== null && progress.state === "complete"
+    readonly property bool failed: progress !== null && progress.state === "failed"
+    readonly property bool active: progress !== null && progress.state === "installing"
+    readonly property color ink: failed ? "@error@" : "@accent@"
+    width: Math.min(420, parent.width * 0.42)
+    height: 38
+    radius: 12
+    color: "@background@"
+    visible: true
+    border { width: 1; color: failed ? "@error@" : "@muted@" }
+    function consume(text) {
+        try {
+            const row = JSON.parse(text);
+            const valid = row.schema === 1 && ["installing", "failed", "complete"].includes(row.state)
+                && Number.isInteger(row.completed) && Number.isInteger(row.total)
+                && row.total > 0 && row.completed >= 0 && row.completed <= row.total
+                && typeof row.phase === "string" && /^[a-z][a-z-]{0,63}$/.test(row.phase)
+                && row.reboot === "offer" && (row.state !== "complete" || row.completed === row.total);
+            if (!valid) throw new Error("Invalid progress");
+            const changed = !progress || progress.state !== row.state || progress.phase !== row.phase;
+            progress = row;
+            if (changed) console.log("XOS_INSTALL_UI " + row.state + " " + row.phase);
+        } catch (_) {
+            progress = null;
+        }
+    }
+    FileView {
+        id: stateFile
+        path: Quickshell.env("XOS_INSTALL_PROGRESS") || "/run/xos-installer/progress.json"
+        printErrors: false
+        watchChanges: true
+        onFileChanged: reload()
+        onLoaded: island.consume(text())
+        onLoadFailed: island.progress = null
+    }
+    Timer { interval: 1000; repeat: true; running: true; onTriggered: stateFile.reload() }
+    Process { id: reboot; command: ["systemctl", "reboot"] }
+    Process {
+        id: targetProbe
+        command: ["python3", "-B", "-m", "xos", "run", "--install-targets", "--json"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                try {
+                    const row = JSON.parse(text);
+                    if (row.schema !== 1 || row.writes_target !== false || !Array.isArray(row.candidates))
+                        throw new Error("Invalid target report");
+                    island.targets = row.candidates;
+                    island.selectedTarget = row.recommended || "";
+                    island.targetMessage = row.candidates.length > 1 ? "CHOOSE YOUR DISK" :
+                        row.candidates.length === 1 ? "RECOMMENDED INTERNAL DISK" : "NO UNUSED INTERNAL DISK FOUND";
+                } catch (_) {
+                    island.targets = [];
+                    island.targetMessage = "STORAGE REPORT UNAVAILABLE";
+                }
+            }
+        }
+    }
+    PanelWindow {
+        visible: island.menuOpen
+        screen: island.screen
+        anchors.top: true
+        margins.top: 52
+        implicitWidth: 480
+        implicitHeight: choices.implicitHeight + 40
+        exclusionMode: ExclusionMode.Ignore
+        WlrLayershell.layer: WlrLayer.Overlay
+        WlrLayershell.namespace: "xos-install-targets"
+        color: "transparent"
+        Rectangle {
+            anchors.fill: parent
+            radius: 16
+            color: "@surface@"
+            border { width: 1; color: "@muted@" }
+            Column {
+                id: choices
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 20 }
+                spacing: 12
+                Text {
+                    text: island.targetMessage
+                    color: "@accent@"
+                    font { family: "monospace"; pixelSize: 12; bold: true }
+                }
+                Repeater {
+                    model: island.targets
+                    delegate: Rectangle {
+                        required property var modelData
+                        width: choices.width; height: 58; radius: 10
+                        color: modelData.path === island.selectedTarget ? "@background@" : "@surface@"
+                        border { width: 1; color: modelData.path === island.selectedTarget ? "@accent@" : "@muted@" }
+                        Column {
+                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 12 }
+                            spacing: 5
+                            Text {
+                                text: modelData.model || modelData.path
+                                textFormat: Text.PlainText
+                                width: parent.width; elide: Text.ElideRight
+                                color: "@foreground@"; font { family: "monospace"; pixelSize: 12 }
+                            }
+                            Text {
+                                text: modelData.path + " · " + Math.floor(modelData.size / 1073741824) + " GiB · " + modelData.tran
+                                textFormat: Text.PlainText
+                                color: "@muted@"; font { family: "monospace"; pixelSize: 11 }
+                            }
+                        }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: island.selectedTarget = modelData.path
+                        }
+                    }
+                }
+                Text {
+                    text: "PREVIEW ONLY · YOUR DISKS ARE UNCHANGED\nPhysical installation is awaiting VM verification."
+                    color: "@warning@"; font { family: "monospace"; pixelSize: 10 }
+                }
+                Text {
+                    text: "CLOSE ↗"; color: "@secondary@"; font { family: "monospace"; pixelSize: 11 }
+                    MouseArea { anchors.fill: parent; onClicked: island.menuOpen = false }
+                }
+            }
+        }
+    }
+    Column {
+        anchors { left: parent.left; right: action.left; verticalCenter: parent.verticalCenter; margins: 12 }
+        spacing: 5
+        Text {
+            width: parent.width
+            elide: Text.ElideRight
+            text: island.progress === null ? "LIVE SESSION · YOUR SYSTEM, EVERY PIXEL" : island.complete ? "XOS IS READY · KEEP EXPLORING" : island.failed ? "INSTALL PAUSED · REVIEW LOGS" :
+                "INSTALLING · " + (island.progress ? island.progress.phase.replace(/-/g, " ").toUpperCase() : "")
+            color: island.ink
+            font { family: "monospace"; pixelSize: 10; bold: true }
+        }
+        Rectangle {
+            width: parent.width; height: 3; radius: 1; color: "@surface@"
+            Rectangle {
+                width: parent.width * (island.progress ? island.progress.completed / island.progress.total : 0)
+                height: parent.height; radius: 1; color: island.ink
+                Behavior on width { NumberAnimation { duration: island.reducedMotion ? 0 : 350; easing.type: Easing.OutCubic } }
+            }
+        }
+    }
+    Rectangle {
+        id: action
+        anchors { right: parent.right; verticalCenter: parent.verticalCenter; rightMargin: 8 }
+        width: island.complete || island.progress === null ? 100 : 48; height: 26; radius: 8
+        color: island.complete ? "@accent@" : "transparent"
+        Text {
+            anchors.centerIn: parent
+            text: island.progress === null ? "DISKS ▾" : island.complete ? "REBOOT ↗" : island.failed ? "!" : "▪"
+            color: island.complete ? "@background@" : island.ink
+            font { family: "monospace"; pixelSize: 11; bold: true }
+        }
+        SequentialAnimation on opacity {
+            running: (island.active || island.complete) && !island.reducedMotion
+            loops: Animation.Infinite
+            NumberAnimation { to: 0.55; duration: 1100 }
+            NumberAnimation { to: 1; duration: 1100 }
+        }
+        MouseArea {
+            anchors.fill: parent
+            enabled: island.complete || island.progress === null
+            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: {
+                if (island.complete) reboot.running = true;
+                else {
+                    island.menuOpen = !island.menuOpen;
+                    if (island.menuOpen) targetProbe.running = true;
+                }
+            }
+        }
+    }
+}
