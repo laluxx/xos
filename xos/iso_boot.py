@@ -1,4 +1,4 @@
-"""Bounded, diskless BIOS live-media smoke test; not a full desktop certification."""
+"""Bounded, diskless BIOS/UEFI live-media smoke test; not a full desktop certification."""
 import os
 import json
 import selectors
@@ -14,7 +14,29 @@ from pathlib import Path
 MARKER = b'XOS_LIVE_READY_V1'
 
 
-def qemu_command(image, monitor=None):
+def firmware_args(directory):
+    code, variables = os.environ.get('XOS_OVMF_CODE'), os.environ.get('XOS_OVMF_VARS')
+    if bool(code) != bool(variables):
+        raise ValueError('Set both XOS_OVMF_CODE and XOS_OVMF_VARS')
+    pairs = [(code, variables)] if code else [
+        ('/usr/share/edk2/x64/OVMF_CODE.4m.fd', '/usr/share/edk2/x64/OVMF_VARS.4m.fd'),
+        ('/usr/share/OVMF/OVMF_CODE_4M.fd', '/usr/share/OVMF/OVMF_VARS_4M.fd'),
+        ('/usr/share/edk2/ovmf/OVMF_CODE.fd', '/usr/share/edk2/ovmf/OVMF_VARS.fd'),
+        ('/usr/share/OVMF/OVMF_CODE.fd', '/usr/share/OVMF/OVMF_VARS.fd'),
+    ]
+    for code, variables in pairs:
+        if Path(code).is_file() and Path(variables).is_file():
+            if ',' in str(code) or ',' in str(directory):
+                raise ValueError('OVMF paths must not contain commas')
+            private = directory / 'OVMF_VARS.fd'
+            shutil.copyfile(variables, private)
+            private.chmod(0o600)
+            return ['-drive', f'if=pflash,format=raw,unit=0,readonly=on,file={Path(code).resolve()}',
+                    '-drive', f'if=pflash,format=raw,unit=1,file={private}']
+    raise ValueError('OVMF firmware unavailable; install edk2/ovmf or set XOS_OVMF_CODE and XOS_OVMF_VARS')
+
+
+def qemu_command(image, monitor=None, firmware=None):
     binary = shutil.which('qemu-system-x86_64')
     if not binary:
         raise ValueError('qemu-system-x86_64 unavailable')
@@ -22,6 +44,8 @@ def qemu_command(image, monitor=None):
     command = [binary, '-accel', accel, '-m', '4096', '-smp', '2', '-boot', 'd',
             '-cdrom', str(image), '-snapshot', '-nic', 'none', '-display', 'none',
             '-serial', 'stdio', '-monitor', 'none', '-no-reboot']
+    if firmware is not None:
+        command += ['-machine', 'q35'] + firmware
     if monitor is not None:
         command += ['-qmp', f'unix:{monitor},server=on,wait=off']
     return command
@@ -95,19 +119,27 @@ def probe_command(command, timeout, monitor=None, screenshot=None):
 
 
 def main():
-    from .readiness import verify_iso
-    images = verify_iso()
+    from .readiness import verify_iso, record_boot
+    from .backend import selected_manifest, state_dir
+    firmware = sys.argv[1] if len(sys.argv) > 1 else 'bios'
+    if firmware not in {'bios', 'uefi'}:
+        raise ValueError('Unknown firmware mode')
+    profile = selected_manifest()['profile']
+    state = state_dir()
+    images = verify_iso(state, profile)
     timeout = int(os.environ.get('XOS_ISO_BOOT_TIMEOUT', '360'))
     if timeout < 1:
         raise ValueError('XOS_ISO_BOOT_TIMEOUT must be positive')
     for image in images:
-        print('XOS / BIOS ISO SMOKE · '+image['path'], flush=True)
-        from .backend import state_dir
-        destination = state_dir() / 'artifacts' / ('iso-' + image['sha256'][:16] + '.png')
+        print(f'XOS / {firmware.upper()} ISO SMOKE · {image["path"]}', flush=True)
+        destination = state / 'artifacts' / ('iso-' + image['sha256'][:16] + '-' + firmware + '.png')
         destination.parent.mkdir(parents=True, exist_ok=True)
+        started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix='xos-iso-') as temporary:
             monitor = Path(temporary) / 'qmp.sock'
-            code = probe_command(qemu_command(image['path'], monitor), timeout, monitor, destination)
+            args = firmware_args(Path(temporary)) if firmware == 'uefi' else None
+            code = probe_command(qemu_command(image['path'], monitor, args), timeout, monitor, destination)
+        record_boot(state, profile, image['sha256'], firmware, code, time.monotonic()-started)
         if code:
             return code
     return 0

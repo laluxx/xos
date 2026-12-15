@@ -213,11 +213,11 @@ def run_batch(jobs, workers=1):
                     if code is None or not process.stdout.closed: continue
                     log.close(); del active[pid]; del reporter.active[job.label]
                     reporter.progress.pop(job.label, None)
-                    reporter.nix.pop(job.label, None)
+                    events = reporter.nix.pop(job.label, None)
                     reporter.last_output.pop(job.label, None)
                     reporter.last_heartbeat.pop(job.label, None)
                     codes[index] = code if code >= 0 else 128-code
-                    record_job(path, job.label, start, codes[index])
+                    record_job(path, job.label, start, codes[index], events.timings() if events is not None else None)
                     if code: reporter.failed += 1
                     else: reporter.done += 1
                     reporter.write(reporter.paint(f'  {"FAIL" if code else "DONE"} / {job.label} / {time.monotonic()-start:.2f}s' + (f' / exit {codes[index]} / {path}' if code else ''), '31' if code else '32'))
@@ -240,7 +240,8 @@ def run_batch(jobs, workers=1):
                 if process.stdout: process.stdout.close()
                 entry[3].close()
                 code = process.returncode
-                record_job(entry[7], entry[1].label, entry[6], code if code >= 0 else 128-code)
+                events = reporter.nix.get(entry[1].label)
+                record_job(entry[7], entry[1].label, entry[6], code if code >= 0 else 128-code, events.timings() if events is not None else None)
     reporter.write(reporter.paint(f'XOS / {reporter.done} completed · {reporter.failed} failed · {time.monotonic()-reporter.start:.2f}s', '31' if reporter.failed else '32'))
     return next((codes[i] for i in sorted(codes) if codes[i]), 0)
 

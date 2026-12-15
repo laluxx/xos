@@ -27,8 +27,10 @@ class Capabilities:
 def capabilities(stream=None, env=None):
     stream = sys.stdout if stream is None else stream
     env = os.environ if env is None else env
-    color = stream.isatty() and env.get("TERM", "dumb") != "dumb" and "NO_COLOR" not in env
-    return Capabilities(color, color and env.get("XOS_NO_ANIMATION") != "1")
+    tty = stream.isatty() and env.get("TERM", "dumb") != "dumb"
+    mode = env.get("XOS_COLOR", "auto")
+    color = "NO_COLOR" not in env and (mode == "always" or (mode != "never" and tty))
+    return Capabilities(color, tty and color and env.get("XOS_NO_ANIMATION") != "1")
 
 
 def animation_frames(steps=16):
@@ -67,6 +69,7 @@ def dashboard(width=80, color=False, pixels=None):
         "  [3] Wayland playground   [4] emit ISO",
         "  [5] build VM            [6] boot VM",
         "  [d] make doctor         [c] make check",
+        "  [h] hardware report      [j] install journal",
         "  [i] imported configs    [q] leave", "",
         "  make run ARGS=--help    make test", ""]
     clipped = [line[:width] for line in lines]
@@ -103,7 +106,7 @@ def menu(action):
             if code:
                 print(f"  action returned {code}; logs above contain the error")
         elif choice:
-            print("  Choose 1–6, d, c, i, or q.")
+            print("  Choose 1–6, d, c, h, j, i, or q.")
 
 
 def status_line(status, label, detail=''):

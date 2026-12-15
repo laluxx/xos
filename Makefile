@@ -8,6 +8,9 @@ JOBS ?= auto
 CORES ?= auto
 NIX_JOBS ?= auto
 VERBOSE ?= 1
+COLOR ?= auto
+SCOPE ?= full
+export XOS_COLOR := $(COLOR)
 MEMORY_PER_JOB_MIB ?= 1024
 HEARTBEAT ?= 15
 export XOS_MEMORY_PER_JOB_MIB := $(MEMORY_PER_JOB_MIB)
@@ -33,4 +36,4 @@ serve:
 	@$(PYTHON) -B -m xos serve --port $(PORT) $(ARGS)
 
 validate:
-	+@bash context/validate-cycle-03.sh
+	@bash context/validate-cycle-05.sh 13 "$(SCOPE)"

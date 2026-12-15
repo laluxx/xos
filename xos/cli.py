@@ -35,7 +35,23 @@ def parser():
         actions.add_argument(f"--{flag}", action="store_true", help=help_text)
     actions.add_argument("--package-plan", nargs=2, metavar=("FROM", "TO"), help="preview declared package changes between two locked Monad profiles")
     actions.add_argument("--build-preview", choices=["iso", "vm", "playground"], help="Nix dry-run: show missing builds and downloads")
+    actions.add_argument("--build-graph", choices=["iso", "vm", "playground"], help="inspect the resolved Nix build-time derivation graph")
+    actions.add_argument("--package-search", metavar="QUERY", help="search locked Monad package declarations")
+    actions.add_argument("--package-info", metavar="PACKAGE", help="inspect exact declared package membership")
+    actions.add_argument("--build-why", nargs=2, metavar=("OUTPUT", "DERIVATION"), help="explain a build-time dependency path")
+    actions.add_argument("--build-timings", action="store_true", help="summarize observed build journal timings")
+    actions.add_argument("--benchmark-plan", type=int, metavar="RUNS", help="measure repeated fresh read-only plan processes (1–20)")
     actions.add_argument("--build-profile", action="store_true", help="read the versioned build performance journal")
+    actions.add_argument("--recipe-plan", choices=["minimal", "details"], help="compile and inspect an experimental Monad source recipe")
+    actions.add_argument("--recipe-build", choices=["minimal", "details"], help="realize and check a pinned source recipe without installation")
+    actions.add_argument("--service-plan", action="store_true", help="project locked Monad service flags onto backend units")
+    actions.add_argument("--service-status", action="store_true", help="observe selected units in host system and user managers")
+    actions.add_argument("--service-journal", metavar="SCOPE:UNIT", help="explicit read-only current-boot journal query")
+    actions.add_argument("--hardware", action="store_true", help="observe host hardware and profile service status")
+    actions.add_argument("--install-plan", metavar="DISK", help="non-executable installation preview for an explicit whole disk")
+    actions.add_argument("--record-install-plan", metavar="DISK", help="record a non-executable plan in the private evidence journal")
+    actions.add_argument("--generation-history", action="store_true", help="inspect durable disposable-VM generation evidence")
+    actions.add_argument("--install-journal", action="store_true", help="read verified installation plan records")
     actions.add_argument("--disks", action="store_true", help="read-only inventory of disk devices and mounted filesystems")
     actions.add_argument("--verify-iso", action="store_true", help="verify the checksum of built live media")
     actions.add_argument("--diagnose-monad", action="store_true", help="compile system and profile declarations independently; preserve failures")
@@ -57,8 +73,10 @@ def parser():
     choices.add_argument("--web", action="store_true", help="native HTTP and headless browser profile regression")
     choices.add_argument("--wayland", action="store_true", help="mandatory headless desktop integration only")
     choices.add_argument("--iso-boot", action="store_true", help="boot the verified ISO in diskless QEMU with a bounded serial readiness test")
+    choices.add_argument("--iso-uefi", action="store_true", help="boot the verified ISO with private OVMF firmware")
     choices.add_argument("--emacs", action="store_true", help="run the editor integration ERT suite")
     choices.add_argument("--docker", action="store_true", help="run the pinned Docker builder smoke test")
+    choices.add_argument("--install-vm", action="store_true", help="install and reboot a fresh disposable BIOS VM")
     choices.add_argument("--vm", action="store_true", help="build the full NixOS boot regression")
     serve = commands.add_parser("serve", help="serve the Monad profile website locally")
     serve.add_argument("--port", type=int, default=8080)
@@ -78,11 +96,15 @@ def playground(local=False):
 
 
 def tests(args):
+    if args.install_vm:
+        from .install_lab import run
+        return run()
     if args.web:
         from .webtest import run
         return run()
-    if args.iso_boot:
-        return run_logged([sys.executable, '-u', '-B', '-m', 'xos.iso_boot'], 'TEST LIVE ISO', state_dir()/'logs/iso-boot.log', cwd=ROOT)
+    if args.iso_boot or args.iso_uefi:
+        mode = "uefi" if args.iso_uefi else "bios"
+        return run_logged([sys.executable, '-u', '-B', '-m', 'xos.iso_boot', mode], f'TEST LIVE ISO {mode.upper()}', state_dir()/f'logs/iso-{mode}.log', cwd=ROOT)
     if args.emacs:
         return run_logged(['emacs', '--batch', '-Q', '-L', str(ROOT/'desktop'), '-l', str(ROOT/'tests/test-journal.el'), '-f', 'ert-run-tests-batch-and-exit'], 'TEST EDITOR', state_dir()/'logs/emacs-test.log', cwd=ROOT)
     if args.docker:
@@ -105,7 +127,7 @@ def tests(args):
             for path in paths:
                 if not path.is_file():
                     continue
-                env = dict(os.environ, XDG_STATE_HOME=os.path.join(scratch, path.stem))
+                env = dict(os.environ, XDG_STATE_HOME=os.path.join(scratch, path.stem), XOS_COLOR="auto")
                 if compiler is not None:
                     env['MONAD_COMPILER'] = str(compiler)
                 jobs.append(Job(path.stem, [sys.executable, '-u', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', path.name, '-v'],
@@ -120,9 +142,39 @@ def tests(args):
 
 
 def run(args):
+    if args.generation_history:
+        from .generations import report
+        return report(args.json)
+    if args.recipe_plan or args.recipe_build:
+        from .recipes import report, build_recipe
+        return report(args.recipe_plan, args.json) if args.recipe_plan else build_recipe(args.recipe_build)
+    if args.service_plan or args.service_status or args.service_journal is not None:
+        from .services import report
+        return report("plan" if args.service_plan else "status" if args.service_status else "journal",
+                      args.service_journal, args.json)
+    if args.hardware or args.install_plan or args.record_install_plan or args.install_journal:
+        from .installation import report
+        action = "hardware" if args.hardware else "journal" if args.install_journal else "record" if args.record_install_plan else "plan"
+        return report(action, args.install_plan or args.record_install_plan, args.json)
     if args.build_preview:
         from .backend import preview
         return preview(args.build_preview)
+    if args.package_search is not None or args.package_info is not None:
+        from .catalogue import report
+        return report(args.package_info if args.package_info is not None else args.package_search,
+                      os.environ.get("XOS_PROFILE"), args.package_info is not None, args.json)
+    if args.build_why:
+        from .graph import report
+        return report(args.build_why[0], args.json, args.build_why[1])
+    if args.build_graph:
+        from .graph import report
+        return report(args.build_graph, args.json)
+    if args.build_timings:
+        from .timings import timing_report
+        return timing_report(state_dir(), args.json)
+    if args.benchmark_plan is not None:
+        from .timings import benchmark_plan
+        return benchmark_plan(args.benchmark_plan, args.json)
     if args.build_profile:
         from .profiling import report
         return report(state_dir(), args.json)
@@ -197,6 +249,7 @@ def run(args):
                  "2": lambda: main(["test", "--wayland"]), "3": lambda: main(["run", "--playground"]),
                  "4": lambda: main(["run", "--iso"]), "5": lambda: main(["run", "--build"]),
                  "6": lambda: main(["run", "--vm"]), "d": lambda: main(["doctor"]), "c": lambda: main(["check"]),
+                 "h": lambda: main(["run", "--hardware"]), "j": lambda: main(["run", "--install-journal"]),
                  "i": lambda: print("Snapshots: imports/\nProvenance: imports.json\nReview dependencies.json; active ports: desktop/ and nix/desktop.nix") or 0})
 
 
@@ -204,7 +257,7 @@ def parse_arguments(argv=None):
     argument_parser = parser()
     args = argument_parser.parse_args(argv)
     if args.command == "run":
-        if args.json and not (args.plan or args.package_plan or args.build_profile or args.disks or args.verify_iso):
+        if args.json and not (args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.record_install_plan or args.install_journal or args.generation_history):
             argument_parser.error("--json requires a read-only report action")
         if args.local and not args.playground:
             argument_parser.error("--local requires --playground")
@@ -257,7 +310,7 @@ def _main(argv=None):
         return dispatch(args)
     # The dashboard is idle until a choice is made. Each selected workflow
     # acquires its own guard instead of holding a shared lock while prompting.
-    if args.command == "run" and not mutates_workspace(arguments) and not (args.plan or args.package_plan or args.build_profile or args.disks or args.verify_iso or args.build_preview):
+    if args.command == "run" and not mutates_workspace(arguments) and not (args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.build_preview or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.install_journal or args.generation_history):
         return dispatch(args)
     from .runtime import workspace_guard
     try:
@@ -272,7 +325,9 @@ def _main(argv=None):
 def mutates_workspace(arguments):
     if arguments[0] == "clean":
         return "--dry-run" not in arguments
+    if arguments[0] == "test":
+        return bool({"--iso-boot", "--iso-uefi", "--install-vm"} & set(arguments[1:]))
     if arguments[0] != "run":
         return False
     flags = {arg.split("=", 1)[0] for arg in arguments[1:]}
-    return bool(flags & {"--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})
+    return bool(flags & {"--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})

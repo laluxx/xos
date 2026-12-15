@@ -41,6 +41,25 @@
           common = { xosPackages = packages; xosSource = source; xosPkgs = pkgs; inherit manifest; };
         in {
           inherit common;
+          installLab = let
+            next = nixpkgs.lib.nixosSystem {
+              inherit system;
+              specialArgs = common // { labGeneration = "B"; };
+              modules = [ ./nix/desktop.nix ./nix/installed-lab.nix ];
+            };
+            target = nixpkgs.lib.nixosSystem {
+              inherit system;
+              specialArgs = common // { labGeneration = "A"; };
+              modules = [ ./nix/desktop.nix ./nix/installed-lab.nix {
+                # A references B, so the complete second closure is installed offline.
+                environment.etc."xos/lab-next".text = "${next.config.system.build.toplevel}\n";
+              } ];
+            };
+          in nixpkgs.lib.nixosSystem {
+            inherit system;
+            specialArgs = common // { target = target.config.system.build.toplevel; };
+            modules = [ ./nix/desktop.nix ./nix/iso.nix ./nix/install-lab.nix ];
+          };
           playground = nested.playground;
           vm = nixpkgs.lib.nixosSystem {
             inherit system;
@@ -70,6 +89,7 @@
         iso = defaultFamily.iso.config.system.build.isoImage;
       } // lib.listToAttrs (lib.concatMap (id: [
         (lib.nameValuePair "iso-${id}" families.${id}.iso.config.system.build.isoImage)
+        (lib.nameValuePair "install-lab-${id}" families.${id}.installLab.config.system.build.isoImage)
         (lib.nameValuePair "vm-${id}" families.${id}.vm.config.system.build.vm)
         (lib.nameValuePair "playground-${id}" families.${id}.playground)
       ]) (builtins.attrNames families));

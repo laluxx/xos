@@ -4,13 +4,24 @@ Activity identifiers are local to a Nix process. A stop removes an activity,
 not proof of a successful derivation; only the outer process reports success.
 """
 import json
+import time
 from pathlib import PurePosixPath
 
 
 class NixEvents:
-    def __init__(self):
+    def __init__(self, clock=time.monotonic):
         self.active = {}
         self.totals = {}
+        self.clock = clock
+        self.started = {}
+        self.completed = []
+
+    def _timing(self, ident, state):
+        start, name = self.started[ident]
+        return {'derivation': name, 'wall_seconds': round(self.clock() - start, 6), 'state': state}
+
+    def timings(self):
+        return self.completed + [self._timing(ident, 'open') for ident in self.started]
 
     def feed(self, line):
         if not line.startswith('@nix '):
@@ -35,8 +46,13 @@ class NixEvents:
                 if not isinstance(text, str):
                     return line
                 self.active[ident] = [kind, text, fields, '']
+                if kind == 105 and fields and isinstance(fields[0], str):
+                    self.started.setdefault(ident, (self.clock(), fields[0]))
                 return text or None
             if action == 'stop':
+                if ident in self.started:
+                    self.completed.append(self._timing(ident, 'stopped'))
+                    self.started.pop(ident)
                 self.active.pop(ident, None)
                 self.totals.pop(ident, None)
                 return None

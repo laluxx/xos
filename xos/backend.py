@@ -159,14 +159,14 @@ def record_release(path, manifest, digest, elapsed, builder):
     os.replace(temporary, target)
 
 
-def export_container_iso(result, state):
+def export_container_iso(result, state, *, destination=None):
     image = json.loads((ROOT / "builder.json").read_text())["image"]
     created = subprocess.run(["docker", "create", "--mount",
                               f"type=volume,source=xos-nix-{state.name},target=/nix", image],
                              check=True, capture_output=True, text=True)
     container = created.stdout.strip()
-    destination = state / "images"
-    destination.mkdir(exist_ok=True)
+    destination = state / "images" if destination is None else destination
+    destination.mkdir(parents=True, exist_ok=True)
     images = []
     try:
         with tempfile.TemporaryDirectory(prefix="export-", dir=destination) as temporary:

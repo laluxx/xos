@@ -5,12 +5,14 @@ import time
 from pathlib import Path
 
 
-def record_job(path, label, start, code):
+def record_job(path, label, start, code, activities=None):
     path = Path(path)
     record = {'schema': 1, 'label': label, 'log': str(path),
               'wall_seconds': round(time.monotonic() - start, 6),
               'finished_unix_ns': time.time_ns(), 'exit_code': code,
               'output_bytes': path.stat().st_size}
+    if activities is not None:
+        record['activities'] = activities
     target = path.with_name(path.name + '.profile.json')
     temporary = target.with_name(target.name + f'.{os.getpid()}.tmp')
     temporary.write_text(json.dumps(record, indent=2) + '\n')

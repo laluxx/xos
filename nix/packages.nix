@@ -22,7 +22,7 @@ let
   runtime = map (package: lib.getAttrFromPath (lib.splitString "." package.nix) pkgs) manifest.packages;
   cli = pkgs.writeShellApplication {
     name = "xos";
-    runtimeInputs = [ pkgs.python3 pkgs.gnumake pkgs.nix ];
+    runtimeInputs = [ pkgs.python3 pkgs.gnumake pkgs.nix pkgs.util-linux ];
     text = ''
       export PYTHONPATH=${source}
       export PYTHONDONTWRITEBYTECODE=1
