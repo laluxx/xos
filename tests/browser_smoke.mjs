@@ -1,8 +1,10 @@
 // Dependency-free CDP regression. Invoked by make test ARGS=--web.
-import { writeFile } from 'node:fs/promises';
+import { writeFile, readFile, mkdir } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 
 const [debugPort, url, output] = process.argv.slice(2);
+const downloadDirectory = `${output}/downloads-${Date.now()}`;
+await mkdir(downloadDirectory, { recursive: true });
 const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
 const socket = new WebSocket(targets.find(target => target.type === 'page').webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
@@ -42,6 +44,7 @@ async function until(expression) {
 try {
   await send('Runtime.enable');
   await send('Page.enable');
+  await send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDirectory });
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
   await send('Page.navigate', { url });
   await until(`document.querySelectorAll('[data-profile]').length === 5`);
@@ -63,7 +66,14 @@ try {
   await until(`Boolean(window.exportedSource)`);
   assert.match(await evaluate(`document.querySelector('#fork-feedback').textContent`), /Exported profiles.mon/);
   assert.equal(await evaluate(`document.querySelectorAll('[data-profile]').length`), 6);
-  await writeFile(`${output}/exported-profiles.mon`, await evaluate('window.exportedSource'));
+  let downloaded;
+  const downloadDeadline = Date.now() + 10000;
+  while (Date.now() < downloadDeadline) {
+    try { downloaded = await readFile(`${downloadDirectory}/profiles.mon`, 'utf8'); break; }
+    catch { await new Promise(resolve => setTimeout(resolve, 100)); }
+  }
+  assert.equal(downloaded, await evaluate('window.exportedSource'), 'browser download matches exported Monad');
+  await writeFile(`${output}/exported-profiles.mon`, downloaded);
   const desktop = await send('Page.captureScreenshot', { captureBeyondViewport: true });
   await writeFile(`${output}/website-desktop.png`, Buffer.from(desktop.data, 'base64'));
   await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
