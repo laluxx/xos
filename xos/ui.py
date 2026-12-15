@@ -104,3 +104,15 @@ def menu(action):
                 print(f"  action returned {code}; logs above contain the error")
         elif choice:
             print("  Choose 1–6, d, c, i, or q.")
+
+
+def status_line(status, label, detail=''):
+    """Consistent semantic status colors without escapes in redirected output."""
+    color = {'OK': '38;2;131;245;193', 'PASS': '38;2;131;245;193', 'DONE': '38;2;131;245;193',
+             'WARN': '38;2;246;207;131', 'FAIL': '38;2;255;129;151', 'SKIP': '38;2;125;146;172',
+             'ADD': '38;2;131;245;193', 'REMOVE': '38;2;255;129;151', 'META': '38;2;246;207;131',
+             'START': '38;2;155;170;255'}.get(status, '36')
+    badge = f'{status:6}'
+    if capabilities().color:
+        badge = f'\x1b[1;{color}m{badge}{RESET}'
+    print(f'  {badge}  {label}' + (f'  ·  {detail}' if detail else ''), flush=True)

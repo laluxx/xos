@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .backend import state_dir
 from .config import ROOT
+from .ui import status_line
 
 GENERATED_DIRS = {"build", "dist", ".state", "artifacts", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
 GENERATED_SUFFIXES = {".iso", ".qcow2", ".pyc", ".pyo", ".o", ".a", ".bc", ".ll"}
@@ -53,6 +54,6 @@ def clean(dry_run=False):
         if not dry_run:
             shutil.rmtree(state)
     for path in paths:
-        print(f"{'Would remove' if dry_run else 'Removed'} {path.relative_to(ROOT)}")
+        status_line("SKIP" if dry_run else "DONE", str(path.relative_to(ROOT)), "would remove" if dry_run else "removed")
     print("Source, imported assets, declarations, lockfiles and dependency records preserved.")
     return 0

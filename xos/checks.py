@@ -1,55 +1,88 @@
-"""Offline source checks and locked NixOS evaluation are separate layers."""
+"""Independent source validation lanes; Nix evaluation remains a separate layer."""
 import ast
 import json
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
-from .backend import nix_command
+from .backend import nix_command, state_dir
 from .config import ROOT, load_manifest, render
 from .inventory import inventory
+from .parallel import budget
+from .process import run_logged
+from .ui import status_line
 
 
-def offline_checks():
-    manifest = load_manifest()
+def source_lanes():
+    def python():
+        errors = []
+        for folder in ('xos', 'tests'):
+            for path in sorted((ROOT / folder).rglob('*.py')):
+                try: ast.parse(path.read_text(), filename=str(path))
+                except (OSError, SyntaxError) as error: errors.append(str(error))
+        return errors
+
+    def templates():
+        manifest = load_manifest()
+        errors = []
+        for path in sorted((ROOT / 'desktop').glob('*.in')):
+            try: render(path.read_text(), manifest['theme'])
+            except (OSError, ValueError) as error: errors.append(f'{path.name}: {error}')
+        return errors
+
+    def ledger():
+        errors = []
+        for name in ('flake.lock', 'imports.json', 'dependencies.json'):
+            try: json.loads((ROOT / name).read_text())
+            except (OSError, ValueError) as error: errors.append(f'{name}: {error}')
+        if not errors and json.loads((ROOT / 'dependencies.json').read_text()) != inventory(ROOT):
+            errors.append('dependency inventory is stale; run make run ARGS=--dependencies')
+        return errors
+
+    def nix():
+        if not shutil.which('nix-instantiate'):
+            return None
+        errors = []
+        for path in [ROOT / 'flake.nix', *sorted((ROOT / 'nix').glob('*.nix'))]:
+            result = subprocess.run(['nix-instantiate', '--store', 'dummy://', '--parse', str(path)], capture_output=True, text=True, timeout=30)
+            if result.returncode: errors.append(result.stderr.strip())
+        return errors
+
+    return [('Python syntax', python), ('Manifest + theme templates', templates), ('Dependency inventory + JSON', ledger), ('Nix syntax', nix)]
+
+
+def offline_checks(report=False):
+    from concurrent.futures import as_completed
+    import time
+    lanes = source_lanes()
+    def execute(fn):
+        start = time.monotonic()
+        try: return fn(), time.monotonic()-start
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            return [str(error)], time.monotonic()-start
     errors = []
-    for folder in ["xos", "tests"]:
-        for path in sorted((ROOT / folder).rglob("*.py")):
-            try:
-                ast.parse(path.read_text(), filename=str(path))
-            except SyntaxError as error:
-                errors.append(str(error))
-    for path in sorted((ROOT / "desktop").glob("*.in")):
-        try:
-            render(path.read_text(), manifest["theme"])
-        except ValueError as error:
-            errors.append(f"{path.name}: {error}")
-    for name in ["flake.lock", "imports.json", "dependencies.json"]:
-        try:
-            json.loads((ROOT / name).read_text())
-        except (ValueError, OSError) as error:
-            errors.append(f"{name}: {error}")
-    if not errors:
-        saved = json.loads((ROOT / "dependencies.json").read_text())
-        if saved != inventory(ROOT):
-            errors.append("dependency inventory is stale; run make run ARGS=--dependencies")
-    # Parsing does not need a daemon or fetch any inputs.
-    if shutil.which("nix-instantiate"):
-        for path in [ROOT / "flake.nix", *sorted((ROOT / "nix").glob("*.nix"))]:
-            result = subprocess.run(["nix-instantiate", "--store", "dummy://", "--parse", str(path)],
-                                    capture_output=True, text=True, timeout=30)
-            if result.returncode:
-                errors.append(result.stderr.strip())
-    return errors
+    with ThreadPoolExecutor(max_workers=min(budget(), len(lanes))) as pool:
+        futures = {pool.submit(execute, fn): name for name,fn in lanes}
+        for future in as_completed(futures):
+            result, elapsed = future.result()
+            if report:
+                status_line('SKIP' if result is None else 'FAIL' if result else 'OK', futures[future], f'{elapsed:.2f}s' + (' · nix-instantiate unavailable' if result is None else ''))
+            errors.extend(result or [])
+    return sorted(errors)
 
 
 def check(offline=False):
-    errors = offline_checks()
-    for error in errors:
-        print(f"FAIL {error}")
-    if errors:
-        return 1
-    print("OK manifest, Python syntax, Nix syntax, theme templates and dependency inventory", flush=True)
+    print(f'XOS / SOURCE CHECK  ·  up to {budget()} workers', flush=True)
+    errors = offline_checks(report=True)
+    for error in errors: status_line('FAIL', error)
+    if errors: return 1
+    # These are generated by Monad, not Python. Preserve the existing source-only
+    # check contract, but do not silently imply that the catalogue is current.
+    from .monad import verify_system_lock
+    for error in verify_system_lock(): status_line('WARN', 'Monad declaration lock', error)
+    if not (ROOT / 'profiles.json').exists():
+        status_line('WARN', 'Profile catalogue', 'missing profiles.json; run --configure with a working Monad compiler')
     if offline:
-        print("NixOS evaluation omitted (--offline).")
+        status_line('SKIP', 'NixOS evaluation', '--offline')
         return 0
-    return subprocess.call(nix_command() + ["flake", "check", "--no-build", "--no-update-lock-file", f"path:{ROOT}"], cwd=ROOT)
+    return run_logged(nix_command() + ['flake', 'check', '--show-trace', '--no-build', '--no-update-lock-file', '--log-format', 'raw', f'path:{ROOT}'], 'EVALUATE LOCKED FLAKE', state_dir() / 'logs/flake-check.log', cwd=ROOT)

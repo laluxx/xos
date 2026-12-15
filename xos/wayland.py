@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .backend import state_dir
 from .config import ROOT, load_manifest, render
+from .ui import status_line
 
 TOOLS = ("weston", "Hyprland", "hyprctl", "quickshell", "kitty", "emacs", "grim", "dbus-daemon")
 
@@ -58,6 +59,7 @@ def prepare_config(directory):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(render((ROOT / "desktop" / source).read_text(), theme))
     shutil.copyfile(ROOT / "desktop/early-init.el", config / "emacs/early-init.el")
+    shutil.copyfile(ROOT / "desktop/xos-journal.el", config / "emacs/xos-journal.el")
     return config
 
 
@@ -98,6 +100,7 @@ class Desktop:
         process = subprocess.Popen(command, env=env or self.env, cwd=ROOT, stdout=log,
                                    stderr=subprocess.STDOUT, start_new_session=True)
         self.processes.append((name, process))
+        status_line("START", name, f"pid {process.pid} · {self.directory / (name + chr(46) + 'log')}")
         return process
 
     def close(self):
@@ -184,7 +187,6 @@ class Desktop:
         if config_errors:
             raise ValueError(f"Hyprland configuration errors: {config_errors}")
         self.start("quickshell", ["quickshell", "--path", str(self.config / "quickshell/shell.qml")])
-        wait_for(lambda: "xos-bar" in json.dumps(self.ipc("layers")), "Quickshell panel")
         self.start("kitty", ["kitty", "--class", "xos-terminal", "--title", "XOS / terminal",
                               "--config", str(self.config / "kitty/kitty.conf"),
                               "--override", "allow_remote_control=socket-only",
@@ -194,6 +196,8 @@ class Desktop:
         ready = f'(run-with-timer 0.5 nil (lambda () (redisplay t) (write-region "xos-init-ready" nil {marker} nil (quote silent))))'
         self.start("emacs", ["emacs", "-Q", "--load", str(self.config / "emacs/early-init.el"),
                               "--load", str(self.config / "emacs/init.el"), "--eval", ready])
+        wait_for(lambda: "xos-bar" in json.dumps(self.ipc("layers")), "Quickshell panel")
+        status_line("OK", "Desktop processes", "compositor and shell ready")
         return monitors
 
     def terminal_text(self):

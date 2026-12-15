@@ -1,5 +1,8 @@
 { lib, pkgs, modulesPath, manifest, xosSource, ... }:
 let
+  readyUnits = [ "systemd-journald" "dbus" "polkit" ]
+    ++ lib.optional manifest.desktop "greetd"
+    ++ lib.optional (builtins.elem "network" manifest.services) "NetworkManager";
   splash = pkgs.runCommand "xos-boot-artwork" {
     nativeBuildInputs = [ pkgs.librsvg pkgs.imagemagick ];
   } ''
@@ -10,10 +13,35 @@ let
   '';
 in {
   imports = [ (modulesPath + "/installer/cd-dvd/installation-cd-minimal.nix") ];
-  image.baseName = lib.mkForce "xos-${manifest.version}-${manifest.system}";
+  image.baseName = lib.mkForce "xos-${manifest.profile}-${manifest.version}-${manifest.system}";
+  # The upstream installation profile supplies another privileged live account.
+  # Keep the explicit XOS live user as the local entry point instead.
+  services.getty.autologinUser = lib.mkForce "xos";
+  services.getty.helpLine = lib.mkForce "XOS live session. Use nmtui to configure Wi-Fi. No disk installation is automatic.";
+  users.users.nixos.initialHashedPassword = lib.mkForce "!";
+  users.users.nixos.extraGroups = lib.mkForce [ ];
+  users.users.root.initialHashedPassword = lib.mkForce "!";
+  nix.settings.trusted-users = lib.mkForce [ "root" ];
+  # Service readiness, not proof of graphical login.
+  systemd.services.xos-live-ready = {
+    description = "XOS live media readiness";
+    wantedBy = [ (if manifest.desktop then "graphical.target" else "multi-user.target") ];
+    after = map (name: "${name}.service") readyUnits;
+    serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+    script = ''
+      for unit in ${lib.concatStringsSep " " readyUnits}; do
+        ${pkgs.systemd}/bin/systemctl is-active --quiet "$unit.service" || exit 1
+      done
+      test -r /etc/xos/dependencies.json || exit 1
+      echo XOS_LIVE_READY_V1
+      if ${pkgs.systemd}/bin/systemd-detect-virt --vm --quiet && test -c /dev/ttyS0; then
+        ${pkgs.coreutils}/bin/timeout 3 ${pkgs.runtimeShell} -c 'printf "XOS_LIVE_READY_V1\n" > /dev/ttyS0'
+      fi
+    '';
+  };
   isoImage = {
     volumeID = "XOS_010";
-    appendToMenuLabel = " XOS pixel desktop";
+    appendToMenuLabel = " XOS ${manifest.profile}";
     makeEfiBootable = true;
     makeUsbBootable = true;
     squashfsCompression = "zstd -Xcompression-level 6";

@@ -9,6 +9,7 @@ from pathlib import Path
 from .backend import state_dir
 from .config import ROOT
 from .process import run_logged
+from .parallel import budget
 
 SOURCE_EXTENSIONS = {".c", ".h", ".inc", ".def", ".py", ".mon", ".mh", ".cmake", ".mk", ".map", ".ld", ".exports", ".s", ".S", ".modulemap"}
 
@@ -60,13 +61,25 @@ def snapshot_toolchain(path):
     return 0
 
 
-def build_toolchain():
-    source = ROOT / "vendor/monad"
-    record = json.loads((ROOT / "toolchain.lock.json").read_text())
-    if tree_digest(source) != record["snapshot_sha256"]:
-        raise ValueError("Monad source snapshot hash mismatch")
-    work = state_dir() / "toolchain/work"
-    prefix = state_dir() / "toolchain/native"
+def prepare_work(source, work, record):
+    """Reuse a patched source tree only when its source and patch identity match."""
+    stamp = work.parent / (work.name + '.source.json')
+    for patch in record.get('patches', []):
+        patch_path = ROOT / patch['path']
+        if hashlib.sha256(patch_path.read_bytes()).hexdigest() != patch['sha256']:
+            raise ValueError(f"Monad patch hash mismatch: {patch_path.name}")
+    # The compiler's own dependency tracker owns object-level invalidation.
+    identity = {'source': record['snapshot_sha256'], 'patches': record.get('patches', []),
+                'host': os.uname().machine, 'CC': os.environ.get('CC', ''),
+                'CXX': os.environ.get('CXX', ''), 'CFLAGS': os.environ.get('CFLAGS', ''),
+                'CXXFLAGS': os.environ.get('CXXFLAGS', ''), 'PATH': os.environ.get('PATH', '')}
+    try:
+        saved = json.loads(stamp.read_text())
+        if saved['identity'] == identity and work.is_dir() and saved['patched'] == tree_digest(work):
+            return True
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    stamp.unlink(missing_ok=True)
     if work.exists():
         shutil.rmtree(work)
     shutil.copytree(source, work)
@@ -78,11 +91,24 @@ def build_toolchain():
                                 capture_output=True, text=True)
         if result.returncode:
             raise ValueError(f"Monad compatibility patch failed: {result.stdout}\n{result.stderr}")
-    command = [str(work / "make"), "--jobs", "2", "all"]
+    stamp.write_text(json.dumps({'identity': identity, 'patched': tree_digest(work)}) + '\n')
+    return False
+
+
+def build_toolchain():
+    source = ROOT / "vendor/monad"
+    record = json.loads((ROOT / "toolchain.lock.json").read_text())
+    if tree_digest(source) != record["snapshot_sha256"]:
+        raise ValueError("Monad source snapshot hash mismatch")
+    work = state_dir() / "toolchain/work"
+    prefix = state_dir() / "toolchain/native"
+    reused = prepare_work(source, work, record)
+    print(f"XOS / MONAD · {'incremental workspace' if reused else 'fresh pinned workspace'}", flush=True)
+    command = [str(work / "make"), "--verbose", "--no-color", "--jobs", str(budget()), "all"]
     code = run_logged(command, "BUILD MONAD", state_dir() / "logs/monad-build.log")
     if code:
         return code
-    code = run_logged(["env", f"PREFIX={prefix}", str(work / "make"), "--jobs", "2", "install"],
+    code = run_logged(["env", f"PREFIX={prefix}", str(work / "make"), "--verbose", "--no-color", "--jobs", str(budget()), "install"],
                       "INSTALL PRIVATE MONAD", state_dir() / "logs/monad-install.log")
     if code:
         return code

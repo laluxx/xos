@@ -11,11 +11,11 @@ COLORS = {"background", "surface", "foreground", "muted", "accent",
 def validate_manifest(data):
     if not isinstance(data, dict) or data.get("schema") != 1:
         raise ValueError("unsupported manifest schema")
-    if not re.fullmatch(r"[A-Z][A-Z0-9]{1,15}", data.get("name", "")):
+    if not isinstance(data.get("name"), str) or not re.fullmatch(r"[A-Z][A-Z0-9]{1,15}", data["name"]):
         raise ValueError("invalid manifest name")
-    if not re.fullmatch(r"\d+\.\d+\.\d+", data.get("version", "")):
+    if not isinstance(data.get("version"), str) or not re.fullmatch(r"\d+\.\d+\.\d+", data["version"]):
         raise ValueError("version must be major.minor.patch")
-    if data.get("system") not in {"x86_64-linux"}:
+    if data.get("system") != "x86_64-linux":
         raise ValueError("supported system is x86_64-linux")
     packages = data.get("packages")
     if not isinstance(packages, list) or not packages:
@@ -25,15 +25,15 @@ def validate_manifest(data):
         if not isinstance(package, dict):
             raise ValueError("invalid package record")
         attr = package.get("nix", "")
-        if not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", attr):
+        if not isinstance(attr, str) or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", attr):
             raise ValueError(f"invalid Nix attribute: {attr!r}")
         if attr in seen:
             raise ValueError(f"duplicate package: {attr}")
-        if not package.get("role"):
+        if not isinstance(package.get("role"), str) or not package["role"]:
             raise ValueError(f"package needs role: {attr}")
         seen.add(attr)
     theme = data.get("theme", {})
-    if set(theme) != COLORS:
+    if not isinstance(theme, dict) or set(theme) != COLORS:
         raise ValueError("manifest needs the complete theme")
     for color in theme.values():
         if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):

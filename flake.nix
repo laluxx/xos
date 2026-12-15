@@ -4,9 +4,21 @@
 
   outputs = { self, nixpkgs }:
     let
-      manifest = builtins.fromJSON (builtins.readFile ./xos.json);
+      declarationLock = builtins.fromJSON (builtins.readFile ./system.lock.json);
+      declarationsValid =
+        builtins.hashFile "sha256" ./xos.json == declarationLock.manifest_sha256
+        && builtins.hashFile "sha256" ./profiles.json == declarationLock.profiles_sha256
+        && builtins.all (name:
+          builtins.hashFile "sha256" (./. + "/${name}") == declarationLock.source_files.${name}
+        ) [ "system.mon" "profiles.mon" "XOS/System.mon" "XOS/Profiles.mon" ];
+      catalogue = assert lib.assertMsg declarationsValid
+        "XOS declarations are stale; run make run ARGS=--configure";
+        builtins.fromJSON (builtins.readFile ./profiles.json);
+      manifest = (builtins.head (builtins.filter (profile:
+        profile.id == catalogue.default) catalogue.profiles)).manifest;
       system = manifest.system;
-      pkgs = import nixpkgs {
+      pkgs = import nixpkgs { inherit system; };
+      nestedPkgs = import nixpkgs {
         inherit system;
         overlays = [ (final: previous: {
           aquamarine = previous.aquamarine.overrideAttrs (old: {
@@ -14,36 +26,55 @@
           });
         }) ];
       };
-      lib = pkgs.lib;
-      source = lib.cleanSourceWith {
-        src = ./.;
-        filter = path: type:
-          let name = baseNameOf path; in
-          !(builtins.elem name [ ".git" ".state" "__pycache__" "artifacts" ])
-          && !(lib.hasPrefix "result" name)
-          && !(lib.hasSuffix ".qcow2" name || lib.hasSuffix ".iso" name);
-      };
+      lib = nixpkgs.lib;
+      # The flake input is already a store snapshot. Avoid a second filtered
+      # store path during read-only evaluation. Runtime state stays outside it.
+      source = self.outPath;
       packages = import ./nix/packages.nix { inherit pkgs source manifest; };
-      common = { xosPackages = packages; xosSource = source; xosPkgs = pkgs; inherit manifest; };
-      vm = nixpkgs.lib.nixosSystem {
-        inherit system;
-        specialArgs = common;
-        modules = [ ./nix/desktop.nix ./nix/vm.nix ];
-      };
-      iso = nixpkgs.lib.nixosSystem {
-        inherit system;
-        specialArgs = common;
-        modules = [ ./nix/desktop.nix ./nix/iso.nix ];
-      };
+      nestedPackages = import ./nix/packages.nix { pkgs = nestedPkgs; inherit source manifest; };
+      families = lib.listToAttrs (map (profile: {
+        name = profile.id;
+        value = let
+          manifest = profile.manifest;
+          packages = import ./nix/packages.nix { inherit pkgs source manifest; };
+          nested = import ./nix/packages.nix { pkgs = nestedPkgs; inherit source manifest; };
+          common = { xosPackages = packages; xosSource = source; xosPkgs = pkgs; inherit manifest; };
+        in {
+          inherit common;
+          playground = nested.playground;
+          vm = nixpkgs.lib.nixosSystem {
+            inherit system;
+            specialArgs = common;
+            modules = [ ./nix/desktop.nix ./nix/vm.nix ];
+          };
+          iso = nixpkgs.lib.nixosSystem {
+            inherit system;
+            specialArgs = common;
+            modules = [ ./nix/desktop.nix ./nix/iso.nix ];
+          };
+        };
+      }) catalogue.profiles);
+      defaultFamily = families.${catalogue.default};
+      common = defaultFamily.common;
     in {
-      nixosConfigurations = { inherit vm iso; };
+      lib.profiles = lib.mapAttrs (_: family: family.common.manifest) families;
+      nixosConfigurations = { inherit (defaultFamily) vm iso; } //
+        lib.listToAttrs (lib.concatMap (id: [
+          (lib.nameValuePair "${id}-vm" families.${id}.vm)
+          (lib.nameValuePair "${id}-iso" families.${id}.iso)
+        ]) (builtins.attrNames families));
       packages.${system} = {
         default = packages.cli;
-        playground = packages.playground;
-        vm = vm.config.system.build.vm;
-        iso = iso.config.system.build.isoImage;
-      };
+        playground = nestedPackages.playground;
+        vm = defaultFamily.vm.config.system.build.vm;
+        iso = defaultFamily.iso.config.system.build.isoImage;
+      } // lib.listToAttrs (lib.concatMap (id: [
+        (lib.nameValuePair "iso-${id}" families.${id}.iso.config.system.build.isoImage)
+        (lib.nameValuePair "vm-${id}" families.${id}.vm.config.system.build.vm)
+        (lib.nameValuePair "playground-${id}" families.${id}.playground)
+      ]) (builtins.attrNames families));
       checks.${system} = {
+        container-smoke = pkgs.writeText "xos-container-smoke" "XOS pinned builder readiness";
         unit = pkgs.runCommand "xos-regressions" {
           nativeBuildInputs = [ pkgs.python3 pkgs.gnumake pkgs.nix ];
         } ''
@@ -55,7 +86,7 @@
           touch $out/passed
         '';
         wayland = pkgs.runCommand "xos-headless-wayland" {
-          nativeBuildInputs = packages.runtime ++ [ pkgs.gnumake ];
+          nativeBuildInputs = nestedPackages.runtime ++ [ pkgs.gnumake ];
         } ''
           export HOME=$TMPDIR/home
           mkdir -p "$HOME"

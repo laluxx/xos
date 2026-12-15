@@ -4,9 +4,11 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from .config import ROOT, load_manifest
+from .parallel import nix_parallel_args
 
 OUTPUTS = {"vm", "iso", "playground"}
 
@@ -49,8 +51,8 @@ def selected_builder():
     return "native"
 
 
-def nix_command(writable=False):
-    builder = selected_builder()
+def nix_command(writable=False, builder=None):
+    builder = selected_builder() if builder is None else builder
     command = container_prefix(writable) if builder == "container" else ["nix"]
     command += ["--extra-experimental-features", "nix-command flakes"]
     if builder == "container":
@@ -67,47 +69,94 @@ def state_dir():
     return path
 
 
-def build_command(output, state):
+def build_command(output, state, builder=None):
     if output not in OUTPUTS:
         raise ValueError(f"unknown build output: {output}")
-    return nix_command() + ["build", "--no-update-lock-file", "--max-jobs", "2",
-                            "--cores", "2", "--out-link", str(state / f"result-{output}"),
-                            f"path:{ROOT}#{output}"]
+    return nix_command(builder=builder) + ["build", "--no-update-lock-file", "--print-build-logs", "--log-format", "internal-json"] + nix_parallel_args() + [
+                            "--out-link", str(state / f"result-{output}"), f"path:{ROOT}#{output}-{selected_manifest()['profile']}"]
+
+
+def preview_command(output):
+    if output not in OUTPUTS:
+        raise ValueError(f'unknown build output: {output}')
+    return nix_command() + ['build', '--dry-run', '--no-link', '--no-update-lock-file', '--log-format', 'raw', f"path:{ROOT}#{output}-{selected_manifest()['profile']}"]
+
+
+def preview(output):
+    from .process import run_logged
+    return run_logged(preview_command(output), f'PREVIEW {output.upper()}', state_dir()/'logs'/f'preview-{output}.log')
+
+
+def selected_manifest():
+    from .monad import locked_declarations
+    from .profiles import validate_profiles
+    _, artifacts = locked_declarations()
+    catalogue = validate_profiles(json.loads(artifacts["profiles.json"]))
+    identifier = os.environ.get("XOS_PROFILE", catalogue["default"])
+    for profile in catalogue["profiles"]:
+        if profile["id"] == identifier:
+            return profile["manifest"]
+    raise ValueError(f"unknown profile: {identifier}")
 
 
 def system_plan():
-    data = load_manifest()
+    data = selected_manifest()
     return {"schema": 1, "name": data["name"], "version": data["version"],
-            "system": data["system"], "engine": "nix", "outputs": sorted(OUTPUTS),
+            "system": data["system"], "profile": data["profile"], "engine": "nix", "outputs": sorted(OUTPUTS),
             "packages": data["packages"], "theme": data["theme"], "host_changes": [],
             "state": str(state_dir()), "source": str(ROOT),
             "stage": "live desktop and VM; disk installation not implemented"}
 
 
 def build(output):
+    manifest = selected_manifest()
+    started = time.monotonic()
     state = state_dir()
     state.mkdir(parents=True, exist_ok=True)
     from .process import run_logged
-    code = run_logged(build_command(output, state), f"BUILD {output.upper()}", state / "logs" / f"build-{output}.log")
+    builder = selected_builder()
+    code = run_logged(build_command(output, state, builder), f"BUILD {output.upper()}", state / "logs" / f"build-{output}.log")
     if code:
         return code
     result = state / f"result-{output}"
     print(f"\nEmitted {output}: {result}", flush=True)
-    closure = subprocess.run(nix_command() + ["path-info", "--recursive", "--json", str(result)],
+    closure = subprocess.run(nix_command(builder=builder) + ["path-info", "--recursive", "--json", str(result)],
                              capture_output=True, text=True)
     if closure.returncode:
         print(closure.stderr)
         return closure.returncode
     (state / f"closure-{output}.json").write_text(closure.stdout)
     if output == "iso":
-        image_dir = export_container_iso(result, state) if selected_builder() == "container" else result / "iso"
-        for path in sorted(image_dir.glob("*.iso")):
+        image_dir = export_container_iso(result, state) if builder == "container" else result / "iso"
+        images = sorted(image_dir.glob("*.iso"))
+        if not images:
+            raise ValueError(f"ISO build produced no images: {image_dir}")
+        for path in images:
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             checksum = state / (path.name + ".sha256")
             checksum.write_text(f"{digest}  {path.name}\n")
+            record_release(path, manifest, digest, time.monotonic() - started, builder)
             print(f"Image: {path}\nSHA256: {checksum}", flush=True)
     return 0
+
+
+def record_release(path, manifest, digest, elapsed, builder):
+    """Publish measured build evidence; boot verification is recorded separately."""
+    from .monad import locked_declarations
+    lock, _ = locked_declarations()
+    directory = state_dir() / "releases"
+    directory.mkdir(parents=True, exist_ok=True)
+    record = {"schema": 1, "profile": manifest["profile"], "path": str(path.resolve()),
+              "sha256": digest, "bytes": path.stat().st_size, "build_seconds": elapsed,
+              "source_sha256": lock["source_sha256"], "builder": builder,
+              "manifest_sha256": hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest(),
+              "nix_lock_sha256": hashlib.sha256((ROOT / "flake.lock").read_bytes()).hexdigest(),
+              "verification": {}}
+    target = directory / (manifest["profile"] + ".json")
+    temporary = target.with_suffix(f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(record, indent=2) + "\n")
+    os.replace(temporary, target)
 
 
 def export_container_iso(result, state):
@@ -136,3 +185,18 @@ def boot_vm():
     directory.mkdir(exist_ok=True)
     runner = state / "result-vm/bin/run-xos-vm"
     return subprocess.call([str(runner)], cwd=directory)
+
+
+def container_smoke():
+    """Actually execute the pinned image and contact its private store."""
+    if not shutil.which('docker'):
+        raise ValueError('Docker unavailable; install or connect Docker explicitly')
+    from .process import run_logged
+    command = nix_command(builder='container')
+    code = run_logged(command + ['store', 'info', '--json'],
+                      'DOCKER / PINNED STORE', state_dir() / 'logs/docker-smoke.log')
+    if code:
+        return code
+    return run_logged(command + ['build', '--no-link', '--no-update-lock-file', '--log-format', 'internal-json',
+                                 f'path:{ROOT}#checks.x86_64-linux.container-smoke'],
+                      'DOCKER / LOCKED BUILD', state_dir() / 'logs/docker-build.log')

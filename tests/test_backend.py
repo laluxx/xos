@@ -11,7 +11,7 @@ from xos.config import ROOT
 
 class BackendTests(unittest.TestCase):
     def setUp(self):
-        self.environment = patch.dict(os.environ, {"XOS_BUILDER": "native"})
+        self.environment = patch.dict(os.environ, {"XOS_BUILDER": "native", "XOS_PROFILE": "pixel"})
         self.environment.start()
         self.addCleanup(self.environment.stop)
     def test_nix_features_are_explicit(self):
@@ -23,8 +23,20 @@ class BackendTests(unittest.TestCase):
             with self.subTest(output=output):
                 cmd = build_command(output, Path("/tmp/xos-state"))
                 self.assertIn("--no-update-lock-file", cmd)
-                self.assertIn(f"path:{ROOT}#{output}", cmd)
+                self.assertIn(f"path:{ROOT}#{output}-pixel", cmd)
                 self.assertNotIn("sudo", cmd)
+
+    def test_selected_profile_reaches_build_and_preview(self):
+        from xos.backend import preview_command
+        with patch.dict(os.environ, {"XOS_PROFILE": "forge"}):
+            self.assertIn(f"path:{ROOT}#iso-forge", build_command("iso", Path("/tmp/state")))
+            self.assertIn(f"path:{ROOT}#iso-forge", preview_command("iso"))
+            self.assertEqual(len(system_plan()["packages"]), 32)
+
+    def test_unknown_profile_rejected_before_starting_nix(self):
+        with patch.dict(os.environ, {"XOS_PROFILE": "../../other"}):
+            with self.assertRaisesRegex(ValueError, "unknown profile"):
+                build_command("iso", Path("/tmp/state"))
 
     def test_arbitrary_build_target_rejected(self):
         with self.assertRaises(ValueError):

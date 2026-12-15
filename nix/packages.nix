@@ -17,6 +17,7 @@ let
     cp ${pkgs.writeText "hyprland.conf" (render "hyprland.conf.in")} $out/hyprland.conf
     cp ${pkgs.writeText "init.el" (render "init.el.in")} $out/emacs/init.el
     cp ${source}/desktop/early-init.el $out/emacs/early-init.el
+    cp ${source}/desktop/xos-journal.el $out/emacs/xos-journal.el
   '';
   runtime = map (package: lib.getAttrFromPath (lib.splitString "." package.nix) pkgs) manifest.packages;
   cli = pkgs.writeShellApplication {

@@ -4,11 +4,25 @@ ARGS ?=
 BUILDER ?= auto
 PROFILE ?= pixel
 PORT ?= 8080
+JOBS ?= auto
+CORES ?= auto
+NIX_JOBS ?= auto
+VERBOSE ?= 1
+MEMORY_PER_JOB_MIB ?= 1024
+HEARTBEAT ?= 15
+export XOS_MEMORY_PER_JOB_MIB := $(MEMORY_PER_JOB_MIB)
+export XOS_HEARTBEAT_SECONDS := $(HEARTBEAT)
+export XOS_JOBS := $(JOBS)
+export XOS_CORES := $(CORES)
+export XOS_NIX_JOBS := $(NIX_JOBS)
+export XOS_VERBOSE := $(VERBOSE)
+# Public workflows may mutate shared state; parallelize inside each workflow.
+.NOTPARALLEL:
 export PYTHONDONTWRITEBYTECODE := 1
 export XOS_BUILDER := $(BUILDER)
 export XOS_PROFILE := $(PROFILE)
 
-.PHONY: doctor run check test iso serve clean
+.PHONY: doctor run check test iso serve clean validate
 doctor run check test clean:
 	@$(PYTHON) -B -m xos $@ $(ARGS)
 
@@ -17,3 +31,6 @@ iso:
 
 serve:
 	@$(PYTHON) -B -m xos serve --port $(PORT) $(ARGS)
+
+validate:
+	+@bash context/validate-cycle-03.sh

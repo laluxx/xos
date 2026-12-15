@@ -9,6 +9,8 @@ from pathlib import Path
 
 from .backend import state_dir
 from .config import ROOT
+from .parallel import budget
+from .process import run_logged
 
 
 def source_spec():
@@ -58,20 +60,17 @@ def prepare_native():
                 with tar.extractfile(member) as stream:
                     target.write_bytes(stream.read())
                 target.chmod(member.mode & 0o777)
-    log_path = directory / "build.log"
     prefix = directory / "aquamarine"
     commands = [
         ["patch", "--batch", "-p1", "-i", str(ROOT / spec["patch"])],
         ["cmake", "-S", str(source), "-B", str(source / "build"), "-G", "Ninja",
          "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_INSTALL_PREFIX={prefix}", "-DCMAKE_INSTALL_LIBDIR=lib"],
-        ["cmake", "--build", str(source / "build"), "--target", "aquamarine", "--parallel", "2"],
+        ["cmake", "--build", str(source / "build"), "--target", "aquamarine", "--parallel", str(budget()), "--verbose"],
         ["cmake", "--install", str(source / "build")],
     ]
-    print(f"XOS / building private Wayland compatibility library\nLog: {log_path}", flush=True)
-    with log_path.open("w") as log:
-        for command in commands:
-            result = subprocess.run(command, cwd=source, stdout=log, stderr=subprocess.STDOUT)
-            if result.returncode:
-                raise ValueError(f"native compatibility build failed; see {log_path}")
+    print("XOS / building private Wayland compatibility library", flush=True)
+    for label, command in zip(("PATCH AQUAMARINE", "CONFIGURE CMAKE", "COMPILE AQUAMARINE", "INSTALL AQUAMARINE"), commands):
+        if run_logged(command, label, directory / f"{label.lower().replace(' ', '-')}.log", cwd=source):
+            raise ValueError(f"native compatibility build failed: {label}")
     print(f"Ready: {native_library()}", flush=True)
     return 0
