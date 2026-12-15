@@ -6,6 +6,10 @@ logdir=$(mktemp -d /tmp/xos-cycle02.XXXXXXXX) || exit 2
 export XOS_NO_ANIMATION=1 NO_COLOR=1
 exec > >(tee "$logdir/validation.log") 2>&1
 failed=0
+printf 'Source: %s\n' "$PWD"
+printf "Git revision: %s\n" "$(git rev-parse --short HEAD 2>/dev/null || echo unavailable)"
+printf 'Working tree:\n'
+git status --short --untracked-files=normal 2>/dev/null || true
 run() {
     local label=$1 rc; shift
     printf '\n===== %s =====\n' "$label"
@@ -47,7 +51,7 @@ with (logdir / 'website.log').open('wb') as log:
                 print(f'HTTP 200 {path}', flush=True)
     finally:
         if process.poll() is None:
-            os.killpg(process.pid, signal.SIGINT)
+            os.killpg(process.pid, signal.SIGTERM)
             try:
                 process.wait(timeout=15)
             except subprocess.TimeoutExpired:
