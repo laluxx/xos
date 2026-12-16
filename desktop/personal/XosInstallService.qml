@@ -33,7 +33,7 @@ QtObject {
         }
     }
     readonly property Process worker: Process {
-        command: ["python3", "-B", "-m", "xos.laptop", "client"]
+        command: ["xos-laptop-client"]
         stdinEnabled: true
         onStarted: { write(root.payload + "\n"); root.payload = "" }
         stdout: StdioCollector {

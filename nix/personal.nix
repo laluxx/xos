@@ -133,7 +133,7 @@ in {
       after = [ "xos-wallpaper.service" ];
       wants = [ "xos-wallpaper.service" ];
       partOf = [ "graphical-session.target" ];
-      path = xosPackages.runtime;
+      path = xosPackages.runtime ++ [ xosPackages.laptopClient ];
       serviceConfig = {
         ExecStartPre = "${pkgs.runtimeShell} %h/.config/hypr/scripts/restore-wallpaper.sh";
         ExecStart = "${xosPackages.shell}/bin/quickshell -p %h/.config/quickshell/shell.qml";

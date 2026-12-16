@@ -78,6 +78,15 @@ let
       exec python3 -B -m xos "$@"
     '';
   };
+  laptopClient = pkgs.writeShellApplication {
+    name = "xos-laptop-client";
+    runtimeInputs = [ pkgs.python3 ];
+    text = ''
+      export PYTHONPATH=${source}
+      export PYTHONDONTWRITEBYTECODE=1
+      exec python3 -B -m xos.laptop client
+    '';
+  };
   launchTerminal = pkgs.writeShellScript "xos-open-terminal" ''
     if [ "''${XOS_SILENT_INSTALL:-0}" != 1 ]; then
       exec ${pkgs.kitty}/bin/kitty --config ${assets}/kitty.conf --directory ${source} -e ${pkgs.gnumake}/bin/make run
@@ -121,4 +130,4 @@ let
       exec python3 -B -m xos run --playground --local
     '';
   };
-in { inherit assets cli configName runtime session playground personalSession shell editor remote; }
+in { inherit assets cli configName runtime session playground personalSession shell editor remote laptopClient; }

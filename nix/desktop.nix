@@ -55,7 +55,8 @@ in {
     extraGroups = [ "wheel" "video" "audio" "networkmanager" ];
   };
   security.sudo.wheelNeedsPassword = false;
-  environment.systemPackages = xosPackages.runtime ++ [ xosPackages.cli ];
+  environment.systemPackages = xosPackages.runtime ++ [ xosPackages.cli ]
+    ++ lib.optional personal xosPackages.laptopClient;
   fonts.fontconfig.enable = desktop;
   fonts.packages = lib.optionals desktop [ pkgs.nerd-fonts.jetbrains-mono pkgs.maple-mono.NF ];
   environment.etc = {
