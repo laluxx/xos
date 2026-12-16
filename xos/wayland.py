@@ -104,6 +104,8 @@ class Desktop:
             home=Path(self.env['HOME'])
             self.env.update(XOS_PLAYGROUND='1', XDG_CONFIG_HOME=str(home/'.config'),
                             XDG_STATE_HOME=str(home/'.local/state'), XDG_DATA_HOME=str(home/'.local/share'))
+            self.env['XOS_LAPTOP_STATUS']=str(directory/'laptop.json')
+            (directory/'laptop.json').write_text('{}\n')
             prepare(ROOT/'personal', home, playground=True)
             self.config=home/'.config'
         else:
@@ -256,6 +258,22 @@ def personal_test():
             path=directory/'desktop.png'
             subprocess.run(['grim','-o',monitors[0]['name'],str(path)],env=desktop.env,check=True,capture_output=True,timeout=10)
             result['screenshot']=str(path)
+            from .laptop import status
+            sample={'id':'ui-protocol-fixture','path':'/dev/fixture','size':256*1024**3,'model':'Disposable UI fixture'}
+            def observe_state(expected):
+                response=subprocess.run(['quickshell','ipc','--path',str(desktop.config/'quickshell/shell.qml'),
+                                         'call','xosInstall','status'],env=desktop.env,capture_output=True,text=True,timeout=5)
+                return response.returncode == 0 and json.loads(response.stdout).get('state') == expected
+            for name,row in [('review',status('review',[sample])),
+                             ('installing',status('installing',[],4,'realize-system')),
+                             ('complete',status('complete',[],8,'ready-to-reboot'))]:
+                destination=directory/'laptop.json'
+                temporary=directory/'laptop.tmp'; temporary.write_text(json.dumps(row)); temporary.replace(destination)
+                wait_for(lambda:observe_state(name),'island '+name+' protocol')
+                time.sleep(1)
+                subprocess.run(['grim','-o',monitors[0]['name'],str(directory/('island-'+name+'.png'))],
+                               env=desktop.env,check=True,capture_output=True,timeout=10)
+            result['checks'].append('review, installation and completion in the captured island (UI protocol fixtures)')
             result['status']='passed'
     except (OSError,ValueError,subprocess.SubprocessError) as error:
         result['error']=str(error)

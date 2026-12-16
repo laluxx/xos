@@ -29,7 +29,7 @@ in {
     RuntimeMaxUse = "64M";
     SystemKeepFree = "1G";
   };
-  # The live desktop is local-only; no root-equivalent Docker socket/group.
+  # The firewall remains enabled; Personal declares its own daemon bundle.
   networking.firewall.enable = true;
   services.dbus.enable = true;
   security.polkit.enable = true;

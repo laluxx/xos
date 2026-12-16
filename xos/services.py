@@ -8,7 +8,7 @@ from .process import safe_text
 
 def project(manifest):
     flags = manifest['services']
-    if set(flags) - {'network', 'audio', 'personal', 'printing', 'bluetooth'}:
+    if set(flags) - {'network', 'audio', 'personal', 'printing', 'bluetooth', 'desktop-integration', 'containers', 'virtualization', 'remote-access'}:
         raise ValueError('Unknown Monad service flag')
     system = ['systemd-journald.service', 'dbus.service', 'polkit.service']
     if 'network' in flags:
@@ -22,11 +22,23 @@ def project(manifest):
         system += ['cups.socket', 'avahi-daemon.service']
     if 'bluetooth' in flags:
         system.append('bluetooth.service')
+    if 'containers' in flags:
+        system += ['docker.service','containerd.service']
+    if 'virtualization' in flags:
+        system += ['libvirtd.socket']
+    if 'remote-access' in flags:
+        system += ['anydesk.service']
+    desktop_user=[]
+    if 'desktop-integration' in flags:
+        system += ['udisks2.service','systemd-resolved.service','systemd-timesyncd.service']
+        desktop_user=['gnome-keyring-daemon.service','gvfs-daemon.service',
+                      'xdg-desktop-portal.service','xdg-desktop-portal-gtk.service',
+                      'xdg-desktop-portal-hyprland.service','xdg-user-dirs.service']
     return {'schema': 1, 'profile': manifest['profile'], 'scope': 'declared target policy',
             'system': system, 'user': ['pipewire.service', 'wireplumber.service', 'pipewire-pulse.service']
             if 'audio' in flags else [], 'host_changes': []} | {
                 'user': (['pipewire.service', 'wireplumber.service', 'pipewire-pulse.service']
-                         if 'audio' in flags else []) + (['emacs.service', 'xos-island.service', 'xos-wallpaper.service'] if 'personal' in flags else [])}
+                         if 'audio' in flags else []) + (['emacs.service', 'xos-island.service', 'xos-wallpaper.service'] if 'personal' in flags else []) + desktop_user}
 
 
 def observe(plan):

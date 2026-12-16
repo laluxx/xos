@@ -54,7 +54,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_policy_rejects_malformed_and_unsupported_values(self):
         from xos.installer import validate_policy, policy
-        for value in ([], None, {**policy(), 'schema': True}, {**policy(), 'physical_execution': True}):
+        for value in ([], None, {**policy(), 'schema': True}, {**policy(), 'physical_execution': 1}, {**policy(), 'physical_execution': None}):
             with self.assertRaises(ValueError):
                 validate_policy(value)
 
@@ -62,7 +62,7 @@ class InstallerTests(unittest.TestCase):
         from xos.installer import policy
         data = policy()
         self.assertEqual(data['completion'], 'offer-reboot')
-        self.assertFalse(data['physical_execution'])
+        self.assertIs(data['physical_execution'], True)
         self.assertEqual(data['minimum_bytes'], 32*1024**3)
         self.assertIn('ready-to-reboot', data['phases'])
 

@@ -26,6 +26,12 @@ class PersonalProfileTests(unittest.TestCase):
                 '.config/emacs/elpa/demo-1.0/demo.el': '(provide \'demo)',
                 '.config/emacs/elpa/demo-1.0/demo-pkg.el': '(define-package "demo" "1.0" "demo" nil)',
                 '.config/emacs/elpa/demo-1.0/demo.elc': 'compiled host bytecode',
+                '.config/emacs/elpa/demo-1.0/epdfinfo': '\x7fELFcompiled host helper',
+                '.config/emacs/elpa/demo-1.0/build/CMakeCache.txt': 'generated build cache',
+                '.config/emacs/elpa/demo-1.0/data/stdlib-changes': 'package metadata',
+                '.bashrc': 'alias ll="ls -l"\n',
+                '.config/user-dirs.dirs': 'XDG_PICTURES_DIR="$HOME/Pictures"\n',
+                '.config/user-dirs.locale': 'en_US',
             }.items():
                 path = home/name; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(value)
             (home/'gradient.jpg').write_bytes(b'wallpaper fixture')
@@ -38,7 +44,12 @@ class PersonalProfileTests(unittest.TestCase):
             self.assertFalse(any('clipboard' in path or 'credentials' in path or '.terminal-python' in path for path in captured))
             self.assertIn('personal/home/.config/emacs/elpa/demo-1.0/demo.el', captured)
             self.assertIn('personal/home/.config/quickshell/theme/MotionTokens.js', captured)
+            self.assertIn('personal/home/.config/emacs/elpa/demo-1.0/data/stdlib-changes', captured)
+            self.assertIn('personal/home/.bashrc',captured)
+            self.assertIn('personal/home/.config/user-dirs.dirs',captured)
+            self.assertIn('personal/home/.config/user-dirs.locale',captured)
             self.assertFalse(any(path.endswith('.elc') for path in captured))
+            self.assertFalse(any(path.endswith('epdfinfo') or 'CMakeCache' in path for path in captured))
             with self.assertRaises(ValueError):
                 capture(root, home, system=None)
 
@@ -63,7 +74,9 @@ class PersonalProfileTests(unittest.TestCase):
         from xos.personal import prepare
         with tempfile.TemporaryDirectory() as tmp:
             home=Path(tmp)/'home'
-            prepare(ROOT/'personal', home, playground=True)
+            from unittest.mock import patch
+            with patch.dict('os.environ',{'XOS_HYPR_PLUGINS':'/nix/store/fixture-cursor.so'}):
+                prepare(ROOT/'personal', home, playground=True)
             settings=json.loads((home/'.local/state/quickshell/settings.json').read_text())
             self.assertEqual(settings['barStyle'], 'bezel')
             self.assertEqual(settings, json.loads((ROOT/'personal/home/.local/state/quickshell/settings.json').read_text()))
@@ -76,12 +89,24 @@ class PersonalProfileTests(unittest.TestCase):
             self.assertNotIn('/usr/bin/bash', kitty)
             self.assertIn('font_size 16', kitty)
             self.assertTrue((home/'.local/share/wallpapers/gradient.jpg').is_file())
+            self.assertTrue('(or (daemonp) (server-running-p))' in (home/'.config/emacs/init.el').read_text(),
+                            'A foreground daemon must not start a second server halfway through initialization')
+            island=(home/'.config/quickshell/bar/widgets/DynamicIsland.qml').read_text()
+            self.assertTrue('install: installPanel' in island, 'Installer panel is not integrated into the captured island')
+            self.assertTrue('XosInstallService' in island, 'Missing live installer state subscription')
+            self.assertTrue((home/'.config/quickshell/bar/island/InstallPanel.qml').is_file())
+            compositor=(home/'.config/hypr/hyprland.lua').read_text()
+            self.assertTrue('hl.plugin.load("/nix/store/fixture-cursor.so")' in compositor,
+                            'Pinned compositor plugin must load before its settings modules')
 
     def test_default_profile_has_current_desktop_not_the_starter(self):
         catalogue=json.loads((ROOT/'profiles.json').read_text())
         self.assertEqual(catalogue['default'], 'personal')
         profile=next(p['manifest'] for p in catalogue['profiles'] if p['id']=='personal')
         self.assertIn('personal', profile['services'])
+        executables={p['nix'] for p in profile['packages']}
+        self.assertTrue({'bashInteractive','networkmanager','coreutils','gnugrep','gnused'} <= executables,
+                        'The captured island must resolve shell and network helpers from its service PATH')
         self.assertIn('kdePackages.sddm', {p['nix'] for p in profile['packages']})
 
 

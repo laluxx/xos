@@ -2,7 +2,8 @@
 let
   readyUnits = [ "systemd-journald" "dbus" "polkit" ]
     ++ lib.optional manifest.desktop (if builtins.elem "personal" manifest.services then "display-manager" else "greetd")
-    ++ lib.optional (builtins.elem "network" manifest.services) "NetworkManager";
+    ++ lib.optional (builtins.elem "network" manifest.services) "NetworkManager"
+    ++ lib.optional (builtins.elem "virtualization" manifest.services) "libvirtd";
   splash = pkgs.runCommand "xos-boot-artwork" {
     nativeBuildInputs = [ pkgs.librsvg pkgs.imagemagick ];
   } ''
@@ -48,7 +49,7 @@ in {
     appendToMenuLabel = " XOS ${manifest.profile}";
     makeEfiBootable = true;
     makeUsbBootable = true;
-    squashfsCompression = "zstd -Xcompression-level 6";
+    squashfsCompression = "zstd -Xcompression-level 6 -mem 512M";
     splashImage = "${splash}/bios.png";
     efiSplashImage = "${splash}/efi.png";
     grubTheme = null;

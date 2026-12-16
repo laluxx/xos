@@ -60,12 +60,15 @@ def parser():
     actions.add_argument("--retain-result", choices=["iso", "vm", "playground", "install-lab"], help="register a separate persistent root for an existing result")
     actions.add_argument("--source-inputs", action="store_true", help="audit runtime and workshop source identities")
     actions.add_argument("--store-roots", action="store_true", help="inspect profile and builder-specific result links without contacting the store")
+    actions.add_argument("--save-release", action="store_true", help="retain a firmware and installation-tested ISO outside build cleanup")
+    actions.add_argument("--release-history", action="store_true", help="inspect retained ISO rollback checkpoints")
     actions.add_argument("--generation-history", action="store_true", help="inspect durable disposable-VM generation evidence")
     actions.add_argument("--install-journal", action="store_true", help="read verified installation plan records")
     actions.add_argument("--disks", action="store_true", help="read-only inventory of disk devices and mounted filesystems")
     actions.add_argument("--verify-iso", action="store_true", help="verify the checksum of built live media")
     actions.add_argument("--diagnose-monad", action="store_true", help="compile system and profile declarations independently; preserve failures")
     actions.add_argument("--configure", action="store_true", help="compile the canonical Monad system declaration")
+    actions.add_argument("--optimise-cache", action="store_true", help="deduplicate the private container store without garbage collection")
     actions.add_argument("--reference", action="store_true", help="capture a private, read-only Impasto reference inventory")
     actions.add_argument("--reference-frame", action="store_true", help="inspect and close one temporary reference frame from the existing Emacs daemon")
     actions.add_argument("--toolchain", metavar="MONAD", help="select a working local Monad compiler")
@@ -88,6 +91,10 @@ def parser():
     choices.add_argument("--source-cache", action="store_true", help="verify actual locked ISO derivation identity under source changes")
     choices.add_argument("--unit", action="store_true", help="portable regression suite only")
     choices.add_argument("--personal-wayland", action="store_true", help="headless current desktop parity integration")
+    choices.add_argument("--laptop-vm", action="store_true", help="install the release ISO onto a disposable UEFI disk and verify its desktop")
+    choices.add_argument("--personal-policy", action="store_true", help="check selected live/installed service policy and compression memory budget")
+    choices.add_argument("--personal-emacs", action="store_true", help="realize and check the captured editor version and native features")
+    choices.add_argument("--plugins", action="store_true", help="realize pinned Personal plugins without building an ISO")
     choices.add_argument("--web", action="store_true", help="native HTTP and headless browser profile regression")
     choices.add_argument("--wayland", action="store_true", help="mandatory headless desktop integration only")
     choices.add_argument("--iso-boot", action="store_true", help="boot the verified ISO in diskless QEMU with a bounded serial readiness test")
@@ -119,6 +126,24 @@ def playground(local=False):
 
 
 def tests(args):
+    if args.personal_policy:
+        targets=[f'path:{ROOT}#checks.x86_64-linux.{name}' for name in ('iso-resource-policy','personal-service-policy')]
+        return run_logged(nix_command()+['build','--no-update-lock-file','--print-build-logs',
+                          '--log-format','internal-json',*nix_parallel_args(),*targets,'--no-link'],
+                          'TEST PERSONAL POLICY',state_dir()/'logs/personal-policy.log',cwd=ROOT)
+    if args.personal_emacs:
+        return run_logged(nix_command()+['build','--no-update-lock-file','--print-build-logs',
+                          '--log-format','internal-json',*nix_parallel_args(),
+                          f'path:{ROOT}#personal-emacs','--no-link'],
+                          'TEST PERSONAL EMACS',state_dir()/'logs/personal-emacs.log',cwd=ROOT)
+    if args.plugins:
+        return run_logged(nix_command()+['build','--no-update-lock-file','--print-build-logs',
+                          '--log-format','internal-json',*nix_parallel_args(),
+                          f'path:{ROOT}#personal-plugins','--no-link'],
+                          'TEST PERSONAL PLUGINS',state_dir()/'logs/personal-plugins.log',cwd=ROOT)
+    if args.laptop_vm:
+        from .laptop_lab import exercise
+        return exercise()
     if args.personal_wayland:
         from .wayland import personal_test
         return personal_test()
@@ -182,6 +207,12 @@ def tests(args):
 
 
 def run(args):
+    if args.save_release or args.release_history:
+        from .release_history import report
+        return report(args.save_release,args.json)
+    if args.optimise_cache:
+        from .backend import optimise_cache
+        return optimise_cache()
     if args.reference or args.reference_frame:
         from .reference import report
         return report(args.json,args.reference_frame)
@@ -325,7 +356,7 @@ def parse_arguments(argv=None):
     argument_parser = parser()
     args = argument_parser.parse_args(argv)
     if args.command == "run":
-        if args.json and not (args.reference or args.reference_frame or args.install_targets or args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.record_install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
+        if args.json and not (args.release_history or args.reference or args.reference_frame or args.install_targets or args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.record_install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
             argument_parser.error("--json requires a read-only report action")
         if args.local and not args.playground:
             argument_parser.error("--local requires --playground")
@@ -383,7 +414,7 @@ def _main(argv=None):
         return dispatch(args)
     # The dashboard is idle until a choice is made. Each selected workflow
     # acquires its own guard instead of holding a shared lock while prompting.
-    if args.command == "run" and not mutates_workspace(arguments) and not (args.reference or args.reference_frame or args.install_targets or args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.build_preview or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
+    if args.command == "run" and not mutates_workspace(arguments) and not (args.release_history or args.reference or args.reference_frame or args.install_targets or args.ci_status or args.recipe_plan or args.plan or args.package_plan or args.package_search is not None or args.package_info is not None or args.build_why or args.build_timings or args.benchmark_plan is not None or args.build_graph or args.build_profile or args.disks or args.verify_iso or args.build_preview or args.service_plan or args.service_status or args.service_journal is not None or args.hardware or args.install_plan or args.install_journal or args.generation_history or args.source_inputs or args.store_roots or args.store_check or args.store_trust):
         return dispatch(args)
     from .runtime import workspace_guard
     try:
@@ -403,4 +434,4 @@ def mutates_workspace(arguments):
     if arguments[0] != "run":
         return False
     flags = {arg.split("=", 1)[0] for arg in arguments[1:]}
-    return bool(flags & {"--capture-current", "--install-demo", "--configure-installer", "--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})
+    return bool(flags & {"--save-release", "--optimise-cache", "--capture-current", "--install-demo", "--configure-installer", "--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})

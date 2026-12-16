@@ -17,9 +17,10 @@
       manifest = (builtins.head (builtins.filter (profile:
         profile.id == catalogue.default) catalogue.profiles)).manifest;
       system = manifest.system;
-      pkgs = import nixpkgs { inherit system; };
+      pkgs = import nixpkgs { inherit system; config.allowUnfreePredicate = pkg: lib.getName pkg == "anydesk"; };
       nestedPkgs = import nixpkgs {
         inherit system;
+        config.allowUnfreePredicate = pkg: lib.getName pkg == "anydesk";
         overlays = [ (final: previous: {
           aquamarine = previous.aquamarine.overrideAttrs (old: {
             patches = (old.patches or [ ]) ++ [ ./patches/aquamarine-wayland-versions.patch ];
@@ -43,6 +44,11 @@
           common = { xosPackages = packages; xosSource = source; xosPkgs = pkgs; inherit manifest; };
         in {
           inherit common;
+          laptopTarget = nixpkgs.lib.nixosSystem {
+            inherit system;
+            specialArgs = common;
+            modules = [ ./nix/desktop.nix ./nix/laptop-target.nix ];
+          };
           installLab = let
             next = nixpkgs.lib.nixosSystem {
               inherit system;
@@ -70,8 +76,8 @@
           };
           iso = nixpkgs.lib.nixosSystem {
             inherit system;
-            specialArgs = common;
-            modules = [ ./nix/desktop.nix ./nix/iso.nix ];
+            specialArgs = common // { target = families.${profile.id}.laptopTarget.config.system.build.toplevel; };
+            modules = [ ./nix/desktop.nix ./nix/iso.nix ./nix/laptop-live.nix ];
           };
         };
       }) catalogue.profiles);
@@ -85,6 +91,9 @@
           (lib.nameValuePair "${id}-iso" families.${id}.iso)
         ]) (builtins.attrNames families));
       packages.${system} = {
+        personal-emacs = (import ./nix/personal-emacs.nix { inherit pkgs; }).check;
+        personal-plugins = let plugins = import ./nix/personal-plugins.nix { inherit pkgs; };
+          in pkgs.symlinkJoin { name = "xos-personal-plugins"; paths = [ plugins.cursor plugins.glass ]; };
         workflow-lint = pkgs.actionlint;
         default = packages.cli;
         playground = nestedPackages.playground;
@@ -97,6 +106,27 @@
         (lib.nameValuePair "playground-${id}" families.${id}.playground)
       ]) (builtins.attrNames families));
       checks.${system} = {
+        iso-resource-policy = let
+          memory = builtins.match ".*-mem ([0-9]+)M.*" families.personal.iso.config.isoImage.squashfsCompression;
+        in assert lib.assertMsg (memory != null && lib.toInt (builtins.head memory) >= 128
+             && lib.toInt (builtins.head memory) <= 1024)
+          "ISO compression must have an explicit memory budget between 128 and 1024 MiB";
+          pkgs.writeText "xos-iso-resource-policy" "compressor memory bound checked";
+
+        personal-service-policy = let
+          installed = families.personal.laptopTarget.config;
+          live = families.personal.iso.config;
+        in assert lib.assertMsg (builtins.all (config:
+            config.services.timesyncd.enable && config.services.resolved.enable
+            && config.services.udisks2.enable && config.services.gvfs.enable
+            && config.services.gnome.gnome-keyring.enable
+            && config.services.dbus.implementation == "broker"
+            && config.virtualisation.docker.enable && config.virtualisation.docker.enableOnBoot
+            && config.virtualisation.libvirtd.enable
+            && builtins.elem "multi-user.target" config.systemd.services.anydesk.wantedBy
+          ) [ installed live ]) "Personal live and installed daemon policy must preserve the reference services";
+          pkgs.writeText "xos-personal-service-policy" "live and installed daemon declarations checked";
+
         iso-service-policy = let
           readiness = defaultFamily.iso.config.systemd.services.xos-live-ready;
           activated = readiness.requires ++ readiness.wants;

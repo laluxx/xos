@@ -112,6 +112,14 @@ def selected_manifest():
     raise ValueError(f"unknown profile: {identifier}")
 
 
+def optimise_cache():
+    if selected_builder() != 'container':
+        raise ValueError('Cache optimisation is limited to the workspace private container store; use BUILDER=container')
+    from .process import run_logged
+    return run_logged(nix_command(builder='container')+['store','optimise'],
+                      'OPTIMISE PRIVATE CACHE',state_dir()/'logs/optimise-cache.log')
+
+
 def system_plan():
     data = selected_manifest()
     return {"schema": 1, "name": data["name"], "version": data["version"],

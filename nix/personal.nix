@@ -1,6 +1,7 @@
 { lib, pkgs, manifest, xosPackages, xosSource, ... }:
 let
   enabled = builtins.elem "personal" manifest.services;
+  systemAssets = import ./personal-system.nix { inherit pkgs; source = xosSource; };
   theme = pkgs.runCommand "xos-current-sddm-theme" {} ''
     mkdir -p $out/share/sddm/themes
     cp -r ${xosSource}/personal/sddm $out/share/sddm/themes/impasto
@@ -27,14 +28,65 @@ in {
       isNormalUser = true;
       uid = 1000;
       description = "l";
-      hashedPassword = "!";
+      initialHashedPassword = "!";
       extraGroups = [ "wheel" "video" "audio" "networkmanager" ];
       shell = pkgs.bashInteractive;
     };
-    environment.systemPackages = [ theme pkgs.networkmanagerapplet ];
+    environment.systemPackages = [ theme pkgs.networkmanagerapplet systemAssets.avatar systemAssets.avatarPolicy ];
+    boot.plymouth = { enable = true; theme = "xos"; themePackages = [ systemAssets.splash ]; };
     fonts.packages = [ pkgs.inter pkgs.noto-fonts pkgs.noto-fonts-color-emoji
                        pkgs.noto-fonts-cjk-sans pkgs.adwaita-fonts ];
     services.accounts-daemon.enable = true;
+    services.dbus.implementation = "broker";
+    programs.dconf.enable = true;
+    systemd.oomd.enable = true;
+    virtualisation.docker = lib.mkIf (builtins.elem "containers" manifest.services) {
+      enable = true;
+      enableOnBoot = true;
+    };
+    virtualisation.libvirtd = lib.mkIf (builtins.elem "virtualization" manifest.services) {
+      enable = true;
+      onBoot = "ignore";
+      onShutdown = "shutdown";
+    };
+    systemd.services.anydesk = lib.mkIf (builtins.elem "remote-access" manifest.services) {
+      description = "Current remote-support daemon";
+      wantedBy = [ "multi-user.target" ];
+      requires = [ "network.target" ];
+      after = [ "systemd-user-sessions.service" ];
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${xosPackages.remote}/bin/anydesk --service";
+        PIDFile = "/run/anydesk.pid";
+        KillMode = "mixed";
+        TimeoutStopSec = 30;
+        LimitNOFILE = 100000;
+      };
+    };
+    services.udisks2.enable = true;
+    systemd.services.udisks2 = {
+      overrideStrategy = "asDropin";
+      wantedBy = [ "multi-user.target" ];
+    };
+    services.gvfs.enable = true;
+    services.gnome.gnome-keyring.enable = true;
+    services.resolved.enable = true;
+    networking.networkmanager.dns = "systemd-resolved";
+    services.timesyncd.enable = lib.mkDefault true;
+    xdg.portal = {
+      enable = true;
+      extraPortals = [ pkgs.xdg-desktop-portal-gtk ];
+      config.common.default = [ "hyprland" "gtk" ];
+    };
+    systemd.user.services.xdg-user-dirs = {
+      description = "Initialize current XDG user folders";
+      # The session seeds captured defaults before starting this target.
+      wantedBy = [ "graphical-session.target" ];
+      after = [ "graphical-session-pre.target" ];
+      before = [ "xos-island.service" ];
+      partOf = [ "graphical-session.target" ];
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; ExecStart = "${pkgs.xdg-user-dirs}/bin/xdg-user-dirs-update"; };
+    };
     services.power-profiles-daemon.enable = true;
     hardware.bluetooth.enable = builtins.elem "bluetooth" manifest.services;
     services.printing = lib.mkIf (builtins.elem "printing" manifest.services) {
@@ -61,7 +113,7 @@ in {
       path = xosPackages.runtime;
       serviceConfig = {
         Type = "notify";
-        ExecStart = "${pkgs.emacs-pgtk}/bin/emacs --fg-daemon";
+        ExecStart = "${xosPackages.editor}/bin/emacs --fg-daemon";
         Restart = "on-failure";
         RestartSec = 3;
       };
@@ -84,7 +136,7 @@ in {
       path = xosPackages.runtime;
       serviceConfig = {
         ExecStartPre = "${pkgs.runtimeShell} %h/.config/hypr/scripts/restore-wallpaper.sh";
-        ExecStart = "${pkgs.quickshell}/bin/quickshell -p %h/.config/quickshell/shell.qml";
+        ExecStart = "${xosPackages.shell}/bin/quickshell -p %h/.config/quickshell/shell.qml";
         Restart = "on-failure";
         RestartSec = 2;
       };

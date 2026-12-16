@@ -7,6 +7,25 @@ from xos.config import ROOT
 
 
 class ServiceTests(unittest.TestCase):
+    def test_current_container_virtualization_and_remote_daemons_are_declared(self):
+        from xos.services import project
+        plan=project({'profile':'personal','desktop':True,
+                      'services':['personal','containers','virtualization','remote-access']})
+        for unit in ('docker.service','containerd.service','libvirtd.socket','anydesk.service'):
+            self.assertIn(unit,plan['system'])
+        base=project({'profile':'pixel','desktop':True,'services':['network','audio']})
+        self.assertNotIn('docker.service',base['system'])
+        self.assertNotIn('anydesk.service',base['system'])
+
+    def test_personal_desktop_integration_projects_keyring_storage_and_portals(self):
+        from xos.services import project
+        data=project({'profile':'personal','desktop':True,
+                      'services':['personal','network','audio','desktop-integration']})
+        self.assertIn('udisks2.service',data['system'])
+        self.assertIn('systemd-resolved.service',data['system'])
+        self.assertIn('gnome-keyring-daemon.service',data['user'])
+        self.assertIn('xdg-desktop-portal.service',data['user'])
+        self.assertIn('xdg-user-dirs.service',data['user'])
     def test_personal_projects_current_login_and_laptop_hooks(self):
         from xos.services import project
         plan=project({'profile':'personal','desktop':True,

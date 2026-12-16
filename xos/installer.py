@@ -18,11 +18,11 @@ def validate_policy(data):
     if (not isinstance(data, dict) or type(data.get('schema')) is not int or data['schema'] != 1
             or type(data.get('minimum_bytes')) is not int
             or data['minimum_bytes'] < 32*1024**3 or data.get('completion') != 'offer-reboot'
-            or data.get('physical_execution') is not False
+            or type(data.get('physical_execution')) is not bool
             or data.get('transports') != ['nvme', 'sata', 'ata', 'mmc']
             or data.get('phases') != ['preflight', 'partition', 'filesystem', 'mount', 'realize-system',
                                     'write-generation-evidence', 'sync-and-unmount', 'ready-to-reboot']):
-        raise ValueError('Unsupported installation policy; physical execution is not implemented')
+        raise ValueError('Unsupported installation policy')
     return data
 
 
@@ -73,7 +73,7 @@ def candidates(inventory, declaration=None):
     return {'schema': 1, 'kind': 'installation-target-suggestions', 'candidates': choices,
             'recommended': choices[0]['path'] if choices else None, 'selection_required': len(choices) > 1,
             'writes_target': False, 'physical_execution': False,
-            'note': 'Review suggestions only. Physical execution awaits a verified laptop installer.'}
+            'note': 'Read-only suggestions. Installation requires the UEFI live island, exact disk review and erase confirmation.'}
 
 
 def report(as_json=False):

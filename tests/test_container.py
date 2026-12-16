@@ -8,6 +8,19 @@ from xos.config import ROOT
 
 
 class ContainerTests(unittest.TestCase):
+    def test_optimisation_is_confined_to_the_private_store_and_never_gc(self):
+        from xos.backend import optimise_cache
+        with patch('xos.backend.selected_builder',return_value='container'), \
+             patch('xos.process.run_logged',return_value=0) as run:
+            self.assertEqual(optimise_cache(),0)
+            command=run.call_args.args[0]
+            self.assertEqual(command[:3],['docker','run','--rm'])
+            self.assertEqual(command[-2:],['store','optimise'])
+            self.assertNotIn('gc',command)
+        with patch('xos.backend.selected_builder',return_value='native'), \
+             patch('xos.process.run_logged') as run:
+            with self.assertRaises(ValueError):optimise_cache()
+            run.assert_not_called()
     def test_export_reports_only_images_from_this_build(self):
         import subprocess
         import tempfile

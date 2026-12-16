@@ -6,22 +6,27 @@ from pathlib import Path
 import shutil
 
 from .config import ROOT
-from .inventory import allowed_file
+from .inventory import allowed_file, SKIP_DIRS
 
 GROUPS = ('hypr', 'quickshell', 'kitty', 'emacs', 'fish', 'btop', 'cava', 'fuzzel',
-          'mpv', 'yazi', 'gtk-3.0', 'gtk-4.0', 'qt6ct', 'fontconfig', 'dolphinrc')
+          'mpv', 'yazi', 'gtk-3.0', 'gtk-4.0', 'qt6ct', 'fontconfig', 'dolphinrc',
+          'mimeapps.list', 'starship.toml', 'fastfetch', 'user-dirs.dirs', 'user-dirs.locale')
 PREFERENCES = ('settings.json', 'state.json', 'dynamic-colors.json', 'keys.tsv',
                'kitty-font.conf', 'kitty-ground.conf', 'kitty-palette.conf')
 
 
 def source_file(relative):
+    if any(part in SKIP_DIRS - {'elpa'} for part in relative.parts):
+        return False
+    if relative.parts in {('.config','user-dirs.dirs'),('.config','user-dirs.locale')}:
+        return True
     if relative.name in {'MotionTokens.js', 'VisualTokens.js'}:
         return True
     # Installed editor packages are pinned source inputs, not an ELPA cache.
     # Recompile against the image's Emacs; never carry host .elc/.eln/.so files.
     if relative.parts[:3] == ('.config', 'emacs', 'elpa'):
         return (relative.suffix in {'.el', '.info', '.texi', '.svg', '.png', '.txt', '.md'}
-                or relative.name in {'COPYING', 'LICENSE'}) and 'archives' not in relative.parts
+                or relative.suffix == '' or relative.name in {'COPYING', 'LICENSE'}) and 'archives' not in relative.parts
     return allowed_file(relative)
 
 
@@ -33,6 +38,8 @@ def capture(root=ROOT, home=None, system=Path('/')):
     target.mkdir()
     records = []
     def copy(source, relative):
+        with source.open('rb') as stream:
+            if stream.read(4) == b'\x7fELF': return
         destination = target/relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
@@ -48,6 +55,9 @@ def capture(root=ROOT, home=None, system=Path('/')):
                     or path.stat().st_size > 16*1024**2):
                 continue
             copy(path, Path('home')/relative)
+    for name in ('.bashrc','.bash_profile','.inputrc'):
+        path=home/name
+        if path.is_file() and not path.is_symlink(): copy(path,Path('home')/name)
     state = home/'.local/state/quickshell'
     for name in PREFERENCES:
         path=state/name
@@ -117,6 +127,9 @@ def verify(root=ROOT):
             errors.append('Invalid personal source path')
             continue
         path=root/relative
+        if item.get('status') == 'deleted':
+            if path.exists(): errors.append('Unexpected restored personal source: '+str(relative))
+            continue
         if path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != item['sha256']:
             errors.append('Changed personal source: '+relative.as_posix())
     return errors
@@ -130,9 +143,25 @@ def prepare(source, home, playground=False):
     seed(source, home)
     kitty=home/'.config/kitty/kitty.conf'
     kitty.write_text(kitty.read_text().replace('/usr/bin/bash', 'bash'))
+    init=home/'.config/emacs/init.el'
+    init.write_text(init.read_text().replace('agda-mode locate', 'agda --emacs-mode locate')
+                    .replace('(unless (server-running-p)', '(unless (or (daemonp) (server-running-p))'))
+    grammars=os.environ.get('XOS_EMACS_GRAMMARS')
+    if grammars:
+        with (home/'.config/emacs/early-init.el').open('a') as stream:
+            stream.write("\n(require 'treesit)\n(add-to-list 'treesit-extra-load-path "+json.dumps(grammars)+")\n")
     # Preserve the physical output declaration and accept a laptop/test output.
     monitors=home/'.config/hypr/modules/monitors.lua'
     monitors.write_text('hl.monitor({output = "", mode = "preferred", position = "auto", scale = 1})\n'+monitors.read_text())
+    plugins=os.environ.get('XOS_HYPR_PLUGINS','').split(':')
+    configuration=home/'.config/hypr/hyprland.lua'
+    configuration.write_text(''.join('hl.plugin.load('+json.dumps(path)+')\n' for path in plugins if path)+configuration.read_text())
+    programs=home/'.config/hypr/modules/programs.lua'
+    programs.write_text(programs.read_text().replace('gtk-launch defaultbrowser','gtk-launch firefox.desktop'))
+    account=home/'.config/quickshell/scripts/account.py'
+    account.write_text(account.read_text().replace('/usr/lib/impasto/avatar','/run/current-system/sw/bin/xos-avatar')
+                       .replace('/usr/share/polkit-1/actions/org.impasto.avatar.policy',
+                                '/run/current-system/sw/share/polkit-1/actions/org.xos.avatar.policy'))
     activation='' if playground else 'dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE'
     startup='''hl.on("hyprland.start", function()
   hl.exec_cmd("@activation@")
@@ -144,6 +173,34 @@ end)
     current=json.loads(state.read_text())
     current['currentWallpaper']=str(home/'.local/share/wallpapers'/Path(current['currentWallpaper']).name)
     state.write_text(json.dumps(current,indent=2)+'\n')
+    shell=home/'.config/quickshell'
+    for name,relative in [('XosInstallService.qml','services/XosInstallService.qml'),
+                          ('InstallPanel.qml','bar/island/InstallPanel.qml'),
+                          ('InstallGlance.qml','bar/island/InstallGlance.qml')]:
+        shutil.copyfile(ROOT/'desktop/personal'/name,shell/relative)
+    directory=shell/'qmldir'
+    with directory.open('a') as stream:
+        stream.write('\nsingleton XosInstallService 1.0 services/XosInstallService.qml\n')
+    island=shell/'bar/widgets/DynamicIsland.qml'
+    text=island.read_text()
+    text=text.replace('readonly property var panelSizes: ({','readonly property var panelSizes: ({\n        install: { width: 660, height: 500 },')
+    text=text.replace('readonly property var panelComponents: ({','readonly property var panelComponents: ({\n        install: installPanel,')
+    text=text.replace('width: ModuleService.restWidth, height: Theme.capsuleHeight',
+                      'width: XosInstallService.active ? 190 : ModuleService.restWidth, height: Theme.capsuleHeight')
+    text=text.replace('IslandRest {}','''Item {
+            IslandRest { anchors.fill: parent; visible: !XosInstallService.active }
+            InstallGlance { anchors.fill: parent; visible: XosInstallService.active; onRequested: root.open("install") }
+        }''')
+    offset=text.rfind('}')
+    text=text[:offset]+'''
+    Component { id: installPanel; InstallPanel { onClosed: root.close() } }
+    Connections {
+        target: XosInstallService
+        function onAttention(): void { if (root.active) root.open("install") }
+    }
+    Timer { interval: 800; running: true; onTriggered: { if (root.active && XosInstallService.active) root.open("install") } }
+'''+text[offset:]
+    island.write_text(text)
     marker.parent.mkdir(parents=True,exist_ok=True)
     marker.write_text('1\n')
 
