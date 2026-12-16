@@ -10,12 +10,14 @@ from .inventory import allowed_file, SKIP_DIRS
 
 GROUPS = ('hypr', 'quickshell', 'kitty', 'emacs', 'fish', 'btop', 'cava', 'fuzzel',
           'mpv', 'yazi', 'gtk-3.0', 'gtk-4.0', 'qt6ct', 'fontconfig', 'dolphinrc',
-          'mimeapps.list', 'starship.toml', 'fastfetch', 'user-dirs.dirs', 'user-dirs.locale')
+          'mimeapps.list', 'starship.toml', 'fastfetch', 'user-dirs.dirs', 'user-dirs.locale', 'pokeget')
 PREFERENCES = ('settings.json', 'state.json', 'dynamic-colors.json', 'keys.tsv',
                'kitty-font.conf', 'kitty-ground.conf', 'kitty-palette.conf')
 
 
 def source_file(relative):
+    if relative.parts[:2] == ('.config', 'pokeget'):
+        return relative.parts == ('.config', 'pokeget', 'banlist')
     if any(part in SKIP_DIRS - {'elpa'} for part in relative.parts):
         return False
     if relative.parts in {('.config','user-dirs.dirs'),('.config','user-dirs.locale')}:
@@ -55,7 +57,7 @@ def capture(root=ROOT, home=None, system=Path('/')):
                     or path.stat().st_size > 16*1024**2):
                 continue
             copy(path, Path('home')/relative)
-    for name in ('.bashrc','.bash_profile','.inputrc'):
+    for name in ('.bashrc','.bash_profile','.inputrc','.local/bin/pokeget-ban-last'):
         path=home/name
         if path.is_file() and not path.is_symlink(): copy(path,Path('home')/name)
     state = home/'.local/state/quickshell'
@@ -141,6 +143,9 @@ def prepare(source, home, playground=False):
     if marker.exists():
         return
     seed(source, home)
+    helper=home/'.local/bin/pokeget-ban-last'
+    if helper.is_file():
+        helper.write_text(helper.read_text().replace('#!/bin/bash', '#!/usr/bin/env bash', 1))
     kitty=home/'.config/kitty/kitty.conf'
     kitty.write_text(kitty.read_text().replace('/usr/bin/bash', 'bash'))
     init=home/'.config/emacs/init.el'

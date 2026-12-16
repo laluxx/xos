@@ -30,6 +30,9 @@ class PersonalProfileTests(unittest.TestCase):
                 '.config/emacs/elpa/demo-1.0/build/CMakeCache.txt': 'generated build cache',
                 '.config/emacs/elpa/demo-1.0/data/stdlib-changes': 'package metadata',
                 '.bashrc': 'alias ll="ls -l"\n',
+                '.config/pokeget/banlist': 'Chewtle\nKubfu\n',
+                '.config/pokeget/last-name': 'private session activity',
+                '.local/bin/pokeget-ban-last': '#!/bin/bash\nprintf banned\n',
                 '.config/user-dirs.dirs': 'XDG_PICTURES_DIR="$HOME/Pictures"\n',
                 '.config/user-dirs.locale': 'en_US',
             }.items():
@@ -48,6 +51,9 @@ class PersonalProfileTests(unittest.TestCase):
             self.assertIn('personal/home/.bashrc',captured)
             self.assertIn('personal/home/.config/user-dirs.dirs',captured)
             self.assertIn('personal/home/.config/user-dirs.locale',captured)
+            self.assertIn('personal/home/.config/pokeget/banlist',captured)
+            self.assertIn('personal/home/.local/bin/pokeget-ban-last',captured)
+            self.assertNotIn('personal/home/.config/pokeget/last-name',captured)
             self.assertFalse(any(path.endswith('.elc') for path in captured))
             self.assertFalse(any(path.endswith('epdfinfo') or 'CMakeCache' in path for path in captured))
             with self.assertRaises(ValueError):
@@ -77,6 +83,13 @@ class PersonalProfileTests(unittest.TestCase):
             from unittest.mock import patch
             with patch.dict('os.environ',{'XOS_HYPR_PLUGINS':'/nix/store/fixture-cursor.so'}):
                 prepare(ROOT/'personal', home, playground=True)
+            import os, subprocess
+            helper=home/'.local/bin/pokeget-ban-last'
+            self.assertTrue(helper.read_text().startswith('#!/usr/bin/env bash'))
+            (home/'.config/pokeget/last-name').write_text('XosFixture')
+            for _ in range(2):
+                subprocess.run([str(helper)],env=dict(os.environ,HOME=str(home)),capture_output=True,check=True)
+            self.assertEqual((home/'.config/pokeget/banlist').read_text().splitlines().count('XosFixture'),1)
             settings=json.loads((home/'.local/state/quickshell/settings.json').read_text())
             self.assertEqual(settings['barStyle'], 'bezel')
             self.assertEqual(settings, json.loads((ROOT/'personal/home/.local/state/quickshell/settings.json').read_text()))

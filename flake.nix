@@ -91,6 +91,7 @@
           (lib.nameValuePair "${id}-iso" families.${id}.iso)
         ]) (builtins.attrNames families));
       packages.${system} = {
+        personal-pokeget = (import ./nix/personal-pokeget.nix { inherit pkgs source; }).check;
         personal-emacs = (import ./nix/personal-emacs.nix { inherit pkgs; }).check;
         personal-plugins = let plugins = import ./nix/personal-plugins.nix { inherit pkgs; };
           in pkgs.symlinkJoin { name = "xos-personal-plugins"; paths = [ plugins.cursor plugins.glass ]; };

@@ -22,6 +22,7 @@ let
   '';
   personal = builtins.elem "personal" manifest.services;
   editor = if personal then (import ./personal-emacs.nix { inherit pkgs; }).editor else pkgs.emacs-pgtk;
+  pokeget = (import ./personal-pokeget.nix { inherit pkgs source; }).package;
   remotePin = (builtins.fromJSON (builtins.readFile ../personal-builds.json)).anydesk;
   remote = pkgs.anydesk.overrideAttrs (_: {
     inherit (remotePin) version;
@@ -51,6 +52,7 @@ let
   runtime = map (package: if package.nix == "quickshell" then shell else
     if personal && package.nix == "emacs-pgtk" then editor else
     if package.nix == "xos.anydesk" then remote else
+    if package.nix == "xos.pokeget" then pokeget else
     if package.nix == "xos.hyprglass" then plugins.glass else
     if personal && package.nix == "hyprlandPlugins.hypr-dynamic-cursors" then plugins.cursor else
     lib.getAttrFromPath (lib.splitString "." package.nix) pkgs) manifest.packages

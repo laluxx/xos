@@ -93,6 +93,7 @@ def parser():
     choices.add_argument("--personal-wayland", action="store_true", help="headless current desktop parity integration")
     choices.add_argument("--laptop-vm", action="store_true", help="install the release ISO onto a disposable UEFI disk and verify its desktop")
     choices.add_argument("--personal-policy", action="store_true", help="check selected live/installed service policy and compression memory budget")
+    choices.add_argument("--personal-pokeget", action="store_true", help="build the pinned terminal fork and verify offline ban-list behavior")
     choices.add_argument("--personal-emacs", action="store_true", help="realize and check the captured editor version and native features")
     choices.add_argument("--plugins", action="store_true", help="realize pinned Personal plugins without building an ISO")
     choices.add_argument("--web", action="store_true", help="native HTTP and headless browser profile regression")
@@ -131,6 +132,11 @@ def tests(args):
         return run_logged(nix_command()+['build','--no-update-lock-file','--print-build-logs',
                           '--log-format','internal-json',*nix_parallel_args(),*targets,'--no-link'],
                           'TEST PERSONAL POLICY',state_dir()/'logs/personal-policy.log',cwd=ROOT)
+    if args.personal_pokeget:
+        return run_logged(nix_command()+['build','--no-update-lock-file','--print-build-logs',
+                          '--log-format','internal-json',*nix_parallel_args(),
+                          f'path:{ROOT}#personal-pokeget','--no-link'],
+                          'TEST PERSONAL POKEGET',state_dir()/'logs/personal-pokeget.log',cwd=ROOT)
     if args.personal_emacs:
         return run_logged(nix_command()+['build','--no-update-lock-file','--print-build-logs',
                           '--log-format','internal-json',*nix_parallel_args(),
