@@ -19,16 +19,22 @@ class IsoDiagnosticsTests(unittest.TestCase):
     def test_termination_reaps_the_owned_guest(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "pid"
-            child_code = f"import os,time; from pathlib import Path; Path({str(path)!r}).write_text(str(os.getpid())); time.sleep(60)"
+            # Force the publication window that exposed the hosted Python 3.11
+            # race: existence alone does not mean the PID record is complete.
+            child_code = f"import os,time; from pathlib import Path; p=Path({str(path)!r}); p.touch(); time.sleep(.2); p.write_text(str(os.getpid())+'\\n'); time.sleep(60)"
             wrapper = f"from xos.iso_boot import probe_command; probe_command([{sys.executable!r}, '-c', {child_code!r}], 60)"
             process = subprocess.Popen([sys.executable, "-B", "-c", wrapper], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             child = None
             try:
                 deadline = time.monotonic() + 5
-                while not path.exists() and time.monotonic() < deadline:
+                while time.monotonic() < deadline:
+                    try: record = path.read_text()
+                    except FileNotFoundError: record = ""
+                    if record.endswith("\n") and record[:-1].isdecimal():
+                        child = int(record[:-1])
+                        break
                     time.sleep(.02)
-                self.assertTrue(path.exists())
-                child = int(path.read_text())
+                self.assertIsNotNone(child, "guest did not publish a complete PID record")
                 process.terminate()
                 process.wait(timeout=5)
                 deadline = time.monotonic() + 2
@@ -42,7 +48,11 @@ class IsoDiagnosticsTests(unittest.TestCase):
                     try: os.kill(child, signal.SIGKILL)
                     except ProcessLookupError: pass
                 if process.poll() is None:
-                    process.kill(); process.wait()
+                    # Even a failed readiness assertion must let the supervisor
+                    # reap its guest before falling back to a forced kill.
+                    process.terminate()
+                    try: process.wait(timeout=5)
+                    except subprocess.TimeoutExpired: process.kill(); process.wait()
 
     def test_monitor_is_a_private_socket_and_keeps_diskless_policy(self):
         with patch("xos.iso_boot.shutil.which", return_value="qemu"):
