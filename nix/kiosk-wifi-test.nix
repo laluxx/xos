@@ -21,8 +21,6 @@ in pkgs.testers.runNixOSTest {
     # Test VMs switch the supplicant off; the release keeps it on.
     networking.wireless.enable = lib.mkOverride 5 true;
     boot.consoleLogLevel = lib.mkForce 7;
-    # This VM starts its kernel directly, without firmware to provide a picture.
-    xos.firmwareGraphics = false;
   };
   testScript = ''
     import json

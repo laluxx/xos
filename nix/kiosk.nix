@@ -1,5 +1,5 @@
 # The small system on the stick and on the first boot: network, Nix and one
-# full-screen Qt window. No desktop, no compositor stack, no GPU drivers.
+# full-screen Qt window on every screen. No desktop.
 { lib, pkgs, config, manifest, xosPkgs, ... }:
 let
   root = ../.;
@@ -23,23 +23,46 @@ let
     cp ${../desktop/personal/ProgressBadge.qml} $out/ProgressBadge.qml
     cp ${theme.background}/background.png ${theme.grub}/wordmark.png $out/
   '';
-  # Laptop network firmware out of the pinned, compressed set.
+  # Laptop network and display firmware out of the pinned, compressed set.
   firmware = pkgs.runCommand "xos-laptop-firmware" { passthru.compressFirmware = false; } ''
     from=${pkgs.compressFirmwareZstd pkgs.linux-firmware}/lib/firmware
     to=$out/lib/firmware; mkdir -p $to/intel
     cd $from
     for name in iwlwifi-* rtl_nic rtl_bt rtlwifi rtw88 rtw89 ath10k ath11k ath12k ath9k_htc ar3k qca \
-        mediatek mt7* brcm cypress; do
+        mediatek mt7* brcm cypress i915 xe amdgpu radeon nvidia; do
       if [ -e "$name" ]; then cp -a "$name" $to/; fi
     done
     cp -a intel/iwlwifi intel/ibt-* $to/intel/
     chmod -R u+w $to
     find $to -xtype l -delete
   '';
+  installer = pkgs.writeShellScript "xos-installer-window" ''
+    exec ${pkgs.systemd}/bin/systemd-cat -t xos-installer-window ${pkgs.quickshell}/bin/quickshell -p ${screen}/shell.qml
+  '';
+  # Which screens and drivers were used, for the stick's log.
+  report = pkgs.writeShellScript "xos-screen-report" ''
+    sleep 3; ${pkgs.hyprland}/bin/hyprctl monitors all | ${pkgs.systemd}/bin/systemd-cat -t xos-screens
+  '';
+  compositor = pkgs.replaceVars ./kiosk.lua { inherit installer report; };
+  session = pkgs.writeShellScriptBin "xos-installer-session" ''
+    # A compositor that ends within seconds gets one plain, software-drawn try.
+    if [ -e /tmp/xos-basic-screen ]; then
+      echo "XOS / using the basic display"
+      export WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+      rm -f /tmp/xos-basic-screen
+      exec ${pkgs.cage}/bin/cage -d -s -- ${installer}
+    fi
+    touch /tmp/xos-basic-screen
+    export PATH=${pkgs.hyprland}/bin:$PATH # start-hyprland looks Hyprland up there
+    (sleep 20; rm -f /tmp/xos-basic-screen) &
+    ${pkgs.hyprland}/bin/start-hyprland --no-nixgl -- --config ${compositor}
+    code=$?
+    kill %1 2>/dev/null || true
+    tail -n 60 "$XDG_RUNTIME_DIR"/hypr/*/hyprland.log 2>/dev/null
+    exit $code
+  '';
 in {
   options.xos.engine = lib.mkOption { type = lib.types.package; internal = true; default = engine; };
-  options.xos.firmwareGraphics = lib.mkOption { type = lib.types.bool; internal = true; default = true;
-    description = "Keep the picture the firmware set up instead of loading a graphics driver."; };
   config = {
     nixpkgs.pkgs = lib.mkForce xosPkgs;
     networking.hostName = "xos";
@@ -70,12 +93,6 @@ in {
     hardware.firmware = [ firmware ];
     hardware.enableAllHardware = true;
 
-    # One screen from the logo to the installer. A graphics driver would take
-    # the display over halfway, and one that fails (missing firmware, an
-    # unknown card) leaves it black. Everything here is drawn in software, so
-    # simpledrm on the firmware's picture is enough on every laptop.
-    # vga= gives legacy BIOS starts a picture too; UEFI ignores it.
-    boot.kernelParams = lib.mkIf config.xos.firmwareGraphics [ "nomodeset" "vga=791" ];
     systemd.services.xos-screen-help = {
       description = "Explain why the installer screen could not start";
       conflicts = [ "cage-tty1.service" ];
@@ -84,7 +101,7 @@ in {
         ${pkgs.kbd}/bin/chvt 1 || true
         printf '\033[2J\033[H\n  XOS could not open its screen. Please photograph this.\n\n'
         ${pkgs.coreutils}/bin/cat /sys/class/drm/card*/device/uevent 2>/dev/null | ${pkgs.gnugrep}/bin/grep -E 'DRIVER|PCI_ID' || echo '  no display device'
-        ${pkgs.systemd}/bin/journalctl -b -u cage-tty1 -n 25 -o cat --no-pager
+        ${pkgs.systemd}/bin/journalctl -b _UID=1000 + _SYSTEMD_UNIT=cage-tty1.service -n 25 -o cat --no-pager
       '';
     };
     boot.plymouth = { enable = true; theme = "xos"; themePackages = [ theme.splash ]; };
@@ -99,27 +116,26 @@ in {
     users.users.root.initialHashedPassword = lib.mkForce "!";
     services.openssh.enable = lib.mkForce false;
 
-    # Everything is drawn in software: the same path on every GPU, and no Mesa.
-    hardware.graphics.enable = lib.mkForce false;
+    # The same display path as the full desktop: real drivers, their firmware
+    # and a compositor that draws on every graphics chip. A smaller one could
+    # not, and left screens on a second chip black.
+    hardware.graphics.enable = lib.mkForce true;
     services.cage = {
       enable = true;
       user = "l";
-      extraArguments = [ "-d" "-s" ];
-      program = "${pkgs.quickshell}/bin/quickshell -p ${screen}/shell.qml";
       environment = {
-        WLR_RENDERER = "pixman";
-        WLR_LIBINPUT_NO_DEVICES = "1";
         QT_QUICK_BACKEND = "software";
         QT_QPA_PLATFORM = "wayland";
         XKB_DEFAULT_LAYOUT = "us";
         XCURSOR_SIZE = "24";
+        HYPRLAND_NO_SD_NOTIFY = "1";
       };
     };
     # The session's PATH comes from PAM, not from the service.
     environment.systemPackages = [ client ];
     systemd.services.cage-tty1 = {
-      serviceConfig = { Restart = "always"; RestartSec = 1; };
-      unitConfig = { OnFailure = [ "xos-screen-help.service" ]; StartLimitIntervalSec = 60; StartLimitBurst = 6; };
+      serviceConfig = { Restart = "always"; RestartSec = 1; ExecStart = lib.mkForce "${session}/bin/xos-installer-session"; };
+      unitConfig = { OnFailure = [ "xos-screen-help.service" ]; StartLimitIntervalSec = 300; StartLimitBurst = 6; };
     };
   };
 }

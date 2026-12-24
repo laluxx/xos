@@ -11,7 +11,7 @@ let
     magick ${(import ./boot-theme { inherit pkgs; source = ../.; }).background}/background.png -resize 640x480! PNG24:$out
   '';
 in {
-  imports = [ (modulesPath + "/installer/cd-dvd/iso-image.nix") ./kiosk.nix ./vm-serial.nix ];
+  imports = [ (modulesPath + "/installer/cd-dvd/iso-image.nix") ./kiosk.nix ./vm-serial.nix ./recorder.nix ];
   image.baseName = lib.mkForce "xos-${manifest.profile}-${manifest.version}-${manifest.system}";
   boot.loader.timeout = lib.mkForce 2;
   system.nixos.label = lib.toSentenceCase manifest.profile;
@@ -74,6 +74,12 @@ in {
         sleep 0.5
       done
       test -s /run/xos-installer/laptop.json
+      # The compositor's unit is active even without a display; the window is not.
+      for attempt in $(seq 120); do
+        if drawn=$(${pkgs.systemd}/bin/journalctl -b -q -g 'Configuration Loaded' -n 1 --no-pager) && test -n "$drawn"; then break; fi
+        sleep 0.5
+      done
+      test -n "$drawn"
       if ${pkgs.systemd}/bin/systemd-detect-virt --vm --quiet && test -c /dev/ttyS0; then
         ${pkgs.coreutils}/bin/timeout 3 ${pkgs.runtimeShell} -c 'printf "\nXOS_LIVE_READY_V1\n" > /dev/ttyS0'
       fi

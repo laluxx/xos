@@ -31,6 +31,11 @@ P
 echo "already correct: $((start*4)) MiB"
 dd if="$image" of="$dev" bs=$M skip=$start seek=$start oflag=direct conv=fsync,notrunc status=none
 dd if="$image" of="$dev" bs=$M count=1 oflag=direct conv=fsync,notrunc status=none
+# Room behind the image where a start on a real machine records its log.
+if (( size < 4096*1048576 && $(blockdev --getsize64 "$dev") > 4108*1048576 )); then
+    { printf XOS_STICK_LOG_V1; cat /dev/zero; } 2>/dev/null | head -c 12582912 \
+        | dd of="$dev" bs=1M seek=4096 iflag=fullblock conv=fsync,notrunc status=none || true
+fi
 sync; blockdev --flushbufs "$dev"
 echo "written; reading back"
 actual=$(dd if="$dev" bs=4M iflag=direct,count_bytes count="$size" status=none | sha256sum | cut -d' ' -f1)

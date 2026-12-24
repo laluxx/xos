@@ -18,6 +18,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import zlib
 
 from .backend import selected_manifest, state_dir
 from .iso_boot import firmware_args, capture_screen
@@ -41,6 +42,8 @@ def command(directory, disk, image, monitor, phase):
     args=['qemu-system-x86_64','-nodefaults','-vga','none',
           # The installer is drawn in software, so test it on a dense laptop panel.
           '-device','virtio-vga'+(',xres=2880,yres=1800' if phase != 'verify' else ''),'-machine','q35',
+          # A USB-C screen on a second graphics chip.
+          '-device','virtio-gpu-pci,id=second,xres=1920,yres=1080',
           '-accel','kvm' if os.access('/dev/kvm',os.R_OK|os.W_OK) else 'tcg',
           '-m','4096','-smp','6',*(['-netdev','user,id=net','-device','virtio-net-pci,id=lan,netdev=net'] if phase == 'finish' else ['-nic','none']),'-display','none','-monitor','none',
           '-serial','stdio','-no-reboot',
@@ -95,12 +98,26 @@ def cable(monitor, connected):
     qmp(monitor,{'execute':'set_link','arguments':{'name':'lan','up':connected}})
 
 
+def lit(png):
+    """Whether a screenshot shows a picture rather than a blank screen."""
+    data=b''; at=8
+    while at+8 <= len(png):
+        size=int.from_bytes(png[at:at+4],'big')
+        if png[at+4:at+8] == b'IDAT': data+=png[at+8:at+8+size]
+        at+=size+12
+    return len(set(zlib.decompress(data))) > 32
+
+
 def probe(args, directory, monitor, phase, timeout):
     deadline=time.monotonic()+timeout
     seen={}; tail=b''; asked=0; pictured=False; began=time.monotonic(); loader=b''
     child=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
     def picture(name):
         if not capture_screen(monitor,directory/name): raise ValueError('Cannot capture the guest screen')
+        second=directory/name.replace('.png','-second.png')
+        qmp(monitor,{'execute':'screendump','arguments':{'filename':str(second),'format':'png','device':'second'}})
+        for path in (directory/name,second):
+            if not lit(path.read_bytes()): raise ValueError('The second screen is black' if path == second else 'The screen is black')
     try:
         with (directory/'serial.log').open('wb') as log, selectors.DefaultSelector() as selector:
             selector.register(child.stdout,selectors.EVENT_READ)
