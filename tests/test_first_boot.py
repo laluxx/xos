@@ -100,6 +100,63 @@ class FirstBootTests(unittest.TestCase):
                     with self.assertRaises(ValueError): wifi.join('Home; net',bad)
                 with self.assertRaises(ValueError): wifi.join('Unknown','secret pass')
 
+    def test_a_saved_network_is_joined_before_anything_is_asked(self):
+        from xos import wifi
+        seen=[{'ssid':'Home','signal':70,'security':'WPA2'},{'ssid':'Cafe','signal':50,'security':''}]
+        early=wifi.view(False,'',['Home'],seen,5)
+        self.assertEqual((early['joining'],early['networks']),('Home',[]))
+        late=wifi.view(False,'',['Home'],seen,wifi.GRACE+1)
+        self.assertEqual((late['joining'],[(n['ssid'],n['saved']) for n in late['networks']]),('',[('Home',True),('Cafe',False)]))
+        self.assertEqual(wifi.view(False,'',[],seen,5)['joining'],'')
+        done=wifi.view(True,'Home',['Home'],seen,5)
+        self.assertEqual((done['online'],done['ssid'],done['joining'],done['networks']),(True,'Home','',[]))
+
+    def test_a_known_network_needs_no_password_and_is_saved_once(self):
+        from xos import wifi
+        calls=[]
+        def run(command,**options): calls.append(command); return subprocess.CompletedProcess(command,0,'','')
+        with tempfile.TemporaryDirectory() as tmp, patch.object(wifi,'CONNECTIONS',Path(tmp)), patch.object(wifi.subprocess,'run',run), \
+             patch.object(wifi,'scan',return_value=[{'ssid':'Home','signal':70,'security':'WPA2'}]):
+            wifi.join('Home','first pass'); self.assertEqual(wifi.saved(),['Home'])
+            wifi.join('Home',''); self.assertEqual(len(list(Path(tmp).iterdir())),1)
+            self.assertIn('first pass',next(Path(tmp).iterdir()).read_text())
+            wifi.join('Home','second pass'); self.assertEqual(len(list(Path(tmp).iterdir())),1)
+            self.assertIn('second pass',next(Path(tmp).iterdir()).read_text())
+
+    def test_the_password_field_closes_when_the_password_was_right(self):
+        qml=(ROOT/'desktop/installer/shell.qml').read_text()
+        self.assertIn('else if (root.sent === "wifi") root.network = ""',qml)
+        self.assertIn('net.online === false && joining === ""',qml)
+
+    def test_a_wrong_hardware_clock_is_corrected_before_downloading(self):
+        # The owner's laptop starts in May 2023, when no current certificate is valid.
+        from xos import wifi
+        now=wifi.FLOOR+5000000; calls=[]
+        def run(command,**options): calls.append(command); return subprocess.CompletedProcess(command,0,'no\n','')
+        with patch.object(wifi.subprocess,'run',run), patch.object(wifi,'network_time',return_value=now), patch.object(wifi.time,'sleep'):
+            with patch.object(wifi.time,'time',return_value=1684110027): self.assertTrue(wifi.correct_clock(patience=0))
+            self.assertIn(['date','--utc','--set',f'@{now}'],calls); self.assertIn(['hwclock','--systohc','--utc'],calls)
+            calls.clear(); self.assertTrue(wifi.correct_clock()); self.assertEqual(calls,[],'once is enough')
+            wifi.clock_right=False
+            with patch.object(wifi.time,'time',return_value=now+3): self.assertFalse(wifi.correct_clock(patience=0))
+            self.assertFalse([c for c in calls if c[0] == 'date'])
+        wifi.clock_right=False
+        with patch.object(wifi.subprocess,'run',run), patch.object(wifi,'network_time',return_value=1000), \
+             patch.object(wifi.time,'time',return_value=1684110027):
+            self.assertFalse(wifi.correct_clock(patience=0),'a server cannot move the clock before this release')
+
+    def test_every_retry_asks_less_of_a_weak_connection(self):
+        from xos import firstboot
+        def connections(attempt):
+            row=firstboot.realise('s','c',['https://x'],attempt); return int(row[row.index('http-connections')+1])
+        self.assertGreater(connections(0),connections(1)); self.assertGreater(connections(1),connections(2))
+        self.assertEqual(connections(2),connections(9))
+
+    def test_a_failed_download_says_why(self):
+        from xos import laptop
+        text="warning: unable to download 'https://cache.nixos.org/nar/03hfivyw84q7lbjxqkf.nar.xz': SSL peer certificate or SSH remote key was not OK (60) SSL certificate problem: certificate is not yet valid; retrying in 256 ms (attempt 1/5)"
+        self.assertEqual(laptop.readable(text),'warning: trying again · SSL certificate problem: certificate is not yet valid')
+
     def test_failed_wifi_join_leaves_no_saved_network(self):
         from xos import wifi
         with tempfile.TemporaryDirectory() as tmp:

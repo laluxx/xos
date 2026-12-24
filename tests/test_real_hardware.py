@@ -14,11 +14,14 @@ class RealHardwareTests(unittest.TestCase):
         for driver in ('vmd','nvme','ahci','sdhci_pci','sdhci_acpi','mmc_block','rtsx_pci_sdmmc','ufshcd_pci'):
             self.assertIn(f'"{driver}"',source)
 
-    def fixture(self,root,drivers):
+    def fixture(self,root,drivers,builtin=()):
         device=root/'sys/devices/pci0000:00'; (root/'sys/module').mkdir(parents=True)
         for driver in drivers:
             device=device/('dev-'+driver); device.mkdir(parents=True)
-            (root/'sys/module'/driver).mkdir(); (root/'sys/drivers'/driver).mkdir(parents=True)
+            (root/'sys/module'/driver).mkdir()
+            # The kernel gives only loadable modules a state.
+            if driver not in builtin: (root/'sys/module'/driver/'initstate').write_text('live\n')
+            (root/'sys/drivers'/driver).mkdir(parents=True)
             (root/'sys/drivers'/driver/'module').symlink_to(root/'sys/module'/driver)
             (device/'driver').symlink_to(root/'sys/drivers'/driver)
         block=root/'sys/class/block'; block.mkdir(parents=True); (device/'block/nvme0n1').mkdir(parents=True)
@@ -33,6 +36,20 @@ class RealHardwareTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'vmd'): check_drivers('nvme0n1',carried,root/'sys')
             carried.write_text('nvme\nvmd\n')
             self.assertEqual(check_drivers('nvme0n1',carried,root/'sys'),['nvme','vmd'])
+
+    def test_a_driver_inside_the_kernel_is_never_missing(self):
+        # The owner's laptop: an Intel NVMe disk behind an ordinary PCIe port.
+        from xos.laptop import check_drivers
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve(); self.fixture(root,['pcieportdrv','nvme'],builtin=['pcieportdrv'])
+            carried=root/'drivers'; carried.write_text('nvme\n')
+            self.assertEqual(check_drivers('nvme0n1',carried,root/'sys'),['nvme'])
+        self.assertIn('pcie-root-port',(ROOT/'xos/laptop_lab.py').read_text())
+
+    def test_the_desktop_waits_until_the_graphics_drivers_are_ready(self):
+        # On the owner's laptop Hyprland started 0.2 s after its two GPUs appeared and aborted.
+        for name in ('kiosk.nix','laptop-target.nix'):
+            self.assertIn('udevadm settle --timeout=10',(ROOT/'nix'/name).read_text(),name)
 
     def test_installer_lights_every_screen_like_the_first_live_image(self):
         kiosk=(ROOT/'nix/kiosk.nix').read_text()

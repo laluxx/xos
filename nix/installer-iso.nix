@@ -42,10 +42,10 @@ in {
     profile = manifest.profile;
   };
   boot.supportedFilesystems = [ "ext4" "vfat" ];
-  # Kernel errors reach the screen.
-  boot.kernelParams = [ "console=tty0" "plymouth.ignore-serial-consoles"
-    "plymouth.use-simpledrm=1" "quiet" ];
-  boot.consoleLogLevel = 3;
+  # No splash: a start that stops must show where, in plain text.
+  boot.plymouth.enable = lib.mkForce false;
+  boot.kernelParams = [ "console=tty0" "systemd.show_status=true" ];
+  boot.consoleLogLevel = 4;
   systemd.services.xos-laptop-installer = {
     description = "XOS installer";
     wantedBy = [ "multi-user.target" ];

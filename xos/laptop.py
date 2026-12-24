@@ -121,10 +121,19 @@ def publish(row):
         finally: path.unlink(missing_ok=True)
 
 
+def readable(line):
+    """Nix names a long address first; the reason is what helps."""
+    found=re.match(r"warning: unable to download '[^']*': (.*?)(?:; retrying.*)?$",line)
+    if not found: return line
+    reason=re.sub(r'^SSL peer certificate or SSH remote key was not OK \(\d+\) ','',found[1])
+    return 'warning: trying again · '+reason
+
+
 def clean(line):
     """One terminal line as island text; None for listings that add nothing."""
     line=re.sub(r'\x1b\[[0-9;?]*[A-Za-z]','',line)
     line=''.join(char for char in line if char.isprintable()).rstrip()
+    line=readable(line)
     copied=re.match(r"copying path '/nix/store/[a-z0-9]{32}-([^']+)'",line)
     if copied: return '+ '+copied[1]
     if not line or re.fullmatch(r'\s+/nix/store/\S+',line): return None
@@ -160,6 +169,7 @@ class Journal:
     def line(self, raw):
         text=clean(raw)
         if text is None: return
+        if text.startswith('warning: ') and self.entries and self.entries[-1]['text'] == text: return
         if text.startswith('+ '): self.copied+=1
         self.entries.append({'tone':tone(text,declaration()['rules']),'text':text})
         with self.path.open('a') as stream: stream.write(text+'\n')
@@ -308,7 +318,8 @@ def check_drivers(name, carried, sys=Path('/sys')):
     needed=set(); place=(sys/'class/block'/name).resolve()
     while place != sys and sys in place.parents:
         module=place/'driver/module'
-        if module.exists(): needed.add(module.resolve().name.replace('-','_'))
+        # Without a state the driver is part of the kernel, which both systems share.
+        if (module/'initstate').exists(): needed.add(module.resolve().name.replace('-','_'))
         place=place.parent
     missing=sorted(needed-have)
     if missing: raise ValueError('The installed system could not start from this disk: missing driver '+', '.join(missing)+'. Nothing was erased')

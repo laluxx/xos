@@ -18,15 +18,17 @@ from .wifi import online
 STATE=Path('/var/lib/xos')
 
 
-def options(cache, caches):
+def options(cache, caches, attempt=0):
+    # A weak connection drops many parallel downloads; every retry asks for fewer.
+    connections,jobs=((25,16),(8,6),(3,3))[min(attempt,2)]
     return ['--option','substituters',' '.join([f'file://{cache}?trusted=1',*caches]),
             '--option','max-jobs','0','--option','connect-timeout','10','--option','stalled-download-timeout','30',
-            '--option','download-attempts','5','--option','http-connections','50','--option','max-substitution-jobs','24',
+            '--option','download-attempts','5','--option','http-connections',str(connections),'--option','max-substitution-jobs',str(jobs),
             '--option','narinfo-cache-negative-ttl','0']
 
 
-def realise(system, cache, caches):
-    return ['nix-store','--realise',system,'--add-root',str(laptop.RUNTIME/'desktop')]+options(cache,caches)
+def realise(system, cache, caches, attempt=0):
+    return ['nix-store','--realise',system,'--add-root',str(laptop.RUNTIME/'desktop')]+options(cache,caches,attempt)
 
 
 def plan(system, cache, caches):
@@ -62,24 +64,33 @@ class Meter:
 
 def wait_online(log):
     if online(): return
+    known=wifi.saved()
+    if known:
+        log.line('connecting to '+known[0]+' · you joined it before'); log.flush(force=True)
+        deadline=time.monotonic()+wifi.GRACE
+        while time.monotonic() < deadline:
+            if online(): return
+            time.sleep(1)
     log.line('warning: no internet yet · connect a cable or choose a Wi-Fi network')
     log.flush(force=True)
     while not online(): time.sleep(3)
 
 
 def download(log, pending, caches):
-    meter=Meter()
+    meter=Meter(); attempt=0
     while True:
         log.phase('online'); wait_online(log); log.line('ok: internet')
+        if wifi.correct_clock(): log.line('ok: this computer had the wrong date; it is correct now')
         log.phase('download')
         try:
             count,size,remaining=plan(pending['system'],STATE/'cache',caches)
             if size:
                 log.line(f'ok: {count} packages to go · {size}')
                 meter.begin(remaining); log.meter=meter
-            log.stream(realise(pending['system'],STATE/'cache',caches))
+            log.stream(realise(pending['system'],STATE/'cache',caches,attempt))
             return
         except (ValueError,subprocess.SubprocessError) as error:
+            attempt+=1
             log.line('warning: '+str(error)+' · keeping finished packages and trying again')
             time.sleep(8)
 
