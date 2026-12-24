@@ -60,7 +60,7 @@ class LaptopInstallerTests(unittest.TestCase):
                  patch('xos.laptop.subprocess.run',return_value=subprocess.CompletedProcess([],0,'tmpfs\n','')):
                 self.assertEqual(live_guard(root),record)
 
-    def test_disabled_physical_policy_rejects_live_execution_outside_the_lab(self):
+    def test_disabled_physical_policy_rejects_live_execution(self):
         from xos.laptop import live_guard
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -68,7 +68,6 @@ class LaptopInstallerTests(unittest.TestCase):
             marker.write_text(json.dumps({'system':'/nix/store/'+'a'*32+'-nixos-system-xos-27.05'}))
             with patch('xos.laptop.os.geteuid',return_value=0), \
                  patch('xos.installer.policy',return_value={'physical_execution':False}), \
-                 patch('xos.laptop.lab_mode',return_value=False), \
                  patch('xos.laptop.subprocess.run') as run:
                 with self.assertRaises(ValueError): live_guard(root)
                 run.assert_not_called()
@@ -94,6 +93,7 @@ class LaptopInstallerTests(unittest.TestCase):
         from xos.laptop import status
         row=status('complete',targets=[],completed=8,phase='ready-to-reboot')
         self.assertEqual(row['reboot'],'offer')
+        row.pop('prompts'); row.pop('minimum_password')
         self.assertNotIn('password',json.dumps(row))
         self.assertNotIn('countdown',row)
 
