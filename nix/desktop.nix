@@ -18,7 +18,6 @@ in {
   documentation.enable = false;
 
   programs.hyprland = { enable = desktop; withUWSM = false; };
-  programs.fish.enable = true;
   hardware.graphics.enable = desktop;
   hardware.enableRedistributableFirmware = true;
   services.upower.enable = desktop;

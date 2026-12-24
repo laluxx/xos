@@ -15,10 +15,30 @@ class ProfileTests(unittest.TestCase):
         packages = {p["id"]: {item["nix"] for item in p["manifest"]["packages"]}
                     for p in catalogue["profiles"]}
         self.assertEqual(len(packages["core"]), 8)
-        self.assertEqual(len(packages["pixel"]), 29)
+        self.assertGreater(len(packages["pixel"]), 80)
         self.assertEqual(packages["forge"] - packages["pixel"], {"cmake", "gdb", "strace"})
-        self.assertEqual(packages["studio"] - packages["pixel"], {"blender", "audacity", "ffmpeg"})
+        self.assertEqual(packages["studio"] - packages["pixel"], {"blender", "audacity"})
         self.assertEqual(len(packages["quiet"]), 18)
+
+    def test_pixel_is_the_owners_desktop_and_the_default(self):
+        catalogue = load_profiles()
+        self.assertEqual(catalogue["default"], "pixel")
+        self.assertNotIn("personal", [profile["id"] for profile in catalogue["profiles"]])
+        for name in ("pixel", "forge", "studio"):
+            self.assertTrue({"personal", "network", "bluetooth", "audio"}
+                            <= set(profile_by_id(name)["manifest"]["services"]), name)
+
+    def test_bash_with_its_commands_replaces_fish_everywhere(self):
+        for profile in load_profiles()["profiles"]:
+            packages = {p["nix"] for p in profile["manifest"]["packages"]}
+            self.assertNotIn("fish", packages)
+            self.assertIn("bashInteractive", packages)
+        pixel = {p["nix"] for p in profile_by_id("pixel")["manifest"]["packages"]}
+        # Commands called by the captured .bashrc functions and aliases.
+        self.assertTrue({"lsd", "eza", "dust", "lf", "fzf", "gh", "unzip", "p7zip", "xrandr", "xos.pokeget"} <= pixel)
+        self.assertNotIn("programs.fish", (ROOT / "nix/desktop.nix").read_text())
+        self.assertFalse((ROOT / "personal/home/.config/fish").exists())
+        self.assertTrue((ROOT / "personal/home/.bashrc").is_file())
 
     def test_default_profile_and_unique_ids(self):
         profiles = load_profiles()

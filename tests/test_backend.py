@@ -31,7 +31,7 @@ class BackendTests(unittest.TestCase):
         with patch.dict(os.environ, {"XOS_PROFILE": "forge"}):
             self.assertIn(f"path:{ROOT}#iso-forge", build_command("iso", Path("/tmp/state")))
             self.assertIn(f"path:{ROOT}#iso-forge", preview_command("iso"))
-            self.assertEqual(len(system_plan()["packages"]), 32)
+            self.assertEqual(len(system_plan()["packages"]), 105)
 
     def test_unknown_profile_rejected_before_starting_nix(self):
         with patch.dict(os.environ, {"XOS_PROFILE": "../../other"}):
