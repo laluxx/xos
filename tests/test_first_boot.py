@@ -150,7 +150,8 @@ class FirstBootTests(unittest.TestCase):
         kiosk=(ROOT/'nix/kiosk.nix').read_text()
         self.assertIn('documentation.enable = false',kiosk)
         self.assertIn('environment.systemPackages = [ client ]',kiosk,'PAM replaces the PATH of the kiosk service')
-        for heavy in ('./desktop.nix','./personal.nix','xosPackages.runtime','hyprland'):
+        # Hyprland itself is wanted: a smaller compositor left USB-C screens black.
+        for heavy in ('./desktop.nix','./personal.nix','xosPackages.runtime'):
             self.assertNotIn(heavy,kiosk+live+(ROOT/'nix/seed.nix').read_text())
 
 

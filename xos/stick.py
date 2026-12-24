@@ -18,6 +18,29 @@ def command(image, sha, identity):
     return ['pkexec','bash','-c',(ROOT/'nix/write-stick.sh').read_text(),'write-stick',str(image),sha,identity]
 
 
+MIB=1048576
+SECTIONS=(('early start',1,3),('installer',4,4),('installed system',8,4))
+
+
+def sections(raw):
+    """The parts nix/recorder.sh wrote behind the image."""
+    if not raw.startswith(b'XOS_STICK_LOG_V1'): raise ValueError('This stick has no room for a log. Write it again with make stick')
+    return {name:raw[start*MIB:(start+size)*MIB].split(b'\0',1)[0].decode(errors='replace') for name,start,size in SECTIONS}
+
+
+def read_log(identity):
+    """Bring back what the stick recorded on a real machine. Reads only."""
+    from .backend import state_dir
+    if identity == 'last': identity=(state_dir()/'stick').read_text().strip()
+    command(Path('image'),'',identity)
+    raw=subprocess.run(['pkexec','dd','if=/dev/disk/by-id/'+identity,'bs=1M','skip=4096','count=12','status=none'],check=True,capture_output=True).stdout
+    target=state_dir()/'logs'/'stick'; target.mkdir(parents=True,exist_ok=True)
+    for name,text in sections(raw).items():
+        path=target/(name.replace(' ','-')+'.log'); path.write_text(text)
+        print(f'XOS / {name}: {len(text.splitlines())} lines / {path}')
+    return 0
+
+
 def write(identity):
     from .backend import selected_manifest, state_dir
     remembered=state_dir()/'stick'

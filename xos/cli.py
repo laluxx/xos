@@ -63,6 +63,7 @@ def parser():
     actions.add_argument("--source-inputs", action="store_true", help="audit runtime and workshop source identities")
     actions.add_argument("--store-roots", action="store_true", help="inspect profile and builder-specific result links without contacting the store")
     actions.add_argument("--save-release", action="store_true", help="retain a firmware and installation-tested ISO outside build cleanup")
+    actions.add_argument("--stick-log", nargs="?", const="last", metavar="USB-ID", help="read the log a stick recorded while starting a real machine")
     actions.add_argument("--write-stick", nargs="?", const="last", metavar="USB-ID", help="erase one USB stick by its /dev/disk/by-id name (default: the last verified one) and write the qualified image")
     actions.add_argument("--release-history", action="store_true", help="inspect retained ISO rollback checkpoints")
     actions.add_argument("--generation-history", action="store_true", help="inspect durable disposable-VM generation evidence")
@@ -241,6 +242,9 @@ def run(args):
     if args.ci_status:
         from .ci import status
         return status(args.json)
+    if args.stick_log:
+        from .stick import read_log
+        return read_log(args.stick_log)
     if args.write_stick:
         from .stick import write
         return write(args.write_stick)
@@ -461,4 +465,4 @@ def mutates_workspace(arguments):
     if arguments[0] != "run":
         return False
     flags = {arg.split("=", 1)[0] for arg in arguments[1:]}
-    return bool(flags & {"--save-release", "--write-stick", "--optimise-cache", "--capture-current", "--refresh-current", "--install-demo", "--configure-installer", "--configure-carried", "--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})
+    return bool(flags & {"--save-release", "--stick-log", "--write-stick", "--optimise-cache", "--capture-current", "--refresh-current", "--install-demo", "--configure-installer", "--configure-carried", "--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})
