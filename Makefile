@@ -2,7 +2,7 @@
 PYTHON ?= python3
 ARGS ?=
 BUILDER ?= auto
-PROFILE ?= personal
+PROFILE ?= pixel
 PORT ?= 8080
 JOBS ?= auto
 CORES ?= auto
