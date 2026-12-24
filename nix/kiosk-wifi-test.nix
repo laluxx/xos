@@ -12,6 +12,9 @@ let
     rsn_pairwise=CCMP
     wpa_passphrase=disposable
   '';
+  dated = pkgs.writeShellScript "xos-dated-reply" ''
+    printf 'HTTP/1.1 200 OK\r\nDate: Fri, 25 Dec 2026 12:00:00 GMT\r\nContent-Length: 0\r\n\r\n'
+  '';
 in pkgs.testers.runNixOSTest {
   name = "xos-first-boot-wifi";
   nodes.machine = { lib, ... }: {
@@ -58,6 +61,24 @@ in pkgs.testers.runNixOSTest {
     machine.fail("grep -r disposable /run/xos-installer")
     machine.fail("journalctl | grep -v kernel | grep disposable")
     machine.screenshot("joined")
+
+    # The next start uses the saved network and asks nothing.
+    machine.succeed("systemctl stop xos-first-boot.service; nmcli device disconnect wlan0; rm /run/xos-installer/network.json")
+    machine.succeed("systemctl start --no-block xos-first-boot.service")
+    machine.wait_until_succeeds("grep -q '\"joining\": \"XOS Test\"' /run/xos-installer/network.json", timeout=20)
+    machine.fail("grep -q '\"ssid\": \"XOS Test\", \"signal\"' /run/xos-installer/network.json")
+    machine.sleep(2)
+    machine.screenshot("rejoining")
+    # No time server answers here: the date comes from the package cache.
+    machine.succeed("systemd-run --unit=dated ip netns exec ap ${pkgs.socat}/bin/socat TCP-LISTEN:80,fork,reuseaddr EXEC:${dated}")
+    machine.succeed("date --set 2023-05-15")
+    machine.succeed("nmcli device connect wlan0")
+    machine.wait_until_succeeds("grep -q '\"online\": true, \"ssid\": \"XOS Test\"' /run/xos-installer/network.json", timeout=40)
+    machine.succeed("test $(ls /etc/NetworkManager/system-connections | wc -l) = 1")
+    machine.sleep(2)
+    machine.screenshot("rejoined")
+    machine.wait_until_succeeds("date --utc +%F | grep -x 2026-12-25", timeout=60)
+    machine.succeed("grep -q 'wrong date' /run/xos-installer/install.log")
 
     # The island: rests as a pill, opens under the pointer, and rests again.
     def island():

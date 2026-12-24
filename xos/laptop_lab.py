@@ -46,9 +46,12 @@ def command(directory, disk, image, monitor, phase):
           '-device','virtio-gpu-pci,id=second,xres=1920,yres=1080',
           '-accel','kvm' if os.access('/dev/kvm',os.R_OK|os.W_OK) else 'tcg',
           '-m','4096','-smp','6',*(['-netdev','user,id=net','-device','virtio-net-pci,id=lan,netdev=net'] if phase == 'finish' else ['-nic','none']),'-display','none','-monitor','none',
+          # The owner's laptop starts in 2023, when no current certificate is valid.
+          '-rtc','base=2023-05-15T00:20:27',
           '-serial','stdio','-no-reboot',
           '-drive',f'if=none,id=xos,format=raw,file={disk},discard=unmap,cache=unsafe',
-          '-device','nvme,drive=xos,serial=XOS-LAPTOP',
+          # Laptops put the disk behind a PCIe port, not on the root bus.
+          '-device','pcie-root-port,id=diskport,chassis=1','-device','nvme,drive=xos,serial=XOS-LAPTOP,bus=diskport',
           '-device','qemu-xhci','-device','usb-kbd','-device','usb-tablet',
           '-qmp',f'unix:{monitor},server=on,wait=off']+firmware_args(directory)
     if image:

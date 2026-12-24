@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 
@@ -17,7 +18,11 @@ ShellRoot {
     readonly property var targets: row.targets ?? []
     readonly property var chosen: targets.find(disk => disk.id === picked) ?? targets[0] ?? null
     readonly property bool reviewing: mode === "review" && chosen !== null
-    readonly property bool offline: net.online === false
+    readonly property string joining: net.joining ?? ""
+    readonly property bool offline: net.online === false && joining === ""
+    property string sent: ""
+    // A Wi-Fi mistake is history once there is internet.
+    onNetChanged: if (net.online === true && network !== "") { network = ""; if (sent === "wifi") error = "" }
     readonly property int percent: Math.max(0, Math.min(100, row.percent ?? 0))
     readonly property string phaseTitle: (row.phases ?? []).find(phase => phase.id === row.phase)?.title ?? ""
     readonly property color ink: "#cdd6f4"
@@ -50,7 +55,7 @@ ShellRoot {
     function describe(disk): string { return disk ? (disk.model || "Internal disk").trim() + " · " + Math.round(disk.size / 1073741824) + " GiB" : "" }
     function send(request): void {
         if (worker.running) return
-        error = ""; payload = JSON.stringify(request); worker.running = true
+        error = ""; sent = request.action ?? ""; payload = JSON.stringify(request); worker.running = true
     }
 
     FileView {
@@ -83,7 +88,7 @@ ShellRoot {
         onStarted: { started = true; write(root.payload + "\n"); root.payload = "" }
         stdout: StdioCollector {
             onStreamFinished: {
-                try { const reply = JSON.parse(text); if (!reply.ok) root.error = reply.message || "The installer refused the request." }
+                try { const reply = JSON.parse(text); if (!reply.ok) root.error = reply.message || "The installer refused the request."; else if (root.sent === "wifi") root.network = "" }
                 catch (_) { root.error = "The installer is not answering yet. Try again in a moment." }
             }
         }
@@ -92,6 +97,45 @@ ShellRoot {
     component Label: Text {
         font.family: "Inter"; font.pixelSize: 15; color: root.ink
         textFormat: Text.PlainText; elide: Text.ElideRight
+    }
+    // The network in one line: three arcs that ripple while connecting and
+    // turn green once there is internet.
+    component WifiState: Row {
+        id: wifiState
+        readonly property bool busy: root.joining !== ""
+        readonly property string text: busy ? "Connecting to " + root.joining + "…"
+            : root.net.online === true ? "Connected" + (root.net.ssid ? " to " + root.net.ssid : "") : ""
+        spacing: 12
+        Item {
+            width: 26; height: 22; anchors.verticalCenter: parent.verticalCenter
+            Rectangle { x: 11; y: 17; width: 4; height: 4; radius: 2; color: arcs.tint }
+            Repeater {
+                id: arcs
+                readonly property color tint: wifiState.busy ? root.accent : root.good
+                model: 3
+                Shape {
+                    id: arc
+                    required property int index
+                    anchors.fill: parent; opacity: 1
+                    ShapePath {
+                        strokeColor: arcs.tint; strokeWidth: 2.4; fillColor: "transparent"; capStyle: ShapePath.RoundCap
+                        PathAngleArc { centerX: 13; centerY: 19; radiusX: 6 + arc.index * 5; radiusY: radiusX; startAngle: 225; sweepAngle: 90 }
+                    }
+                    SequentialAnimation on opacity {
+                        running: wifiState.busy; loops: Animation.Infinite; alwaysRunToEnd: true
+                        PauseAnimation { duration: arc.index * 160 }
+                        NumberAnimation { to: 0.2; duration: 380; easing.type: Easing.InOutSine }
+                        NumberAnimation { to: 1; duration: 380; easing.type: Easing.InOutSine }
+                        PauseAnimation { duration: (2 - arc.index) * 160 }
+                    }
+                }
+            }
+        }
+        Label {
+            anchors.verticalCenter: parent.verticalCenter; text: wifiState.text
+            color: wifiState.busy ? root.ink : root.good; font.weight: Font.DemiBold
+            Behavior on color { ColorAnimation { duration: 400 } }
+        }
     }
     component Pill: Rectangle {
         id: pill
@@ -212,6 +256,7 @@ ShellRoot {
                             width: parent.width; font.pixelSize: 12; color: root.dim; visible: text !== ""
                             text: root.mode === "complete" ? (root.finishing ? "Restarting…" : "Remove the stick and press Enter to reboot")
                                   : root.mode !== "installing" ? ""
+                                  : root.finishing && root.joining !== "" ? "Connecting to " + root.joining + "…"
                                   : measured && (root.open || measured.unit) ? measured.done + " / " + measured.total + " " + (measured.unit ?? "packages")
                                   : latest ? latest.text : ""
                         }
@@ -251,6 +296,11 @@ ShellRoot {
                         Label { anchors.centerIn: parent; visible: lines.count === 0; text: "Looking at this machine…"; color: root.dim }
                     }
 
+                    WifiState {
+                        visible: (root.reviewing || root.finishing && root.mode === "installing") && text !== ""
+                        Layout.fillWidth: true
+                    }
+
                     // ── WI-FI, only while there is no internet ──────────────────
                     ColumnLayout {
                         visible: root.offline && (root.reviewing || root.finishing && root.mode === "installing")
@@ -266,12 +316,12 @@ ShellRoot {
                                 model: (root.net.networks ?? []).slice(0, 8)
                                 Pill {
                                     required property var modelData
-                                    implicitHeight: 34; text: modelData.ssid
+                                    implicitHeight: 34; text: modelData.ssid + (modelData.saved ? " · saved" : "")
                                     tint: root.network === modelData.ssid ? root.accent : "#313244"
                                     on: root.network === modelData.ssid ? "#11111b" : root.ink
                                     onTriggered: {
                                         root.network = modelData.ssid
-                                        if (modelData.secure) wifi.take()
+                                        if (modelData.secure && !modelData.saved) wifi.take()
                                         else root.send({action: "wifi", ssid: modelData.ssid, password: ""})
                                     }
                                 }

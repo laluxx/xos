@@ -2,6 +2,8 @@
 {
   imports = [ ./disk.nix ];
   # The island greets a new installation once, with its log.
+  # Two graphics chips take seconds to appear; an early Hyprland aborts.
+  systemd.services.display-manager.serviceConfig.ExecStartPre = [ "-+${pkgs.systemd}/bin/udevadm settle --timeout=10" ];
   systemd.services.xos-welcome = {
     wantedBy = [ "multi-user.target" ];
     before = [ "display-manager.service" ];

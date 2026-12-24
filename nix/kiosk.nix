@@ -57,6 +57,11 @@ let
     (sleep 20; rm -f /tmp/xos-basic-screen) &
     ${pkgs.hyprland}/bin/start-hyprland --no-nixgl -- --config ${compositor}
     code=$?
+    if [ -e /tmp/xos-basic-screen ]; then
+      sleep 2
+      ${pkgs.hyprland}/bin/start-hyprland --no-nixgl -- --config ${compositor}
+      code=$?
+    fi
     kill %1 2>/dev/null || true
     tail -n 60 "$XDG_RUNTIME_DIR"/hypr/*/hyprland.log 2>/dev/null
     exit $code
@@ -134,7 +139,9 @@ in {
     # The session's PATH comes from PAM, not from the service.
     environment.systemPackages = [ client ];
     systemd.services.cage-tty1 = {
-      serviceConfig = { Restart = "always"; RestartSec = 1; ExecStart = lib.mkForce "${session}/bin/xos-installer-session"; };
+      serviceConfig = { Restart = "always"; RestartSec = 1; ExecStart = lib.mkForce "${session}/bin/xos-installer-session";
+        # Two graphics chips take seconds to appear; an early compositor aborts.
+        ExecStartPre = [ "-+${pkgs.systemd}/bin/udevadm settle --timeout=10" ]; };
       unitConfig = { OnFailure = [ "xos-screen-help.service" ]; StartLimitIntervalSec = 300; StartLimitBurst = 6; };
     };
   };
