@@ -162,6 +162,9 @@ class Cycle03Tests(unittest.TestCase):
     def test_iso_smoke_requires_marker_and_reaps_process(self):
         from xos.iso_boot import probe_command
         with contextlib.redirect_stdout(io.StringIO()):
+            # The serial login prompt can print control codes on the marker's line.
+            framed = probe_command([sys.executable,'-u','-c','import time; print("prompt\\x1b\\\\XOS_LIVE_READY_V1"); time.sleep(20)'],2)
+            self.assertEqual(framed, 0)
             good = probe_command([sys.executable,'-u','-c','import time; print("XOS_LIVE_READY_V1"); time.sleep(20)'],2)
             bad = probe_command([sys.executable,'-u','-c','print("not ready")'],2)
             timed = probe_command([sys.executable,'-u','-c','import time; time.sleep(20)'],.15)
