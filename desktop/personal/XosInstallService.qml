@@ -3,6 +3,8 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 
+// Everything shown here arrives in one snapshot: the questions, phase titles
+// and log colors are declared in install.mon, the log is real command output.
 QtObject {
     id: root
     property var row: ({})
@@ -10,23 +12,30 @@ QtObject {
     property string error: ""
     readonly property bool active: row.schema === 1
     readonly property string state: row.state ?? ""
+    readonly property bool installing: state === "installing"
     readonly property var targets: row.targets ?? []
-    readonly property real fraction: Math.max(0, Math.min(1, (row.completed ?? 0) / Math.max(1, row.total ?? 8)))
-    readonly property bool working: state === "installing" || worker.running
+    readonly property var log: row.log ?? []
+    readonly property var latest: log.length ? log[log.length - 1] : null
+    readonly property int percent: Math.max(0, Math.min(100, row.percent ?? 0))
+    readonly property string phaseTitle: (row.phases ?? []).find(phase => phase.id === row.phase)?.title ?? ""
+    readonly property bool working: installing || worker.running
     signal attention()
+    function toneColor(tone: string): string { return (root.row.tones ?? {})[tone] ?? "#9399b2" }
+    function prompt(kind: string): var { return (root.row.prompts ?? []).find(prompt => prompt.kind === kind) ?? ({}) }
     readonly property IpcHandler observer: IpcHandler {
         target: "xosInstall"
-        function status(): string { return JSON.stringify({state:root.state, active:root.active, completed:root.row.completed ?? 0}) }
+        function status(): string { return JSON.stringify({state:root.state, active:root.active, completed:root.row.completed ?? 0, percent:root.percent}) }
     }
     readonly property FileView reader: FileView {
         path: Quickshell.env("XOS_LAPTOP_STATUS") || "/run/xos-installer/laptop.json"
         watchChanges: true
+        printErrors: false
         onFileChanged: reload()
         onLoaded: {
             try {
                 const next = JSON.parse(text())
-                if (next.schema !== 1 || !["review", "installing", "complete", "failed"].includes(next.state)) return
-                const attention = next.state !== root.state && ["review", "complete", "failed"].includes(next.state)
+                if (next.schema !== 1 || !["review", "installing", "complete", "failed", "blocked"].includes(next.state)) return
+                const attention = next.state !== root.state && next.state !== "installing"
                 root.row = next
                 if (attention) root.attention()
             } catch (_) { root.error = "Installer status is temporarily unavailable" }
@@ -38,8 +47,10 @@ QtObject {
         onStarted: { write(root.payload + "\n"); root.payload = "" }
         stdout: StdioCollector {
             onStreamFinished: {
-                try { if (!JSON.parse(text).ok) root.error = "Request refused. Refresh the disk list and review the selection." }
-                catch (_) { root.error = "The installer connection closed. Check its journal." }
+                try {
+                    const reply = JSON.parse(text)
+                    if (!reply.ok) root.error = reply.message || "The installer refused the request."
+                } catch (_) { root.error = "The installer is not answering. See journalctl -u xos-laptop-installer" }
             }
         }
     }

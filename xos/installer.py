@@ -14,15 +14,55 @@ def hashes(root=ROOT):
     return {name: hashlib.sha256((root/name).read_bytes()).hexdigest() for name in SOURCES}
 
 
+PHASES = ('preflight', 'partition', 'filesystem', 'mount', 'realize-system',
+          'write-generation-evidence', 'sync-and-unmount', 'ready-to-reboot')
+
+
+def _rows(data, key, fields):
+    """A nonempty list of records with exactly these typed fields."""
+    rows = data.get(key)
+    if (not isinstance(rows, list) or not rows or any(
+            not isinstance(row, dict) or set(row) != set(fields)
+            or any(type(row[name]) is not kind for name, kind in fields.items()) for row in rows)):
+        raise ValueError(f'Unsupported installation policy: {key}')
+    return rows
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError('Unsupported installation policy: ' + message)
+
+
 def validate_policy(data):
-    if (not isinstance(data, dict) or type(data.get('schema')) is not int or data['schema'] != 1
-            or type(data.get('minimum_bytes')) is not int
-            or data['minimum_bytes'] < 32*1024**3 or data.get('completion') != 'offer-reboot'
-            or type(data.get('physical_execution')) is not bool
-            or data.get('transports') != ['nvme', 'sata', 'ata', 'mmc']
-            or data.get('phases') != ['preflight', 'partition', 'filesystem', 'mount', 'realize-system',
-                                    'write-generation-evidence', 'sync-and-unmount', 'ready-to-reboot']):
-        raise ValueError('Unsupported installation policy')
+    _require(isinstance(data, dict) and type(data.get('schema')) is int and data['schema'] == 2, 'schema')
+    _require(type(data.get('minimum_bytes')) is int and data['minimum_bytes'] >= 32*1024**3, 'minimum disk size')
+    _require(data.get('completion') == 'offer-reboot', 'completion must stay an offer')
+    _require(type(data.get('physical_execution')) is bool, 'physical execution')
+    _require(data.get('transports') == ['nvme', 'sata', 'ata', 'mmc'], 'transports')
+    # These values reach sfdisk, mkfs and mount arguments: accept known shapes only.
+    layout = _rows(data, 'layout', {'label': str, 'filesystem': str, 'mount': str, 'gib': int})
+    _require([(row['filesystem'], row['mount']) for row in layout] == [('vfat', '/boot'), ('ext4', '/')],
+             'layout must be a vfat /boot followed by an ext4 /')
+    _require(all(re.fullmatch(r'[A-Z][A-Z0-9_]{0,10}', row['label']) for row in layout)
+             and len({row['label'] for row in layout}) == len(layout), 'partition labels')
+    _require(1 <= layout[0]['gib'] <= 8 and layout[1]['gib'] == 0, 'partition sizes')
+    account = data.get('account')
+    _require(isinstance(account, dict) and set(account) == {'name', 'minimum_password'}
+             and re.fullmatch(r'[a-z][a-z0-9_-]{0,30}', str(account['name'])) and account['name'] != 'root'
+             and type(account['minimum_password']) is int and 8 <= account['minimum_password'] <= 64, 'account')
+    _require(tuple(row['id'] for row in _rows(data, 'phases', {'id': str, 'title': str, 'weight': int})) == PHASES
+             and all(row['weight'] > 0 for row in data['phases'])
+             and sum(row['weight'] for row in data['phases']) == 100, 'phases')
+    prompts = _rows(data, 'prompts', {'kind': str, 'ask': str, 'title': str, 'detail': str})
+    _require([(row['kind'], row['ask']) for row in prompts] == [
+        ('choice', 'several-disks'), ('secret', 'always'), ('confirm', 'always')],
+        'a password and an explicit erase confirmation are always asked')
+    tones = _rows(data, 'tones', {'id': str, 'color': str})
+    _require(all(re.fullmatch(r'#[0-9a-f]{6}', row['color']) for row in tones)
+             and {'muted', 'phase', 'success', 'danger'} <= {row['id'] for row in tones}, 'tones')
+    rules = _rows(data, 'rules', {'kind': str, 'text': str, 'tone': str})
+    _require(all(row['kind'] in ('starts', 'contains') and row['text']
+                 and row['tone'] in {tone['id'] for tone in tones} for row in rules), 'log rules')
     return data
 
 

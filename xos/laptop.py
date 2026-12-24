@@ -1,37 +1,57 @@
 """Live-only offline installer. The host has no writable execution entry point."""
+from collections import deque
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import selectors
 import socket
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 RUNTIME=Path('/run/xos-installer')
-TOKEN=Path('/sys/firmware/qemu_fw_cfg/by_name/opt/xos/laptop-test/raw')
 
 
-def targets(disks, lab=False):
+@lru_cache(maxsize=1)
+def declaration():
     from .installer import policy
-    declaration=policy()
-    def busy(row):
-        return (any(row.get('mountpoints') or []) or row.get('type') in ('crypt','lvm','raid0','raid1','mpath')
-                or any(busy(child) for child in row.get('children',[])))
+    return policy()
+
+
+def busy(row):
+    return (any(row.get('mountpoints') or []) or row.get('type') in ('crypt','lvm','raid0','raid1','mpath')
+            or any(busy(child) for child in row.get('children',[])))
+
+
+def excluded(disk):
+    """Why a disk cannot be erased, in words for the island; None when it is eligible."""
+    data=declaration()
+    if disk.get('type') != 'disk' or not re.fullmatch(r'/dev/[A-Za-z0-9_-]+',disk.get('path') or ''):
+        return 'not a whole disk'
+    if disk.get('tran') == 'usb': return 'USB drive'
+    if disk.get('rm') is not False: return 'removable'
+    if disk.get('ro') is not False: return 'read-only'
+    if disk.get('tran') not in data['transports']:
+        return 'unsupported connection ('+str(disk.get('tran') or 'unknown')+')'
+    if type(disk.get('size')) is not int or disk['size'] < data['minimum_bytes']:
+        return f"smaller than {data['minimum_bytes']//1024**3} GiB"
+    if not isinstance(disk.get('mountpoints'),list) or busy(disk):
+        return 'in use (mounted, LVM, RAID or unlocked encryption)'
+    if not (disk.get('serial') or disk.get('wwn')) or not re.fullmatch(r'[0-9]+:[0-9]+',disk.get('maj:min') or ''):
+        return 'no stable hardware identity'
+    return None
+
+
+def targets(disks):
     rows=[]
     for disk in disks:
-        laboratory=lab and disk.get('serial') == 'xos-laptop-test' and disk.get('path') == '/dev/vda'
-        if (disk.get('type') != 'disk' or disk.get('rm') is not False or disk.get('ro') is not False
-                or (disk.get('tran') not in declaration['transports'] and not laboratory)
-                or type(disk.get('size')) is not int or disk['size'] < declaration['minimum_bytes'] or busy(disk)
-                or not isinstance(disk.get('mountpoints'),list)
-                or not (disk.get('serial') or disk.get('wwn'))
-                or not re.fullmatch(r'/dev/[A-Za-z0-9_-]+',disk.get('path',''))
-                or not re.fullmatch(r'[0-9]+:[0-9]+',disk.get('maj:min',''))):
-            continue
+        if excluded(disk): continue
         row={key:disk.get(key) for key in ('path','size','model','tran','serial','wwn','maj:min')}
         row['id']=hashlib.sha256(json.dumps(row,sort_keys=True).encode()).hexdigest()
         rows.append(row)
@@ -47,7 +67,7 @@ def select(identity, rows):
 def validate_request(request, rows):
     if (not isinstance(request,dict) or set(request) != {'action','target','erase','password'}
             or request['action'] != 'install' or request['erase'] is not True
-            or not isinstance(request['password'],str) or not 8 <= len(request['password']) <= 256
+            or not isinstance(request['password'],str) or not declaration()['account']['minimum_password'] <= len(request['password']) <= 256
             or any(c in request['password'] for c in '\n\r\0')):
         raise ValueError('Review the exact erase target and choose a password of at least eight characters')
     return select(request['target'],rows)
@@ -63,10 +83,29 @@ def password_hash(password):
     return result
 
 
-def status(state, targets, completed=0, phase='preflight', message=''):
-    return {'schema':1,'state':state,'targets':targets,'completed':completed,'total':8,
-            'phase':phase,'reboot':'offer','message':message,'storage':'UEFI · ext4 · no encryption',
-            'username':'l'}
+def status(state, targets, completed=0, phase='preflight', message='', log=(), measured=None):
+    data=declaration()
+    # Weights are declared; the copy share moves with counted store paths.
+    share=min(1,measured['done']/measured['total']) if measured else 0
+    weights=[row['weight'] for row in data['phases']]+[0]
+    percent=100 if state == 'complete' else min(99,int(sum(weights[:completed])+weights[completed]*share))
+    storage=' · '.join(f"{row['mount']} {row['filesystem']} "+(f"{row['gib']} GiB" if row['gib'] else 'rest of disk')
+                       for row in data['layout'])
+    return {'schema':1,'state':state,'targets':targets,'completed':completed,'total':len(data['phases']),
+            'phase':phase,'reboot':'offer','message':message,'storage':storage,'percent':percent,
+            'username':data['account']['name'],'minimum_password':data['account']['minimum_password'],
+            'phases':data['phases'],'prompts':data['prompts'],
+            'tones':{row['id']:row['color'] for row in data['tones']},
+            'log':list(log),'measured':measured}
+
+
+def publish_blocked(error):
+    """The island must explain an unavailable installer, not just stay empty."""
+    try: row=status('blocked',[],message=str(error),log=[{'tone':'danger','text':'error: '+str(error)}])
+    except (OSError,ValueError,KeyError):
+        row={'schema':1,'state':'blocked','targets':[],'completed':0,'total':1,'phase':'preflight',
+             'reboot':'offer','message':str(error),'log':[]}
+    publish(row)
 
 
 def publish(row):
@@ -79,9 +118,84 @@ def publish(row):
         finally: path.unlink(missing_ok=True)
 
 
-def lab_mode():
-    return TOKEN.is_file() and TOKEN.read_bytes().strip(b'\0\n') == b'install' and subprocess.run(
-        ['systemd-detect-virt','--vm','--quiet'],capture_output=True).returncode == 0
+def clean(line):
+    """One terminal line as island text; None for listings that add nothing."""
+    line=re.sub(r'\x1b\[[0-9;?]*[A-Za-z]','',line)
+    line=''.join(char for char in line if char.isprintable()).rstrip()
+    copied=re.match(r"copying path '/nix/store/[a-z0-9]{32}-([^']+)'",line)
+    if copied: return '+ '+copied[1]
+    if not line or re.fullmatch(r'\s+/nix/store/\S+',line): return None
+    return re.sub(r'/nix/store/[a-z0-9]{32}-','',line)[:240]
+
+
+def tone(text, rules):
+    for rule in rules:
+        if text.startswith(rule['text']) if rule['kind'] == 'starts' else rule['text'] in text:
+            return rule['tone']
+    return 'muted'
+
+
+class Journal:
+    """The island's live log: real command output, toned by the Monad rules.
+
+    Commands are shown, their standard input never is (it carries the password
+    hash). Snapshots are throttled; the complete text stays in install.log.
+    """
+    def __init__(self):
+        self.entries=deque(maxlen=80); self.state='installing'; self.name='preflight'
+        self.completed=0; self.copied=0; self.total=0; self.published=0; self.pending=False
+        RUNTIME.mkdir(mode=0o755,exist_ok=True)
+        self.path=RUNTIME/'install.log'; self.path.write_text(''); self.path.chmod(0o644)
+
+    def snapshot(self, state=None, message='', targets=()):
+        self.state=state or self.state; self.pending=False; self.published=time.monotonic()
+        measured={'done':min(self.copied,self.total),'total':self.total} if self.total else None
+        publish(status(self.state,list(targets),self.completed,self.name,message,self.entries,measured))
+
+    def line(self, raw):
+        text=clean(raw)
+        if text is None: return
+        if text.startswith('+ '): self.copied+=1
+        self.entries.append({'tone':tone(text,declaration()['rules']),'text':text})
+        with self.path.open('a') as stream: stream.write(text+'\n')
+        print(text,flush=True)
+        self.pending=True; self.flush()
+
+    def flush(self, force=False):
+        if self.pending and (force or time.monotonic()-self.published > .15): self.snapshot()
+
+    def phase(self, name):
+        phases=declaration()['phases']
+        self.completed=next(i for i,row in enumerate(phases) if row['id'] == name)
+        self.name=name; self.copied=self.total=0
+        self.line('==> '+phases[self.completed]['title']); self.flush(force=True)
+
+    def stream(self, args, input=None):
+        self.line('$ '+' '.join(args))
+        child=subprocess.Popen(args,stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                               stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+        if input is not None:
+            child.stdin.write(input.encode()); child.stdin.close()
+        tail=b''
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout,selectors.EVENT_READ)
+            while True:
+                if selector.select(.2):
+                    data=os.read(child.stdout.fileno(),65536)
+                    if not data: break
+                    *lines,tail=re.split(rb'[\r\n]',tail+data)
+                    for line in lines: self.line(line.decode(errors='replace'))
+                    tail=tail[-4096:]
+                self.flush()
+        if tail: self.line(tail.decode(errors='replace'))
+        child.stdout.close(); code=child.wait(); self.flush(force=True)
+        if code: raise ValueError(f'{args[0]} exited {code}')
+
+
+def partition_table(layout):
+    rows=[(f"size={row['gib']}GiB, " if row['gib'] else '')+
+          ('type=U' if row['filesystem'] == 'vfat' else 'type=L')+', name='+row['label'] for row in layout]
+    return 'label: gpt\n'+'\n'.join(rows)+'\n'
 
 
 def live_guard(root=Path('/')):
@@ -90,7 +204,7 @@ def live_guard(root=Path('/')):
         raise ValueError('Installation is available only in the booted XOS live image')
     if os.geteuid() != 0: raise ValueError('The live installer requires its root service')
     from .installer import policy
-    if not policy()['physical_execution'] and not lab_mode():
+    if not policy()['physical_execution']:
         raise ValueError('Physical installation has not passed its release gates')
     configuration=json.loads(marker.read_text())
     if not re.fullmatch(r'/nix/store/[a-z0-9]{32}-nixos-system-xos-[A-Za-z0-9.+-]+',configuration.get('system','')):
@@ -102,10 +216,29 @@ def live_guard(root=Path('/')):
     return configuration
 
 
-def inventory():
+def lsblk():
     fields='PATH,TYPE,SIZE,MODEL,TRAN,RM,RO,MOUNTPOINTS,MAJ:MIN,SERIAL,WWN'
-    data=json.loads(run(['lsblk','--json','--bytes','--output',fields],capture_output=True).stdout)
-    return targets(data['blockdevices'],lab=lab_mode())
+    return json.loads(run(['lsblk','--json','--bytes','--output',fields],capture_output=True).stdout)['blockdevices']
+
+
+def inventory():
+    return targets(lsblk())
+
+
+def review():
+    """Inventory every disk, and say why the others are not offered."""
+    disks=lsblk(); rules=declaration()['rules']
+    lines=['==> '+declaration()['phases'][0]['title'],'ok: UEFI live system']
+    for disk in disks:
+        if disk.get('type') != 'disk' or re.match(r'/dev/(zram|ram|loop|fd)',disk.get('path') or ''): continue
+        reason=excluded(disk)
+        size=(disk.get('size') or 0)//1024**3
+        name=f"{(disk.get('model') or 'disk').strip()} · {size} GiB · {disk.get('path')}"
+        lines.append('skip: '+name+' · '+reason if reason else 'ok: '+name)
+    found=targets(disks)
+    publish(status('review',found,log=[{'tone':tone(line,rules),'text':line} for line in lines],
+                   message='' if found else 'No disk can be erased safely. Nothing has been changed.'))
+    return found
 
 
 def check_target(row):
@@ -119,97 +252,137 @@ def check_target(row):
         raise ValueError('The selected disk has active device holders')
     if subprocess.run(['mountpoint','-q','/mnt'],capture_output=True).returncode == 0:
         raise ValueError('/mnt is already in use')
-    for label in ('XOS_ROOT','XOS_EFI'):
+    for label in (partition['label'] for partition in declaration()['layout']):
         existing=Path('/dev/disk/by-label')/label
         if existing.exists() and existing.resolve().name not in names:
             raise ValueError('Another attached XOS filesystem uses the installation labels')
     return node
 
 
-def install(configuration,row,hashed):
-    live_guard()
-    node=check_target(row)
-    # Probe exclusive availability, then release that claim: blkid/wipefs must
-    # acquire their own exclusive claim. Keep a read descriptor and reidentify
-    # immediately before erasure; never hold a conflicting claim across tools.
-    probe=os.open(node,os.O_RDONLY|os.O_EXCL)
-    os.close(probe)
-    descriptor=os.open(node,os.O_RDONLY)
-    mounted=False
-    step='preflight'; count=0
-    def progress(phase,completed):
-        nonlocal step,count
-        step=phase; count=completed
-        publish(status('installing',[],completed,phase))
+def carry_connections(live, target):
+    """Wi-Fi joined and Bluetooth devices paired in the live session keep working."""
+    count=0
+    for name in ('etc/NetworkManager/system-connections','var/lib/bluetooth'):
+        for source in sorted((live/name).rglob('*')) if (live/name).is_dir() else ():
+            if source.is_symlink() or not source.is_file(): continue
+            destination=target/source.relative_to(live)
+            destination.parent.mkdir(parents=True,exist_ok=True)
+            parent=destination.parent
+            while parent != target/name: parent.chmod(0o700); parent=parent.parent
+            (target/name).chmod(0o700)
+            destination.touch(mode=0o600); destination.chmod(0o600)
+            destination.write_bytes(source.read_bytes()); count+=1
+    return count
+
+
+def boot_entry(log, node, label):
+    """Prefer the new disk in firmware. The removable-media path still boots without this."""
+    if not Path('/sys/firmware/efi/efivars').is_dir(): return
     try:
+        listing=run(['efibootmgr'],capture_output=True).stdout
+        for number in re.findall(r'^Boot([0-9A-F]{4})\*? '+re.escape(label)+r'(?:\t.*)?$',listing,re.M):
+            log.stream(['efibootmgr','--quiet','--bootnum',number,'--delete-bootnum'])
+        log.stream(['efibootmgr','--quiet','--create','--disk',str(node),'--part','1','--label',label,
+                    '--loader',r'\EFI\systemd\systemd-bootx64.efi'])
+        log.line('ok: firmware boot entry '+label)
+    except (OSError,ValueError,subprocess.SubprocessError) as error:
+        log.line('warning: firmware kept its boot order ('+str(error)+'); choose the internal disk if needed')
+
+
+def install(configuration,row,hashed):
+    layout=declaration()['layout']; account=declaration()['account']['name']
+    log=Journal()
+    mounted=False; descriptor=None; inhibitor=None
+    try:
+        log.phase('preflight')
+        live_guard()
+        node=check_target(row)
+        # Probe exclusive availability, then release that claim: blkid/wipefs must
+        # acquire their own exclusive claim. Keep a read descriptor and reidentify
+        # immediately before erasure; never hold a conflicting claim across tools.
+        os.close(os.open(node,os.O_RDONLY|os.O_EXCL))
+        descriptor=os.open(node,os.O_RDONLY)
+        log.line(f"ok: {row.get('model') or 'disk'} is unchanged and unused")
+        # Closing the lid must not suspend a half-written disk.
+        inhibitor=subprocess.Popen(['systemd-inhibit','--what=idle:sleep:handle-lid-switch','--who=XOS',
+            '--why=Installing XOS','sleep','infinity'],stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         # Reidentify immediately before the first destructive operation.
         check_target(row)
-        progress('partition',1)
-        run(['wipefs','--all',str(node)])
-        run(['sfdisk','--wipe','always',str(node)],input='label: gpt\nsize=1GiB, type=U, name=XOS_EFI\ntype=L, name=XOS_ROOT\n')
-        run(['udevadm','settle','--timeout=30'])
+        log.phase('partition')
+        log.stream(['wipefs','--all',str(node)])
+        log.stream(['sfdisk','--wipe','always','--wipe-partitions','always',str(node)],input=partition_table(layout))
+        log.stream(['udevadm','settle','--timeout=30'])
         suffix='p' if node.name[-1].isdigit() else ''
-        esp=str(node)+suffix+'1'; root=str(node)+suffix+'2'
-        for path in (esp,root):
+        devices=[str(node)+suffix+str(index) for index in range(1,len(layout)+1)]
+        for path in devices:
             if not stat.S_ISBLK(Path(path).stat().st_mode): raise ValueError('Expected partition did not appear')
-        progress('filesystem',2)
-        run(['mkfs.fat','-F','32','-n','XOS_EFI',esp])
-        run(['mkfs.ext4','-F','-L','XOS_ROOT',root])
-        run(['udevadm','settle','--timeout=30'])
-        progress('mount',3)
-        Path('/mnt').mkdir(exist_ok=True)
-        run(['mount','-t','ext4',root,'/mnt']); mounted=True
-        Path('/mnt/boot').mkdir(exist_ok=True)
-        run(['mount','-t','vfat','-o','umask=0077',esp,'/mnt/boot'])
-        progress('realize-system',4)
-        run(['nixos-install','--root','/mnt','--system',configuration['system'],
+        log.phase('filesystem')
+        for path,partition in zip(devices,layout):
+            log.stream(['mkfs.fat','-F','32','-n',partition['label'],path] if partition['filesystem'] == 'vfat'
+                       else ['mkfs.ext4','-q','-F','-L',partition['label'],path])
+        log.stream(['udevadm','settle','--timeout=30'])
+        log.phase('mount')
+        for path,partition in sorted(zip(devices,layout),key=lambda pair:pair[1]['mount']):
+            place='/mnt'+partition['mount'].rstrip('/')
+            Path(place).mkdir(exist_ok=True)
+            options=['-o','umask=0077'] if partition['filesystem'] == 'vfat' else []
+            log.stream(['mount','-t',partition['filesystem'],*options,path,place]); mounted=True
+        log.phase('realize-system')
+        log.total=len(run(['nix-store','--query','--requisites',configuration['system']],
+                          capture_output=True).stdout.split())
+        log.stream(['nixos-install','--root','/mnt','--system',configuration['system'],
              '--no-root-passwd','--no-channel-copy','--option','substituters',''])
         # No plaintext password is stored, logged or passed in process argv.
-        run(['chpasswd','--root','/mnt','--encrypted'],input='l:'+hashed+'\n',capture_output=True)
-        progress('write-generation-evidence',5)
+        log.stream(['chpasswd','--root','/mnt','--encrypted'],input=account+':'+hashed+'\n')
+        log.line('ok: password set for '+account)
+        carried=carry_connections(Path('/'),Path('/mnt'))
+        if carried: log.line(f'ok: kept {carried} Wi-Fi and Bluetooth records')
+        boot_entry(log,node,'XOS')
+        log.phase('write-generation-evidence')
         evidence=Path('/mnt/var/lib/xos'); evidence.mkdir(parents=True,mode=0o700,exist_ok=True)
-        (evidence/'installation.json').write_text(json.dumps({'schema':1,'profile':'personal',
+        (evidence/'installation.json').write_text(json.dumps({'schema':1,'profile':configuration.get('profile'),
             'system':configuration['system'],'disk':row,'firmware':'uefi','completion':'offer-reboot'},indent=2)+'\n')
-        progress('sync-and-unmount',6)
-        run(['sync']); run(['umount','-R','/mnt']); mounted=False
-        publish(status('complete',[],8,'ready-to-reboot'))
+        (evidence/'install.log').write_text(log.path.read_text())
+        log.phase('sync-and-unmount')
+        log.stream(['sync']); log.stream(['umount','-R','/mnt']); mounted=False
+        log.phase('ready-to-reboot'); log.completed+=1
+        log.line('ok: XOS is installed'); log.snapshot('complete')
         print('XOS_LAPTOP_INSTALLED_V1',flush=True)
-        if lab_mode(): Path('/dev/ttyS0').write_text('XOS_LAPTOP_INSTALLED_V1\n')
-    except Exception:
-        publish(status('failed',[],count,step,'Installation stopped. Open the installer journal for details; the disk may be partially written.'))
+    except Exception as error:
+        touched=log.completed > 0
+        log.line('error: '+str(error))
+        log.snapshot('failed',message=str(error)+('. The disk is partly written; trying again starts clean.'
+                                                 if touched else '. Nothing was changed on the disk.'))
         raise
     finally:
-        os.close(descriptor)
+        if inhibitor is not None: inhibitor.terminate(); inhibitor.wait()
+        if descriptor is not None: os.close(descriptor)
         if mounted: subprocess.run(['umount','-R','/mnt'],capture_output=True)
 
 
-def handle(request,configuration):
+def handle(request,configuration,acknowledge=lambda:None):
     current=json.loads((RUNTIME/'laptop.json').read_text())['state']
     if request == {'action':'refresh'}:
         if current == 'complete': return
-        publish(status('review',inventory())); return
+        if current == 'installing': raise ValueError('An installation is running')
+        review(); return
     if request == {'action':'reboot'}:
-        if json.loads((RUNTIME/'laptop.json').read_text())['state'] != 'complete':
-            raise ValueError('Installation has not completed')
+        if current != 'complete': raise ValueError('Installation has not completed')
         run(['systemctl','--no-block','reboot']); return
     if current != 'review': raise ValueError('Installation has already started or completed')
     row=validate_request(request,inventory())
     hashed=password_hash(request['password'])
     request.clear()
+    # Progress comes from the status file. Copying can outlast any client timeout.
+    acknowledge()
     install(configuration,row,hashed)
 
 
 def server():
     configuration=live_guard()
     RUNTIME.mkdir(mode=0o755,exist_ok=True)
-    publish(status('review',inventory()))
-    # A deliberately separate disposable-QEMU driver exercises this same engine.
-    if lab_mode():
-        rows=inventory()
-        if len(rows) != 1 or rows[0]['serial'] != 'xos-laptop-test':
-            raise ValueError('Disposable laptop test requires its one exact disk')
-        handle({'action':'install','target':rows[0]['id'],'erase':True,
-                'password':'XOS disposable test password'},configuration)
+    review()
     endpoint=RUNTIME/'control.sock'; endpoint.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(endpoint)); os.chown(endpoint,0,1000); os.chmod(endpoint,0o660); listener.listen(1)
@@ -218,6 +391,11 @@ def server():
                 connection.settimeout(10)
                 _,uid,_=struct.unpack('3i',connection.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
                 if uid != 1000: continue
+                answered=False
+                def reply(row):
+                    nonlocal answered
+                    if not answered: connection.sendall(json.dumps(row).encode()+b'\n')
+                    answered=True
                 try:
                     payload=b''
                     while b'\n' not in payload:
@@ -225,12 +403,13 @@ def server():
                         if not chunk: break
                         payload+=chunk
                         if len(payload)>4096: raise ValueError('Request too large')
-                    handle(json.loads(payload),configuration)
-                    connection.sendall(b'{"ok":true}\n')
+                    handle(json.loads(payload),configuration,lambda:reply({'ok':True}))
+                    reply({'ok':True})
                 except (ValueError,OSError,json.JSONDecodeError,subprocess.SubprocessError) as error:
                     # Credential-bearing request bytes never enter the journal.
                     print('XOS / installer request stopped: '+str(error),file=sys.stderr,flush=True)
-                    try: connection.sendall(b'{"ok":false}\n')
+                    message='The request was not understood' if isinstance(error,json.JSONDecodeError) else str(error)
+                    try: reply({'ok':False,'message':message})
                     except OSError: pass
 
 
@@ -239,8 +418,8 @@ def client():
     if len(payload)>4096: raise ValueError('Request too large')
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(str(RUNTIME/'control.sock')); connection.sendall(payload)
-        connection.settimeout(1800)
-        reply=connection.recv(1024); sys.stdout.buffer.write(reply)
+        connection.settimeout(120)
+        reply=connection.recv(4096); sys.stdout.buffer.write(reply)
         return 0 if json.loads(reply).get('ok') else 1
 
 
@@ -251,5 +430,5 @@ if __name__ == '__main__':
         else: raise ValueError('Expected live service or island client')
     except (OSError,ValueError,subprocess.SubprocessError) as error:
         print('XOS / Live installer stopped: '+str(error),file=sys.stderr,flush=True)
-        if lab_mode(): Path('/dev/ttyS0').write_text('XOS_LAPTOP_FAILED_V1\n')
+        if sys.argv[1:] == ['serve']: publish_blocked(error)
         sys.exit(1)

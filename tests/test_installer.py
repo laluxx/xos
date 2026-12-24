@@ -64,7 +64,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(data['completion'], 'offer-reboot')
         self.assertIs(data['physical_execution'], True)
         self.assertEqual(data['minimum_bytes'], 32*1024**3)
-        self.assertIn('ready-to-reboot', data['phases'])
+        self.assertIn('ready-to-reboot', [phase['id'] for phase in data['phases']])
 
     def test_island_component_is_packaged_with_the_native_shell(self):
         self.assertIn('InstallIsland.qml', (ROOT/'nix/packages.nix').read_text())

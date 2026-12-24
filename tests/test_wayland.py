@@ -27,7 +27,7 @@ class WaylandTests(unittest.TestCase):
                 self.assertEqual(desktop.config, Path(desktop.env['HOME'])/'.config')
                 self.assertEqual(desktop.env['XDG_CONFIG_HOME'], str(desktop.config))
                 self.assertEqual(desktop.env['XOS_PLAYGROUND'], '1')
-                self.assertIn('bezel', (Path(desktop.env['XDG_STATE_HOME'])/'quickshell/settings.json').read_text())
+                self.assertIn('grouped', (Path(desktop.env['XDG_STATE_HOME'])/'quickshell/settings.json').read_text())
                 self.assertIn('impasto-bar', (desktop.config/'quickshell/bar/Bar.qml').read_text())
     def test_isolated_paths_and_bus(self):
         with tempfile.TemporaryDirectory() as directory:

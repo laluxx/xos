@@ -1,4 +1,9 @@
-"""Install the release ISO onto one private QCOW2, then boot that disk in UEFI."""
+"""Install the release ISO the way its owner does, then boot that disk alone.
+
+The guest is an ordinary UEFI laptop: an NVMe disk that already holds another
+system, the ISO on USB, and a keyboard. Nothing tells the live system it is
+under test. The probe types a password into the island and presses Enter.
+"""
 import hashlib
 import json
 import os
@@ -6,13 +11,19 @@ from pathlib import Path
 import selectors
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import tempfile
 import time
 
-from .backend import state_dir
+from .backend import selected_manifest, state_dir
 from .iso_boot import firmware_args, capture_screen
+
+
+PASSWORD='xosdisposable'
+STARTED,INSTALLED,BOOTED=b'==> Check this machine',b'XOS_LAPTOP_INSTALLED_V1',b'XOS_LAPTOP_BOOTED_V1'
+LIVE=b'XOS_LIVE_READY_V1'
 
 
 def command(directory, disk, image, monitor, phase):
@@ -20,76 +31,125 @@ def command(directory, disk, image, monitor, phase):
         raise ValueError('Invalid laptop test phase')
     metadata=disk.lstat()
     if (not stat.S_ISREG(metadata.st_mode) or disk.is_symlink() or metadata.st_nlink != 1
-            or ',' in str(disk) or disk.suffix != '.qcow2'):
-        raise ValueError('The laptop test requires its private regular QCOW2')
+            or ',' in str(disk) or disk.suffix != '.raw'):
+        raise ValueError('The laptop test requires its private regular disk image')
     args=['qemu-system-x86_64','-nodefaults','-vga','virtio','-machine','q35',
           '-accel','kvm' if os.access('/dev/kvm',os.R_OK|os.W_OK) else 'tcg',
-          '-m','6144','-smp','4','-nic','none','-display','none','-monitor','none',
-          '-serial','stdio','-no-reboot','-boot','d' if image else 'c',
-          '-drive',f'if=none,id=xos,format=qcow2,file={disk}',
-          '-device','virtio-blk-pci,drive=xos,serial=xos-laptop-test',
-          '-fw_cfg',f'name=opt/xos/laptop-test,string={phase}',
+          '-m','4096','-smp','6','-nic','none','-display','none','-monitor','none',
+          '-serial','stdio','-no-reboot',
+          '-drive',f'if=none,id=xos,format=raw,file={disk},discard=unmap,cache=unsafe',
+          '-device','nvme,drive=xos,serial=XOS-LAPTOP',
+          '-device','qemu-xhci','-device','usb-kbd','-device','usb-tablet',
           '-qmp',f'unix:{monitor},server=on,wait=off']+firmware_args(directory)
-    if image: args+=['-cdrom',str(image)]
+    if image:
+        args+=['-drive',f'if=none,id=usb,format=raw,readonly=on,file={image}',
+               # OVMF intermittently fails to read any stick behind emulated xHCI,
+               # including images that boot on hardware. EHCI is reliable.
+               '-device','usb-ehci,id=stick',
+               '-device','usb-storage,drive=usb,bus=stick.0,removable=on,bootindex=0']
+    else: args+=['-fw_cfg','name=opt/xos/laptop-test,string=verify']
     return args
 
 
-def probe(args, directory, monitor, marker, timeout):
+def occupied_disk(path):
+    """A sparse disk with another system's partitions, so erasure is exercised."""
+    with path.open('wb') as stream: stream.truncate(40*1024**3)
+    subprocess.run(['sfdisk','--quiet',str(path)],check=True,text=True,capture_output=True,
+                   input='label: gpt\nsize=1GiB, type=U, name=OLD_EFI\ntype=L, name=OLD_ROOT\n')
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        old=Path(tmp)/'old'
+        with old.open('wb') as stream: stream.truncate(1024**3)
+        subprocess.run(['mkfs.ext4','-q','-F','-L','OLD_ROOT',str(old)],check=True,capture_output=True)
+        subprocess.run(['dd',f'if={old}',f'of={path}','bs=1M','seek=1025','conv=notrunc,sparse','status=none'],check=True)
+
+
+def press(monitor, *keys):
+    """Send real key presses through QEMU's USB keyboard."""
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5); client.connect(str(monitor)); stream=client.makefile('rwb')
+        json.loads(stream.readline())
+        def send(row):
+            stream.write(json.dumps(row).encode()+b'\n'); stream.flush()
+            while True:
+                reply=json.loads(stream.readline())
+                if 'error' in reply: raise ValueError(str(reply['error']))
+                if 'return' in reply: return
+        send({'execute':'qmp_capabilities'})
+        for key in keys:
+            send({'execute':'send-key','arguments':{'keys':[{'type':'qcode','data':part} for part in key.split('+')]}})
+            time.sleep(.13)
+
+
+def probe(args, directory, monitor, phase, timeout):
     deadline=time.monotonic()+timeout
-    found=None; tail=b''
-    with (directory/'serial.log').open('wb') as log:
-        child=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(child.stdout,selectors.EVENT_READ)
-                while time.monotonic()<deadline:
-                    for key,_ in selector.select(.25):
-                        data=os.read(key.fd,65536)
-                        if not data: return 1
-                        log.write(data);log.flush()
-                        tail+=data
-                        lines=tail.split(b'\n');tail=lines.pop()[-4096:]
-                        for line in lines:
-                            if line.rstrip(b'\r') == b'XOS_LAPTOP_FAILED_V1': return 1
-                            if line.rstrip(b'\r') == marker: found=time.monotonic()
-                    if child.poll() is not None: return 1
-                    if found and time.monotonic()-found >= 8:
-                        if not capture_screen(monitor,directory/'desktop.png'):
-                            raise ValueError('Cannot capture the actual live/installed desktop')
-                        return 0
-            return 124
-        finally:
-            if child.poll() is None:
-                os.killpg(child.pid,signal.SIGTERM)
-                try:child.wait(timeout=5)
-                except subprocess.TimeoutExpired:os.killpg(child.pid,signal.SIGKILL);child.wait()
-            child.stdout.close()
+    seen={}; tail=b''; asked=0; pictured=False
+    child=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
+    def picture(name):
+        if not capture_screen(monitor,directory/name): raise ValueError('Cannot capture the guest screen')
+    try:
+        with (directory/'serial.log').open('wb') as log, selectors.DefaultSelector() as selector:
+            selector.register(child.stdout,selectors.EVENT_READ)
+            while time.monotonic()<deadline:
+                now=time.monotonic()
+                for key,_ in selector.select(.25):
+                    data=os.read(key.fd,65536)
+                    if not data:
+                        # -no-reboot turns the accepted Reboot offer into a clean exit.
+                        return 0 if 'reboot' in seen and child.wait(timeout=10) == 0 else 1
+                    log.write(data);log.flush();tail+=data
+                    *lines,tail=tail.split(b'\n');tail=tail[-4096:]
+                    for line in lines:
+                        for marker in (LIVE,STARTED,INSTALLED,BOOTED):
+                            if line.rstrip(b'\r').endswith(marker): seen.setdefault(marker,now)
+                        if b'XOS / installer request stopped' in line: return 1
+                if phase == 'verify':
+                    if BOOTED in seen and now-seen[BOOTED] >= 8:
+                        picture('desktop.png'); return 0
+                    continue
+                if LIVE in seen and STARTED not in seen and now-max(seen[LIVE]+6,asked) >= 8:
+                    # The island opens itself; retyping replaces an early attempt.
+                    if asked == 0: picture('review.png')
+                    press(monitor,'ctrl+a',*PASSWORD,'ret'); asked=time.monotonic()
+                if STARTED in seen and not pictured and now-seen[STARTED] >= 40:
+                    picture('installing.png'); pictured=True
+                if INSTALLED in seen and 'reboot' not in seen and now-seen[INSTALLED] >= 10:
+                    # Ignored for ten seconds, the offer must still be waiting.
+                    picture('desktop.png'); press(monitor,'ret'); seen['reboot']=now
+                if 'reboot' in seen and now-seen['reboot'] > 90: return 1
+        return 124
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid,signal.SIGTERM)
+            try:child.wait(timeout=5)
+            except subprocess.TimeoutExpired:os.killpg(child.pid,signal.SIGKILL);child.wait()
+        child.stdout.close()
 
 
 def exercise():
     from .readiness import verify_iso
     from .config import ROOT
     state=state_dir()
-    release=verify_iso(state,'personal')[0]
+    profile=selected_manifest()['profile']
+    release=verify_iso(state,profile)[0]
     image=Path(release['path'])
     if shutil.disk_usage(state).free < 24*1024**3: raise ValueError('Laptop installation test needs 24 GiB free')
     parent=state/'laptop-test';parent.mkdir(exist_ok=True)
-    record=Path(tempfile.mkdtemp(prefix='personal-',dir=parent))
-    report={'schema':1,'kind':'laptop-installation','scope':'one disposable QCOW2; no physical disk passthrough',
+    record=Path(tempfile.mkdtemp(prefix=profile+'-',dir=parent))
+    report={'schema':1,'kind':'laptop-installation','scope':'keyboard-driven island on one disposable NVMe image; no physical disk passthrough',
             'media_sha256':release['sha256'],
             'flake_lock_sha256':hashlib.sha256((ROOT/'flake.lock').read_bytes()).hexdigest(),
             'firmware':'uefi','ok':False,'stages':[]}
     try:
         with tempfile.TemporaryDirectory(prefix='disk-',dir=record) as tmp:
-            disk=Path(tmp)/'laptop.qcow2'
-            subprocess.run(['qemu-img','create','-f','qcow2',str(disk),'40G'],check=True,capture_output=True)
-            for phase,marker in [('install',b'XOS_LAPTOP_INSTALLED_V1'),('verify',b'XOS_LAPTOP_BOOTED_V1')]:
+            disk=Path(tmp)/'laptop.raw'
+            occupied_disk(disk)
+            for phase in ('install','verify'):
                 directory=record/phase;directory.mkdir()
                 with tempfile.TemporaryDirectory(prefix='xos-laptop-') as sockets:
                     monitor=Path(sockets)/'qmp'
                     start=time.monotonic()
                     code=probe(command(directory,disk,image if phase=='install' else None,monitor,phase),
-                               directory,monitor,marker,int(os.environ.get('XOS_LAPTOP_TEST_TIMEOUT','1200')))
+                               directory,monitor,phase,int(os.environ.get('XOS_LAPTOP_TEST_TIMEOUT','1200')))
                     report['stages'].append({'phase':phase,'exit_code':code,'seconds':round(time.monotonic()-start,3)})
                     print(f'XOS / laptop {phase} / exit {code} / {directory}',flush=True)
                     if code: return code

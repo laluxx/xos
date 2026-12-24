@@ -264,12 +264,21 @@ def personal_test():
                 response=subprocess.run(['quickshell','ipc','--path',str(desktop.config/'quickshell/shell.qml'),
                                          'call','xosInstall','status'],env=desktop.env,capture_output=True,text=True,timeout=5)
                 return response.returncode == 0 and json.loads(response.stdout).get('state') == expected
-            for name,row in [('review',status('review',[sample])),
-                             ('installing',status('installing',[],4,'realize-system')),
-                             ('complete',status('complete',[],8,'ready-to-reboot'))]:
+            entry=lambda tone,text:{'tone':tone,'text':text}
+            log=[entry('phase','==> Check this machine'),entry('success','ok: Disposable UI fixture · 256 GiB · /dev/fixture'),
+                 entry('warning','skip: USB stick · 14 GiB · /dev/sdz · USB drive')]
+            copying=log+[entry('phase','==> Copy your desktop'),entry('command','$ nixos-install --root /mnt')]+[
+                entry('package',f'+ fixture-package-{number}') for number in range(12)]
+            second=sample|{'id':'second','path':'/dev/second','model':'Second fixture'}
+            for name,row in [('review',status('review',[sample],log=log)),
+                             ('review-choice',status('review',[sample,second],log=log)),
+                             ('installing',status('installing',[],4,'realize-system',log=copying,measured={'done':640,'total':1000})),
+                             ('failed',status('failed',[],4,'realize-system','nixos-install exited 1',copying+[entry('danger','error: fixture')])),
+                             ('blocked',status('blocked',[],message='Boot this USB in UEFI mode to install XOS',log=log[:1])),
+                             ('complete',status('complete',[],8,'ready-to-reboot',log=copying+[entry('success','ok: XOS is installed')]))]:
                 destination=directory/'laptop.json'
                 temporary=directory/'laptop.tmp'; temporary.write_text(json.dumps(row)); temporary.replace(destination)
-                wait_for(lambda:observe_state(name),'island '+name+' protocol')
+                wait_for(lambda:observe_state(row['state']),'island '+name+' protocol')
                 time.sleep(1)
                 subprocess.run(['grim','-o',monitors[0]['name'],str(directory/('island-'+name+'.png'))],
                                env=desktop.env,check=True,capture_output=True,timeout=10)
