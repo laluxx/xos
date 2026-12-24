@@ -85,6 +85,7 @@
             inherit system;
             specialArgs = common // {
               seed = families.${profile.id}.seed.config.system.build.toplevel;
+              seedModules = families.${profile.id}.seed.config.system.build.modulesClosure;
               desktop = families.${profile.id}.laptopTarget.config.system.build.toplevel;
             };
             modules = [ ./nix/installer-iso.nix ];
@@ -134,7 +135,11 @@
           installed = families.pixel.laptopTarget.config;
           live = families.pixel.iso.config;
           seed = families.pixel.seed.config;
+          storage = [ "vmd" "nvme" "ahci" "mmc_block" "sdhci_acpi" "rtsx_pci_sdmmc" "ufshcd_pci" ];
         in assert lib.assertMsg (builtins.all (config:
+            lib.subtractLists config.boot.initrd.availableKernelModules storage == [ ]
+          ) [ seed installed ]) "Both installed systems must find a laptop disk while starting";
+          assert lib.assertMsg (builtins.all (config:
             config.networking.networkmanager.enable && config.networking.wireless.enable
             && config.hardware.wirelessRegulatoryDatabase && config.hardware.firmware != [ ]
           ) [ live seed ]) "The stick and the first boot must be able to join Wi-Fi";
@@ -147,10 +152,10 @@
             && config.hardware.enableRedistributableFirmware
             && config.hardware.wirelessRegulatoryDatabase
             && config.hardware.bluetooth.enable && config.hardware.bluetooth.powerOnBoot
-            && config.virtualisation.docker.enable && config.virtualisation.docker.enableOnBoot
+            && config.virtualisation.docker.enable && config.systemd.sockets.docker.enable
             && config.virtualisation.libvirtd.enable
             && builtins.elem "multi-user.target" config.systemd.services.anydesk.wantedBy
-          ) [ installed ] && live.isoImage.grubTheme != null && live.boot.loader.timeout == 5
+          ) [ installed ] && live.isoImage.grubTheme != null && live.boot.loader.timeout == 2
             && installed.boot.loader.timeout == 0 && installed.boot.plymouth.enable) "Personal live and installed daemon policy must preserve the reference services";
           pkgs.writeText "xos-personal-service-policy" "live and installed daemon declarations checked";
 
@@ -183,6 +188,7 @@
           cp -r "$HOME/.local/state/xos" $out/artifacts
         '';
         desktop-boot = import ./nix/boot-test.nix { inherit pkgs common; };
+        boot-profile = import ./nix/boot-profile.nix { inherit pkgs common; };
         first-boot-wifi = import ./nix/kiosk-wifi-test.nix { inherit pkgs common; };
       };
       devShells.${system}.default = pkgs.mkShell {

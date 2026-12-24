@@ -14,7 +14,7 @@ FocusScope {
     readonly property color good: XosInstallService.toneColor("success")
     readonly property color bad: XosInstallService.toneColor("danger")
     readonly property bool reviewing: mode === "review" && chosen !== null
-    readonly property int minimum: XosInstallService.row.minimum_password ?? 8
+    readonly property int minimum: XosInstallService.row.minimum_password ?? 1
     readonly property bool ready: reviewing && password.text.length >= minimum && !XosInstallService.working
 
     function describe(disk): string {
@@ -63,6 +63,30 @@ FocusScope {
     ColumnLayout {
         anchors.fill: parent
         spacing: 14
+
+        // ── WHERE IT IS, the island's edge shows how far ────────────────────
+        RowLayout {
+            visible: XosInstallService.installing || root.mode === "complete" || root.mode === "failed"
+            Layout.fillWidth: true; Layout.leftMargin: 4; Layout.rightMargin: 6; spacing: 12
+            ProgressBadge {
+                implicitWidth: 30; implicitHeight: 30
+                done: root.mode === "complete"; stopped: root.mode === "failed"
+                ink: root.mode === "failed" ? root.bad : root.good
+            }
+            Label {
+                Layout.fillWidth: true
+                font.pixelSize: 17; font.weight: Font.DemiBold
+                text: XosInstallService.welcome ? "Your desktop is ready" : root.mode === "complete" ? "XOS is installed. Reboot now?"
+                      : root.mode === "failed" ? "It stopped" : XosInstallService.phaseTitle
+            }
+            Label {
+                readonly property var measured: XosInstallService.row.measured ?? null
+                visible: root.mode === "installing" && measured !== null
+                text: measured ? measured.done + " / " + measured.total + (measured.unit ? " " + measured.unit : "") : ""
+                color: Theme.textMuted; font.pixelSize: 12
+            }
+            Label { visible: root.mode === "installing"; text: XosInstallService.percent + "%"; color: root.good; font.pixelSize: 17; font.weight: Font.Bold }
+        }
 
         // ── LOG ─────────────────────────────────────────────────────────────
         Rectangle {
@@ -152,52 +176,6 @@ FocusScope {
             }
         }
 
-        // ── PROGRESS ────────────────────────────────────────────────────────
-        ColumnLayout {
-            visible: root.mode === "installing" || root.mode === "complete"
-            Layout.fillWidth: true; spacing: 10
-            RowLayout {
-                Layout.fillWidth: true
-                Label {
-                    Layout.fillWidth: true
-                    font.pixelSize: 17; font.weight: Font.DemiBold
-                    text: root.mode === "complete" ? "XOS is installed. Reboot now?" : XosInstallService.phaseTitle
-                }
-                Label {
-                    readonly property var measured: XosInstallService.row.measured ?? null
-                    visible: root.mode === "installing" && measured !== null
-                    text: measured ? measured.done + " / " + measured.total : ""
-                    color: Theme.textMuted; font.pixelSize: 12
-                }
-                Label { text: XosInstallService.percent + "%"; color: root.good; font.pixelSize: 17; font.weight: Font.Bold }
-            }
-            Rectangle {
-                Layout.fillWidth: true; implicitHeight: 14; radius: 7; color: Theme.surface
-                Rectangle {
-                    height: parent.height; radius: 7; color: root.good
-                    width: Math.max(XosInstallService.percent ? height : 0, parent.width * XosInstallService.percent / 100)
-                    Behavior on width { NumberAnimation { duration: 600; easing.type: Easing.OutQuint } }
-                    // A soft light keeps moving, so a long copy never looks stuck.
-                    Rectangle {
-                        id: sheen
-                        height: parent.height; width: Math.min(90, parent.width); radius: 7
-                        visible: root.mode === "installing" && parent.width > 40
-                        gradient: Gradient {
-                            orientation: Gradient.Horizontal
-                            GradientStop { position: 0; color: "#00ffffff" }
-                            GradientStop { position: 0.5; color: "#66ffffff" }
-                            GradientStop { position: 1; color: "#00ffffff" }
-                        }
-                        SequentialAnimation on x {
-                            running: sheen.visible; loops: Animation.Infinite
-                            NumberAnimation { from: 0; to: Math.max(0, sheen.parent.width - sheen.width); duration: 1600; easing.type: Easing.InOutSine }
-                            PauseAnimation { duration: 300 }
-                        }
-                    }
-                }
-            }
-        }
-
         // ── STOPPED ─────────────────────────────────────────────────────────
         Label {
             Layout.fillWidth: true; wrapMode: Text.WordWrap; maximumLineCount: 3
@@ -216,10 +194,10 @@ FocusScope {
                 Layout.fillWidth: true
                 tint: root.mode === "complete" ? root.good : Theme.accent
                 ink: "#11111b"
-                text: root.mode === "complete" ? "Reboot" : root.mode === "failed" ? "Try again" : "Check disks again"
-                onTriggered: root.mode === "complete" ? XosInstallService.reboot() : XosInstallService.refresh()
+                text: XosInstallService.welcome ? "Done" : root.mode === "complete" ? "Reboot" : root.mode === "failed" ? "Try again" : "Check disks again"
+                onTriggered: XosInstallService.welcome ? (root.closed(), XosInstallService.dismissed = true) : root.mode === "complete" ? XosInstallService.reboot() : XosInstallService.refresh()
             }
-            Pill { text: root.mode === "blocked" ? "Keep using live" : "Later"; onTriggered: root.closed() }
+            Pill { visible: !XosInstallService.welcome; text: root.mode === "blocked" ? "Keep using live" : "Later"; onTriggered: root.closed() }
         }
     }
 }

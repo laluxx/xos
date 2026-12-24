@@ -72,7 +72,7 @@ def validate_request(request, rows):
             or request['action'] != 'install' or request['erase'] is not True
             or not isinstance(request['password'],str) or not declaration()['account']['minimum_password'] <= len(request['password']) <= 256
             or any(c in request['password'] for c in '\n\r\0')):
-        raise ValueError('Review the exact erase target and choose a password of at least eight characters')
+        raise ValueError('Review the exact erase target and choose a password')
     return select(request['target'],rows)
 
 
@@ -302,6 +302,19 @@ def boot_entry(log, node, label):
         log.line('warning: firmware kept its boot order ('+str(error)+'); choose the internal disk if needed')
 
 
+def check_drivers(name, carried, sys=Path('/sys')):
+    """Refuse a disk the installed system could not find when it starts."""
+    have={line.replace('-','_') for line in Path(carried).read_text().split()}
+    needed=set(); place=(sys/'class/block'/name).resolve()
+    while place != sys and sys in place.parents:
+        module=place/'driver/module'
+        if module.exists(): needed.add(module.resolve().name.replace('-','_'))
+        place=place.parent
+    missing=sorted(needed-have)
+    if missing: raise ValueError('The installed system could not start from this disk: missing driver '+', '.join(missing)+'. Nothing was erased')
+    return sorted(needed)
+
+
 def install(configuration,row,hashed):
     layout=declaration()['layout']; account=declaration()['account']['name']
     log=Journal()
@@ -316,6 +329,8 @@ def install(configuration,row,hashed):
         os.close(os.open(node,os.O_RDONLY|os.O_EXCL))
         descriptor=os.open(node,os.O_RDONLY)
         log.line(f"ok: {row.get('model') or 'disk'} is unchanged and unused")
+        if configuration.get('drivers'):
+            log.line('ok: starts with '+', '.join(check_drivers(node.name,configuration['drivers'])))
         # Closing the lid must not suspend a half-written disk.
         inhibitor=subprocess.Popen(['systemd-inhibit','--what=idle:sleep:handle-lid-switch','--who=XOS',
             '--why=Installing XOS','sleep','infinity'],stdin=subprocess.DEVNULL,

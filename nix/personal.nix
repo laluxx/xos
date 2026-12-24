@@ -42,7 +42,8 @@ in {
     systemd.oomd.enable = true;
     virtualisation.docker = lib.mkIf (builtins.elem "containers" manifest.services) {
       enable = true;
-      enableOnBoot = true;
+      # Started by the first docker command. At boot it only delayed the desktop.
+      enableOnBoot = false;
     };
     virtualisation.libvirtd = lib.mkIf (builtins.elem "virtualization" manifest.services) {
       enable = true;
@@ -63,6 +64,8 @@ in {
         LimitNOFILE = 100000;
       };
     };
+    # The desktop does not need the network to appear.
+    systemd.services.NetworkManager-wait-online.enable = false;
     services.udisks2.enable = true;
     systemd.services.udisks2 = {
       overrideStrategy = "asDropin";
@@ -119,6 +122,10 @@ in {
       serviceConfig = {
         Type = "notify";
         ExecStart = "${xosPackages.editor}/bin/emacs --fg-daemon";
+        # Thousands of files to load: let the bar and the pointer go first.
+        Nice = 5;
+        IOSchedulingClass = "best-effort";
+        IOSchedulingPriority = 6;
         Restart = "on-failure";
         RestartSec = 3;
       };

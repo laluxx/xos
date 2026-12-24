@@ -35,7 +35,8 @@ class LaptopInstallerTests(unittest.TestCase):
         rows=targets([disk()]); request={'action':'install','target':rows[0]['id'],
                                        'erase':True,'password':'a test password'}
         self.assertEqual(validate_request(request,rows)['id'],rows[0]['id'])
-        for change in ({'erase':False},{'target':'unknown'},{'password':'short'},
+        self.assertEqual(validate_request(request|{'password':'x'},rows)['id'],rows[0]['id'],'the owner accepts one letter')
+        for change in ({'erase':False},{'target':'unknown'},{'password':''},
                        {'password':'new\nline password'},{'script':'rm -rf /'}):
             with self.assertRaises(ValueError): validate_request(request|change,rows)
 

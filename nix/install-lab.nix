@@ -17,7 +17,7 @@ in
   zramSwap.enable = lib.mkForce false;
   boot.kernelModules = [ "qemu_fw_cfg" ];
   boot.kernelParams = [ "console=ttyS0,115200n8" ];
-  boot.loader.timeout = lib.mkForce 2;
+  boot.loader.timeout = lib.mkOverride 40 2;
   systemd.services.xos-install-lab = {
     description = "XOS disposable installation laboratory";
     wantedBy = [ "multi-user.target" ];

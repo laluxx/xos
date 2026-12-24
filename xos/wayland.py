@@ -283,6 +283,36 @@ def personal_test():
                 subprocess.run(['grim','-o',monitors[0]['name'],str(directory/('island-'+name+'.png'))],
                                env=desktop.env,check=True,capture_output=True,timeout=10)
             result['checks'].append('review, installation and completion in the captured island (UI protocol fixtures)')
+            # At rest the island is a capsule with progress on its edge; the
+            # pointer opens the log and leaving folds it back.
+            def show(name,row):
+                destination=directory/'laptop.json'; temporary=directory/'laptop.tmp'
+                temporary.write_text(json.dumps(row)); temporary.replace(destination)
+                wait_for(lambda:observe_state(row['state']),'island '+name+' protocol')
+            def picture(name):
+                subprocess.run(['grim','-o',monitors[0]['name'],str(directory/('island-'+name+'.png'))],
+                               env=desktop.env,check=True,capture_output=True,timeout=10)
+            def opened():
+                response=subprocess.run(['quickshell','ipc','--path',str(desktop.config/'quickshell/shell.qml'),
+                                         'call','xosInstall','status'],env=desktop.env,capture_output=True,text=True,timeout=5)
+                return json.loads(response.stdout).get('open')
+            def pointer(x,y):
+                # A hand moves through many positions; one warp is not a motion.
+                for step in range(6):
+                    desktop.ipc(f'dispatch hl.dsp.cursor.move({{x={x+step*3},y={y}}})',as_json=False); time.sleep(.05)
+            middle=monitors[0]['width']//2
+            for name,row in [('rest-installing',status('installing',[],4,'realize-system',log=copying,measured={'done':640,'total':1000})),
+                             ('rest-complete',status('complete',[],3,'restart',log=copying+[entry('success','ok: your desktop is ready')],plan='finish'))]:
+                pointer(middle,600)
+                show(name,row)
+                wait_for(lambda:opened() is False,name+' folds without the pointer',timeout=8)
+                time.sleep(1); picture(name)
+                pointer(middle,18)
+                wait_for(lambda:opened() is True,name+' opens under the pointer',timeout=5)
+                time.sleep(1); picture(name+'-hover')
+                pointer(middle,600)
+                wait_for(lambda:opened() is False,name+' folds after the pointer leaves',timeout=8)
+            result['checks'].append('hover opens the installation log and leaving folds it')
             result['status']='passed'
     except (OSError,ValueError,subprocess.SubprocessError) as error:
         result['error']=str(error)

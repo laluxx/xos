@@ -50,7 +50,7 @@ def validate_policy(data):
     account = data.get('account')
     _require(isinstance(account, dict) and set(account) == {'name', 'minimum_password'}
              and re.fullmatch(r'[a-z][a-z0-9_-]{0,30}', str(account['name'])) and account['name'] != 'root'
-             and type(account['minimum_password']) is int and 8 <= account['minimum_password'] <= 64, 'account')
+             and type(account['minimum_password']) is int and 1 <= account['minimum_password'] <= 64, 'account')
     for key, names in (('phases', PHASES), ('finish', FINISH)):
         rows = _rows(data, key, {'id': str, 'title': str, 'weight': int})
         _require(tuple(row['id'] for row in rows) == names and all(row['weight'] > 0 for row in rows)

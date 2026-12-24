@@ -10,7 +10,12 @@ QtObject {
     property var row: ({})
     property string payload: ""
     property string error: ""
-    readonly property bool active: row.schema === 1
+    property bool dismissed: false
+    property bool open: false
+    readonly property bool active: row.schema === 1 && !dismissed
+    // The finished installation, shown once on the new desktop.
+    readonly property bool welcome: row.stage === "finish" && state === "complete"
+    readonly property real progress: state === "failed" || state === "installing" || state === "complete" ? percent / 100 : 0
     readonly property string state: row.state ?? ""
     readonly property bool installing: state === "installing"
     readonly property var targets: row.targets ?? []
@@ -24,7 +29,7 @@ QtObject {
     function prompt(kind: string): var { return (root.row.prompts ?? []).find(prompt => prompt.kind === kind) ?? ({}) }
     readonly property IpcHandler observer: IpcHandler {
         target: "xosInstall"
-        function status(): string { return JSON.stringify({state:root.state, active:root.active, completed:root.row.completed ?? 0, percent:root.percent}) }
+        function status(): string { return JSON.stringify({state:root.state, active:root.active, completed:root.row.completed ?? 0, percent:root.percent, welcome:root.welcome, open:root.open}) }
     }
     readonly property FileView reader: FileView {
         path: Quickshell.env("XOS_LAPTOP_STATUS") || "/run/xos-installer/laptop.json"
