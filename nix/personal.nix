@@ -88,7 +88,12 @@ in {
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; ExecStart = "${pkgs.xdg-user-dirs}/bin/xdg-user-dirs-update"; };
     };
     services.power-profiles-daemon.enable = true;
-    hardware.bluetooth.enable = builtins.elem "bluetooth" manifest.services;
+    hardware.bluetooth = {
+      enable = builtins.elem "bluetooth" manifest.services;
+      powerOnBoot = true;
+    };
+    # Without the regulatory database most 5 GHz channels stay hidden.
+    hardware.wirelessRegulatoryDatabase = true;
     services.printing = lib.mkIf (builtins.elem "printing" manifest.services) {
       enable = true;
       startWhenNeeded = true;

@@ -108,24 +108,29 @@
       ]) (builtins.attrNames families));
       checks.${system} = {
         iso-resource-policy = let
-          memory = builtins.match ".*-mem ([0-9]+)M.*" families.personal.iso.config.isoImage.squashfsCompression;
+          memory = builtins.match ".*-mem ([0-9]+)M.*" families.pixel.iso.config.isoImage.squashfsCompression;
         in assert lib.assertMsg (memory != null && lib.toInt (builtins.head memory) >= 128
              && lib.toInt (builtins.head memory) <= 1024)
           "ISO compression must have an explicit memory budget between 128 and 1024 MiB";
           pkgs.writeText "xos-iso-resource-policy" "compressor memory bound checked";
 
         personal-service-policy = let
-          installed = families.personal.laptopTarget.config;
-          live = families.personal.iso.config;
+          installed = families.pixel.laptopTarget.config;
+          live = families.pixel.iso.config;
         in assert lib.assertMsg (builtins.all (config:
             config.services.timesyncd.enable && config.services.resolved.enable
             && config.services.udisks2.enable && config.services.gvfs.enable
             && config.services.gnome.gnome-keyring.enable
             && config.services.dbus.implementation == "broker"
+            && config.networking.networkmanager.enable && config.networking.wireless.enable
+            && config.hardware.enableRedistributableFirmware
+            && config.hardware.wirelessRegulatoryDatabase
+            && config.hardware.bluetooth.enable && config.hardware.bluetooth.powerOnBoot
             && config.virtualisation.docker.enable && config.virtualisation.docker.enableOnBoot
             && config.virtualisation.libvirtd.enable
             && builtins.elem "multi-user.target" config.systemd.services.anydesk.wantedBy
-          ) [ installed live ]) "Personal live and installed daemon policy must preserve the reference services";
+          ) [ installed live ] && live.isoImage.grubTheme != null && live.boot.loader.timeout == 5
+            && installed.boot.loader.timeout == 0 && installed.boot.plymouth.enable) "Personal live and installed daemon policy must preserve the reference services";
           pkgs.writeText "xos-personal-service-policy" "live and installed daemon declarations checked";
 
         iso-service-policy = let

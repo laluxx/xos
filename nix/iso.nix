@@ -44,15 +44,18 @@ in {
       fi
     '';
   };
+  # One readable entry that starts by itself; Options keeps the fallbacks.
+  boot.loader.timeout = lib.mkForce 5;
+  system.nixos.label = lib.toSentenceCase manifest.profile;
   isoImage = {
     volumeID = "XOS_010";
-    appendToMenuLabel = " XOS ${manifest.profile}";
+    appendToMenuLabel = " - try or install";
     makeEfiBootable = true;
     makeUsbBootable = true;
     squashfsCompression = "zstd -Xcompression-level 6 -mem 512M";
     splashImage = "${splash}/bios.png";
     efiSplashImage = "${splash}/efi.png";
-    grubTheme = null;
+    grubTheme = (import ./boot-theme { inherit pkgs; source = ../.; }).grub;
     syslinuxTheme = ''
       MENU TITLE XOS / LIVE PIXEL DESKTOP
       MENU WIDTH 64
