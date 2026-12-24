@@ -145,10 +145,13 @@ in {
       after = [ "xos-wallpaper.service" ];
       wants = [ "xos-wallpaper.service" ];
       partOf = [ "graphical-session.target" ];
-      path = xosPackages.runtime ++ [ xosPackages.laptopClient ];
+      # The launcher starts what the terminal can start: every installed program.
+      path = xosPackages.runtime ++ [ xosPackages.laptopClient "/run/wrappers" "/etc/profiles/per-user/l" "/run/current-system/sw" ];
       serviceConfig = {
         ExecStartPre = "${pkgs.runtimeShell} %h/.config/hypr/scripts/restore-wallpaper.sh";
         ExecStart = "${xosPackages.shell}/bin/quickshell -p %h/.config/quickshell/shell.qml";
+        # Applications opened from the island stay open when the island restarts.
+        KillMode = "process";
         Restart = "on-failure";
         RestartSec = 2;
       };

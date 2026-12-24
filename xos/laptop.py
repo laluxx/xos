@@ -2,6 +2,7 @@
 from collections import deque
 from functools import lru_cache
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -326,6 +327,16 @@ def check_drivers(name, carried, sys=Path('/sys')):
     return sorted(needed)
 
 
+def copy_tree(source, target):
+    """Copy with every core: reading the stick decompresses, which is processor work."""
+    files=[]
+    for folder,_,names in os.walk(source,followlinks=True):
+        place=target/Path(folder).relative_to(source); place.mkdir()
+        files+=[(Path(folder)/name,place/name) for name in names]
+    with ThreadPoolExecutor(max(4,os.cpu_count() or 4)) as pool:
+        for _ in pool.map(lambda pair: shutil.copy2(*pair),files): pass
+
+
 def install(configuration,row,hashed):
     layout=declaration()['layout']; account=declaration()['account']['name']
     log=Journal()
@@ -371,7 +382,9 @@ def install(configuration,row,hashed):
         log.total=len(run(['nix-store','--query','--requisites',configuration['system']],
                           capture_output=True).stdout.split())
         log.stream(['nixos-install','--root','/mnt','--system',configuration['system'],
-             '--no-root-passwd','--no-channel-copy','--option','substituters',''])
+             '--no-root-passwd','--no-channel-copy','--option','substituters','',
+             # One package per core; Nix copies them one after another otherwise.
+             '--option','max-substitution-jobs',str(max(4,os.cpu_count() or 4))])
         # No plaintext password is stored, logged or passed in process argv.
         log.stream(['chpasswd','--root','/mnt','--encrypted'],input=account+':'+hashed+'\n')
         log.line('ok: password set for '+account)
@@ -379,7 +392,7 @@ def install(configuration,row,hashed):
             # What no public cache has: this editor build, themes and settings.
             log.line('$ cp '+configuration['payload']+' /mnt/var/lib/xos/cache')
             state=Path('/mnt/var/lib/xos'); state.mkdir(parents=True,mode=0o700,exist_ok=True)
-            shutil.copytree(configuration['payload'],state/'cache')
+            copy_tree(Path(configuration['payload']),state/'cache')
             (state/'pending.json').write_text(json.dumps({'schema':1,'system':configuration['desktop']})+'\n')
         carried=carry_connections(Path('/'),Path('/mnt'))
         if carried: log.line(f'ok: kept {carried} Wi-Fi and Bluetooth records')

@@ -23,6 +23,16 @@ class LaptopInstallerTests(unittest.TestCase):
             self.assertEqual(targets([bad]),[])
         self.assertEqual(targets([good])[0]['path'],good['path'])
 
+    def test_the_carried_cache_is_copied_completely_on_every_core(self):
+        from xos.laptop import copy_tree
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/'cache'; (source/'nar').mkdir(parents=True); (source/'nix-cache-info').write_text('StoreDir: /nix/store\n')
+            for index in range(40): (source/'nar'/str(index)).write_bytes(bytes([index])*5000)
+            (source/'linked').symlink_to('nar'); copy_tree(source,Path(tmp)/'copy')
+            files=lambda root:{str(p.relative_to(root)):p.read_bytes() for folder in ('.','nar','linked') for p in (root/folder).iterdir() if p.is_file()}
+            self.assertEqual(files(source),files(Path(tmp)/'copy'))
+            with self.assertRaises(OSError): copy_tree(source,Path(tmp)/'missing'/'copy')
+
     def test_identity_change_cannot_authorize_erasure(self):
         from xos.laptop import targets, select
         first=targets([disk()])[0]
