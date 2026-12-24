@@ -43,13 +43,32 @@ let
             (root/'client-observed').write_text('refresh from uid 1000')
             peer.sendall(b'{"ok":true}\n')
   '';
+  accessPoint = pkgs.writeText "xos-access-point.conf" ''
+    interface=wlan1
+    ssid=XOS Test
+    hw_mode=g
+    channel=1
+    wpa=2
+    wpa_key_mgmt=WPA-PSK
+    rsn_pairwise=CCMP
+    wpa_passphrase=disposable
+  '';
+  bluetoothController = pkgs.writeText "xos-virtual-controller.py" ''
+    import os, time
+    controller = os.open("/dev/vhci", os.O_RDWR)
+    os.write(controller, bytes([255, 0]))
+    time.sleep(600)
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "xos-desktop-boot";
-  nodes.machine = { ... }: {
+  nodes.machine = { lib, ... }: {
     imports = [ ./desktop.nix ];
     _module.args = common;
     virtualisation = { memorySize = 4096; cores = 2; graphics = true; };
+    # NixOS test VMs switch the supplicant off. Release images keep it on, and
+    # personal-service-policy checks that, so test what actually ships.
+    networking.wireless.enable = lib.mkOverride 5 true;
     environment.sessionVariables = { LIBGL_ALWAYS_SOFTWARE = "1"; WLR_RENDERER_ALLOW_SOFTWARE = "1"; };
   };
   testScript = ''
@@ -93,6 +112,25 @@ pkgs.testers.runNixOSTest {
     assert re.fullmatch(r"wayland-[0-9]+", display), display
     machine.succeed(f"su l -c 'XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY={display} awww query' | grep gradient.jpg")
     machine.wait_until_succeeds("su l -c 'XDG_RUNTIME_DIR=/run/user/1000 emacsclient --eval custom-enabled-themes' | grep kaolin-galaxy", timeout=90)
+    # Wi-Fi: a simulated radio joins a real WPA2 access point through the
+    # island's own script, as the desktop user, and receives a lease.
+    machine.succeed("modprobe mac80211_hwsim radios=2")
+    machine.wait_until_succeeds("test -e /sys/class/net/wlan1/phy80211/name")
+    machine.succeed("ip netns add ap; ${pkgs.iw}/bin/iw phy $(cat /sys/class/net/wlan1/phy80211/name) set netns name ap")
+    machine.succeed("ip -n ap address add 10.77.0.1/24 dev wlan1")
+    machine.succeed("systemd-run --unit=xos-test-ap ip netns exec ap ${pkgs.hostapd}/bin/hostapd ${accessPoint}")
+    machine.succeed("systemd-run --unit=xos-test-dhcp ip netns exec ap ${pkgs.dnsmasq}/bin/dnsmasq --keep-in-foreground --conf-file=/dev/null --port=0 --bind-interfaces --interface=wlan1 --dhcp-range=10.77.0.10,10.77.0.20")
+    wifi = "python3 ~/.config/quickshell/scripts/network.py "
+    machine.wait_until_succeeds(as_user(wifi + "rescan") + " | grep 'XOS Test'", timeout=60)
+    machine.succeed(as_user(wifi + "connect \"XOS Test\" disposable"))
+    machine.succeed("ip -4 address show wlan0 | grep 10.77.0.")
+    machine.succeed("test -s '/etc/NetworkManager/system-connections/XOS Test.nmconnection'")
+    # Bluetooth: an appearing controller must start the daemon by itself, and
+    # the desktop user must be able to reach it.
+    machine.succeed("modprobe hci_vhci")
+    machine.succeed("systemd-run --unit=xos-test-bluetooth ${pkgs.python3}/bin/python3 ${bluetoothController}")
+    machine.wait_for_unit("bluetooth.service")
+    machine.succeed(as_user("busctl --system tree org.bluez") + " | grep /org/bluez")
     # Actual captured shortcuts must launch clients. Calling emacsclient or
     # Kitty directly would not prove binding behavior.
     machine.send_key("meta_l-ret")
@@ -101,6 +139,9 @@ pkgs.testers.runNixOSTest {
     machine.succeed(as_user("pokeget --version | grep -Fx 'pokeget 1.6.7'"))
     machine.succeed(as_user("test -s ~/.config/pokeget/banlist; test -x ~/.local/bin/pokeget-ban-last"))
     machine.wait_until_succeeds(as_user("test -s ~/.config/pokeget/last-name"))
+    # The captured .bashrc runs in the login shell, and its commands exist.
+    machine.succeed("test $(getent passwd l | cut -d: -f7 | xargs basename) = bash; ! command -v fish")
+    machine.succeed(as_user("bash -ic 'type c l ex clone; alias l2; command -v lsd exa dust lf fzf gh unzip 7z xrandr'"))
     machine.send_key("meta_l-shift-2")
     machine.wait_until_succeeds(as_user("hyprctl -i 0 -j clients") + " | ${pkgs.jq}/bin/jq -e 'any(.class == \"kitty\" and .workspace.id == 2)'")
     machine.send_key("meta_l-2")
