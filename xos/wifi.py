@@ -64,7 +64,10 @@ def correct_clock(patience=12):
     """A laptop with an empty clock battery starts years ago. True if it was moved."""
     global clock_right, clock_moved
     with clock_lock: # The screen and the download both ask; once is enough.
-        if not clock_right: clock_right,clock_moved=set_clock(patience)
+        if not clock_right:
+            # A missing or stuck clock tool must never stop an installation.
+            try: clock_right,clock_moved=set_clock(patience)
+            except (OSError,subprocess.SubprocessError) as error: print('XOS / clock left alone: '+str(error),flush=True)
         return clock_moved
 
 
@@ -81,6 +84,7 @@ def set_clock(patience):
         if now < FLOOR: return False,False
         if abs(now-time.time()) > 60:
             moved=subprocess.run(['date','--utc','--set',f'@{now}'],capture_output=True,text=True,timeout=10).returncode == 0
+            if not moved: return False,False
     # Keep it for the next start.
     subprocess.run(['hwclock','--systohc','--utc'],capture_output=True,text=True,timeout=20)
     return True,moved

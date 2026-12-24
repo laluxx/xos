@@ -12,6 +12,20 @@ STORE='/nix/store/'+'a'*32+'-nixos-system-xos-Pixel'
 
 
 class FirstBootTests(unittest.TestCase):
+    def setUp(self):
+        # Tests run on somebody's computer: never reach its real clock.
+        from xos import wifi
+        for name,value in (('clock_right',False),('clock_moved',False)):
+            patcher=patch.object(wifi,name,value); patcher.start(); self.addCleanup(patcher.stop)
+        patcher=patch.object(wifi,'set_clock',return_value=(True,False)); self.clock=patcher.start(); self.addCleanup(patcher.stop)
+        self.set_clock=patcher.temp_original
+
+    def test_a_missing_clock_tool_never_stops_the_download(self):
+        from xos import wifi
+        self.clock.side_effect=FileNotFoundError('hwclock')
+        self.assertFalse(wifi.correct_clock())
+        self.assertFalse(wifi.clock_right,'it is tried again later')
+
     def test_monad_declares_the_download_and_the_question_it_may_need(self):
         from xos.installer import policy
         data=policy()
@@ -131,6 +145,7 @@ class FirstBootTests(unittest.TestCase):
     def test_a_wrong_hardware_clock_is_corrected_before_downloading(self):
         # The owner's laptop starts in May 2023, when no current certificate is valid.
         from xos import wifi
+        self.clock.side_effect=self.set_clock
         now=wifi.FLOOR+5000000; calls=[]
         def run(command,**options): calls.append(command); return subprocess.CompletedProcess(command,0,'no\n','')
         with patch.object(wifi.subprocess,'run',run), patch.object(wifi,'network_time',return_value=now), patch.object(wifi.time,'sleep'):
