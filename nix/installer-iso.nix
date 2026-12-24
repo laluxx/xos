@@ -1,0 +1,78 @@
+{ lib, pkgs, config, modulesPath, seed, desktop, manifest, ... }:
+let
+  payload = import ./payload.nix { inherit pkgs lib seed desktop; };
+  bios = pkgs.runCommand "xos-bios-background.png" { nativeBuildInputs = [ pkgs.imagemagick ]; } ''
+    magick ${(import ./boot-theme { inherit pkgs; source = ../.; }).background}/background.png -resize 640x480! PNG24:$out
+  '';
+in {
+  imports = [ (modulesPath + "/installer/cd-dvd/iso-image.nix") ./kiosk.nix ];
+  image.baseName = lib.mkForce "xos-${manifest.profile}-${manifest.version}-${manifest.system}";
+  boot.loader.timeout = lib.mkForce 5;
+  system.nixos.label = lib.toSentenceCase manifest.profile;
+  isoImage = {
+    volumeID = "XOS_010";
+    appendToMenuLabel = " - install";
+    makeEfiBootable = true;
+    makeUsbBootable = true;
+    squashfsCompression = "zstd -Xcompression-level 15 -mem 512M";
+    splashImage = bios;
+    grubTheme = (import ./boot-theme { inherit pkgs; source = ../.; }).grub;
+    syslinuxTheme = ''
+      MENU TITLE XOS
+      MENU COLOR title 0 #ffcba6f7 #00000000 none
+      MENU COLOR border 0 #00000000 #00000000 none
+      MENU COLOR unsel 0 #ffcdd6f4 #00000000 none
+      MENU COLOR sel 0 #ff11111b #ffcba6f7 all
+    '';
+    storeContents = [ seed ];
+    contents = [ { source = payload; target = "/xos-payload"; } ];
+  };
+  environment.etc."xos/live-installer.json".text = builtins.toJSON {
+    system = "${seed}";
+    # A plain string: the ISO must not contain the desktop itself.
+    desktop = builtins.unsafeDiscardStringContext "${desktop}";
+    payload = "/iso/xos-payload";
+    profile = manifest.profile;
+  };
+  boot.supportedFilesystems = [ "ext4" "vfat" ];
+  # Kernel errors reach the screen as well as the test serial port, and the
+  # serial port does not switch the splash off.
+  boot.kernelParams = [ "console=tty0" "console=ttyS0,115200n8" "plymouth.ignore-serial-consoles"
+    "plymouth.use-simpledrm=1" "quiet" ];
+  boot.consoleLogLevel = 3;
+  systemd.services.xos-laptop-installer = {
+    description = "XOS installer";
+    wantedBy = [ "multi-user.target" ];
+    wants = [ "systemd-udev-settle.service" "nix-daemon.socket" "NetworkManager.service" ];
+    after = [ "systemd-udev-settle.service" "nix-daemon.socket" "NetworkManager.service" ];
+    path = [ pkgs.python3 pkgs.openssl pkgs.util-linux pkgs.coreutils pkgs.systemd pkgs.networkmanager
+             pkgs.dosfstools pkgs.e2fsprogs pkgs.shadow pkgs.nixos-install pkgs.nix pkgs.efibootmgr ];
+    environment = { PYTHONPATH = "${config.xos.engine}"; PYTHONDONTWRITEBYTECODE = "1"; };
+    serviceConfig = {
+      ExecStart = "${pkgs.python3}/bin/python3 -B -m xos.laptop serve";
+      RuntimeDirectory = "xos-installer";
+      RuntimeDirectoryMode = "0755";
+      RuntimeDirectoryPreserve = "yes";
+      StandardOutput = "journal+console";
+      StandardError = "journal+console";
+      TimeoutStopSec = "30s";
+    };
+  };
+  systemd.services.xos-live-ready = {
+    description = "XOS installer readiness";
+    wantedBy = [ "graphical.target" ];
+    after = [ "cage-tty1.service" "NetworkManager.service" "xos-laptop-installer.service" ];
+    requires = [ "cage-tty1.service" "NetworkManager.service" "xos-laptop-installer.service" ];
+    serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+    script = ''
+      for attempt in $(seq 60); do
+        if test -s /run/xos-installer/laptop.json; then break; fi
+        sleep 0.5
+      done
+      test -s /run/xos-installer/laptop.json
+      if ${pkgs.systemd}/bin/systemd-detect-virt --vm --quiet && test -c /dev/ttyS0; then
+        ${pkgs.coreutils}/bin/timeout 3 ${pkgs.runtimeShell} -c 'printf "\nXOS_LIVE_READY_V1\n" > /dev/ttyS0'
+      fi
+    '';
+  };
+}

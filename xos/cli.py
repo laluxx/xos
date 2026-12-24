@@ -45,6 +45,7 @@ def parser():
     actions.add_argument("--capture-current", action="store_true", help="capture current desktop sources and visual preferences without replacing imports")
     actions.add_argument("--install-targets", action="store_true", help="read-only laptop disk suggestions")
     actions.add_argument("--configure-installer", action="store_true", help="compile Monad installation policy")
+    actions.add_argument("--configure-carried", action="store_true", help="record which desktop packages the public cache serves")
     actions.add_argument("--ci-status", action="store_true", help="latest CI ID and gate result")
     actions.add_argument("--install-demo", action="store_true", help="visible disposable live installation; no host disk")
     actions.add_argument("--build-profile", action="store_true", help="read the versioned build performance journal")
@@ -92,6 +93,7 @@ def parser():
     choices.add_argument("--source-cache", action="store_true", help="verify actual locked ISO derivation identity under source changes")
     choices.add_argument("--unit", action="store_true", help="portable regression suite only")
     choices.add_argument("--personal-wayland", action="store_true", help="headless current desktop parity integration")
+    choices.add_argument("--first-boot-wifi", action="store_true", help="join a simulated WPA2 network from the installer screen by keyboard")
     choices.add_argument("--laptop-vm", action="store_true", help="install the release ISO onto a disposable UEFI disk and verify its desktop")
     choices.add_argument("--personal-policy", action="store_true", help="check selected live/installed service policy and compression memory budget")
     choices.add_argument("--personal-pokeget", action="store_true", help="build the pinned terminal fork and verify offline ban-list behavior")
@@ -182,6 +184,10 @@ def tests(args):
     if args.docker:
         from .backend import container_smoke
         return container_smoke()
+    if args.first_boot_wifi:
+        return run_logged(nix_command() + ["build", "--no-update-lock-file", "--print-build-logs", "--log-format", "internal-json"] + nix_parallel_args() + [
+                                           f"path:{ROOT}#checks.x86_64-linux.first-boot-wifi", "--no-link"],
+                          "TEST FIRST BOOT WIFI", state_dir() / "logs/first-boot-wifi.log")
     if args.vm:
         return run_logged(nix_command() + ["build", "--no-update-lock-file", "--print-build-logs", "--log-format", "internal-json"] + nix_parallel_args() + [
                                            f"path:{ROOT}#checks.x86_64-linux.desktop-boot", "--no-link"],
@@ -234,6 +240,9 @@ def run(args):
     if args.ci_status:
         from .ci import status
         return status(args.json)
+    if args.configure_carried:
+        from .carried import configure
+        return configure()
     if args.install_targets or args.configure_installer:
         from .installer import configure, report
         return configure() if args.configure_installer else report(args.json)
@@ -448,4 +457,4 @@ def mutates_workspace(arguments):
     if arguments[0] != "run":
         return False
     flags = {arg.split("=", 1)[0] for arg in arguments[1:]}
-    return bool(flags & {"--save-release", "--optimise-cache", "--capture-current", "--refresh-current", "--install-demo", "--configure-installer", "--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})
+    return bool(flags & {"--save-release", "--optimise-cache", "--capture-current", "--refresh-current", "--install-demo", "--configure-installer", "--configure-carried", "--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})

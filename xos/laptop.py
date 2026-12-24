@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import socket
 import stat
 import struct
@@ -14,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from . import wifi
 
 RUNTIME=Path('/run/xos-installer')
 
@@ -83,18 +86,18 @@ def password_hash(password):
     return result
 
 
-def status(state, targets, completed=0, phase='preflight', message='', log=(), measured=None):
-    data=declaration()
+def status(state, targets, completed=0, phase='preflight', message='', log=(), measured=None, plan='phases'):
+    data=declaration(); phases=data[plan]
     # Weights are declared; the copy share moves with counted store paths.
     share=min(1,measured['done']/measured['total']) if measured else 0
-    weights=[row['weight'] for row in data['phases']]+[0]
+    weights=[row['weight'] for row in phases]+[0]
     percent=100 if state == 'complete' else min(99,int(sum(weights[:completed])+weights[completed]*share))
     storage=' · '.join(f"{row['mount']} {row['filesystem']} "+(f"{row['gib']} GiB" if row['gib'] else 'rest of disk')
                        for row in data['layout'])
-    return {'schema':1,'state':state,'targets':targets,'completed':completed,'total':len(data['phases']),
-            'phase':phase,'reboot':'offer','message':message,'storage':storage,'percent':percent,
+    return {'schema':1,'state':state,'targets':targets,'completed':completed,'total':len(phases),'stage':plan,
+            'phase':phase,'reboot':'offer' if plan == 'phases' else 'automatic','message':message,'storage':storage,'percent':percent,
             'username':data['account']['name'],'minimum_password':data['account']['minimum_password'],
-            'phases':data['phases'],'prompts':data['prompts'],
+            'phases':phases,'prompts':data['prompts'],
             'tones':{row['id']:row['color'] for row in data['tones']},
             'log':list(log),'measured':measured}
 
@@ -141,8 +144,9 @@ class Journal:
     Commands are shown, their standard input never is (it carries the password
     hash). Snapshots are throttled; the complete text stays in install.log.
     """
-    def __init__(self):
-        self.entries=deque(maxlen=80); self.state='installing'; self.name='preflight'
+    def __init__(self, plan='phases'):
+        self.plan=plan; self.meter=None
+        self.entries=deque(maxlen=80); self.state='installing'; self.name=declaration()[plan][0]['id']
         self.completed=0; self.copied=0; self.total=0; self.published=0; self.pending=False
         RUNTIME.mkdir(mode=0o755,exist_ok=True)
         self.path=RUNTIME/'install.log'; self.path.write_text(''); self.path.chmod(0o644)
@@ -150,7 +154,8 @@ class Journal:
     def snapshot(self, state=None, message='', targets=()):
         self.state=state or self.state; self.pending=False; self.published=time.monotonic()
         measured={'done':min(self.copied,self.total),'total':self.total} if self.total else None
-        publish(status(self.state,list(targets),self.completed,self.name,message,self.entries,measured))
+        if self.meter: measured=self.meter()
+        publish(status(self.state,list(targets),self.completed,self.name,message,self.entries,measured,self.plan))
 
     def line(self, raw):
         text=clean(raw)
@@ -162,12 +167,13 @@ class Journal:
         self.pending=True; self.flush()
 
     def flush(self, force=False):
-        if self.pending and (force or time.monotonic()-self.published > .15): self.snapshot()
+        waited=time.monotonic()-self.published
+        if self.pending and (force or waited > .15) or self.meter and waited > 1: self.snapshot()
 
     def phase(self, name):
-        phases=declaration()['phases']
+        phases=declaration()[self.plan]
         self.completed=next(i for i,row in enumerate(phases) if row['id'] == name)
-        self.name=name; self.copied=self.total=0
+        self.name=name; self.copied=self.total=0; self.meter=None
         self.line('==> '+phases[self.completed]['title']); self.flush(force=True)
 
     def stream(self, args, input=None):
@@ -198,6 +204,15 @@ def partition_table(layout):
     return 'label: gpt\n'+'\n'.join(rows)+'\n'
 
 
+def locked(configuration):
+    """Both systems come from the image, never from a request."""
+    for key in ('system','desktop'):
+        if key in configuration and not re.fullmatch(r'/nix/store/[a-z0-9]{32}-nixos-system-xos-[A-Za-z0-9.+-]+',configuration[key]):
+            raise ValueError('Invalid locked installed-system closure')
+    if not configuration.get('system'): raise ValueError('Invalid locked installed-system closure')
+    return configuration
+
+
 def live_guard(root=Path('/')):
     marker=root/'etc/xos/live-installer.json'
     if not marker.is_file() or (marker.is_symlink() and not marker.resolve().is_relative_to(root/'nix/store')):
@@ -206,9 +221,7 @@ def live_guard(root=Path('/')):
     from .installer import policy
     if not policy()['physical_execution']:
         raise ValueError('Physical installation has not passed its release gates')
-    configuration=json.loads(marker.read_text())
-    if not re.fullmatch(r'/nix/store/[a-z0-9]{32}-nixos-system-xos-[A-Za-z0-9.+-]+',configuration.get('system','')):
-        raise ValueError('Invalid locked installed-system closure')
+    configuration=locked(json.loads(marker.read_text()))
     if not (root/'sys/firmware/efi').is_dir():
         raise ValueError('Boot this USB in UEFI mode to install XOS')
     if run(['findmnt','-n','-o','FSTYPE','/'],capture_output=True).stdout.strip() not in ('tmpfs','overlay'):
@@ -336,6 +349,12 @@ def install(configuration,row,hashed):
         # No plaintext password is stored, logged or passed in process argv.
         log.stream(['chpasswd','--root','/mnt','--encrypted'],input=account+':'+hashed+'\n')
         log.line('ok: password set for '+account)
+        if configuration.get('desktop'):
+            # What no public cache has: this editor build, themes and settings.
+            log.line('$ cp '+configuration['payload']+' /mnt/var/lib/xos/cache')
+            state=Path('/mnt/var/lib/xos'); state.mkdir(parents=True,mode=0o700,exist_ok=True)
+            shutil.copytree(configuration['payload'],state/'cache')
+            (state/'pending.json').write_text(json.dumps({'schema':1,'system':configuration['desktop']})+'\n')
         carried=carry_connections(Path('/'),Path('/mnt'))
         if carried: log.line(f'ok: kept {carried} Wi-Fi and Bluetooth records')
         boot_entry(log,node,'XOS')
@@ -370,6 +389,8 @@ def handle(request,configuration,acknowledge=lambda:None):
     if request == {'action':'reboot'}:
         if current != 'complete': raise ValueError('Installation has not completed')
         run(['systemctl','--no-block','reboot']); return
+    if isinstance(request,dict) and request.get('action') == 'wifi':
+        wifi.request(request); return
     if current != 'review': raise ValueError('Installation has already started or completed')
     row=validate_request(request,inventory())
     hashed=password_hash(request['password'])
@@ -383,6 +404,11 @@ def server():
     configuration=live_guard()
     RUNTIME.mkdir(mode=0o755,exist_ok=True)
     review()
+    wifi.watch(RUNTIME)
+    listen(lambda request,acknowledge: handle(request,configuration,acknowledge))
+
+
+def listen(respond):
     endpoint=RUNTIME/'control.sock'; endpoint.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(endpoint)); os.chown(endpoint,0,1000); os.chmod(endpoint,0o660); listener.listen(1)
@@ -403,7 +429,7 @@ def server():
                         if not chunk: break
                         payload+=chunk
                         if len(payload)>4096: raise ValueError('Request too large')
-                    handle(json.loads(payload),configuration,lambda:reply({'ok':True}))
+                    respond(json.loads(payload),lambda:reply({'ok':True}))
                     reply({'ok':True})
                 except (ValueError,OSError,json.JSONDecodeError,subprocess.SubprocessError) as error:
                     # Credential-bearing request bytes never enter the journal.

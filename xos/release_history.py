@@ -31,8 +31,8 @@ def installed_evidence(state,sha):
         if (data.get('schema') == 1 and data.get('kind') == 'laptop-installation'
                 and data.get('media_sha256') == sha and data.get('ok') is True
                 and data.get('firmware') == 'uefi' and isinstance(stages,list)
-                and len(stages)==2 and all(isinstance(s,dict) for s in stages)
-                and [(s.get('phase'),s.get('exit_code')) for s in stages] == [('install',0),('verify',0)]):
+                and len(stages)==3 and all(isinstance(s,dict) for s in stages)
+                and [(s.get('phase'),s.get('exit_code')) for s in stages] == [('install',0),('finish',0),('verify',0)]):
             return data
     raise ValueError('No completed UEFI installation and independent disk boot for this exact ISO')
 

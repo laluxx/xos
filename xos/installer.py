@@ -16,6 +16,7 @@ def hashes(root=ROOT):
 
 PHASES = ('preflight', 'partition', 'filesystem', 'mount', 'realize-system',
           'write-generation-evidence', 'sync-and-unmount', 'ready-to-reboot')
+FINISH = ('online', 'download', 'activate', 'restart')
 
 
 def _rows(data, key, fields):
@@ -34,7 +35,7 @@ def _require(condition, message):
 
 
 def validate_policy(data):
-    _require(isinstance(data, dict) and type(data.get('schema')) is int and data['schema'] == 2, 'schema')
+    _require(isinstance(data, dict) and type(data.get('schema')) is int and data['schema'] == 3, 'schema')
     _require(type(data.get('minimum_bytes')) is int and data['minimum_bytes'] >= 32*1024**3, 'minimum disk size')
     _require(data.get('completion') == 'offer-reboot', 'completion must stay an offer')
     _require(type(data.get('physical_execution')) is bool, 'physical execution')
@@ -50,12 +51,17 @@ def validate_policy(data):
     _require(isinstance(account, dict) and set(account) == {'name', 'minimum_password'}
              and re.fullmatch(r'[a-z][a-z0-9_-]{0,30}', str(account['name'])) and account['name'] != 'root'
              and type(account['minimum_password']) is int and 8 <= account['minimum_password'] <= 64, 'account')
-    _require(tuple(row['id'] for row in _rows(data, 'phases', {'id': str, 'title': str, 'weight': int})) == PHASES
-             and all(row['weight'] > 0 for row in data['phases'])
-             and sum(row['weight'] for row in data['phases']) == 100, 'phases')
+    for key, names in (('phases', PHASES), ('finish', FINISH)):
+        rows = _rows(data, key, {'id': str, 'title': str, 'weight': int})
+        _require(tuple(row['id'] for row in rows) == names and all(row['weight'] > 0 for row in rows)
+                 and sum(row['weight'] for row in rows) == 100, key)
+    # Signed paths only: a cache URL must not carry its own trust settings.
+    caches = data.get('caches')
+    _require(isinstance(caches, list) and caches and all(isinstance(url, str)
+             and re.fullmatch(r'https://[a-z0-9.-]+(/[A-Za-z0-9._/-]*)?', url) for url in caches), 'caches')
     prompts = _rows(data, 'prompts', {'kind': str, 'ask': str, 'title': str, 'detail': str})
     _require([(row['kind'], row['ask']) for row in prompts] == [
-        ('choice', 'several-disks'), ('secret', 'always'), ('confirm', 'always')],
+        ('choice', 'several-disks'), ('network', 'offline'), ('secret', 'always'), ('confirm', 'always')],
         'a password and an explicit erase confirmation are always asked')
     tones = _rows(data, 'tones', {'id': str, 'color': str})
     _require(all(re.fullmatch(r'#[0-9a-f]{6}', row['color']) for row in tones)

@@ -74,10 +74,24 @@
             specialArgs = common;
             modules = [ ./nix/desktop.nix ./nix/vm.nix ];
           };
-          iso = nixpkgs.lib.nixosSystem {
+          # Installable editions boot a small kiosk. It installs a small system,
+          # which downloads the locked desktop after the reboot.
+          seed = nixpkgs.lib.nixosSystem {
             inherit system;
-            specialArgs = common // { target = families.${profile.id}.laptopTarget.config.system.build.toplevel; };
-            modules = [ ./nix/desktop.nix ./nix/iso.nix ./nix/laptop-live.nix ];
+            specialArgs = common;
+            modules = [ ./nix/seed.nix ];
+          };
+          iso = if builtins.elem "personal" manifest.services then nixpkgs.lib.nixosSystem {
+            inherit system;
+            specialArgs = common // {
+              seed = families.${profile.id}.seed.config.system.build.toplevel;
+              desktop = families.${profile.id}.laptopTarget.config.system.build.toplevel;
+            };
+            modules = [ ./nix/installer-iso.nix ];
+          } else nixpkgs.lib.nixosSystem {
+            inherit system;
+            specialArgs = common;
+            modules = [ ./nix/desktop.nix ./nix/iso.nix ];
           };
         };
       }) catalogue.profiles);
@@ -100,6 +114,8 @@
         playground = nestedPackages.playground;
         vm = defaultFamily.vm.config.system.build.vm;
         iso = defaultFamily.iso.config.system.build.isoImage;
+        seed = defaultFamily.seed.config.system.build.toplevel;
+        desktop-target = defaultFamily.laptopTarget.config.system.build.toplevel;
       } // lib.listToAttrs (lib.concatMap (id: [
         (lib.nameValuePair "iso-${id}" families.${id}.iso.config.system.build.isoImage)
         (lib.nameValuePair "install-lab-${id}" families.${id}.installLab.config.system.build.isoImage)
@@ -117,7 +133,12 @@
         personal-service-policy = let
           installed = families.pixel.laptopTarget.config;
           live = families.pixel.iso.config;
+          seed = families.pixel.seed.config;
         in assert lib.assertMsg (builtins.all (config:
+            config.networking.networkmanager.enable && config.networking.wireless.enable
+            && config.hardware.wirelessRegulatoryDatabase && config.hardware.firmware != [ ]
+          ) [ live seed ]) "The stick and the first boot must be able to join Wi-Fi";
+          assert lib.assertMsg (builtins.all (config:
             config.services.timesyncd.enable && config.services.resolved.enable
             && config.services.udisks2.enable && config.services.gvfs.enable
             && config.services.gnome.gnome-keyring.enable
@@ -129,7 +150,7 @@
             && config.virtualisation.docker.enable && config.virtualisation.docker.enableOnBoot
             && config.virtualisation.libvirtd.enable
             && builtins.elem "multi-user.target" config.systemd.services.anydesk.wantedBy
-          ) [ installed live ] && live.isoImage.grubTheme != null && live.boot.loader.timeout == 5
+          ) [ installed ] && live.isoImage.grubTheme != null && live.boot.loader.timeout == 5
             && installed.boot.loader.timeout == 0 && installed.boot.plymouth.enable) "Personal live and installed daemon policy must preserve the reference services";
           pkgs.writeText "xos-personal-service-policy" "live and installed daemon declarations checked";
 
@@ -162,6 +183,7 @@
           cp -r "$HOME/.local/state/xos" $out/artifacts
         '';
         desktop-boot = import ./nix/boot-test.nix { inherit pkgs common; };
+        first-boot-wifi = import ./nix/kiosk-wifi-test.nix { inherit pkgs common; };
       };
       devShells.${system}.default = pkgs.mkShell {
         packages = packages.runtime ++ [ pkgs.gnumake pkgs.nix pkgs.qemu ];
