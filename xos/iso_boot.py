@@ -92,7 +92,7 @@ def probe_command(command, timeout, monitor=None, screenshot=None):
                     print(data.decode(errors='replace'), end='', flush=True)
                     tail = tail + data
                     # Match an exact line, not arbitrary serial output containing the token.
-                    if any(line.strip() == MARKER for line in tail.split(b'\n')[:-1]):
+                    if any(line.strip() == MARKER or line.rstrip(b'\r').endswith(b'\x1b\\' + MARKER) for line in tail.split(b'\n')[:-1]):
                         print('\nXOS / live media reached service readiness', flush=True)
                         return 0
                     tail = tail.rsplit(b'\n',1)[-1][-4096:]
