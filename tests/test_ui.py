@@ -44,6 +44,58 @@ class UITests(unittest.TestCase):
         self.assertTrue(caps.color)
         self.assertFalse(caps.animation)
 
+    def test_emacs_compilation_gets_color_but_never_cursor_movement(self):
+        env = {"TERM": "xterm-256color", "INSIDE_EMACS": "32.0.50,compile"}
+        caps = capabilities(Terminal(), env)
+        self.assertTrue(caps.color)
+        self.assertFalse(caps.animation)
+        self.assertTrue(capabilities(Terminal(), env | {"TERM": "dumb"}).color)
+        self.assertTrue(capabilities(Terminal(), {"TERM": "xterm", "INSIDE_EMACS": "vterm"}).animation)
+        with patch.dict("os.environ", env):
+            stream = Terminal()
+            with terminal_session(stream):
+                pass
+            self.assertEqual(stream.getvalue(), "")
+
+    def test_logo_uses_solid_shapes_even_without_color(self):
+        output = dashboard(width=80, color=False)
+        self.assertTrue(set("█▀▄") & set(output))
+        self.assertNotIn("##", output)
+
+    def test_make_in_compilation_mode_reports_and_never_waits_for_input(self):
+        import os
+        import pty
+        import select
+        import subprocess
+        from xos.config import ROOT
+        leader, follower = pty.openpty()
+        env = dict(os.environ, TERM="xterm-256color", INSIDE_EMACS="32.0.50,compile")
+        for inherited in ("NO_COLOR", "ARGS", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "MAKELEVEL"):
+            env.pop(inherited, None)
+        child = subprocess.Popen(["make", "--no-print-directory"], cwd=ROOT, env=env,
+                                 stdin=follower, stdout=follower, stderr=follower, start_new_session=True)
+        os.close(follower)
+        output = b""
+        try:
+            while True:
+                if not select.select([leader], [], [], 20)[0]:
+                    self.fail("make waits for input in compilation mode")
+                try: data = os.read(leader, 65536)
+                except OSError: break
+                if not data: break
+                output += data
+            child.wait(timeout=60)
+        finally:
+            if child.poll() is None: child.kill(); child.wait()
+            os.close(leader)
+        text = output.decode()
+        self.assertEqual(text.count("YOUR SYSTEM. EVERY PIXEL."), 1)
+        self.assertNotIn("xos > ", text)
+        self.assertNotIn("\x1b[H", text)
+        self.assertNotIn("\x1b[?25l", text)
+        for command in ("make iso", "make doctor", "make test"):
+            self.assertIn(command, text)
+
     def test_plain_dashboard(self):
         output = dashboard(width=80, color=False)
         self.assertIn("XOS", output)

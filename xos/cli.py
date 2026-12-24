@@ -11,7 +11,7 @@ from .backend import boot_vm, build, nix_command, state_dir, system_plan
 from .config import ROOT
 from .doctor import doctor
 from .inventory import import_configs, write_inventory
-from .ui import menu, welcome
+from .ui import compilation_buffer, menu, welcome
 from .parallel import budget, nix_parallel_args
 from .process import Job, run_batch, run_logged
 
@@ -41,6 +41,7 @@ def parser():
     actions.add_argument("--build-why", nargs=2, metavar=("OUTPUT", "DERIVATION"), help="explain a build-time dependency path")
     actions.add_argument("--build-timings", action="store_true", help="summarize observed build journal timings")
     actions.add_argument("--benchmark-plan", type=int, metavar="RUNS", help="measure repeated fresh read-only plan processes (1–20)")
+    actions.add_argument("--refresh-current", action="store_true", help="replace the unedited desktop snapshot with this machine's current desktop")
     actions.add_argument("--capture-current", action="store_true", help="capture current desktop sources and visual preferences without replacing imports")
     actions.add_argument("--install-targets", action="store_true", help="read-only laptop disk suggestions")
     actions.add_argument("--configure-installer", action="store_true", help="compile Monad installation policy")
@@ -226,6 +227,10 @@ def run(args):
         from .personal import capture
         capture()
         return 0
+    if args.refresh_current:
+        from .personal import refresh
+        refresh()
+        return 0
     if args.ci_status:
         from .ci import status
         return status(args.json)
@@ -348,6 +353,9 @@ def run(args):
         print(f"Stored dependencies.json: {len(data['system'])} declared, {len(data['detected'])} detected commands, {len(data['emacs'])} Emacs declarations")
         return 0
     welcome(not args.no_animation)
+    if compilation_buffer():
+        # `M-x compile RET make`: show the state of the workshop, line by line.
+        return doctor(False)
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         return 0
     return menu({"1": lambda: main(["run", "--plan"]),
@@ -440,4 +448,4 @@ def mutates_workspace(arguments):
     if arguments[0] != "run":
         return False
     flags = {arg.split("=", 1)[0] for arg in arguments[1:]}
-    return bool(flags & {"--save-release", "--optimise-cache", "--capture-current", "--install-demo", "--configure-installer", "--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})
+    return bool(flags & {"--save-release", "--optimise-cache", "--capture-current", "--refresh-current", "--install-demo", "--configure-installer", "--store-check", "--store-trust", "--retain-result", "--recipe-plan", "--recipe-build", "--record-install-plan", "--configure", "--diagnose-monad", "--snapshot-monad", "--build-monad", "--toolchain", "--lock", "--import-configs", "--dependencies", "--brand-imports", "--native-tools", "--build", "--iso", "--vm", "--playground"})
