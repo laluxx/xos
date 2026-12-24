@@ -18,7 +18,7 @@ class ReleaseHistoryTests(unittest.TestCase):
         (state/'releases/personal.json').write_text(json.dumps(release))
         lab=state/'laptop-test/example';lab.mkdir(parents=True)
         result={'schema':1,'kind':'laptop-installation','media_sha256':sha,'firmware':'uefi','ok':True,
-                'stages':[{'phase':phase,'exit_code':0} for phase in ('install','verify')]}
+                'stages':[{'phase':phase,'exit_code':0} for phase in ('install','finish','verify')]}
         (lab/'summary.json').write_text(json.dumps(result))
         return state,image,release,lab/'summary.json'
 
@@ -40,7 +40,8 @@ class ReleaseHistoryTests(unittest.TestCase):
     def test_failed_mismatched_or_incomplete_evidence_is_never_archived(self):
         from xos.release_history import archive
         for change in ({'ok':False},{'media_sha256':'0'*64},{'stages':[{'phase':'install','exit_code':0}]},
-                       {'stages':[{'phase':'install','exit_code':0},{'phase':'verify','exit_code':1}]}):
+                       {'stages':[{'phase':'install','exit_code':0},{'phase':'verify','exit_code':0}]},
+                       {'stages':[{'phase':'install','exit_code':0},{'phase':'finish','exit_code':0},{'phase':'verify','exit_code':1}]}):
             with self.subTest(change=change),tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp);state,image,release,lab=self.fixture(root)
                 data=json.loads(lab.read_text());data.update(change);lab.write_text(json.dumps(data))

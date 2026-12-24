@@ -18,6 +18,7 @@ let
       -fill '#11111b' -colorize 62% -depth 8 -strip PNG24:$out/background.png
   '';
 in {
+inherit background;
 grub = pkgs.runCommand "xos-boot-theme" {
   nativeBuildInputs = [ pkgs.imagemagick pkgs.librsvg pkgs.grub2_efi ];
 } ''
