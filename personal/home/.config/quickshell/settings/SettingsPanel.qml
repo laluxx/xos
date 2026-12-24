@@ -81,9 +81,10 @@ Item {
         { id: "launcher", category: "shell", icon: "󰍉", label: Tr.t("Launcher"),
           blurb: Tr.t("Search, sigils and the clipboard history."),
           tabs: [{ id: "results", label: Tr.t("Results") },
+                 { id: "appearance", label: Tr.t("Appearance") },
                  { id: "sigils", label: Tr.t("Sigils") },
                  { id: "clipboard", label: Tr.t("Clipboard") }],
-          keywords: "launcher search apps results fallback fallbacks web address url browser terminal command calculate run window timer note task board prefix sigil order recent frequency clipboard history copy paste images wipe lock",
+          keywords: "launcher OLED minimal appearance motion speed icons semantic color mode rail search apps results fallback fallbacks web address url browser terminal command calculate run window timer note task board prefix sigil order recent frequency clipboard history copy paste images wipe lock",
           page: launcherPage },
 
         { id: "dock", category: "shell", icon: "󱂩", label: Tr.t("Dock"),
@@ -300,7 +301,8 @@ Item {
     readonly property var keyRows: Keymap.layout(root.searching ? "settings-search" : "settings", {searching:root.searching})
     function toggleHelp(): void {
         root.helpOpen = !root.helpOpen
-        search.forceActiveFocus()
+        if (root.helpOpen && keyGuide.item) keyGuide.item.focusGuide()
+        else search.forceActiveFocus()
     }
     function handleHelp(event: var): void {
         const result = Keymap.match(Keymap.layout("help"), event, Qt)
@@ -536,9 +538,12 @@ Item {
                             focus: true
 
                             readOnly: root.helpOpen
-                            onActiveFocusChanged: if (!activeFocus) root.helpOpen = false
                             onTextEdited: { root.searchSelection = ""; root.filter = text }
                             Keys.priority: Keys.BeforeItem
+                            Keys.onShortcutOverride: event => {
+                                const rows = root.helpOpen ? Keymap.layout("help") : root.keyRows
+                                if (Keymap.match(rows, event, Qt, search.inputMethodComposing)) event.accepted = true
+                            }
                             Keys.onPressed: event => {
                                 if (search.inputMethodComposing) return
                                 if (root.helpOpen) { root.handleHelp(event); return }
@@ -728,6 +733,7 @@ Item {
                         onLoaded: {
                             item.rows = Qt.binding(() => Keymap.guideRows(root.keyRows))
                             item.dismissed.connect(root.toggleHelp)
+                            item.focusGuide()
                         }
                     }
                 }

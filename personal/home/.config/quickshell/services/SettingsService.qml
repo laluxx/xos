@@ -50,6 +50,16 @@ Singleton {
     readonly property alias islandChangelogFont: config.islandChangelogFont
     readonly property alias islandChangelogWidth: config.islandChangelogWidth
     readonly property alias islandChangelogHeight: config.islandChangelogHeight
+    readonly property alias annotationOled: config.annotationOled
+    readonly property alias annotationToolLabels: config.annotationToolLabels
+    readonly property alias annotationToolbar: config.annotationToolbar
+    readonly property alias annotationHints: config.annotationHints
+    readonly property alias launcherSelectionStrength: config.launcherSelectionStrength
+    readonly property alias launcherResultIcons: config.launcherResultIcons
+    readonly property alias launcherArtwork: config.launcherArtwork
+    readonly property alias islandHeaderTiles: config.islandHeaderTiles
+    readonly property alias launcherSourceLabels: config.launcherSourceLabels
+    readonly property alias launcherPinnedMarks: config.launcherPinnedMarks
     readonly property alias annotationBrush: config.annotationBrush
     readonly property alias clockFormat: config.clockFormat
     readonly property alias clockShowsDate: config.clockShowsDate
@@ -69,6 +79,13 @@ Singleton {
     readonly property alias islandSummary: config.islandSummary
     readonly property alias lyrics: config.lyrics
     readonly property alias mediaCover: config.mediaCover
+    readonly property alias mediaPanelArtwork: config.mediaPanelArtwork
+    readonly property alias mediaPanelLyrics: config.mediaPanelLyrics
+    readonly property alias mediaPanelSpin: config.mediaPanelSpin
+    readonly property alias mediaPanelAccent: config.mediaPanelAccent
+    readonly property alias mediaPanelExtras: config.mediaPanelExtras
+    readonly property alias mediaPanelSeekStep: config.mediaPanelSeekStep
+    readonly property alias mediaPanelRemaining: config.mediaPanelRemaining
     // "card" (the piece's card) or "panel" (the wide media panel).
     readonly property alias islandActivities: config.islandActivities
     readonly property alias chipShape: config.chipShape
@@ -125,6 +142,27 @@ Singleton {
     readonly property alias launcherAnnotations: config.launcherAnnotations
     readonly property alias launcherWidth: config.launcherWidth
     readonly property alias launcherDensity: config.launcherDensity
+    readonly property alias launcherGlobalDefault: config.launcherGlobalDefault
+    readonly property alias launcherGlobalFuzzy: config.launcherGlobalFuzzy
+    readonly property alias launcherSourceBar: config.launcherSourceBar
+    readonly property alias launcherGlobalWeb: config.launcherGlobalWeb
+    readonly property alias launcherSearchLocations: config.launcherSearchLocations
+    readonly property alias launcherSearchTop: config.launcherSearchTop
+    readonly property alias launcherEnterHint: config.launcherEnterHint
+    readonly property alias launcherOled: config.launcherOled
+    readonly property alias launcherModeRail: config.launcherModeRail
+    readonly property alias launcherExtraActions: config.launcherExtraActions
+    readonly property alias launcherSubtitles: config.launcherSubtitles
+    readonly property alias launcherButtonColors: config.launcherButtonColors
+    readonly property alias launcherHelpButton: config.launcherHelpButton
+    readonly property alias launcherClearButton: config.launcherClearButton
+    readonly property alias launcherSemanticColors: config.launcherSemanticColors
+    readonly property alias launcherIconTiles: config.launcherIconTiles
+    readonly property alias launcherSelectionOutline: config.launcherSelectionOutline
+    readonly property alias launcherSelectionMarker: config.launcherSelectionMarker
+    readonly property alias launcherHoverSelect: config.launcherHoverSelect
+    readonly property alias launcherSearchRound: config.launcherSearchRound
+    readonly property alias launcherMotionSpeed: config.launcherMotionSpeed
     readonly property alias launcherKeepRecent: config.launcherKeepRecent
     readonly property alias launcherScrollbarAlways: config.launcherScrollbarAlways
     readonly property alias emojiTone: config.emojiTone
@@ -145,6 +183,7 @@ Singleton {
     readonly property alias osdStyle: config.osdStyle
     readonly property alias recorderAudio: config.recorderAudio
     readonly property alias captureNames: config.captureNames
+    readonly property alias assistantVoiceEnabled: config.assistantVoiceEnabled
     // What a saved capture's name has after its time.
     readonly property string captureSuffix: root.captureNames === "time" ? "" : "_impasto"
     readonly property alias captureShape: config.captureShape
@@ -296,7 +335,7 @@ Singleton {
     // a module. The tray is not drawn while it is empty.
     readonly property var barDefaults: ({
         left: ["workspaces"],
-        right: ["tray", "notifications", "network", "bluetooth", "volume", "battery"]
+        right: ["assistant", "tray", "notifications", "network", "bluetooth", "volume", "battery"]
     })
 
     // An entry is a bare id, or `{ id, shape, figure, when }` when the piece
@@ -461,6 +500,14 @@ Singleton {
             value = Math.max(10, Math.min(24, Math.round(value)))
         }
         if (key === "islandTerminalCursor" && !["underline", "block", "bar"].includes(value)) return
+        if (key === "mediaPanelSeekStep") {
+            if (typeof value !== "number" || !Number.isFinite(value)) return
+            value = Math.max(1, Math.min(30, Math.round(value)))
+        }
+        if (key === "launcherMotionSpeed") {
+            if (typeof value !== "number" || !Number.isFinite(value)) return
+            value = Math.max(50, Math.min(150, Math.round(value)))
+        }
         config[key] = value
     }
 
@@ -709,6 +756,16 @@ Singleton {
         property int islandChangelogFont: 15
         property int islandChangelogWidth: 840
         property int islandChangelogHeight: 570
+        property bool annotationOled: true
+        property bool annotationToolLabels: false
+        property bool annotationToolbar: true
+        property bool annotationHints: true
+        property int launcherSelectionStrength: 10
+        property bool launcherResultIcons: true
+        property bool launcherArtwork: false
+        property bool islandHeaderTiles: false
+        property bool launcherSourceLabels: false
+        property bool launcherPinnedMarks: false
         property var annotationBrush: ({})
         property string clockFormat: "HH:mm"
         property bool clockShowsDate: false
@@ -823,6 +880,13 @@ Singleton {
 
         // The cover's shape everywhere: "rectangle" or "circle".
         property string mediaCover: "rectangle"
+        property bool mediaPanelArtwork: true
+        property bool mediaPanelLyrics: true
+        property bool mediaPanelSpin: false
+        property bool mediaPanelAccent: true
+        property bool mediaPanelExtras: false
+        property int mediaPanelSeekStep: 5
+        property bool mediaPanelRemaining: false
 
         // Null means `besideDefaults`.
         property var islandActivities: null
@@ -852,11 +916,32 @@ Singleton {
         property bool launcherLegacyFilters: true
         property bool launcherScrollbarAlways: false
         property int launcherUniversalLimit: 8
-        property string launcherPreviewMode: "universal"
+        property string launcherPreviewMode: "off"
         property int launcherPreviewWidth: 900
         property bool launcherAnnotations: true
         property int launcherWidth: 600
         property string launcherDensity: "normal"
+        property bool launcherGlobalDefault: true
+        property bool launcherGlobalFuzzy: true
+        property bool launcherSourceBar: false
+        property bool launcherGlobalWeb: false
+        property bool launcherSearchLocations: true
+        property bool launcherSearchTop: false
+        property bool launcherEnterHint: false
+        property bool launcherOled: true
+        property bool launcherModeRail: false
+        property bool launcherExtraActions: false
+        property bool launcherSubtitles: true
+        property bool launcherButtonColors: false
+        property bool launcherHelpButton: false
+        property bool launcherClearButton: false
+        property bool launcherSemanticColors: false
+        property bool launcherIconTiles: false
+        property bool launcherSelectionOutline: false
+        property bool launcherSelectionMarker: false
+        property bool launcherHoverSelect: true
+        property bool launcherSearchRound: true
+        property int launcherMotionSpeed: 85
         property bool launcherKeepRecent: false
 
         // Skin tone for emoji that have one: 0 is the default yellow, 1 to 5
@@ -920,6 +1005,8 @@ Singleton {
         // Saved screenshots, recordings and photos: "impasto" names them
         // by their time and `_impasto`, "time" by their time alone.
         property string captureNames: "impasto"
+        // Spoken answers for the Ask island.
+        property bool assistantVoiceEnabled: true
 
         // The capture surface reopens on its last shape and kind. The
         // destination is not stored: it resets to saving a file.

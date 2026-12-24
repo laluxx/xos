@@ -75,10 +75,10 @@ test('wallpaper settings are registered and consumed by both desktop and preview
     assert.match(read('settings/AppearanceSection.qml'), /MusicWallpaperSettings \{\}/);
 });
 
-test('native and IPC launcher share app-mode toggle', () => {
+test('native default launcher and explicit apps IPC share island', () => {
     assert.match(read('shell.qml'), /name: "launcher"\s+description: [^\n]+\s+onPressed: root\.runShellAction\("launcher"\)/);
-    assert.match(read('shell.qml'), /case "launcher": \{\s+root\.island\?\.toggleApps\(\)/);
-    assert.match(read('Commands.qml'), /function apps\(\): string \{\s+root\.island\?\.toggleApps\(\)/);
+    assert.match(read('shell.qml'), /case "launcher": \{\s+root\.island\?\.openDefaultLauncher\(\)/);
+    assert.match(read('Commands.qml'), /function apps\(\): string \{\s+root\.island\?\.openLauncherMode\("apps"\)/);
     assert.match(read('bar/widgets/DynamicIsland.qml'), /function toggleApps\(\)/);
     assert.match(read('services/ShortcutService.qml'), /"Shell · Open the launcher": "SUPER \+ X"/);
     assert.match(read('services/ShortcutService.qml'), /"Session · Session menu": "SUPER \+ C"/);

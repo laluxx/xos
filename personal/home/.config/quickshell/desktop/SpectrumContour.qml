@@ -1,7 +1,5 @@
 import QtQuick
 import QtQuick.Shapes
-import Quickshell
-import Quickshell.Io
 import "../theme"
 import "SpectrumPolicy.js" as Policy
 
@@ -15,8 +13,8 @@ Item {
     property color accent: "white"
     property real factor: 1
     readonly property bool wantsShader: options.contourBackend === "shader" && GraphicsInfo.api !== GraphicsInfo.Software
-    property bool shaderFileReady: false
     property bool mounted: false
+    readonly property bool shaderFileReady: shaderProbeLoader.item ? shaderProbeLoader.item.ready : false
     readonly property bool shaderReady: shaderLoader.item !== null && shaderLoader.item.ready
     readonly property bool shaderFailed: shaderLoader.item !== null && shaderLoader.item.failed
     readonly property real shaderWeight: backendMotion.value
@@ -53,15 +51,11 @@ Item {
         ? Policy.contourMesh(basis,width,height,bands,meshOptions,factor)
         : ({outer:[],inner:[],ribbon:[]})
     function points(input: var): var { return input.map(p => Qt.point(p.x,p.y)) }
-    function checkShader(): void {
-        if (mounted && wantsShader && !probe.running) probe.running = true
-    }
-    onWantsShaderChanged: checkShader()
-    Component.onCompleted: { phaseDestination = requestedPhase; mounted = true; checkShader() }
-    Process {
-        id: probe
-        command: ["test", "-s", Quickshell.shellPath("desktop/.generated/contour-25.frag.qsb")]
-        onExited: (code, status) => root.shaderFileReady = code === 0
+    Component.onCompleted: { phaseDestination = requestedPhase; mounted = true }
+    Loader {
+        id: shaderProbeLoader
+        active: root.mounted && (root.wantsShader || root.shaderWeight > 0)
+        source: Qt.resolvedUrl("ContourShaderProbe.qml")
     }
     MotionScalar { id: radiusMotion; minimum: 8; maximum: 180; destination: root.options.contourRadius }
     MotionScalar { id: insetMotion; minimum: 0; maximum: 80; destination: root.options.inset }

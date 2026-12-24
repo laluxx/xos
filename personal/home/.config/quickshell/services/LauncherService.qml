@@ -24,8 +24,8 @@ import "../components/SurfaceActions.js" as SurfaceActions
 
 // Application index and launcher query logic.
 //
-// The first character selects the mode: plain text searches applications, and
-// a sigil switches to calculator, shell entries (`>`), windows, timer,
+// Plain text searches across the desktop by default; a configured sigil
+// switches to calculator, shell entries (`>`), windows, timer,
 // clipboard or emoji. Modes are explicit so `100` or `5:30` is never misread as a sum
 // or a duration.
 QtObject {
@@ -66,11 +66,23 @@ QtObject {
     ]
 
     function modeFor(query: string): var {
-        return Navigation.modeFor(query ?? "", root.modes, SettingsService.launcherLegacyActions, SettingsService.launcherLegacyFilters)
+        return Navigation.modeFor(query ?? "", root.modes, SettingsService.launcherLegacyActions, SettingsService.launcherLegacyFilters, SettingsService.launcherGlobalDefault)
     }
 
     function termFor(query: string): string {
-        return Navigation.termFor(query ?? "", root.modes, SettingsService.launcherLegacyActions, SettingsService.launcherLegacyFilters)
+        return Navigation.termFor(query ?? "", root.modes, SettingsService.launcherLegacyActions, SettingsService.launcherLegacyFilters, SettingsService.launcherGlobalDefault)
+    }
+
+    readonly property string defaultMode: SettingsService.launcherGlobalDefault ? "universal" : "apps"
+    function queryForMode(mode: string): string {
+        if (SettingsService.launcherGlobalDefault && mode === "universal") return ""
+        if (SettingsService.launcherGlobalDefault && mode === "apps") return "apps: "
+        return SettingsService.launcherPrefix(mode)
+    }
+    function inMode(mode: string): bool {
+        return mode === "apps" && SettingsService.launcherGlobalDefault
+            ? root.universalMode && root.universalRequest.source === "apps"
+            : root.modeFor(root.query).id === mode && (mode !== "universal" || root.universalRequest.source === "all")
     }
 
     // ── QUERY AND SIZE ──────────────────────────────────────────────────────
@@ -85,7 +97,8 @@ QtObject {
     property bool helpOpen: false
     property string contextRequest: ""
 
-    readonly property var results: root.search(root.query)
+    property bool paletteActive: false
+    readonly property var results: root.paletteActive ? root.search(root.query) : []
     readonly property var universalRequest: Universal.parse(root.termFor(root.query))
     readonly property bool universalMode: root.modeFor(root.query).id === "universal"
     property var recentActions: []
@@ -116,7 +129,8 @@ QtObject {
         }
     }
     readonly property int universalStripHeight: 30
-    readonly property string universalSource: root.universalMode ? root.universalRequest.source : ""
+    readonly property bool universalStripVisible: root.universalMode && (SettingsService.launcherSourceBar || root.universalRequest.source !== "all") && !root.helpOpen && !root.contextOpen
+    readonly property string universalSource: root.paletteActive && root.universalMode ? root.universalRequest.source : ""
     function usesSource(source: string): bool {
         return Universal.selectedSources(root.universalSource).includes(source)
     }
@@ -127,6 +141,7 @@ QtObject {
     readonly property var universalWindows: root.usesSource("windows") ? root.windows("", 1024) : []
     readonly property var universalWorkspaces: root.usesSource("workspaces") ? root.workspaceEntries() : []
     readonly property var universalNotifications: root.universalSource === "notifications" ? root.notificationEntries() : []
+    readonly property var universalFiles: root.usesSource("files") && (root.universalSource === "files" || SettingsService.launcherSearchLocations) ? root.locationEntries() : []
     readonly property var universalMedia: root.usesSource("media") ? root.mediaEntries() : []
     readonly property var universalClipboard: root.usesSource("clipboard") && SettingsService.clipboardHistory
         ? root.clipboard("", 256) : []
@@ -164,9 +179,12 @@ QtObject {
     readonly property var metrics: Metrics.density(SettingsService.launcherDensity)
     readonly property int rowHeight: root.metrics.row
     readonly property int rowSpacing: root.metrics.spacing
-    readonly property int gap: 12
+    readonly property int gap: 10
+    readonly property bool modeRailVisible: SettingsService.launcherModeRail && !root.helpOpen && !root.contextOpen
+    readonly property int selectionDuration: Math.round(Theme.motionDuration("feedback", Theme.durationFast) * Math.max(.5, Math.min(1.5, SettingsService.launcherMotionSpeed / 100)))
 
     // The emoji mode's row of groups, under the field.
+    readonly property int modeStripHeight: 32
     readonly property int stripHeight: 30
     readonly property bool showsStrip: root.modeFor(root.query).id === "emoji"
 
@@ -178,8 +196,9 @@ QtObject {
 
     // Bottom search capsule and the gap above it, plus the emoji group strip.
     readonly property int chromeHeight: root.fieldHeight + root.gap
+        + (root.modeRailVisible ? root.modeStripHeight + root.gap : 0)
         + (root.showsStrip ? root.stripHeight + root.gap : 0)
-        + (root.universalMode ? root.universalStripHeight + root.gap : 0)
+        + (root.universalStripVisible ? root.universalStripHeight + root.gap : 0)
 
     // At least one row, for the "no results" line. The grid counts lines of
     // glyphs, capped at the same number as a list of rows.
@@ -323,8 +342,13 @@ QtObject {
             return root.rank(term, filter)
 
         switch (mode.id) {
-        case "universal":
-            return root.universal(raw)
+        case "universal": {
+            const request = Universal.parse(raw)
+            const rows = root.universal(raw)
+            if (request.source !== "all") return rows
+            const sum = /^[\d\s+\-*/%.()]+$/.test(raw) && /\d/.test(raw) && /[+\-*/%]/.test(raw) ? root.calculate(raw) : []
+            return sum.concat(rows)
+        }
         case "calculate":
             return root.calculate(raw)
         case "desk":
@@ -464,7 +488,7 @@ QtObject {
             const name = entry.name.toLowerCase()
             if (name.startsWith(term))
                 lead.push(entry)
-            else if (term.split(/\s+/).every(word => (name + " " + entry.subtitle.toLowerCase() + " " + entry.id.toLowerCase()).includes(word)))
+            else if (term.split(/\s+/).every(word => (name + " " + entry.subtitle.toLowerCase() + " " + entry.id.toLowerCase() + " " + (entry.searchText || "").toLowerCase()).includes(word)))
                 rest.push(entry)
         }
 
@@ -476,13 +500,13 @@ QtObject {
                     name:Tr.t("Terminal")+" · "+session.name, subtitle:Tr.t("Session %1").arg(session.number), icon:"󰆍"})
             }
         }
-        offer({kind:"action",id:"annotation",icon:"󰏫",name:Tr.t("Screen annotation"),subtitle:Tr.t("Draw and write over the desktop")})
+        offer({kind:"action",id:"annotation",icon:"󰏫",name:Tr.t("Screen annotation"),subtitle:Tr.t("Draw and write over the desktop"), searchText: Universal.actionKeywords("annotation")})
         for (const door of ControlsService.doors) {
             if (door.id === "launcher")
                 continue
             offer({
                 kind: "panel", id: door.id, icon: door.icon,
-                name: door.label, subtitle: door.detail, panel: door.panel
+                name: door.label, subtitle: door.detail, panel: door.panel, searchText: Universal.actionKeywords(door.id)
             })
         }
 
@@ -506,7 +530,7 @@ QtObject {
         ]) {
             if (ControlsService.doors.some(existing => existing.id === door.id)) continue
             offer({kind:"panel", id:door.id, panel:door.id, name:door.label,
-                icon:door.icon, subtitle:Tr.t("Open panel")})
+                icon:door.icon, subtitle:Tr.t("Open panel"), searchText: Universal.actionKeywords(door.id)})
         }
 
         for (const mode of root.modes) {
@@ -529,7 +553,7 @@ QtObject {
                 continue
             offer({
                 kind: tile.closes ? "action" : "toggle", id: tile.key, icon: tile.icon,
-                name: tile.label, subtitle: tile.closes ? tile.detail
+                name: tile.key === "annotate" ? Tr.t("Annotate screenshot") : tile.label, searchText: Universal.actionKeywords(tile.key), subtitle: tile.closes ? tile.detail
                     : (tile.active ? Tr.t("Active") : Tr.t("Inactive")) + " · " + tile.detail,
                 active: tile.active, panel: tile.expandable ? tile.panel : ""
             })
@@ -600,6 +624,7 @@ QtObject {
                 continue
             found.push({
                 kind: "window", id: client.address, icon: "󰖯",
+                appIcon: DockService.entryOf(DockService.idFor(client.class ?? ""))?.icon ?? "",
                 name: client.title || client.class,
                 windowActions: SurfaceActions.addressValid(client.address),
                 minimized: client.workspace?.name === HyprlandService.minimizedWorkspace,
@@ -609,8 +634,7 @@ QtObject {
         return found
     }
 
-    // Universal mode is opt-in. Plain text keeps the original applications,
-    // calculator and explicit command fallback semantics.
+    // Universal mode powers the default command palette and explicit scopes.
     function universal(text: string): var {
         const request = Universal.parse(text)
         const catalogues = ({})
@@ -622,12 +646,27 @@ QtObject {
             case "commands": catalogues.commands = root.universalCommands; break
             case "workspaces": catalogues.workspaces = root.universalWorkspaces; break
             case "media": catalogues.media = root.universalMedia; break
+            case "files": catalogues.files = root.universalFiles; break
             case "clipboard": catalogues.clipboard = root.universalClipboard; break
             case "notifications": catalogues.notifications = root.universalNotifications; break
             }
         }
-        return Universal.collect(catalogues, request, root.recentActions,
-            Math.max(2, Math.min(24, SettingsService.launcherUniversalLimit)))
+        const limit = Math.max(2, Math.min(24, SettingsService.launcherUniversalLimit))
+        if (request.source === "all") {
+            // Global relevance, not app-first blocks. No arbitrary shell fallback.
+            const rows = Universal.collectRanked(catalogues, request, root.recentActions, limit, SettingsService.launcherGlobalFuzzy)
+            if (SettingsService.launcherGlobalWeb && request.term && !rows.length)
+                return root.fallbacks(request.term).filter(row => row.id === "web" || row.id === "open")
+            return rows
+        }
+        return Universal.collect(catalogues, request, root.recentActions, limit)
+    }
+
+    // Only explicit local destinations, never an unsolicited recursive file index.
+    function locationEntries(): var {
+        const home = Quickshell.env("HOME")
+        const paths = Array.from(new Set([home].concat(IslandFilesService.bookmarks))).filter(path => typeof path === "string" && path.startsWith("/") && path.length <= 4096 && !path.includes("\0"))
+        return paths.map(path => ({kind:"location", id:path, icon:"󰉋", name:path === home ? Tr.t("Home folder") : path.split("/").filter(Boolean).pop() || "/", subtitle:Tr.t("Folder · %1").arg(path), searchText:"files folder directory bookmark"}))
     }
 
     function workspaceEntries(): var {
@@ -653,12 +692,23 @@ QtObject {
     }
 
     function mediaEntries(): var {
-        return MediaService.available ? [{kind: "panel", id: "now-playing", panel: "player", icon: "󰎈",
+        if (!MediaService.available) return []
+        const key = root.mediaKey()
+        const rows = [{kind: "panel", id: "now-playing", panel: "player", icon: "󰎈",
             name: MediaService.title || Tr.t("Media player"), subtitle: [MediaService.artist, MediaService.identity,
                 MediaService.playing ? Tr.t("Playing") : Tr.t("Paused")].filter(Boolean).join(" · "),
-            mediaKey: root.mediaKey(), playing: MediaService.playing, canToggle: MediaService.canToggle,
+            mediaKey: key, playing: MediaService.playing, canToggle: MediaService.canToggle,
             canPrevious: MediaService.canPrevious, canNext: MediaService.canNext,
-            searchText: "music audio spotify media player " + MediaService.album}] : []
+            searchText: "music audio spotify media player " + MediaService.album}]
+        function offer(enabled, id, name, icon, keywords) {
+            if (enabled) rows.push({kind:"action", id:id, name:name, icon:icon, subtitle:Tr.t("Media player"), mediaKey:key, searchText:keywords})
+        }
+        offer(MediaService.canToggle, "media-play-pause", MediaService.playing ? Tr.t("Pause music") : Tr.t("Play music"), "󰐊", "play pause resume toggle audio playback")
+        offer(MediaService.canNext, "media-next-track", Tr.t("Next track"), "󰒭", "skip song music forward next playback")
+        offer(MediaService.canPrevious, "media-previous-track", Tr.t("Previous track"), "󰒮", "previous song music back playback")
+        offer(MediaService.canSeek, "media-seek-forward", Tr.t("Seek forward"), "󰒭", "fast forward scrub music audio")
+        offer(MediaService.canSeek, "media-seek-back", Tr.t("Seek backward"), "󰒮", "rewind scrub music audio")
+        return rows
     }
 
     function rememberAction(entry: var): void {
@@ -705,6 +755,9 @@ QtObject {
             root.launchDesktop(entry.id)
         }
         else if (entry.kind === "action" && entry.id === "annotation") root.annotationRequested()
+        else if (entry.kind === "action" && entry.id.startsWith("media-")) {
+            if (!LockService.locked && entry.mediaKey && entry.mediaKey === root.mediaKey()) MediaService.action(entry.id)
+        }
         else if (entry.kind === "action" || entry.kind === "toggle") {
             const tile = ControlsService.tileOf(entry.id)
             if (tile)

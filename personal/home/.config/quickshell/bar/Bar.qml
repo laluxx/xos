@@ -212,7 +212,8 @@ PanelWindow {
 
     // How far the glass's light from the top reaches down the notch
     // (`GlassSheen`), for the fillets that carry it on.
-    readonly property real notchSheen: Theme.glass && !island.paper ? Theme.glassSheenDepth : 0
+    readonly property bool oledLauncher: island.state.openPanel === "launcher" && Theme.launcherOled
+    readonly property real notchSheen: Theme.glass && !island.paper && !root.oledLauncher ? Theme.glassSheenDepth : 0
 
     // The line everything on the bar is centred on. Attached, the island
     // reaches the screen edge, so its centre is half a margin higher and the
@@ -392,7 +393,8 @@ PanelWindow {
 
     // ── FOCUS ───────────────────────────────────────────────────────────────
     //
-    // On-demand keyboard focus plus a Hyprland focus grab while the island is
+    // One compositor focus owner: on-demand layer focus and the existing
+    // Hyprland focus grab while the island is
     // open. The grab keeps the keyboard here when the pointer crosses a window
     // (with `follow_mouse`, on-demand focus alone loses it), and a click on any
     // other surface clears it, which closes the island. The compositor
@@ -403,8 +405,7 @@ PanelWindow {
     readonly property bool holdsKeyboard: root.live && island.expanded
         && !CaptureService.active && !LockService.locked
 
-    WlrLayershell.keyboardFocus: root.holdsKeyboard
-        ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: root.holdsKeyboard ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
 
     HyprlandFocusGrab {
         active: root.holdsKeyboard
@@ -473,6 +474,14 @@ PanelWindow {
         }
     }
 
+    // The local wake phrase raises the same island the Ask chip does.
+    Connections {
+        target: AssistantVoiceService
+        function onWakeActivated(): void {
+            if (root.live && !LockService.locked) island.open("assistant")
+        }
+    }
+
     Connections {
         target: ModuleService
         function onContextRequested(source: string, key: string, screenName: string): void {
@@ -488,6 +497,13 @@ PanelWindow {
         target: ModuleService
         property: "shownPanel"
         value: island.state.openPanel
+        when: root.live
+    }
+
+    Binding {
+        target: LauncherService
+        property: "paletteActive"
+        value: island.state.openPanel === "launcher"
         when: root.live
     }
 
@@ -796,7 +812,7 @@ PanelWindow {
                 // The band is the ground here, so it carries the glass.
                 GlassSheen {
                     shape: band
-                    visible: Theme.glass && !island.paper
+                    visible: Theme.glass && !island.paper && !root.oledLauncher
                     edges: !SettingsService.notched
                 }
 
@@ -900,7 +916,7 @@ PanelWindow {
             visible: root.unified && !island.paper && !SettingsService.notched
             color: "transparent"
             border.width: 1
-            border.color: root.islandTaken ? Theme.islandRim : "transparent"
+            border.color: root.islandTaken ? (root.oledLauncher ? "#292929" : Theme.islandRim) : "transparent"
 
             Behavior on border.color { MotionColor { motionRole: "feedback"; legacyDuration: Theme.durationMedium } }
         }
@@ -1078,7 +1094,7 @@ PanelWindow {
                 shapeHeight: notchEdge.shapeHeight
                 radius: island.radius
                 color: !root.unified || root.islandTaken
-                    ? (notchEdge.lit ? Qt.rgba(1, 1, 1, Theme.litRim) : Theme.islandRim)
+                    ? (root.oledLauncher ? "#292929" : notchEdge.lit ? Qt.rgba(1, 1, 1, Theme.litRim) : Theme.islandRim)
                     : "transparent"
 
                 Behavior on color { MotionColor { motionRole: "feedback"; legacyDuration: Theme.durationMedium } }
@@ -1095,7 +1111,7 @@ PanelWindow {
 
             width: root.width
             height: band.height + Math.max(bezelEdge.corner, drop.visible ? drop.depth : 0)
-            visible: root.edgeToEdge && Theme.glass && !island.paper
+            visible: root.edgeToEdge && Theme.glass && !island.paper && !root.oledLauncher
 
             Repeater {
                 model: [[0, 1], [1, 1], [2, 0.6], [3, 0.35], [4, 0.15]]

@@ -20,6 +20,11 @@ reference behavior into the active services and QML components.
   - [x] Cycle 35: bounded route history, contextual actions, shared reader and release lookup.
   - [x] Cycle 36: shared active-frame driver, bounded motion inspector, retarget configuration, native interruption harness.
   - [x] Cycle 37: named terminal sessions, demand-driven transcript reader, one-use verified cwd handoffs and session discovery.
+  - [x] Cycle 38: bounded read-only Quick Look, launcher entry focus, file navigation chords and optional workspace bindings.
+  - [x] Cycle 39: idempotent launcher open, single compositor grab, mode rail, snapshot-checked file operations and workspace shortcuts.
+  - [x] Cycle 40: OLED-first configurable launcher, selection motion and keyboard navigation, acknowledged picker tickets and CLI; external XDG portal backend remains deferred.
+  - [x] Cycle 41: compact annotation tools, swept erasing, transactional object editing and additional launcher appearance controls.
+  - [x] Cycle 42: global command palette, Cycle 40 syntax recovery and isolated native smoke-test harness (native execution pending).
   - [ ] Future: live compositor profiling and privacy-safe outgoing visual snapshots if justified.
   - Consolidate navigation, focus restoration, keyboard behavior, dismissal,
     lock transitions and panel replacement into shared policies.
@@ -57,7 +62,9 @@ and measurements are required before declaring desktop behavior correct.
 
    ```sh
    baseline=$(mktemp -d)
-   tar --exclude='./caelestia' --exclude='./.git' --exclude='./.terminal-python' --exclude='./.terminal-python-stage-*' --exclude='__pycache__' -cf - . |
+   tar --exclude='./caelestia' --exclude='./caelestia.tar.gz' \
+     --exclude='./.git' --exclude='./.terminal-python' \
+     --exclude='./.terminal-python-stage-*' --exclude='__pycache__' -cf - . |
      tar -xf - -C "$baseline"
    ```
 
@@ -126,17 +133,26 @@ and measurements are required before declaring desktop behavior correct.
 
 The overlay protocol does not represent deletions. The generator refuses to
 package one; define and test a removal-aware installer before introducing
-tombstones. Hidden files, Python bytecode caches and the nested reference
-checkout are excluded from the active release scan. Visible symlinks and
-special files are refused. The release tool expects a stable tree while
-scanning and writing metadata; the two metadata files are replaced separately,
-so an interrupted write requires regenerating before packaging.
+tombstones. `retired` inventory entries are audit-only: a path can be
+classified retired only when it is already absent from both the frozen
+baseline and live tree. They never instruct an installer to delete a file.
+Hidden files, Python bytecode caches, the nested reference checkout and its
+ignored `caelestia.tar.gz` snapshot are excluded from the active release scan.
+Visible symlinks and special files are refused. The release tool expects a
+stable tree while scanning and writing metadata; the two metadata files are
+replaced separately, so an interrupted write requires regenerating before
+packaging.
 
-Cycle 29 historical files still missing from the inherited inventory:
-`scripts/awww_options.py`, `scripts/bench_reload_cache.py`,
-`scripts/profile_reload.py`, `settings/WallpaperDaemonSettings.qml`,
-`tests/cycle29.test.cjs`, and `tests/test_cycle29.py`. The release generator
-keeps their expected fingerprints until an actual repair is available.
+Cycle 47 restores the current `awww_options.py`, `bench_reload_cache.py` and
+`profile_reload.py` contracts. The Cycle 32 removal of
+`settings/WallpaperDaemonSettings.qml` and the unavailable original Cycle 29
+tests remain retired historical paths; current reload-tool behavior is
+covered by `tests/test_reload_tools.py`. Their original Cycle 29 contents were
+not reconstructed.
+
+Cycle 49 also retires the absent Cycle 47 `scripts/stage_release.py` helper
+and `tests/test_stage_release.py`: no active Makefile, script, documentation
+or test caller exists, and neither source is in the supplied release archives.
 
 ## Shared reading surface
 
@@ -148,10 +164,8 @@ reader for interactive PTYs or mutable note/task editors. The default text
 limit is 262,144 UTF-16 units and search stores at most 2,000 match ranges.
 Use `make test-navigation` and `make bench-reader` when changing its policy.
 
-Next cycles: 38 files and previews;
-39 filesystem operations; 40 picker/portal; 41 annotation; 42 commands;
-43 media; 44 desktop; 45 design system; 46 performance; 47 release recovery.
-Each cycle should use the same reader for new document and log surfaces.
+Cycles 42–50 document their workflows and validation in `docs/CYCLE-*.md`.
+Reuse the same reader for new document and log surfaces.
 
 ## Island motion and diagnostics
 
@@ -193,3 +207,19 @@ exercises the real PTY when pyte is available; `make bench-terminal` compares
 full row projection with cached projection and measures bounded snapshots.
 Keep full-screen terminal compatibility, alternate screen, live cell
 selection, IME and splits on the roadmap until they have reliable tests.
+
+## Files Quick Look and launcher polish
+
+`FilePreview.js` binds a request to the selected regular-file snapshot;
+`island_preview.py` reads a bounded snapshot without following a final
+symlink, and `IslandFilePreview` discards stale results and stops its
+worker on teardown. Text uses IslandReader. Raster decoding is optional
+(Pillow), bounded, and strips metadata. Do not send preview content to
+search history or persist it in settings.
+
+`LauncherVisual.js` centralizes semantic roles and adjusts ink against
+the island ground. The active mode, selection plate, icon tile, source
+label and inspector share the same role policy. Motion uses the existing
+semantic tokens and the search input owns keyboard focus before reveal.
+`make bind-workspace-plan` is read-only; `make bind-workspace` adds only
+free runtime compositor chords. Native or conflicting binds are left alone.

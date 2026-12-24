@@ -18,7 +18,7 @@ EXTRAS = {
     'N': ('toggle', 'notes'), 'O': ('toggle', 'overview'),
     'P': ('toggle', 'palette'), 'S': ('toggle', 'stats'),
     'T': ('search', 'timer'), 'V': ('search', 'clipboard'),
-    'U': ('search', 'universal'), 'Y': ('search', 'calculate'), 'W': ('toggle', 'wifi'),
+    'U': ('open', 'screentime'), 'Y': ('search', 'calculate'), 'W': ('toggle', 'wifi'),
     'C': ('visualizer', 'toggle'),
     'G': ('visualizer', 'glow'),
     'H': ('visualizer', 'settings'),
@@ -56,6 +56,8 @@ VISUALIZER = {
 VISUALIZER_MASK = 72
 
 def description(key, visualizer=False):
+    if key == 'U' and not visualizer:
+        return 'Quickshell · Power keys · Application usage history'
     return 'Quickshell · ' + ('Visualizer ' if visualizer else 'Extra ') + key + ' (direct IPC)'
 
 

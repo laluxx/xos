@@ -25,7 +25,7 @@ Singleton {
     readonly property bool canBack: cursor > 0
     readonly property bool canForward: cursor >= 0 && cursor < history.length - 1
     readonly property var bookmarks: Workspace.bookmarks(SettingsService.islandFilesBookmarks, "")
-    property var clipboard: []
+    property var clipboard: [] // immutable {path, identity} operands
     property string clipboardAction: "copy"
     property string operationMessage: ""
     property var operationRequest: null
@@ -33,6 +33,7 @@ Singleton {
     property string ticket: ""
     property string pickerMode: ""
     property var result: null
+    property var completed: [] // bounded, explicitly acknowledged tickets
     readonly property bool picking: ticket !== "" && result === null
     readonly property bool writing: operationRequest !== null || mutation.running
     readonly property bool busy: pending || worker.running || writing
@@ -69,7 +70,8 @@ Singleton {
         if (picking) cancel()
     }
     function begin(id: string, mode: string, path: string): bool {
-        if (LockService.locked || writing || picking || path.length > 4096 || !/^[A-Za-z0-9_-]{1,80}$/.test(id) || !["file","directory","files"].includes(mode)) return false
+        if (LockService.locked || writing || picking || id === ticket || completed.some(row => row.ticket === id) || completed.length >= 16 || path.includes("\0") || path.length > 4096 || !/^[A-Za-z0-9_-]{1,80}$/.test(id) || !["file","directory","files"].includes(mode)) return false
+        if (ticket && result) completed = completed.concat([{ticket:ticket, result:result}])
         ticket = id; pickerMode = mode; result = null; historyTarget = -1
         if (path && path.length <= 4096) directory = path
         query = ""; entries = []; directoryRevision++; refresh(); return true
@@ -79,6 +81,7 @@ Singleton {
         if (!shown || LockService.locked || busy || error || !entry) return false
         if (picking) {
             if ((pickerMode === "directory") !== entry.directory) return false
+            if (!(pickerMode === "directory" && entry.path === directory) && !entries.some(row => row.path === entry.path && row.directory === entry.directory)) return false
             result = pickerMode === "files" ? {state:"selected", paths:[entry.path]} : {state:"selected", path:entry.path}; return true
         }
         if (entry.directory) { navigate(entry.path); return false }
@@ -98,21 +101,39 @@ Singleton {
         return choose(entry)
     }
     function status(id: string): var {
-        if (id !== ticket || !id) return {state:"unknown"}
-        return result || {state:"pending"}
+        if (!id) return {state:"unknown"}
+        if (id === ticket) return result || {state:"pending"}
+        return completed.find(row => row.ticket === id)?.result ?? {state:"unknown"}
+    }
+    function acknowledge(id: string): bool {
+        if (!id || LockService.locked) return false
+        if (id === ticket && result) { ticket = ""; result = null; pickerMode = ""; return true }
+        const next = completed.filter(row => row.ticket !== id)
+        if (next.length === completed.length) return false
+        completed = next; return true
+    }
+    function clearClipboard(): void {
+        if (!writable) return
+        clipboard = []; operationMessage = ""
     }
     function stage(paths: var, action: string): void {
         if (!writable || !["copy","move"].includes(action)) return
-        clipboard = Workspace.retain(entries, paths); clipboardAction = action
+        const captured = Workspace.operands(entries, paths)
+        if (!captured || !captured.length) { operationMessage = "Select current files first"; return }
+        clipboard = captured; clipboardAction = action
         operationMessage = clipboard.length ? `${clipboard.length} staged · ${action}` : ""
     }
-    function operate(action: string, paths: var, name: string): bool {
+    function operate(action: string, paths: var, name: string, expected = null): bool {
         if (!writable) return false
-        const sources = action === "paste" ? clipboard : Workspace.retain(entries, paths)
+        const captured = action === "paste" ? clipboard : Workspace.operands(entries, paths)
+        if (!captured || (expected !== null && !Workspace.sameOperands(captured, expected))) { operationMessage = "Selection changed; refresh and select again"; return false }
+        const sources = captured.map(row => row.path)
+        const identities = {}
+        for (const row of captured) identities[row.path] = row.identity
         const kind = action === "paste" ? clipboardAction : action
         if (!["copy","move","trash","rename","mkdir","touch"].includes(kind)) return false
         if (!["mkdir","touch"].includes(kind) && !sources.length) return false
-        const request = {action:kind, directory:directory, paths:sources, name:name}
+        const request = {action:kind, directory:directory, paths:sources, name:name, identities:identities}
         const payload = JSON.stringify(request)
         if (payload.length > 24000) { operationMessage = "Selection exceeds request limit"; return false }
         discardOperationResult = false; operationRequest = request; operationMessage = ""
@@ -125,7 +146,7 @@ Singleton {
         operationRequest = null
         if (LockService.locked || discardOperationResult) { if (shown) refresh(); return }
         const done = Array.isArray(data.done) ? data.done : []
-        if (request.action === "move") clipboard = clipboard.filter(p => !done.includes(p))
+        if (request.action === "move") clipboard = clipboard.filter(p => !done.includes(p.path))
         const errors = Array.isArray(data.errors) ? data.errors : []
         operationMessage = `${done.length} completed` + (errors.length ? ` · ${errors.length} failed: ${errors[0].message}` : "")
         if (shown) refresh()
@@ -183,7 +204,7 @@ Singleton {
     readonly property Connections locking: Connections {
         target: LockService
         function onLockedChanged(): void {
-            if (LockService.locked) { root.detach(); if (root.result?.state !== "cancelled") { root.ticket = ""; root.result = null } root.directory = Quickshell.env("HOME"); root.query = ""; root.history = []; root.cursor = -1; root.historyTarget = -1; root.clipboard = []; root.operationMessage = ""; root.discardOperationResult = true }
+            if (LockService.locked) { root.detach(); root.completed = []; root.ticket = ""; root.result = null; root.pickerMode = ""; root.directory = Quickshell.env("HOME"); root.query = ""; root.history = []; root.cursor = -1; root.historyTarget = -1; root.clipboard = []; root.operationMessage = ""; root.discardOperationResult = true }
         }
     }
 }

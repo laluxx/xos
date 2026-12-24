@@ -9,13 +9,13 @@ test:
 	@PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py'
 
 doctor:
-	@printf '%s\n' 'Quickshell integration / Cycle 37'
+	@printf '%s\n' 'Quickshell integration / Cycle 44'
 	@command -v node || true
 	@command -v python3 || true
 	@command -v qs || command -v quickshell || true
 	@command -v qmllint || true
 	@python3 scripts/build_contour_shader.py --check-tool || true
-	@python3 -c "import PIL" 2>/dev/null || printf "%s\n" "Pillow unavailable: Spotify artwork palette uses theme fallback"
+	@python3 -c "import PIL" 2>/dev/null || printf "%s\n" "Pillow unavailable: artwork palette uses theme fallback; raster Quick Look disabled"
 	@python3 scripts/terminal_dependencies.py || true
 	@command -v cava || printf "%s\n" "Cava unavailable: install cava to enable live visualization"
 	@printf 'WAYLAND_DISPLAY=%s\n' "$$WAYLAND_DISPLAY"
@@ -182,7 +182,7 @@ bench-command:
 profile-reload:
 	@python3 scripts/profile_reload.py --apply
 bench-reload-cache:
-	@PYTHONDONTWRITEBYTECODE=1 python3 scripts/bench_reload_cache.py
+	@PYTHONDONTWRITEBYTECODE=1 python3 scripts/bench_reload_cache.py --apply
 wallpaper-daemon:
 	@python3 scripts/awww_options.py start
 wallpaper-daemon-args:
@@ -223,9 +223,9 @@ lint-utilities:
 
 .PHONY: lint-navigation test-navigation release-generate release-pack release-verify
 lint-navigation:
-	@$(QMLLINT) -I . theme/MotionScalar.qml components/IslandPanelHeader.qml bar/island/MotionInspectorPanel.qml components/IslandReader.qml bar/island/NotesPanel.qml services/IslandFilesService.qml bar/island/ReloadLogPanel.qml bar/island/CommandPanel.qml bar/island/IslandState.qml bar/widgets/DynamicIsland.qml bar/island/FilesPanel.qml bar/island/TerminalPanel.qml bar/island/ChangelogPanel.qml bar/island/LauncherPanel.qml services/IslandTerminalService.qml services/LauncherService.qml services/SettingsService.qml settings/IslandUtilitySettings.qml Commands.qml
+	@$(QMLLINT) -I . theme/MotionScalar.qml components/IslandPanelHeader.qml bar/island/MotionInspectorPanel.qml components/IslandReader.qml components/IslandFilePreview.qml bar/island/NotesPanel.qml services/IslandFilesService.qml bar/island/ReloadLogPanel.qml bar/island/CommandPanel.qml bar/island/IslandState.qml bar/widgets/DynamicIsland.qml bar/island/FilesPanel.qml bar/island/TerminalPanel.qml bar/island/ChangelogPanel.qml bar/island/LauncherPanel.qml services/IslandTerminalService.qml services/LauncherService.qml services/SettingsService.qml settings/IslandUtilitySettings.qml Commands.qml
 test-navigation:
-	@node --test tests/cycle35*.test.cjs tests/cycle36*.test.cjs tests/cycle37*.test.cjs
+	@node --test tests/cycle35*.test.cjs tests/cycle36*.test.cjs tests/cycle37*.test.cjs tests/cycle38*.test.cjs tests/cycle39*.test.cjs tests/cycle40*.test.cjs
 release-generate:
 	@test -n "$(CYCLE)" && test -n "$(BASELINE)"
 	@python3 scripts/release_cycle.py generate --cycle "$(CYCLE)" --baseline "$(BASELINE)" $(if $(RECOVERY_BASELINE),--recovery-baseline "$(RECOVERY_BASELINE)") $(if $(WRITE),--write)
@@ -256,3 +256,41 @@ test-terminal:
 	@node --test tests/cycle37-terminal.test.cjs tests/cycle35-actions.test.cjs
 bench-terminal:
 	@python3 scripts/bench_terminal.py
+
+.PHONY: bind-workspace-plan bind-workspace test-files
+bind-workspace-plan:
+	@python3 scripts/bind_workspace.py
+bind-workspace:
+	@python3 scripts/bind_workspace.py --apply
+test-files:
+	@node --test tests/cycle38*.test.cjs tests/cycle39*.test.cjs tests/cycle40*.test.cjs
+	@PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p "test_file*.py"
+
+# Actual native configuration startup, in a disposable Wayland sandbox.
+# This is intentionally mandatory when invoked; missing runtime fails the gate.
+.PHONY: check-headless release-check-native
+check-headless:
+	@python3 scripts/headless_smoke.py
+
+release-check-native: check-native check-headless verify-cycle
+
+
+# Opt-in power keyboard bank; no shell or compositor reload.
+.PHONY: bind-power-list bind-power-plan bind-power bind-usage check-keyguide-native
+bind-power-list:
+	@python3 scripts/bind_power.py --list
+bind-power-plan:
+	@python3 scripts/bind_power.py
+bind-power:
+	@python3 scripts/bind_power.py --apply
+bind-usage:
+	@python3 scripts/bind_power.py --apply --usage-only
+check-keyguide-native:
+	@python3 tests/cycle45-keyguide-native.py
+
+# Global ranking includes actual dispatch rows and typo work, not just scoring.
+.PHONY: bench-palette test-performance
+bench-palette:
+	@node scripts/bench_palette.cjs $(if $(BASELINE),"$(BASELINE)/components/UniversalSearch.js")
+test-performance:
+	@node --test tests/cycle46-performance.test.cjs tests/cycle36-motion.test.cjs tests/cycle42-palette.test.cjs

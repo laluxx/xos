@@ -124,7 +124,7 @@ test('explicit settings browse exposes every indexed destination without changin
 test('Super+X is open-only and uses the same native island without an ambiguous toggle',()=>{
     const cmd=read('Commands.qml'), island=read('bar/widgets/DynamicIsland.qml');
     const fn=cmd.split('function launch(): string {')[1].split('function search')[0];
-    assert.match(fn,/openLauncherMode\("apps"\)/); assert.doesNotMatch(fn,/toggleApps/);
+    assert.match(fn,/openDefaultLauncher\(\)/); assert.doesNotMatch(fn,/toggleApps/);
     assert.match(island,/function openLauncherMode[\s\S]*?LauncherService\.contextOpen = false[\s\S]*?root\.open\("launcher"\)/);
     assert.match(island,/HyprlandService\.superAt = -1/);
     assert.match(read('scripts/launcher_bindings.py'),/"X": \("launch",\)/);

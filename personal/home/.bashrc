@@ -2,6 +2,12 @@
 # ~/.bashrc
 #
 
+codex1 () {
+    CODEX_HOME="$HOME/.codex-acc1" codex -c 'cli_auth_credentials_store="file"' "$@"
+}
+
+
+
 # If not running interactively, don't do anything
 [[ $- != *i* ]] && return
 
@@ -48,7 +54,13 @@ bind '"\e[27;5;127~": backward-kill-word'  # xterm modifyOtherKeys
 
 
 
+alias claude="claude --dangerously-skip-permissions"
 alias codex="codex --dangerously-bypass-approvals-and-sandbox --search"
+codex1 () {
+    CODEX_HOME="$HOME/.codex-acc1" codex -c 'cli_auth_credentials_store="file"' "$@"
+}
+
+alias freepi="npx -y free-pi-cli@latest --src mvalentsev-github-io"
 
 alias grep='grep --color=auto'
 # PS1='[\u@\h \W]\$ '

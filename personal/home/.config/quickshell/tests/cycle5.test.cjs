@@ -111,7 +111,7 @@ test('focus scope is driven by the existing compositor ownership policy', () => 
     assert.match(island,/spatialEnabled: root\.spatialNavigation/);
     assert.match(scope,/focus: keyboardAllowed/);
     assert.match(read('components/SpatialNavigation.js'),/ticket !== scope\.generation/);
-    assert.match(read('components/SpatialNavigation.js'),/!scope\.contentRoot\.activeFocus && !hasFocusedChild/);
+    assert.match(read('components/SpatialNavigation.js'),/if \(!hasFocusedChild\(scope\.contentRoot\)\)/);
 });
 test('spatial fallback yields to child controls, text editing and panel editing', () => {
     const scope=read('components/PanelFocus.qml');

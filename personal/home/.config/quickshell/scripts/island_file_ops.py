@@ -10,6 +10,7 @@ import ctypes
 import errno
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
@@ -89,6 +90,14 @@ def copy_new(source, target):
         rename_new(staging, target)
 
 
+def identity(info):
+    return [str(n) for n in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)]
+
+
+def valid_identity(value):
+    return isinstance(value, list) and len(value) == 5 and all(isinstance(v, str) and re.fullmatch(r"-?[0-9]{1,24}", v) for v in value)
+
+
 def perform(request):
     if not isinstance(request, dict):
         raise ValueError('Invalid request')
@@ -116,10 +125,15 @@ def perform(request):
         raise ValueError('Select the required source files')
     if action == 'rename':
         leaf(request.get('name'))
+    identities = request.get('identities')
+    if not isinstance(identities, dict) or set(identities) != set(paths) or not all(valid_identity(v) for v in identities.values()):
+        raise ValueError('Missing or invalid source snapshot; refresh and select again')
     done, errors = [], []
     for raw in paths:
         try:
             source = existing(raw)
+            if identity(source.lstat()) != identities[raw]:
+                raise ValueError('Source changed; refresh and select again')
             if action in ('rename', 'trash') and source.parent != folder:
                 raise ValueError('Source is outside the displayed directory')
             target = folder / (request['name'] if action == 'rename' else source.name)

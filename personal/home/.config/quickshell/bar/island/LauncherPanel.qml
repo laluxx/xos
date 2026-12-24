@@ -37,6 +37,7 @@ ColumnLayout {
     readonly property var mode: LauncherService.modeFor(LauncherService.query)
 
     // Emoji are a grid of glyphs; every other mode is a list of rows.
+    readonly property color modeInk: Theme.launcherResultInk(root.mode.id, "", "")
     readonly property bool grid: root.mode.id === "emoji"
     readonly property var view: root.grid ? emojiGrid : resultList
     readonly property var selectedEntry: root.view ? (root.results[root.view.currentIndex] ?? null) : null
@@ -54,11 +55,16 @@ ColumnLayout {
     // `>` lists panels as rows; picking one hands the island over.
     signal panelRequested(string panel)
     signal contextPanelRequested(string panel, var context)
+    readonly property bool entryFocused: searchField.activeFocus
     function navigationFocusKey(): string { return "search" }
     // Desk commands are safe to reconstruct locally. App/clipboard searches
     // and arbitrary universal queries are intentionally not retained.
     function navigationContext(): var { return root.mode.id === "desk" ? {query:LauncherService.query} : {} }
-    function restoreNavigationFocus(key: string): void { searchField.forceActiveFocus() }
+    function focusEntry(): void {
+        if (root.helpOpen && keyGuide.item) keyGuide.item.focusGuide()
+        else searchField.forceActiveFocus(Qt.ShortcutFocusReason)
+    }
+    function restoreNavigationFocus(key: string): void { root.focusEntry() }
     signal settingsRequested()
     signal settingRequested(string settingId)
 
@@ -83,8 +89,15 @@ ColumnLayout {
     readonly property var keyRows: Keymap.layout(root.contextActive ? "context" : "launcher", {
         count: root.contextRows.length, context: root.contextAvailable, pin: root.selectedPinTarget !== "",
         universal: LauncherService.universalMode, clipboard: SettingsService.clipboardHistory,
-        preview: !root.grid
+        preview: !root.grid, directAnnotation: true
     })
+    function switchMode(modeId: string): void {
+        if (LauncherService.inMode(modeId)) { root.focusEntry(); return }
+        if (modeId === "clipboard" && !SettingsService.clipboardHistory) return
+        LauncherService.query = LauncherService.queryForMode(modeId)
+            + (modeId === "universal" && (root.mode.id === "apps" || LauncherService.universalRequest.source === "apps") ? (root.mode.id === "apps" ? LauncherService.termFor(LauncherService.query) : LauncherService.universalRequest.term) : "")
+        root.focusEntry()
+    }
     function togglePreview(): void {
         LauncherService.previewOverride = LauncherService.previewRequested ? 0 : 1
         searchField.forceActiveFocus()
@@ -261,7 +274,7 @@ ColumnLayout {
     function toggleHelp(): void {
         root.clearContextConfirmation()
         LauncherService.helpOpen = !LauncherService.helpOpen
-        searchField.forceActiveFocus()
+        root.focusEntry()
     }
     function handleHelp(event: var): void {
         const result = Keymap.match(Keymap.layout("help"), event, Qt)
@@ -428,6 +441,13 @@ ColumnLayout {
 
     spacing: LauncherService.gap
 
+    Item {
+        id: topSearchSlot
+        visible: SettingsService.launcherSearchTop
+        Layout.fillWidth: true
+        Layout.preferredHeight: LauncherService.fieldHeight
+    }
+
     // Track pointer motion in scene coordinates, not in moving delegates.
     // A scroll or model reset under a stationary mouse must not steal focus.
     property var pointerPoint: null
@@ -470,7 +490,7 @@ ColumnLayout {
     // and would miss anything installed since. Refreshing on open is cheaper
     // than watching the XDG directories; the new list lands about 50 ms later.
     Component.onCompleted: {
-        searchField.forceActiveFocus()
+        root.focusEntry()
         HyprlandService.loadClients()
         LauncherService.refresh()
         EmojiService.fresh = false
@@ -515,6 +535,7 @@ ColumnLayout {
         case "commands": return Tr.t("Commands")
         case "workspaces": return Tr.t("Workspaces")
         case "media": return Tr.t("Media")
+        case "files": return Tr.t("Folders")
         case "clipboard": return Tr.t("Clipboard")
         case "recent": return Tr.t("Recent actions")
         case "notifications": return Tr.t("Notifications")
@@ -526,7 +547,7 @@ ColumnLayout {
         const request = LauncherService.universalRequest
         const privateSource = request.source === "clipboard" || request.source === "notifications"
         const privateExit = privateSource && source !== request.source
-        LauncherService.query = SettingsService.launcherPrefix("universal")
+        LauncherService.query = LauncherService.queryForMode("universal")
             + Universal.format(source, privateExit ? "" : request.term, privateExit ? false : request.fuzzy)
         searchField.forceActiveFocus()
         searchField.cursorPosition = searchField.text.length
@@ -541,16 +562,7 @@ ColumnLayout {
         resultList.positionViewAtIndex(next, ListView.Contain)
     }
 
-    function kindColour(kind: string): color {
-        switch (kind) {
-        case "calculation": return Theme.green
-        case "action": return Theme.yellow
-        case "toggle": return Theme.green
-        case "timer": return Theme.blue
-        case "window": return Theme.blue
-        default: return Theme.accent
-        }
-    }
+
 
     // Two kinds are not handed to the service. Panels and settings go up to
     // the island. A mode switches the field to that mode and keeps the
@@ -564,6 +576,11 @@ ColumnLayout {
         }
         if (entry.kind === "action" && entry.id === "clearClipboard" && !confirmed) {
             root.openContext(entry)
+            return
+        }
+        if (entry.kind === "location") {
+            if (LauncherService.locationEntries().some(row => row.id === entry.id))
+                root.contextPanelRequested("files", {directory:entry.id})
             return
         }
         if (!entry.sessionId) LauncherService.rememberAction(entry)
@@ -625,15 +642,65 @@ ColumnLayout {
             ClipboardService.forget(entry.id)
     }
 
+    // Direct mode rail: all modes remain accessible by their Alt shortcuts.
+    // Equal-width tiles maintain a stable layout on narrow launchers.
+    RowLayout {
+        Layout.fillWidth: true
+        Layout.preferredHeight: LauncherService.modeStripHeight
+        Layout.minimumHeight: LauncherService.modeStripHeight
+        Layout.maximumHeight: LauncherService.modeStripHeight
+        visible: LauncherService.modeRailVisible
+        spacing: 4
+        Repeater {
+            model: ["apps", "universal", "windows", "desk", "clipboard", "calculate", "timer", "emoji"].filter(id => id !== "clipboard" || SettingsService.clipboardHistory)
+            delegate: ActionSurface {
+                id: modeTile
+                required property string modelData
+                readonly property var modeInfo: LauncherService.modes.find(m => m.id === modelData)
+                readonly property bool chosen: LauncherService.inMode(modelData)
+                readonly property color ink: SettingsService.launcherButtonColors ? Theme.launcherInk(modelData, "", "") : Theme.launcherNeutralInk
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                Layout.minimumWidth: 0
+                Layout.fillHeight: true
+                clip: true
+                radius: Theme.radiusSmall
+                color: Qt.alpha(ink, chosen ? .17 : modeHover.containsMouse ? .10 : .035)
+                border.width: 1
+                border.color: Qt.alpha(ink, chosen ? .55 : .13)
+                keyboardFocusable: false
+                accessibleName: modeInfo.label
+                accessibleCheckable: true
+                accessibleChecked: chosen
+                Behavior on color { MotionColor { motionRole: "feedback" } }
+                Behavior on border.color { MotionColor { motionRole: "feedback" } }
+                RowLayout {
+                    anchors.centerIn: parent
+                    spacing: 4
+                    Text { text: modeTile.modeInfo.icon; color: modeTile.ink; font.family: Theme.fontMono; font.pixelSize: 16 }
+                    Text {
+                        visible: modeTile.width >= 100
+                        text: modeTile.modeInfo.label; color: modeTile.chosen ? Theme.launcherText : Theme.launcherMuted
+                        font.family: Theme.fontFamily; font.pixelSize: Theme.fontSizeSmall
+                        font.weight: modeTile.chosen ? Font.DemiBold : Font.Normal
+                    }
+                }
+                StateLayer { id: modeHover; cornerRadius: modeTile.radius; ink: modeTile.ink; onClicked: modeTile.clicked() }
+                onClicked: root.switchMode(modelData)
+            }
+        }
+    }
+
     // A stable source toolbar consumes the same measured height as the island.
     // No second focus scope: the search field remains the keyboard owner.
     RowLayout {
         Layout.fillWidth: true
         Layout.preferredHeight: LauncherService.universalStripHeight
-        visible: !root.helpOpen && LauncherService.universalMode && !root.contextActive
+        visible: LauncherService.universalStripVisible
         spacing: 6
 
         PillButton {
+            neutral: !SettingsService.launcherButtonColors
             text: root.sourceName(LauncherService.universalRequest.source) + "  ·  C-s"
             icon: "󰍉"
             keyboardFocusable: false
@@ -644,17 +711,19 @@ ColumnLayout {
             Layout.fillWidth: true
             text: Tr.t("%1 results").arg(root.results.length) + (LauncherService.universalRequest.fuzzy ? " · " + Tr.t("Fuzzy") : "")
             elide: Text.ElideRight
-            color: Theme.textMuted
+            color: Theme.launcherMuted
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSizeSmall
         }
         IconButton {
+            neutral: !SettingsService.launcherButtonColors
             icon: "󰁍"
             accessibleName: Tr.t("Previous source group (Alt+P)")
             keyboardFocusable: false
             onClicked: root.nextGroup(-1)
         }
         IconButton {
+            neutral: !SettingsService.launcherButtonColors
             icon: "󰁔"
             accessibleName: Tr.t("Next source group (Alt+N)")
             keyboardFocusable: false
@@ -685,7 +754,7 @@ ColumnLayout {
                 Layout.preferredHeight: LauncherService.stripHeight
                 radius: Theme.radiusSmall
                 color: chip.chosen || chipMouse.containsMouse
-                    ? Theme.surfaceHoverIn(QsWindow.window) : "transparent"
+                    ? (Theme.launcherOled ? Theme.launcherField : Theme.surfaceHoverIn(QsWindow.window)) : "transparent"
 
                 Behavior on color { MotionColor { motionRole: "feedback" } }
 
@@ -721,7 +790,7 @@ ColumnLayout {
         text: root.mode.empty
         font.family: Theme.fontFamily
         font.pixelSize: Theme.fontSizeSmall
-        color: Theme.textMuted
+        color: Theme.launcherMuted
     }
 
     // ── EMOJI ───────────────────────────────────────────────────────────────
@@ -755,7 +824,7 @@ ColumnLayout {
             width: LauncherService.emojiCell
             height: LauncherService.emojiCell
             radius: Theme.radiusSmall
-            color: cell.selected ? Theme.surfaceHoverIn(QsWindow.window) : "transparent"
+            color: cell.selected ? (Theme.launcherOled ? Theme.launcherField : Theme.surfaceHoverIn(QsWindow.window)) : "transparent"
 
             Behavior on color { MotionColor { motionRole: "feedback" } }
 
@@ -770,7 +839,7 @@ ColumnLayout {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onPositionChanged: event => root.hoverResult(cell, event, cell.index, emojiGrid)
+                onPositionChanged: event => { if (SettingsService.launcherHoverSelect) root.hoverResult(cell, event, cell.index, emojiGrid) }
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                 onClicked: event => {
                     emojiGrid.currentIndex = cell.index
@@ -812,14 +881,18 @@ ColumnLayout {
                 maximumFlickVelocity: 3000
                 currentIndex: 0
                 highlightFollowsCurrentItem: true
-                highlightMoveDuration: Theme.durationMedium
+                highlightMoveDuration: LauncherService.selectionDuration
                 highlightMoveVelocity: -1
-                highlightResizeDuration: Theme.durationFast
+                highlightResizeDuration: LauncherService.selectionDuration
                 highlight: Rectangle {
                     width: resultList.width
                     height: LauncherService.rowHeight
                     radius: Theme.radiusMedium
-                    color: Theme.surfaceHoverIn(QsWindow.window)
+                    color: Qt.alpha(root.selectedEntry ? Theme.launcherResultInk(root.selectedEntry.kind, root.selectedEntry.id ?? "", root.selectedEntry.source ?? "") : root.modeInk, Math.max(.04,Math.min(.30,SettingsService.launcherSelectionStrength/100)))
+                    border.width: SettingsService.launcherSelectionOutline ? 1 : 0
+                    border.color: Qt.alpha(root.selectedEntry ? Theme.launcherResultInk(root.selectedEntry.kind, root.selectedEntry.id ?? "", root.selectedEntry.source ?? "") : root.modeInk, .26)
+                    Behavior on color { MotionColor { motionRole: "feedback" } }
+                    Behavior on border.color { MotionColor { motionRole: "feedback" } }
                 }
 
                 delegate: Rectangle {
@@ -828,13 +901,26 @@ ColumnLayout {
                     required property var modelData
                     required property int index
 
+                    readonly property color ink: Theme.launcherResultInk(row.modelData.kind, row.modelData.id ?? "", row.modelData.source ?? "")
+                    readonly property bool selected: ListView.isCurrentItem
                     width: ListView.view.width
                     height: LauncherService.rowHeight
                     radius: Theme.radiusMedium
-                    color: rowMouse.pressed ? Qt.alpha(Theme.accent, 0.15) : "transparent"
+                    Accessible.role: Accessible.ListItem
+                    Accessible.name: row.modelData.name ?? ""
+                    color: rowMouse.pressed ? Qt.alpha(row.ink, 0.15) : "transparent"
 
                     Behavior on color { MotionColor { motionRole: "feedback" } }
 
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 3
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 3; height: parent.height * .46; radius: width / 2
+                        color: row.ink
+                        opacity: SettingsService.launcherSelectionMarker && row.selected ? 1 : 0
+                        Behavior on opacity { MotionNumber { motionRole: "feedback" } }
+                    }
                     RowLayout {
                         anchors.fill: parent
                         anchors.leftMargin: LauncherService.metrics.inset
@@ -849,8 +935,12 @@ ColumnLayout {
                             // Named rather than reached through `parent`, which inside
                             // this binding is the row.
                             readonly property bool isApp: row.modelData.kind === "app"
-                            readonly property string iconSource: badge.isApp && row.modelData.icon
-                                ? Theme.appIcon(row.modelData.icon) : ""
+                            readonly property bool artwork: SettingsService.launcherResultIcons && SettingsService.launcherArtwork
+                            readonly property string iconSource: !badge.artwork ? "" : badge.isApp && row.modelData.icon
+                                ? Theme.appIcon(row.modelData.icon) : (row.modelData.appIcon ? Theme.appIcon(row.modelData.appIcon) : "")
+                            readonly property int iconPixels: Metrics.iconPixels(
+                                LauncherService.metrics.icon,
+                                QsWindow.window?.screen?.devicePixelRatio ?? 1)
 
                             // Copied images show a thumbnail: two screenshots often
                             // share a name and a size.
@@ -859,6 +949,7 @@ ColumnLayout {
                             // An emoji is its own mark, drawn in colour.
                             readonly property string glyph: row.modelData.glyph ?? ""
 
+                            visible: SettingsService.launcherResultIcons
                             Layout.preferredWidth: LauncherService.metrics.icon
                             Layout.preferredHeight: LauncherService.metrics.icon
                             Layout.alignment: Qt.AlignVCenter
@@ -866,11 +957,11 @@ ColumnLayout {
                             Image {
                                 id: appIcon
                                 anchors.fill: parent
-                                source: badge.iconSource
+                                source: badge.artwork ? badge.iconSource : ""
                                 visible: badge.iconSource !== "" && status === Image.Ready
-                                sourceSize.width: Metrics.iconPixels(LauncherService.metrics.icon, QsWindow.window?.screen?.devicePixelRatio ?? 1)
-                                sourceSize.height: sourceSize.width
+                                sourceSize: Qt.size(badge.iconPixels, badge.iconPixels)
                                 asynchronous: true
+                                fillMode: Image.PreserveAspectFit
                             }
 
                             // ClippingRectangle rather than `clip`, which is
@@ -879,17 +970,16 @@ ColumnLayout {
                                 anchors.fill: parent
                                 visible: badge.picture !== "" && thumbnail.status === Image.Ready
                                 radius: width * Theme.pictureCorner
-                                color: Theme.surfaceHoverIn(QsWindow.window)
+                                color: (Theme.launcherOled ? Theme.launcherField : Theme.surfaceHoverIn(QsWindow.window))
 
                                 Image {
                                     id: thumbnail
 
                                     anchors.fill: parent
-                                    source: badge.picture
+                                    source: badge.artwork ? badge.picture : ""
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
-                                    sourceSize.width: Metrics.iconPixels(LauncherService.metrics.icon, QsWindow.window?.screen?.devicePixelRatio ?? 1)
-                                    sourceSize.height: sourceSize.width
+                                    sourceSize: Qt.size(badge.iconPixels, badge.iconPixels)
                                 }
                             }
 
@@ -903,16 +993,19 @@ ColumnLayout {
 
                             Rectangle {
                                 anchors.fill: parent
-                                visible: !appIcon.visible && badge.picture === "" && badge.glyph === ""
-                                radius: width / 2
-                                color: Theme.surfaceHoverIn(QsWindow.window)
+                                visible: !appIcon.visible && thumbnail.status !== Image.Ready && badge.glyph === ""
+                                radius: Theme.radiusMedium
+                                color: SettingsService.launcherIconTiles ? Qt.alpha(row.ink, row.selected ? .19 : .10) : "transparent"
+                                border.width: SettingsService.launcherIconTiles ? 1 : 0
+                                border.color: Qt.alpha(row.ink, .16)
+                                Behavior on color { MotionColor { motionRole: "feedback" } }
 
                                 Text {
                                     anchors.centerIn: parent
-                                    text: badge.isApp ? "󰀻" : row.modelData.icon
+                                    text: badge.isApp ? "󰀻" : (row.modelData.icon || "󰍉")
                                     font.family: Theme.fontMono
-                                    font.pixelSize: 14
-                                    color: root.kindColour(row.modelData.kind)
+                                    font.pixelSize: Math.round(badge.width * .46)
+                                    color: row.ink
                                 }
                             }
                         }
@@ -931,31 +1024,31 @@ ColumnLayout {
                                 font.pixelSize: Theme.fontSizeRegular
                                 font.weight: row.modelData.kind === "calculation"
                                     ? Font.DemiBold : Font.Normal
-                                color: Theme.text
+                                color: Theme.launcherText
                             }
 
                             Text {
                                 Layout.fillWidth: true
                                 text: row.modelData.subtitle
                                 textFormat: Text.PlainText
-                                visible: row.modelData.subtitle !== ""
+                                visible: SettingsService.launcherSubtitles && row.modelData.subtitle !== ""
                                 elide: Text.ElideRight
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontSizeLabel
-                                color: Theme.textMuted
+                                color: Theme.launcherMuted
                             }
                         }
 
                         // Compact source labels keep row height and the shared
                         // selection plate stable while grouped results update.
                         Text {
-                            visible: LauncherService.universalMode
+                            visible: SettingsService.launcherSourceLabels && LauncherService.universalMode
                             Layout.maximumWidth: 110
-                            text: root.sourceName(row.modelData.source ?? "")
+                            text: row.modelData.kind === "calculation" ? Tr.t("Calculator") : root.sourceName(row.modelData.source ?? "")
                             elide: Text.ElideRight
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontSizeSmall
-                            color: Theme.textMuted
+                            color: row.ink
                         }
 
                         Text {
@@ -964,21 +1057,33 @@ ColumnLayout {
                             text: Tr.t(Preview.annotation(row.modelData))
                             textFormat: Text.PlainText
                             elide: Text.ElideRight
-                            color: Theme.textMuted
+                            color: Theme.launcherMuted
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontSizeSmall
+                        }
+
+                        Text {
+                            visible: SettingsService.launcherEnterHint && LauncherService.universalMode
+                            Layout.preferredWidth: 18
+                            horizontalAlignment: Text.AlignHCenter
+                            text: "↵"
+                            color: Theme.launcherMuted
+                            opacity: row.selected ? 1 : 0
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontSizeSmall
+                            Behavior on opacity { MotionNumber { motionRole: "feedback" } }
                         }
 
                         // Marks apps kept on the dock, which is why they rank near the
                         // top of an empty query.
                         Text {
                             Layout.alignment: Qt.AlignVCenter
-                            visible: row.modelData.kind === "app"
+                            visible: SettingsService.launcherPinnedMarks && row.modelData.kind === "app"
                                 && DockService.isPinned(row.modelData.id)
                             text: "󱂩"
                             font.family: Theme.fontMono
                             font.pixelSize: 12
-                            color: Theme.textMuted
+                            color: Theme.launcherMuted
                         }
 
                         // A mode row shows its sigil as a keycap, so it also teaches
@@ -991,8 +1096,8 @@ ColumnLayout {
                             Layout.preferredHeight: 20
                             visible: (row.modelData.sigil ?? "") !== ""
                             radius: Math.max(0, Theme.radiusSmall - 2)
-                            color: Theme.island
-                            border.color: Theme.borderIn(QsWindow.window)
+                            color: Qt.alpha(row.ink, .08)
+                            border.color: Qt.alpha(row.ink, .26)
                             border.width: 1
 
                             Text {
@@ -1001,7 +1106,7 @@ ColumnLayout {
                                 font.family: Theme.fontMono
                                 font.pixelSize: Theme.fontSizeSmall
                                 font.weight: Font.DemiBold
-                                color: Theme.accent
+                                color: row.ink
                             }
                         }
                     }
@@ -1013,7 +1118,7 @@ ColumnLayout {
                         cursorShape: Qt.PointingHandCursor
                         // On movement, not hover: a row appearing under a resting
                         // pointer would otherwise steal the selection on open.
-                        onPositionChanged: event => root.hoverResult(row, event, row.index, resultList)
+                        onPositionChanged: event => { if (SettingsService.launcherHoverSelect) root.hoverResult(row, event, row.index, resultList) }
                         acceptedButtons: Qt.LeftButton | Qt.RightButton
                         onClicked: mouse => {
                             resultList.currentIndex = row.index
@@ -1026,6 +1131,7 @@ ColumnLayout {
             }
 
             LauncherScrollBar {
+                ink: root.modeInk
                 id: scrollRail
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
@@ -1071,8 +1177,8 @@ ColumnLayout {
                         font.family: Theme.fontFamily
                         font.pixelSize: letter.lit ? Theme.fontSizeRegular + 2 : Theme.fontSizeLabel
                         font.weight: letter.lit ? Font.Bold : Font.Medium
-                        color: letter.lit ? Theme.accent
-                            : press.containsMouse ? Theme.text : Theme.textMuted
+                        color: letter.lit ? root.modeInk
+                            : press.containsMouse ? Theme.launcherText : Theme.launcherMuted
 
                         Behavior on font.pixelSize { MotionNumber { motionRole: "feedback" } }
 
@@ -1107,6 +1213,7 @@ ColumnLayout {
                 item.compact = Qt.binding(() => resultRegion.inspectorGeometry.kind === "compact")
                 item.detail = Qt.binding(() => root.inspect(root.selectedEntry))
                 item.contextAvailable = Qt.binding(() => root.contextAvailable)
+                item.ink = Qt.binding(() => root.selectedEntry ? Theme.launcherResultInk(root.selectedEntry.kind, root.selectedEntry.id ?? "", root.selectedEntry.source ?? "") : root.modeInk)
                 item.actionsRequested.connect(() => root.openContext(root.selectedEntry))
             }
         }
@@ -1126,6 +1233,7 @@ ColumnLayout {
             Layout.fillWidth: true
             Layout.preferredHeight: 28
             IconButton {
+                neutral: !SettingsService.launcherButtonColors
                 icon: "󰁍"
                 accessibleName: Tr.t("Back to results (Ctrl+G)")
                 keyboardFocusable: false
@@ -1137,14 +1245,14 @@ ColumnLayout {
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontSizeRegular
                 font.weight: Font.DemiBold
-                color: Theme.text
+                color: Theme.launcherText
                 elide: Text.ElideRight
             }
             Text {
                 text: Tr.t("Actions") + "  ·  M-1…9  ·  C-g"
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontSizeSmall
-                color: Theme.textMuted
+                color: Theme.launcherMuted
             }
         }
 
@@ -1165,7 +1273,7 @@ ColumnLayout {
                 highlightMoveVelocity: -1
                 highlight: Rectangle {
                     radius: Theme.radiusMedium
-                    color: Theme.surfaceHoverIn(QsWindow.window)
+                    color: (Theme.launcherOled ? Theme.launcherField : Theme.surfaceHoverIn(QsWindow.window))
                 }
                 delegate: Rectangle {
                     id: contextRow
@@ -1189,13 +1297,13 @@ ColumnLayout {
                             text: contextRow.modelData.icon
                             font.family: Theme.fontMono
                             font.pixelSize: 20
-                            color: contextRow.modelData.destructive ? Theme.red : Theme.accent
+                            color: contextRow.modelData.destructive && SettingsService.launcherSemanticColors ? Theme.red : root.modeInk
                         }
                         Text {
                             Layout.fillWidth: true
                             text: root.contextArmed === contextRow.modelData.id
                                 ? Tr.t("Activate again to confirm") : Tr.t(contextRow.modelData.label)
-                            color: contextRow.modelData.destructive ? Theme.red : Theme.text
+                            color: contextRow.modelData.destructive && SettingsService.launcherSemanticColors ? Theme.red : Theme.launcherText
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontSizeRegular
                             elide: Text.ElideRight
@@ -1203,7 +1311,7 @@ ColumnLayout {
                         Text {
                             visible: contextRow.index < 9 || root.contextIndex === contextRow.index
                             text: contextRow.index < 9 ? "M-" + (contextRow.index + 1) : "C-k  ↵"
-                            color: Theme.textMuted
+                            color: Theme.launcherMuted
                             font.family: Theme.fontMono
                             font.pixelSize: Theme.fontSizeSmall
                         }
@@ -1224,6 +1332,7 @@ ColumnLayout {
                 }
             }
             LauncherScrollBar {
+                ink: root.modeInk
                 id: contextRail
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
@@ -1245,21 +1354,30 @@ ColumnLayout {
         source: "../../components/KeyGuide.qml"
         onLoaded: {
             item.rows = Qt.binding(() => Keymap.guideRows(root.keyRows))
+            item.ink = Qt.binding(() => SettingsService.launcherButtonColors ? Theme.accent : Theme.launcherNeutralInk)
             item.dismissed.connect(root.toggleHelp)
+            item.focusGuide()
         }
     }
 
     // ── FIELD ───────────────────────────────────────────────────────────────
     //
-    // Caelestia's bottom search capsule. The field holds keyboard focus
-    // while pointer scrolling and selecting results stay independent.
-    Rectangle {
+    // One editor, two layout slots. Repositioning never duplicates the field.
+    Item {
+        id: bottomSearchSlot
+        visible: !SettingsService.launcherSearchTop
         Layout.fillWidth: true
         Layout.preferredHeight: LauncherService.fieldHeight
-        radius: height / 2
-        color: Theme.surfaceHoverIn(QsWindow.window)
+    }
+    Rectangle {
+        id: searchChrome
+        parent: SettingsService.launcherSearchTop ? topSearchSlot : bottomSearchSlot
+        anchors.fill: parent
+        radius: SettingsService.launcherSearchRound ? height / 2 : Theme.radiusMedium
+        color: Theme.launcherOled ? Theme.launcherField : Theme.surfaceHoverIn(QsWindow.window)
         border.width: 1
-        border.color: Theme.borderIn(QsWindow.window)
+        border.color: searchField.activeFocus ? Qt.alpha(root.modeInk, .22) : Theme.launcherOled ? "#222222" : Theme.borderIn(QsWindow.window)
+        Behavior on border.color { MotionColor { motionRole: "feedback" } }
 
         RowLayout {
             anchors.fill: parent
@@ -1268,32 +1386,47 @@ ColumnLayout {
             spacing: LauncherService.gap
 
             // The current mode's glyph rather than a magnifier.
-            Text {
-                text: root.mode.icon
-                font.family: Theme.fontMono
-                font.pixelSize: 17
-                color: Theme.accent
-
-                Behavior on text { enabled: false }
+            Rectangle {
+                Layout.preferredHeight: 34
+                Layout.preferredWidth: SettingsService.launcherIconTiles ? 34 : 20
+                radius: Theme.radiusMedium
+                color: SettingsService.launcherIconTiles ? Qt.alpha(root.modeInk, .15) : "transparent"
+                border.width: SettingsService.launcherIconTiles ? 1 : 0
+                border.color: Qt.alpha(root.modeInk, .24)
+                Behavior on color { MotionColor { motionRole: "feedback" } }
+                Behavior on border.color { MotionColor { motionRole: "feedback" } }
+                Text {
+                    anchors.centerIn: parent
+                    text: root.mode.icon
+                    font.family: Theme.fontMono
+                    font.pixelSize: 18
+                    color: root.modeInk
+                    Behavior on color { MotionColor { motionRole: "feedback" } }
+                }
             }
 
             TextInput {
                 id: searchField
+                focus: true
 
                 Layout.fillWidth: true
                 text: LauncherService.query
                 font.family: Theme.fontFamily
                 font.pixelSize: 16
-                color: Theme.text
+                color: Theme.launcherText
                 clip: true
                 selectByMouse: true
                 readOnly: root.contextActive || root.helpOpen
                 onActiveFocusChanged: if (!activeFocus) root.clearContextConfirmation()
-                selectionColor: Theme.accent
-                selectedTextColor: Theme.accentText
+                selectionColor: SettingsService.launcherSemanticColors ? Theme.accent : Theme.launcherNeutralInk
+                selectedTextColor: SettingsService.launcherSemanticColors ? Theme.accentText : Theme.launcherGround
 
                 onTextEdited: LauncherService.query = text
                 Keys.priority: Keys.BeforeItem
+                Keys.onShortcutOverride: event => {
+                    const rows = root.helpOpen ? Keymap.layout("help") : root.keyRows
+                    if (Keymap.match(rows, event, Qt, searchField.inputMethodComposing)) event.accepted = true
+                }
                 Keys.onPressed: event => {
                     if (searchField.inputMethodComposing) return
                     if (root.helpOpen) { root.handleHelp(event); return }
@@ -1330,19 +1463,28 @@ ColumnLayout {
                         return
                     }
                     if (id === "pin") root.toggleSelectedPin()
+                    else if (id === "files") root.panelRequested("files")
+                    else if (id === "global") { LauncherService.query = LauncherService.queryForMode("universal"); root.focusEntry() }
+                    else if (id === "annotation") { LauncherService.annotationRequested(); root.closed() }
+                    else if (id === "terminal" || id === "keys") root.panelRequested(id)
                     else if (id === "refine") searchField.selectAll()
+                    else if (id === "clear-query") LauncherService.query = LauncherService.universalMode ? LauncherService.queryForMode("universal") + Universal.format(LauncherService.universalRequest.source, "", false) : LauncherService.queryForMode(root.mode.id)
+                    else if (id === "page-up" || id === "page-down" || id === "first-result" || id === "last-result") {
+                        const view = root.view
+                        if (!view.count) return
+                        const step = root.grid ? Math.max(1, Math.floor(view.height / LauncherService.emojiCell)) * root.visibleEmojiColumns : Math.max(1, Math.floor(view.height / (LauncherService.rowHeight + LauncherService.rowSpacing)))
+                        const next = id === "first-result" ? 0 : id === "last-result" ? view.count - 1 : Math.max(0, Math.min(view.count - 1, view.currentIndex + (id === "page-up" ? -step : step)))
+                        view.cancelFlick(); view.currentIndex = next; root.remember(next)
+                        view.positionViewAtIndex(next, root.grid ? GridView.Contain : ListView.Contain)
+                    }
                     else if (id === "preview") root.togglePreview()
                     else if (id === "source") root.chooseSource(Universal.cycle(LauncherService.universalRequest.source, SettingsService.clipboardHistory))
                     else if (id === "recent") {
-                        if (!LauncherService.universalMode) LauncherService.query = SettingsService.launcherPrefix("universal") + "recent: "
+                        if (!LauncherService.universalMode) LauncherService.query = LauncherService.queryForMode("universal") + "recent: "
                         else root.chooseSource(LauncherService.universalRequest.source === "recent" ? "all" : "recent")
                     } else if (id === "next-group" || id === "previous-group") root.nextGroup(id === "next-group" ? 1 : -1)
                     else if (id.startsWith("mode:")) {
-                        const modeId = id.slice(5)
-                        if (modeId === "universal" && root.mode.id === "apps")
-                            LauncherService.query = SettingsService.launcherPrefix(modeId) + LauncherService.termFor(LauncherService.query)
-                        else LauncherService.query = SettingsService.launcherPrefix(modeId)
-                        searchField.forceActiveFocus()
+                        root.switchMode(id.slice(5))
                     }
                 }
                 Keys.onReturnPressed: event => {
@@ -1448,15 +1590,39 @@ ColumnLayout {
                     anchors.verticalCenter: parent.verticalCenter
                     elide: Text.ElideRight
                     text: root.contextActive ? Tr.t("Choose an action · C-k")
-                        : SettingsService.launcherLegacyActions
-                            ? Tr.t("Search…  / actions · %1 all").arg(SettingsService.launcherPrefix("universal")) : Tr.t("Search…")
+                        : LauncherService.universalMode ? Tr.t("Search apps, actions, settings…") : Tr.t("Search applications…")
                     visible: searchField.text === ""
-                    color: Theme.textMuted
+                    color: Theme.launcherMuted
                     font: searchField.font
                 }
             }
 
+            Text {
+                visible: !root.helpOpen && !root.contextActive && root.mode.id !== "apps" && !(LauncherService.universalMode && LauncherService.universalRequest.source === "all")
+                    && root.width >= 520
+                text: root.mode.label
+                color: root.modeInk
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSizeSmall
+                font.weight: Font.DemiBold
+                Layout.maximumWidth: 75
+                elide: Text.ElideRight
+            }
             IconButton {
+                neutral: !SettingsService.launcherButtonColors
+                visible: SettingsService.launcherExtraActions && !root.helpOpen && !root.contextActive
+                enabled: visible
+                icon: "󰉋"
+                iconColor: Theme.launcherInk("panel", "files", "")
+                iconSize: 17
+                accessibleName: Tr.t("Open Files (Ctrl+E)")
+                keyboardFocusable: false
+                onClicked: root.panelRequested("files")
+            }
+            IconButton {
+                neutral: !SettingsService.launcherButtonColors
+                visible: SettingsService.launcherHelpButton || root.helpOpen
+                enabled: visible
                 icon: "󰌶"
                 accessibleName: Tr.t("Keyboard help · C-h")
                 active: root.helpOpen
@@ -1465,7 +1631,8 @@ ColumnLayout {
             }
 
             IconButton {
-                visible: !root.helpOpen && !root.contextActive && !root.grid
+                neutral: !SettingsService.launcherButtonColors
+                visible: (SettingsService.launcherExtraActions || LauncherService.previewRequested) && !root.helpOpen && !root.contextActive && !root.grid
                 enabled: visible
                 icon: "󰋽"
                 active: LauncherService.previewRequested
@@ -1477,9 +1644,10 @@ ColumnLayout {
             // The selected app's contextual action follows the same pin state
             // as the dock. It keeps the search field and selection intact.
             IconButton {
+                neutral: !SettingsService.launcherButtonColors
                 Layout.preferredWidth: 32
                 Layout.preferredHeight: 30
-                visible: !root.helpOpen && (!root.contextActive && root.selectedPinTarget !== "")
+                visible: SettingsService.launcherExtraActions && !root.helpOpen && (!root.contextActive && root.selectedPinTarget !== "")
                 enabled: visible
                 icon: root.selectedPinned ? "󰐃" : "󰐅"
                 active: root.selectedPinned
@@ -1490,9 +1658,10 @@ ColumnLayout {
             }
 
             IconButton {
+                neutral: !SettingsService.launcherButtonColors
                 Layout.preferredWidth: 32
                 Layout.preferredHeight: 30
-                visible: !root.helpOpen && (root.contextActive || root.contextAvailable)
+                visible: !root.helpOpen && (root.contextActive || SettingsService.launcherExtraActions && root.contextAvailable)
                 enabled: visible
                 active: root.contextActive
                 icon: "󰇙"
@@ -1520,17 +1689,18 @@ ColumnLayout {
                 }
             }
             Item {
-                Layout.preferredWidth: root.helpOpen || root.contextActive || searchField.text === "" ? 0 : 30
+                visible: enabled
+                Layout.preferredWidth: enabled ? 30 : 0
                 Layout.preferredHeight: 30
-                opacity: root.helpOpen || root.contextActive || searchField.text === "" ? 0 : 1
-                enabled: !root.helpOpen && !root.contextActive && searchField.text !== ""
+                opacity: enabled ? 1 : 0
+                enabled: SettingsService.launcherClearButton && !root.helpOpen && !root.contextActive && searchField.text !== ""
                 clip: true
                 Behavior on opacity { MotionNumber { motionRole: "feedback" } }
                 Text {
                     anchors.centerIn: parent
                     text: "×"
                     font.pixelSize: 22
-                    color: clearMouse.containsMouse ? Theme.text : Theme.textMuted
+                    color: clearMouse.containsMouse ? Theme.launcherText : Theme.launcherMuted
                 }
                 MouseArea {
                     id: clearMouse

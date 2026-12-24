@@ -39,6 +39,7 @@ Rectangle {
     readonly property var focusStatus: ({
         allowed: root.keyboardAllowed,
         scopeActive: panelScope.activeFocus,
+        entryFocused: islandState.openPanel === "launcher" && (panelLoader.item?.entryFocused ?? false),
         contentLoaded: panelLoader.item !== null,
         spatial: root.spatialNavigation,
         generation: panelScope.generation,
@@ -78,6 +79,7 @@ Rectangle {
     // Solid, a floating island at rest is a shade off the black; on glass it
     // is the capsules' ground, since a lighter veil reads as another material.
     readonly property color surfaceColor: {
+        if (islandState.openPanel === "launcher" && Theme.launcherOled) return Theme.launcherGround
         if (!Theme.solid)
             return root.lit ? Theme.islandGroundLit : Theme.islandGround
         if (root.lit)
@@ -118,6 +120,7 @@ Rectangle {
     // Declared rather than measured: the island has to reach its final shape
     // before the panel inside it is loaded.
     readonly property var panelSizes: ({
+        assistant: { width: 640, height: Math.min(670, root.roomForLauncher) },
         terminal: { width: Math.max(420, Math.min(1400, SettingsService.islandTerminalWidth)), height: Math.min(root.roomForLauncher, Math.max(250, Math.min(850, SettingsService.islandTerminalHeight))) },
         files: { width: Math.max(420, Math.min(1200, SettingsService.islandFilesWidth)), height: Math.min(root.roomForLauncher, Math.max(250, Math.min(850, SettingsService.islandFilesHeight))) },
         changelog: { width: Math.max(420, Math.min(1400, SettingsService.islandChangelogWidth)), height: Math.min(root.roomForLauncher, Math.max(250, Math.min(900, SettingsService.islandChangelogHeight))) },
@@ -150,7 +153,7 @@ Rectangle {
         servers:    { width: ServersService.panelWidth, height: ServersService.panelHeight },
         screentime: { width: 940,  height: 614 },
         camera:     { width: CameraService.panelWidth, height: CameraService.panelHeight },
-        player:     { width: 980,  height: 330 },
+        player:     { width: SettingsService.mediaPanelLyrics && SettingsService.lyrics ? 980 : SettingsService.mediaPanelArtwork ? 620 : 420, height: 330 },
         // A row per creature, plus one for the next egg.
         pet:        { width: 560,  height: 205 + 62 * PetService.family.length },
         // The shelf of cards, or the game being played at its own size.
@@ -221,6 +224,7 @@ Rectangle {
     })
 
     readonly property var panelComponents: ({
+        assistant: assistantPanel,
         terminal: terminalPanel, files: filesPanel, changelog: changelogPanel, pomodoro: pomodoroPanel,
         command: commandPanel,
         controls: controlsPanel,
@@ -258,7 +262,7 @@ Rectangle {
 
     // Only reconstructible panels enter history. Privileged prompts, module
     // details and a pending external picker must never be resurrected.
-    readonly property var historyPanels: ["controls", "launcher", "terminal", "files", "changelog", "motionInspector", "command", "appearance", "palette", "wifi", "bluetooth", "sound", "microphone", "brightness", "nightlight", "power", "player", "stats", "overview", "pomodoro", "keys", "packages", "machines", "servers", "screentime", "pet", "board"]
+    readonly property var historyPanels: ["assistant", "controls", "launcher", "terminal", "files", "changelog", "motionInspector", "command", "appearance", "palette", "wifi", "bluetooth", "sound", "microphone", "brightness", "nightlight", "power", "player", "stats", "overview", "pomodoro", "keys", "packages", "machines", "servers", "screentime", "pet", "board"]
     readonly property bool canGoBack: islandState.canBack && !IslandFilesService.picking
     readonly property string transitionPhase: PresentationMotion.phase(islandState.expanded, !root.settled, root.contentMoving, panelLoader.item !== null, islandState.navigationFromExpanded)
     property int appliedNavigationRevision: -1
@@ -323,6 +327,12 @@ Rectangle {
     // Apply one-shot context only to the currently loaded entry. Back restores
     // focus and the saved view; it never replays a terminal start or a file
     // operation. A superseded request has no visual owner.
+    function focusPanelEntry(): void {
+        const item = panelLoader.item
+        if (!root.keyboardAllowed || !panelLoader.enabled || panelLoader.status !== Loader.Ready || !item || !root.presentationDemand) return
+        if (typeof item.focusEntry === "function") item.focusEntry()
+    }
+
     function applyNavigation(): void {
         const entry = islandState.entry, item = panelLoader.item, revision = islandState.navigationRevision
         if (!entry || !item || panelLoader.status !== Loader.Ready || !panelLoader.enabled || !root.presentationDemand || !root.keyboardAllowed || revision === root.appliedNavigationRevision) return
@@ -337,6 +347,7 @@ Rectangle {
         }
         if (islandState.navigationKind === "back" && SettingsService.islandRestoreFocus && typeof item.restoreNavigationFocus === "function")
             item.restoreNavigationFocus(entry.focusKey)
+        else root.focusPanelEntry()
     }
 
     function close(): void {
@@ -350,12 +361,26 @@ Rectangle {
         // A direct Super chord can arrive before the Super-release callback.
         // Mark this press consumed so the tap handler cannot undo the opening.
         if (HyprlandService.superAt > 0) HyprlandService.superAt = -1
+        // Repeated native/IPC events must neither close the panel nor erase
+        // text the user has already started typing.
+        if (islandState.openPanel === "launcher" && LauncherService.inMode(mode)) {
+            root.focusPanelEntry()
+            return true
+        }
         LauncherService.contextRequest = ""
         LauncherService.helpOpen = false
         LauncherService.contextOpen = false
-        LauncherService.query = SettingsService.launcherPrefix(mode)
+        LauncherService.query = LauncherService.queryForMode(mode)
         root.open("launcher")
+        Qt.callLater(() => { if (islandState.openPanel === "launcher") root.focusPanelEntry() })
         return islandState.openPanel === "launcher"
+    }
+
+    function openDefaultLauncher(): bool {
+        if (LockService.locked || !root.active) return false
+        if (HyprlandService.superAt > 0) HyprlandService.superAt = -1
+        if (islandState.openPanel === "launcher") { root.focusPanelEntry(); return true }
+        return root.openLauncherMode(LauncherService.defaultMode)
     }
 
     function openObjectContext(source: string, key: string): void {
@@ -367,14 +392,9 @@ Rectangle {
 
     function toggleApps(): void {
         if (LockService.locked) return
-        if (islandState.openPanel === "launcher") {
-            if (LauncherService.modeFor(LauncherService.query).id === "apps")
-                root.close()
-            else
-                LauncherService.query = ""
-        } else {
-            root.openLauncherMode("apps")
-        }
+        if (HyprlandService.superAt > 0) HyprlandService.superAt = -1
+        if (islandState.openPanel === "launcher") root.close()
+        else root.openDefaultLauncher()
     }
 
     // Shortcuts toggle: the same key opens and closes.
@@ -392,7 +412,7 @@ Rectangle {
     // Under everything the island holds; a note's paper is not glass.
     GlassSheen {
         shape: root
-        visible: Theme.glass && !root.paper && !root.hosted
+        visible: Theme.glass && !root.paper && !root.hosted && !(islandState.openPanel === "launcher" && Theme.launcherOled)
         edges: !SettingsService.notched
     }
 
@@ -604,11 +624,13 @@ Rectangle {
     color: {
         if (root.paper)
             return root.paperColor
+        if (islandState.openPanel === "launcher" && Theme.launcherOled)
+            return Theme.launcherGround
         if (root.hosted && !Theme.solid)
             return "transparent"
         return islandState.expanded ? Theme.islandGround : root.surfaceColor
     }
-    border.color: Theme.islandRim
+    border.color: islandState.openPanel === "launcher" && Theme.launcherOled ? "#292929" : Theme.islandRim
 
     // No hairline in the one-capsule style: at rest the island's edges run
     // through the band's interior, and while growing the band is the outer
@@ -719,7 +741,11 @@ Rectangle {
 
         onContentRootChanged: Spatial.scheduleFallback(panelScope, Qt)
         onKeyboardAllowedChanged: Spatial.scheduleFallback(panelScope, Qt)
-        onActiveFocusChanged: Spatial.scheduleFallback(panelScope, Qt)
+        onActiveFocusChanged: {
+            Spatial.scheduleFallback(panelScope, Qt)
+            if (activeFocus && islandState.openPanel === "launcher")
+                Qt.callLater(() => { if (panelScope.activeFocus && islandState.openPanel === "launcher") root.focusPanelEntry() })
+        }
 
         Keys.priority: Keys.AfterItem
         Keys.onEscapePressed: event => {
@@ -751,7 +777,8 @@ Rectangle {
             anchors.top: parent.top
             anchors.topMargin: root.panelPad + root.notchPad
             active: root.presentationDemand && islandState.expanded
-            enabled: root.keyboardAllowed && active && root.panelTrack.value > 0.08
+            // Keyboard entry must not wait for the reveal animation.
+            enabled: root.keyboardAllowed && active && (islandState.openPanel === "launcher" || root.panelTrack.value > 0.08)
             opacity: root.panelTrack.value
             transform: Translate {
                 x: SettingsService.islandContentSlide ? PresentationMotion.offset(root.panelTrack.value,root.panelDirection,Math.min(16,Theme.panelPadding)) : 0
@@ -897,6 +924,10 @@ Rectangle {
         }
     }
     Component { id: pomodoroPanel; PomodoroPanel { onClosed: root.close() } }
+    Component {
+        id: assistantPanel
+        AssistantPanel { canGoBack: root.canGoBack; onNavigationBack: root.back(); onClosed: root.close() }
+    }
     Component {
         id: commandPanel
         CommandPanel { canGoBack: root.canGoBack; onNavigationBack: root.back(); onClosed: root.close() }

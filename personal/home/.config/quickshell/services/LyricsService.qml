@@ -120,7 +120,8 @@ Singleton {
     }
 
     function release(): void {
-        root.watchers = Math.max(0, root.watchers - 1)
+        if (root.watchers <= 0) return
+        root.watchers -= 1
         MediaService.release()
     }
 
@@ -129,7 +130,7 @@ Singleton {
         root.patience = 0
         root.retry.stop()
         root.current = -1
-        root.anchorPosition = 0
+        root.anchorPosition = MediaService.position
         root.anchorTime = Date.now()
         root.fetch()
     }
@@ -190,12 +191,13 @@ Singleton {
             console.warn("Cannot parse the lyrics report:", error)
             return
         }
+        if (!report || root.asked !== root.track) return
         if (report.reason === "network") {
             if (root.asked === root.track && root.wanted)
                 root.retry.restart()
             return
         }
-        root.lines = report.available === true ? (report.lines ?? []) : []
+        root.lines = report.available === true && Array.isArray(report.lines) ? report.lines : []
         root.synced = report.synced === true
         root.instrumental = report.instrumental === true
         root.readFor = root.asked

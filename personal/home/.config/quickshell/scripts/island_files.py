@@ -4,6 +4,7 @@ import argparse
 import heapq
 import json
 import os
+import stat
 from pathlib import Path
 
 LIMIT = 1500
@@ -39,13 +40,15 @@ def directory(path, hidden=False, query='', limit=LIMIT, sort='name'):
                 except OSError:
                     continue
                 count += 1
+                operation_identity = [str(n) for n in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)]
+                identity = operation_identity if stat.S_ISREG(info.st_mode) else None
                 order = -info.st_mtime_ns if sort == 'modified' else -info.st_size if sort == 'size' and not is_dir else 0
-                yield (not is_dir, order, entry.name.casefold(), entry.name, is_dir, entry.is_symlink(), info.st_size, int(info.st_mtime))
+                yield (not is_dir, order, entry.name.casefold(), entry.name, is_dir, entry.is_symlink(), info.st_size, int(info.st_mtime), identity, operation_identity)
 
     rows = heapq.nsmallest(limit, entries())
     return {'ok': True, 'path': str(folder), 'parent': str(folder.parent), 'home': str(Path.home()),
             'count': count, 'entries': [{'name': name, 'path': str(folder / name), 'directory': is_dir,
-                                         'symlink': link, 'size': size, 'modified': modified} for _, _, _, name, is_dir, link, size, modified in rows]}
+                                         'symlink': link, 'size': size, 'modified': modified, 'identity': identity, 'operationIdentity': operation_identity} for _, _, _, name, is_dir, link, size, modified, identity, operation_identity in rows]}
 
 
 def main():

@@ -31,6 +31,149 @@ SettingsSection {
             other.id !== mode && other.prefix === sigil)
     }
 
+    SettingGroup {
+        visible: root.tab === "appearance"
+        title: Tr.t("Launcher appearance")
+        note: Tr.t("Classic bottom search capsule, quiet OLED surfaces and monochrome glyphs. Enable color, artwork and controls independently. OLED is automatically bypassed for dark foreground palettes.")
+        SettingRow { objectName: "setting:launcherGlobalDefault"; label: Tr.t("Global search by default")
+            ToggleSwitch { checked: SettingsService.launcherGlobalDefault; onToggled: checked => SettingsService.set("launcherGlobalDefault", checked) }
+        }
+        SettingRow { objectName: "setting:launcherGlobalFuzzy"; label: Tr.t("Forgiving search")
+            ToggleSwitch { checked: SettingsService.launcherGlobalFuzzy; onToggled: checked => SettingsService.set("launcherGlobalFuzzy", checked) }
+        }
+        SettingRow { objectName: "setting:launcherSourceBar"; label: Tr.t("Always show source controls")
+            ToggleSwitch { checked: SettingsService.launcherSourceBar; onToggled: checked => SettingsService.set("launcherSourceBar", checked) }
+        }
+        SettingRow { objectName: "setting:launcherGlobalWeb"; label: Tr.t("Offer web search when empty")
+            ToggleSwitch { checked: SettingsService.launcherGlobalWeb; onToggled: checked => SettingsService.set("launcherGlobalWeb", checked) }
+        }
+        SettingRow { objectName: "setting:launcherSearchLocations"; label: Tr.t("Search saved folders")
+            ToggleSwitch { checked: SettingsService.launcherSearchLocations; onToggled: checked => SettingsService.set("launcherSearchLocations", checked) }
+        }
+        SettingRow { objectName: "setting:launcherSearchTop"; label: Tr.t("Search field above results")
+            ToggleSwitch { checked: SettingsService.launcherSearchTop; onToggled: checked => SettingsService.set("launcherSearchTop", checked) }
+        }
+        SettingRow { objectName: "setting:launcherEnterHint"; label: Tr.t("Selected result Enter hint")
+            ToggleSwitch { checked: SettingsService.launcherEnterHint; onToggled: checked => SettingsService.set("launcherEnterHint", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherOled"
+            label: Tr.t("OLED black surface")
+            ToggleSwitch { checked: SettingsService.launcherOled; onToggled: checked => SettingsService.set("launcherOled", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherModeRail"
+            label: Tr.t("Mode rail")
+            ToggleSwitch { checked: SettingsService.launcherModeRail; onToggled: checked => SettingsService.set("launcherModeRail", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherExtraActions"
+            label: Tr.t("Extra action buttons")
+            ToggleSwitch { checked: SettingsService.launcherExtraActions; onToggled: checked => SettingsService.set("launcherExtraActions", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherSubtitles"
+            label: Tr.t("Result subtitles")
+            ToggleSwitch { checked: SettingsService.launcherSubtitles; onToggled: checked => SettingsService.set("launcherSubtitles", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherSemanticColors"
+            label: Tr.t("Semantic accents")
+            ToggleSwitch { checked: SettingsService.launcherSemanticColors; onToggled: checked => SettingsService.set("launcherSemanticColors", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherButtonColors"
+            label: Tr.t("Colored buttons")
+            ToggleSwitch { checked: SettingsService.launcherButtonColors; onToggled: checked => SettingsService.set("launcherButtonColors", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherHelpButton"
+            label: Tr.t("Keyboard help button")
+            ToggleSwitch { checked: SettingsService.launcherHelpButton; onToggled: checked => SettingsService.set("launcherHelpButton", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherClearButton"
+            label: Tr.t("Clear search button")
+            ToggleSwitch { checked: SettingsService.launcherClearButton; onToggled: checked => SettingsService.set("launcherClearButton", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherIconTiles"
+            label: Tr.t("Tinted icon tiles")
+            ToggleSwitch { checked: SettingsService.launcherIconTiles; onToggled: checked => SettingsService.set("launcherIconTiles", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherSelectionOutline"
+            label: Tr.t("Selection outline")
+            ToggleSwitch { checked: SettingsService.launcherSelectionOutline; onToggled: checked => SettingsService.set("launcherSelectionOutline", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherSelectionMarker"
+            label: Tr.t("Selection marker")
+            ToggleSwitch { checked: SettingsService.launcherSelectionMarker; onToggled: checked => SettingsService.set("launcherSelectionMarker", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherHoverSelect"
+            label: Tr.t("Pointer movement selects")
+            ToggleSwitch { checked: SettingsService.launcherHoverSelect; onToggled: checked => SettingsService.set("launcherHoverSelect", checked) }
+        }
+        SettingRow {
+            objectName: "setting:launcherSearchRound"
+            label: Tr.t("Pill-shaped search field")
+            ToggleSwitch { checked: SettingsService.launcherSearchRound; onToggled: checked => SettingsService.set("launcherSearchRound", checked) }
+        }
+        SettingSlider {
+            objectName: "setting:launcherMotionSpeed"
+            label: Tr.t("Selection motion duration")
+            value: SettingsService.launcherMotionSpeed
+            from: 50; to: 150; stepSize: 5; unit: "%"
+            onMoved: value => SettingsService.set("launcherMotionSpeed", Math.round(value))
+        }
+        SettingRow { objectName: "setting:launcherArtwork"; label: Tr.t("Full-color application icons and thumbnails")
+            ToggleSwitch { checked: SettingsService.launcherArtwork; onToggled: checked => SettingsService.set("launcherArtwork", checked) }
+        }
+        SettingRow { objectName: "setting:launcherResultIcons"; label: Tr.t("Result icons")
+            ToggleSwitch { checked: SettingsService.launcherResultIcons; onToggled: checked => SettingsService.set("launcherResultIcons", checked) }
+        }
+        SettingRow { objectName: "setting:launcherSourceLabels"; label: Tr.t("Universal source labels")
+            ToggleSwitch { checked: SettingsService.launcherSourceLabels; onToggled: checked => SettingsService.set("launcherSourceLabels", checked) }
+        }
+        SettingRow { objectName: "setting:launcherPinnedMarks"; label: Tr.t("Pinned application marks")
+            ToggleSwitch { checked: SettingsService.launcherPinnedMarks; onToggled: checked => SettingsService.set("launcherPinnedMarks", checked) }
+        }
+        SettingSlider {
+            objectName: "setting:launcherSelectionStrength"; label: Tr.t("Selection tint strength")
+            from: 4; to: 30; stepSize: 1; unit: "%"; value: Math.max(4,Math.min(30,SettingsService.launcherSelectionStrength))
+            onMoved: value => SettingsService.set("launcherSelectionStrength", Math.round(value))
+        }
+        SettingRow {
+            label: Tr.t("Restore classic OLED appearance")
+            PillButton { text: Tr.t("Reset"); onClicked: {
+                SettingsService.set("launcherResultIcons", true)
+                SettingsService.set("launcherArtwork", false)
+                SettingsService.set("launcherSourceLabels", false)
+                SettingsService.set("launcherPinnedMarks", false)
+                SettingsService.set("launcherSelectionStrength", 10)
+                SettingsService.set("launcherSourceBar", false)
+                SettingsService.set("launcherSearchTop", false)
+                SettingsService.set("launcherEnterHint", false)
+                SettingsService.set("launcherOled", true)
+                SettingsService.set("launcherModeRail", false)
+                SettingsService.set("launcherExtraActions", false)
+                SettingsService.set("launcherSubtitles", true)
+                SettingsService.set("launcherButtonColors", false)
+                SettingsService.set("launcherHelpButton", false)
+                SettingsService.set("launcherClearButton", false)
+                SettingsService.set("launcherSemanticColors", false)
+                SettingsService.set("launcherIconTiles", false)
+                SettingsService.set("launcherSelectionOutline", false)
+                SettingsService.set("launcherSelectionMarker", false)
+                SettingsService.set("launcherHoverSelect", true)
+                SettingsService.set("launcherSearchRound", true)
+                SettingsService.set("launcherMotionSpeed", 85)
+            } }
+        }
+    }
+
     // ── RESULTS ─────────────────────────────────────────────────────────────
 
     SettingGroup {
@@ -57,7 +200,7 @@ SettingsSection {
             objectName: "setting:launcher-super-tap"
             label: Tr.t("Tap Super")
             reading: SettingsService.superTapLauncher
-                ? Tr.t("Super pressed and let go alone opens the launcher")
+                ? Tr.t("A matching Super press and release opens the launcher")
                 : Tr.t("Super alone does nothing")
 
             ToggleSwitch {
@@ -259,7 +402,7 @@ SettingsSection {
             reading: String(LauncherService.recentActions.length)
             PillButton { text: Tr.t("Clear"); enabled: LauncherService.recentActions.length > 0; onClicked: LauncherService.clearRecent() }
         }
-        SettingRow { label: Tr.t("Universal search"); reading: "M-u / " + SettingsService.launcherPrefix("universal") }
+        SettingRow { label: Tr.t("Universal search"); reading: "Super+Space / C-Space / M-u" }
         SettingRow { label: Tr.t("Filter source / recent actions"); reading: "C-s / C-r" }
         SettingRow { label: Tr.t("Jump between groups"); reading: "M-n / M-p" }
         SettingRow { label: Tr.t("Fuzzy match (opt-in)"); reading: "~" }

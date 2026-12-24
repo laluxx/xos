@@ -49,10 +49,16 @@ function easingSample(t, spline, legacy) {
         for(let i=0;i<spline.length;i+=6) {
             const ex=spline[i+4],ey=spline[i+5];
             if(t<=ex || i+6===spline.length) {
+                // Convert the x polynomial once, then evaluate it with Horner's
+                // rule during the same bounded 22-step solve. The curve,
+                // bracket, endpoint behavior and derivative are unchanged.
+                const xb=3*(spline[i]-x);
+                const xc=3*(spline[i+2]-spline[i])-xb;
+                const xd=ex-x-xb-xc;
                 let lo=0,hi=1;
                 for(let j=0;j<22;j++) {
                     const m=(lo+hi)/2;
-                    if(cubic(x,spline[i],spline[i+2],ex,m)<t) lo=m; else hi=m;
+                    if(((xd*m+xc)*m+xb)*m+x<t) lo=m; else hi=m;
                 }
                 const u=(lo+hi)/2;
                 const raw=cubic(y,spline[i+1],spline[i+3],ey,u);

@@ -82,7 +82,7 @@ test('masked ripple uses original Caelestia intent and skips reduced motion',()=
     assert.match(source,/onRippleAllowedChanged: if \(!rippleAllowed\) clearRipple/);
 });
 test('workspace trail preserves original opt-in preference and double duration',()=>{
-    assert.match(read('caelestia/config/BarConfig.qml'),/property bool activeTrail: false/);
+    assert.match(read('tests/fixtures/caelestia/config/BarConfig.qml'),/property bool activeTrail: false/);
     assert.match(read('services/SettingsService.qml'),/property bool workspaceTrail: false/);
     assert.match(read('components/WorkspacePlate.qml'),/root\.trailEnabled \? 2 : 1/);
     assert.match(read('bar/widgets/WorkspacesWidget.qml'),/SettingsService\.workspaceTrail && root\.slidingDots/);
@@ -93,7 +93,7 @@ test('island lays out target content and unloads closed panels immediately',()=>
     assert.match(source,/Geometry\.inner\(root\.panelWidth,/);
     assert.match(source,/width: destination\.width/);
     assert.match(source,/height: destination\.height/);
-    assert.match(source,/active: root\.presentationDemand && islandState\.expanded\s+enabled: root\.keyboardAllowed && active && root\.panelTrack\.value > 0\.08/);
+    assert.match(source,/active: root\.presentationDemand && islandState\.expanded[\s\S]*?enabled: root\.keyboardAllowed && active && \(islandState\.openPanel === "launcher" \|\| root\.panelTrack\.value > 0\.08\)/);
     assert.match(source,/sourceComponent: active \?/);
     assert.match(source,/onLoaded: \{\s+root\.revealPanel\(\)\s+Qt\.callLater\(root\.applyNavigation\)/);
     assert.doesNotMatch(source,/Behavior on top(?:Left|Right)Radius/);

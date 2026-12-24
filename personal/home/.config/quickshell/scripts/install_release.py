@@ -27,7 +27,7 @@ def safe(name):
     if not isinstance(name, str):
         raise ValueError('non-string path')
     p = PurePosixPath(name)
-    if not p.parts or p.is_absolute() or str(p) != name or '..' in p.parts or '\\' in name or any(x.startswith('.') for x in p.parts) or p.parts[0] == 'caelestia':
+    if not p.parts or p.is_absolute() or str(p) != name or '..' in p.parts or '\\' in name or any(x.startswith('.') for x in p.parts) or p.parts[0] in ('caelestia', 'caelestia.tar.gz'):
         raise ValueError(f'unsafe path: {name}')
     return p
 

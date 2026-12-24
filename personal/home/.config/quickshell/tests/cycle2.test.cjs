@@ -113,12 +113,12 @@ test('wheel prefers touchpad pixel delta and handles legacy wheel notches', () =
     assert.equal(scroll.wheelOffset(0,60,61),-91.5);
 });
 
-test('dock, global shortcut, generic bar toggle and IPC use the same application action', () => {
+test('dock and generic bar toggle explicitly; global shortcut opens palette and apps IPC remains explicit', () => {
     assert.match(read('shell.qml'),/onLauncherRequested: \{[\s\S]*?root\.island\?\.toggleApps\(\)/);
     assert.match(read('shell.qml'),/name: "launcher"\s+description: [^\n]+\s+onPressed: root\.runShellAction\("launcher"\)/);
-    assert.match(read('shell.qml'), /case "launcher": \{\s+root\.island\?\.toggleApps\(\)/);
+    assert.match(read('shell.qml'), /case "launcher": \{\s+root\.island\?\.openDefaultLauncher\(\)/);
     assert.match(read('bar/widgets/DynamicIsland.qml'),/function toggle\(panel: string\)[\s\S]*?if \(panel === "launcher"\) \{\s+root\.toggleApps\(\)/);
-    assert.match(read('Commands.qml'),/function apps\(\): string \{\s+root\.island\?\.toggleApps\(\)/);
+    assert.match(read('Commands.qml'),/function apps\(\): string \{\s+root\.island\?\.openLauncherMode\("apps"\)/);
     assert.match(read('Commands.qml'),/function state\(\): string/);
 });
 test('launcher surface has a bottom field, shared highlight, actual rail and profile controls', () => {

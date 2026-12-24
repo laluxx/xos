@@ -38,3 +38,30 @@ function sizeLabel(bytes) {
     while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
     return n.toFixed(n < 10 ? 1 : 0) + ' ' + units[i];
 }
+
+// Capture exact operands from a single visible snapshot. Duplicate or malformed
+// identities are refused; paths alone are not authorization for a mutation.
+function operands(rows, paths) {
+    if (!Array.isArray(paths) || paths.length > limit || new Set(paths).size !== paths.length) return null;
+    const result = [];
+    for (const path of paths) {
+        const found = rows.filter(r => r.path === path);
+        const identity = found.length === 1 ? found[0].operationIdentity : null;
+        if (typeof path !== "string" || !path.startsWith("/") || path.length > 4096 || path.includes("\0") || !Array.isArray(identity) || identity.length !== 5 || !identity.every(v => typeof v === "string" && /^-?[0-9]{1,24}$/.test(v))) return null;
+        result.push({path, identity:identity.slice()});
+    }
+    return result;
+}
+function retainOperands(rows, old) {
+    return old.filter(item => { const current = operands(rows, [item.path]); return current !== null && sameOperands([item],current); });
+}
+function sameOperands(a,b) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((r,i) => r.path === b[i].path && r.identity.every((v,j) => v === b[i].identity[j]));
+}
+
+// Directories remain navigable in file pickers but never become file operands.
+function pickerPaths(rows, paths, mode) {
+    if (mode === "directory") return retain(rows.filter(row => row.directory), paths).slice(0, 1);
+    const valid = retain(rows.filter(row => !row.directory), paths);
+    return mode === "files" ? valid : valid.slice(0, 1);
+}
