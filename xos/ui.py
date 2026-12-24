@@ -24,13 +24,21 @@ class Capabilities:
     animation: bool
 
 
+def compilation_buffer(env=None):
+    env = os.environ if env is None else env
+    return "compile" in env.get("INSIDE_EMACS", "").split(",")
+
+
 def capabilities(stream=None, env=None):
     stream = sys.stdout if stream is None else stream
     env = os.environ if env is None else env
-    tty = stream.isatty() and env.get("TERM", "dumb") != "dumb"
+    # M-x compile offers a pty, but its buffer cannot move a cursor or answer a
+    # menu. It does render color (ansi-color-compilation-filter).
+    buffer = compilation_buffer(env)
+    tty = stream.isatty() and (buffer or env.get("TERM", "dumb") != "dumb")
     mode = env.get("XOS_COLOR", "auto")
     color = "NO_COLOR" not in env and (mode == "always" or (mode != "never" and tty))
-    return Capabilities(color, tty and color and env.get("XOS_NO_ANIMATION") != "1")
+    return Capabilities(color, tty and color and not buffer and env.get("XOS_NO_ANIMATION") != "1")
 
 
 def animation_frames(steps=16):
@@ -45,7 +53,7 @@ def animation_frames(steps=16):
 @contextlib.contextmanager
 def terminal_session(stream=None):
     stream = sys.stdout if stream is None else stream
-    tty = stream.isatty()
+    tty = stream.isatty() and not compilation_buffer()
     try:
         if tty:
             stream.write("\x1b[?25l")
@@ -57,14 +65,14 @@ def terminal_session(stream=None):
             stream.flush()
 
 
-def dashboard(width=80, color=False, pixels=None):
-    width = max(1, width)
-    pixels = LOGO if pixels is None else pixels
-    title = ["", "XOS / 0.1.0", ""]
-    art = ["  " + row.replace("#", "██" if color else "##").replace(" ", "  ")
-           for row in pixels]
-    lines = title + art + ["", "  YOUR SYSTEM. EVERY PIXEL.",
-        "  locked sources / Wayland / live images", "",
+def shapes(pixels):
+    """Two pixel rows per line, so every pixel is a square block of text."""
+    rows = list(pixels) + [" " * len(pixels[0])] * (len(pixels) % 2)
+    return ["".join(" ▄▀█"[2 * (top == "#") + (bottom == "#")] for top, bottom in zip(*pair))
+            for pair in zip(rows[::2], rows[1::2])]
+
+
+KEYS = [
         "  [1] system plan          [2] headless test",
         "  [3] Wayland playground   [4] emit ISO",
         "  [5] build VM            [6] boot VM",
@@ -72,9 +80,27 @@ def dashboard(width=80, color=False, pixels=None):
         "  [h] hardware report      [j] install journal",
         "  [i] imported configs    [q] leave", "",
         "  make run ARGS=--help    make test", ""]
+# A compilation buffer or a log cannot press keys: name the command instead.
+COMMANDS = [
+        "  make iso                        build the installer image",
+        "  make test                       regression and desktop tests",
+        "  make check                      validate sources and outputs",
+        "  make doctor                     tools, store and disk space",
+        "  make run ARGS=--vm              boot the desktop in a VM",
+        "  make run ARGS=--refresh-current ship this machine's desktop",
+        "  make run ARGS=--help            everything else", ""]
+
+
+def dashboard(width=80, color=False, pixels=None, keys=True):
+    width = max(1, width)
+    pixels = LOGO if pixels is None else pixels
+    title = ["", "XOS / 0.1.0", ""]
+    art = ["  " + row for row in shapes(pixels)]
+    lines = title + art + ["", "  YOUR SYSTEM. EVERY PIXEL.",
+        "  locked sources / Wayland / live images", "",] + (KEYS if keys else COMMANDS)
     clipped = [line[:width] for line in lines]
     if color:
-        return "\n".join((ACCENT if 3 <= i < 8 else MUTED if i == 10 else "")
+        return "\n".join((ACCENT if 3 <= i < 6 else MUTED if i == 8 else "")
                          + line + RESET for i, line in enumerate(clipped))
     return "\n".join(clipped)
 
@@ -83,7 +109,8 @@ def welcome(animate=True):
     caps = capabilities()
     width = shutil.get_terminal_size((80, 24)).columns
     if not caps.animation or not animate:
-        print(dashboard(width, caps.color))
+        interactive = sys.stdin.isatty() and sys.stdout.isatty() and not compilation_buffer()
+        print(dashboard(width, caps.color, keys=interactive), flush=True)
         return
     with terminal_session():
         for pixels in animation_frames():
