@@ -1,5 +1,4 @@
 import QtQuick
-import Quickshell
 import "SpectrumPolicy.js" as Policy
 
 // Optional analytic renderer. Each non-overlapping tile evaluates the same
@@ -99,7 +98,7 @@ Item {
             readonly property vector4d b13: root.packed13
             readonly property vector4d b14: root.packed14
             readonly property vector4d b15: root.packed15
-            fragmentShader: "file://" + Quickshell.shellPath("desktop/.generated/contour-25.frag.qsb").split("/").map(part => encodeURIComponent(part)).join("/")
+            fragmentShader: Qt.resolvedUrl(".generated/contour-25.frag.qsb")
             onStatusChanged: root.generation++
         }
     }

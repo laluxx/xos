@@ -12,7 +12,7 @@ function load(file, names) {
 }
 const plain = value => JSON.parse(JSON.stringify(value));
 const visual = load('theme/VisualTokens.js', ['reference','legacy','metrics','stateOpacity','preset','scale']);
-const ref = read('caelestia/config/AppearanceConfig.qml');
+const ref = read('tests/fixtures/caelestia/config/AppearanceConfig.qml');
 for (const [component, group] of [['Rounding','rounding'],['Spacing','spacing'],['Padding','padding'],['FontSize','font']]) {
     const block = ref.split(`component ${component}:`)[1].split('\n    }')[0];
     for (const match of block.matchAll(/property int (\w+): (\d+) \* scale/g)) {

@@ -14,6 +14,7 @@ import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
 
+import "../components/WallpaperSelection.js" as Selection
 import "../theme"
 
 // Lists the bundled wallpapers and the animated ones, and applies them. Emits
@@ -37,7 +38,11 @@ QtObject {
     property var animated: []
     property string currentWallpaper: ""
     property string currentMotion: ""
-    property bool scanning: false
+    property bool scanning: true
+    property bool wallpaperScanComplete: false
+    property bool animatedScanComplete: false
+    readonly property bool catalogued: root.wallpaperScanComplete && root.animatedScanComplete
+    property bool randomPending: false
 
     // What was picked: the video while one plays, else the picture. What a
     // profile keeps, and what the picker marks as applied.
@@ -124,12 +129,12 @@ QtObject {
     readonly property Process scanProcess: Process {
         command: [root.script, "list-wallpapers"]
         running: true
-        onExited: root.scanning = false
         stdout: StdioCollector {
             onStreamFinished: {
                 const list = root.parseJson(text)
                 if (Array.isArray(list))
                     root.wallpapers = list
+                root.finishScan("wallpapers")
             }
         }
     }
@@ -143,6 +148,7 @@ QtObject {
                 const list = root.parseJson(text)
                 if (Array.isArray(list))
                     root.animated = list
+                root.finishScan("animated")
             }
         }
     }
@@ -244,9 +250,41 @@ QtObject {
     }
 
     function scan(): void {
+        if (root.scanning)
+            return
         root.scanning = true
+        root.wallpaperScanComplete = false
+        root.animatedScanComplete = false
         root.scanProcess.running = true
         root.animatedProcess.running = true
+    }
+
+    function finishScan(kind: string): void {
+        if (kind === "wallpapers")
+            root.wallpaperScanComplete = true
+        else
+            root.animatedScanComplete = true
+        if (!root.catalogued)
+            return
+        root.scanning = false
+        if (root.randomPending) {
+            root.randomPending = false
+            root.randomWallpaper()
+        }
+    }
+
+    function randomWallpaper(): string {
+        if (!root.catalogued) {
+            root.randomPending = true
+            if (!root.scanning)
+                root.scan()
+            return ""
+        }
+        const entry = Selection.randomEntry(root.collection, root.chosen, Math.random())
+        if (!entry)
+            return ""
+        root.apply(entry.path)
+        return entry.path
     }
 
     // ── TRANSITIONS ─────────────────────────────────────────────────────────

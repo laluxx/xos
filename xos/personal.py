@@ -3,12 +3,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 
 from .config import ROOT
-from .inventory import allowed_file, SKIP_DIRS
+from .inventory import allowed_file, SKIP_DIRS, STATE_NAMES
 
-GROUPS = ('hypr', 'quickshell', 'kitty', 'emacs', 'fish', 'btop', 'cava', 'fuzzel',
+BUILT = ('.elc', '.eln', '.so', '.o', '.a', '.pyc', '.log', '.gz', 'gz', '.tar', '.zip', '~')
+PRIVATE = re.compile(r'(?i)(secret|credential|token|password|authinfo|cookie|private\.key)')
+GROUPS = ('hypr', 'quickshell', 'kitty', 'emacs', 'btop', 'cava', 'fuzzel',
           'mpv', 'yazi', 'gtk-3.0', 'gtk-4.0', 'qt6ct', 'fontconfig', 'dolphinrc',
           'mimeapps.list', 'starship.toml', 'fastfetch', 'user-dirs.dirs', 'user-dirs.locale', 'pokeget')
 PREFERENCES = ('settings.json', 'state.json', 'dynamic-colors.json', 'keys.tsv',
@@ -24,11 +27,16 @@ def source_file(relative):
         return True
     if relative.name in {'MotionTokens.js', 'VisualTokens.js'}:
         return True
-    # Installed editor packages are pinned source inputs, not an ELPA cache.
-    # Recompile against the image's Emacs; never carry host .elc/.eln/.so files.
-    if relative.parts[:3] == ('.config', 'emacs', 'elpa'):
-        return (relative.suffix in {'.el', '.info', '.texi', '.svg', '.png', '.txt', '.md'}
-                or relative.suffix == '' or relative.name in {'COPYING', 'LICENSE'}) and 'archives' not in relative.parts
+    # Editor packages and the user's own modes are kept whole (helpers, data,
+    # images), not just their Lisp. The image recompiles them with its own Emacs:
+    # never carry host bytecode or binaries, download indexes, keyrings or archives.
+    if relative.parts[:3] in {('.config', 'emacs', 'elpa'), ('.config', 'emacs', 'lisp')}:
+        if (set(relative.parts) & {'archives', 'gnupg'} or relative.name.startswith('#')
+                or relative.name.endswith(BUILT)):
+            return False
+        return (relative.parts[2] == 'elpa' or allowed_file(relative)
+                or not relative.name.startswith('.') and not PRIVATE.search(relative.name)
+                and relative.name not in STATE_NAMES)
     return allowed_file(relative)
 
 
@@ -97,6 +105,33 @@ def capture(root=ROOT, home=None, system=Path('/')):
     (root/'personal.json').write_text(json.dumps(record, indent=2)+'\n')
     print(f'XOS / captured {len(records)} current desktop source/preference files; imports preserved')
     return record
+
+
+def refresh(root=ROOT):
+    """Recapture this desktop. Local snapshot edits are never discarded."""
+    import tempfile
+    errors = verify(root)
+    if errors:
+        raise ValueError(f'The snapshot has {len(errors)} local edits; keep or commit them first: {errors[0]}')
+    with tempfile.TemporaryDirectory(prefix='.personal-', dir=root) as temporary:
+        staged = Path(temporary)
+        capture(staged)
+        # Pinned upstream artwork, licenses and fonts are not part of the live
+        # home capture. Keep them, with their original provenance.
+        record = json.loads((staged/'personal.json').read_text())
+        captured = {item['path'] for item in record['files']}
+        for item in json.loads((root/'personal.json').read_text())['files']:
+            if (item['path'] in captured or item.get('status') == 'deleted'
+                    or not item['path'].startswith(('personal/upstream/', 'personal/home/.local/share/fonts/'))):
+                continue
+            (staged/item['path']).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(root/item['path'], staged/item['path'])
+            record['files'].append(item)
+        (staged/'personal.json').write_text(json.dumps(record, indent=2)+'\n')
+        # Capture completed: only now replace the previous snapshot.
+        (root/'personal').rename(staged/'previous')
+        (staged/'personal').rename(root/'personal')
+        os.replace(staged/'personal.json', root/'personal.json')
 
 
 def seed(source, home):
@@ -188,14 +223,16 @@ end)
         stream.write('\nsingleton XosInstallService 1.0 services/XosInstallService.qml\n')
     island=shell/'bar/widgets/DynamicIsland.qml'
     text=island.read_text()
-    text=text.replace('readonly property var panelSizes: ({','readonly property var panelSizes: ({\n        install: { width: 660, height: 500 },')
+    text=text.replace('readonly property var panelSizes: ({','readonly property var panelSizes: ({\n        install: { width: 700, height: 470 },')
     text=text.replace('readonly property var panelComponents: ({','readonly property var panelComponents: ({\n        install: installPanel,')
     text=text.replace('width: ModuleService.restWidth, height: Theme.capsuleHeight',
-                      'width: XosInstallService.active ? 190 : ModuleService.restWidth, height: Theme.capsuleHeight')
+                      'width: XosInstallService.active ? (XosInstallService.installing ? 420 : 190) : ModuleService.restWidth, height: Theme.capsuleHeight')
     text=text.replace('IslandRest {}','''Item {
             IslandRest { anchors.fill: parent; visible: !XosInstallService.active }
             InstallGlance { anchors.fill: parent; visible: XosInstallService.active; onRequested: root.open("install") }
         }''')
+    if text.count('install: installPanel') != 1 or 'visible: XosInstallService.active' not in text or 'install: { width' not in text:
+        raise ValueError('The captured island changed shape; update the installer integration')
     offset=text.rfind('}')
     text=text[:offset]+'''
     Component { id: installPanel; InstallPanel { onClosed: root.close() } }

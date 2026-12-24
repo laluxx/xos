@@ -40,6 +40,28 @@ def audit(root, inventory, strict=False):
             errors.append(f'missing Cycle {entry["introduced"]} file: {name}')
         elif delta.digest(path) != entry['sha256'] or delta.mode(path) != entry['mode']:
             drift.append(f'local content/mode differs: {name}')
+    retired = inventory.get('retired', [])
+    if not isinstance(retired, list):
+        errors.append('retired inventory must be a list')
+        retired = []
+    for entry in retired:
+        if not isinstance(entry, dict) or not isinstance(entry.get('path'), str):
+            errors.append('invalid retired inventory entry')
+            continue
+        name = entry['path']
+        if name in seen:
+            errors.append(f'duplicate inventory path: {name}')
+            continue
+        seen.add(name)
+        if not isinstance(entry.get('reason'), str) or not entry['reason'].strip():
+            errors.append(f'retired inventory path needs a reason: {name}')
+        try:
+            path = delta.checked_path(root, name)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        if path.exists():
+            errors.append(f'retired inventory path is present: {name}')
     for source in active_sources(root):
         text = source.read_text(encoding='utf-8')
         for match in list(IMPORT.finditer(text)) + list(LOADER.finditer(text)):
@@ -80,6 +102,8 @@ def main():
     try:
         inventory = json.loads((args.root / INVENTORY).read_text())
         errors, drift = audit(args.root, inventory, args.strict)
+        retired = inventory.get('retired', [])
+        retired_count = len(retired) if isinstance(retired, list) else 0
         for issue in errors:
             print(f'FAIL  {issue}', file=sys.stderr)
         if not args.strict:
@@ -87,8 +111,8 @@ def main():
                 print(f'WARN  {issue}')
         print(f'Configuration root: {args.root.resolve()}')
         if errors:
-            print(f'Repair missing prior-cycle files before starting or reloading the shell. See docs/CYCLE-{inventory["cycle"]}.md.', file=sys.stderr)
-        print(f'QML preflight: {len(inventory["files"])} cumulative paths; {len(errors)} errors; {len(drift)} local changes')
+            print(f'Fix inventory preflight failures before starting or reloading the shell. See docs/CYCLE-{inventory["cycle"]}.md.', file=sys.stderr)
+        print(f'QML preflight: {len(inventory["files"]) + retired_count} cumulative paths; {len(errors)} errors; {len(drift)} local changes')
         return bool(errors)
     except (OSError, ValueError, KeyError) as exc:
         print(f'FAIL  {exc}', file=sys.stderr)

@@ -62,9 +62,9 @@ test('filter cycling excludes disabled clipboard and chords are composition-safe
     assert.equal(u.chord({modifiers:8,key:78},qt,true),'');
     assert.equal(u.chord({modifiers:12,key:83},qt,false),'');
 });
-test('workspace actions resolve to existing service and universal remains an explicit mode',()=>{
+test('workspace actions resolve to existing service and universal accepts plain and explicit queries',()=>{
     const service=read('services/LauncherService.qml'), panel=read('bar/island/LauncherPanel.qml');
-    assert.match(service,/case "universal":\s*return root.universal\(raw\)/);
+    assert.match(service,/case "universal": \{[\s\S]*?root.universal\(raw\)/);
     assert.match(service,/HyprlandService.focus\(id\)/);
     assert.match(service,/SettingsService.clipboardHistory[\s]*\? root.clipboard/);
     assert.match(panel,/root\.chooseSource\(Universal\.cycle/);
@@ -76,6 +76,6 @@ test('workspace actions resolve to existing service and universal remains an exp
 test('universal mode has a local and conflict-aware global entry point',()=>{
     const c=load('components/LauncherContext.js');
     assert.equal(c.modeChord({key:85,modifiers:8},{Key_U:85,AltModifier:8},false),'universal');
-    assert.match(read('scripts/extended_bindings.py'),/'U': \('search', 'universal'\)/);
+    assert.match(read('scripts/extended_bindings.py'),/'U': \('open', 'screentime'\)/);
     assert.match(read('components/ShortcutActions.js'),/search-universal/);
 });

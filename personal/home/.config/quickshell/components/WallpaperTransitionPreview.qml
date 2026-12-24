@@ -13,9 +13,10 @@ import Quickshell.Widgets
 
 import "../theme"
 import "../services"
+import "WallpaperPreviewState.js" as PreviewState
 
 // A looping miniature of an awww transition between the current wallpaper
-// and the next one, alternating direction so the loop never cuts.
+// and the next one. It starts fully revealed and swaps underlays at zero.
 //
 // The incoming picture fills a Shape (`fillItem`) whose outline is the
 // revealed region at `progress`. Wipe angle and wave shape approximate
@@ -31,7 +32,8 @@ Item {
 
     // "random" cycles through these, one per pass.
     readonly property var pool: ["fade", "wipe", "wave", "circle", "outer"]
-    property int pass: 0
+    readonly property var initialState: PreviewState.initial()
+    property int pass: initialState.pass
     readonly property string drawn: root.effect === "random"
         ? root.pool[root.pass % root.pool.length] : root.effect
 
@@ -45,8 +47,15 @@ Item {
     }
 
     // Index of the picture underneath this pass.
-    property int showing: 0
-    property real progress: 0
+    property int showing: initialState.showing
+    property real progress: initialState.progress
+
+    function advance(): void {
+        const next = PreviewState.advance(root.showing, root.pass)
+        root.showing = next.showing
+        root.progress = next.progress
+        root.pass = next.pass
+    }
 
     readonly property real reach: Math.hypot(root.width, root.height) / 2
 
@@ -182,13 +191,14 @@ Item {
         }
     }
 
-    // Hold, transition, hold, then swap roles. The swap is invisible, so the
-    // loop is seamless.
+    // Start at 100%. Before each transition, swap the underlay and reset the
+    // reveal; both endpoints then show the same image, so the loop is seamless.
     SequentialAnimation {
         running: root.visible
         loops: Animation.Infinite
 
         PauseAnimation { duration: 700 }
+        ScriptAction { script: root.advance() }
         NumberAnimation {
             target: root
             property: "progress"
@@ -198,12 +208,5 @@ Item {
             easing.type: Easing.Linear
         }
         PauseAnimation { duration: 700 }
-        ScriptAction {
-            script: {
-                root.showing = 1 - root.showing
-                root.progress = 0
-                root.pass += 1
-            }
-        }
     }
 }

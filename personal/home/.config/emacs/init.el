@@ -1345,6 +1345,11 @@ Returns the updated value."
                 (apply orig-fun args))))
 
 
+(with-eval-after-load 'dired-x
+  (setq dired-omit-files
+        (concat dired-omit-files "\\|\\.d\\'")))
+
+
 ;; TODO FIXME
 ;; (defun my/dired-disable-omit-in-obj ()
 ;;   "Disable `dired-omit-mode' in any directory under one literally named \"obj\"."
@@ -2338,6 +2343,13 @@ Then call appropriate consult function."
 
 
 ;;; Compilation
+
+;; MORE IS.. MORE :)
+(setq compilation-buffer-name-function
+      (lambda (mode)
+        (generate-new-buffer-name (concat "*" (downcase mode) "*"))))
+
+
 
 (setq compilation-scroll-output t)
 (setq compilation-ask-about-save nil)

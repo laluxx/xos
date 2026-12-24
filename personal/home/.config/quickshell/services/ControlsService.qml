@@ -43,6 +43,8 @@ Singleton {
     //   detail  subtitle in the launcher's `>` mode; also searched
     //   panel   island panel it opens, or "" for the settings window
     readonly property var doors: [
+        { id: "assistant", icon: "󰭹", label: Tr.t("Ask GPT"),
+          detail: Tr.t("Talk to GPT 6.1 Sol and get useful next steps"), panel: "assistant" },
         { id: "command", icon: "󰆍", label: Tr.t("Shell command"),
           detail: Tr.t("Run a shell command and view output"), panel: "command" },
         { id: "stats",      icon: "󰕬", label: Tr.t("System statistics"),

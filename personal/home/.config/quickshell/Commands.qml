@@ -352,13 +352,21 @@ Scope {
     IpcHandler {
         target: "files"
         function pick(ticket: string, mode: string, path: string): string {
-            if (LockService.locked || !root.island || !IslandFilesService.begin(ticket, mode, path)) return root.fail("Picker unavailable or invalid request")
-            root.island.open("files")
+            if (LockService.locked || !root.island || !root.island.active || !IslandFilesService.begin(ticket, mode, path)) return root.fail("Picker unavailable or invalid request")
+            const alreadyOpen = root.island.state.openPanel === "files"
+            if (!root.island.navigate("files", "open", {}) && !alreadyOpen) {
+                IslandFilesService.cancel(); IslandFilesService.acknowledge(ticket)
+                return root.fail("Picker could not be displayed")
+            }
+            root.island.focusPanelEntry()
             return root.ok({ticket:ticket, state:"pending"})
         }
         function result(ticket: string): string {
             if (LockService.locked) return root.fail("Session locked")
             return root.ok(IslandFilesService.status(ticket))
+        }
+        function acknowledge(ticket: string): string {
+            return IslandFilesService.acknowledge(ticket) ? root.ok({state:"acknowledged"}) : root.fail("No completed request")
         }
         function cancel(ticket: string): string {
             if (LockService.locked || ticket !== IslandFilesService.ticket || !IslandFilesService.picking) return root.fail("No matching pending request")
@@ -373,7 +381,7 @@ Scope {
     IpcHandler {
         target: "panel"
 
-        readonly property var names: ["terminal", "files", "changelog", "motionInspector", "pomodoro", "command", "launcher", "controls", "overview", "appearance", "palette",
+        readonly property var names: ["assistant", "terminal", "files", "changelog", "motionInspector", "pomodoro", "command", "launcher", "controls", "overview", "appearance", "palette",
             "stats", "session", "pet", "games", "notes", "board", "keys", "packages",
             "machines", "servers", "screentime", "camera", "player", "wifi", "bluetooth", "sound", "microphone", "brightness", "nightlight", "power", "record"]
 
@@ -409,7 +417,7 @@ Scope {
         }
 
         function apps(): string {
-            root.island?.toggleApps()
+            root.island?.openLauncherMode("apps")
             if (LockService.locked) return root.fail("Launcher unavailable while locked")
             if (!root.island)
                 return root.fail("no live island")
@@ -420,15 +428,30 @@ Scope {
         // Dedicated opening action for Super+X. Unlike the dock's toggle,
         // repeated invocation cannot accidentally close an already open launcher.
         function launch(): string {
-            if (LockService.locked || !root.island || !root.island.openLauncherMode("apps"))
+            if (LockService.locked || !root.island || !root.island.openDefaultLauncher())
                 return root.fail("Launcher unavailable")
-            return root.ok({panel: "launcher", mode: "apps"})
+            return root.ok({panel: "launcher", mode: LauncherService.modeFor(LauncherService.query).id})
+        }
+
+        function palette(text: string): string {
+            if (LockService.locked || !root.island || text.length > 512 || !root.island.openLauncherMode("universal"))
+                return root.fail("Palette unavailable or query too long")
+            LauncherService.query = LauncherService.queryForMode("universal") + text
+            const rows = LauncherService.results
+            const first = rows[0]
+            return root.ok({panel:"launcher", count:rows.length,
+                first: first && ["action", "toggle", "setting", "mode", "panel"].includes(first.kind) && first.id !== "now-playing" ? {kind:first.kind, id:first.id} : null})
         }
 
         function search(mode: string): string {
             if (LockService.locked || !root.island) return root.fail("Launcher unavailable")
             if (!root.island.openLauncherMode(mode)) return root.fail("Launcher mode unavailable")
             return root.ok({panel: "launcher", mode: mode})
+        }
+
+        function mediaAction(action: string): string {
+            if (LockService.locked || !MediaService.action(action)) return root.fail("Media action unavailable")
+            return root.ok({action:action})
         }
 
         function state(): string {

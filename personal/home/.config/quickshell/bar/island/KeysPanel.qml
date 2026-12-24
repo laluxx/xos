@@ -40,7 +40,7 @@ ColumnLayout {
     function toggleHelp(): void {
         root.selection = { id: root.selection.id, armed: 0 }
         root.helpOpen = !root.helpOpen
-        field.forceActiveFocus()
+        root.forceSearchFocus()
     }
     function handleHelp(event: var): void {
         const result = Keymap.match(Keymap.layout("help"), event, Qt)
@@ -65,7 +65,10 @@ ColumnLayout {
         HyprlandService.loadBinds()
         if (root.visible) field.forceActiveFocus()
     }
-    function forceSearchFocus(): void { field.forceActiveFocus() }
+    function forceSearchFocus(): void {
+        if (root.helpOpen && keyGuide.item) keyGuide.item.focusGuide()
+        else field.forceActiveFocus()
+    }
     function clearSearch(): void { field.clear(); root.reset() }
     function reset(): void {
         root.selection = { id: Actions.select(root.entries, "", true), armed: 0 }
@@ -149,6 +152,10 @@ ColumnLayout {
             onTextChanged: if (list) root.reset()
             readOnly: root.helpOpen
             Keys.priority: Keys.BeforeItem
+            Keys.onShortcutOverride: event => {
+                const rows = root.helpOpen ? Keymap.layout("help") : root.keyRows
+                if (Keymap.match(rows, event, Qt, field.inputMethodComposing)) event.accepted = true
+            }
             Keys.onPressed: event => {
                 if (field.inputMethodComposing) return
                 if (root.helpOpen) { root.handleHelp(event); return }
@@ -237,6 +244,7 @@ ColumnLayout {
             onLoaded: {
                 item.rows = Qt.binding(() => Keymap.guideRows(root.keyRows))
                 item.dismissed.connect(root.toggleHelp)
+                item.focusGuide()
             }
         }
 

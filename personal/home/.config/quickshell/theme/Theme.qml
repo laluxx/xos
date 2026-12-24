@@ -9,6 +9,7 @@
 
 pragma Singleton
 
+import "../components/LauncherVisual.js" as LauncherVisual
 import QtQuick
 import Quickshell
 
@@ -227,6 +228,34 @@ QtObject {
     property color green: "#32d74b"
     property color yellow: "#ffd60a"
     property color blue: "#0a84ff"
+
+    // Semantic search colours, contrast-adjusted against the actual island
+    // ground. Shared by the search capsule, result rows and inspector.
+    // A black launcher is safe only when the active palette has light ink.
+    readonly property bool launcherOled: SettingsService.launcherOled && LauncherVisual.luminance(root.text) >= .55 && LauncherVisual.luminance(root.textMuted) >= .18
+    readonly property bool islandHeaderTiles: SettingsService.islandHeaderTiles
+    readonly property color launcherGround: root.launcherOled ? "#000000" : root.islandGround
+    readonly property color launcherField: root.launcherOled ? "#111111" : root.surfaceHover
+    // A neutral launcher is independent of wallpaper and artwork accents.
+    readonly property color launcherText: root.launcherOled ? "#f2f2f2" : root.text
+    readonly property color launcherMuted: root.launcherOled ? "#a0a0a0" : root.textMuted
+    readonly property color launcherNeutralInk: {
+        const ink = LauncherVisual.neutral(root.launcherGround)
+        return Qt.rgba(ink.r, ink.g, ink.b, 1)
+    }
+    function launcherResultInk(kind: string, id: string, source: string): color {
+        const base = SettingsService.launcherSemanticColors ? root.launcherInk(kind, id, source) : root.launcherNeutralInk
+        const ink = LauncherVisual.ink(base, root.launcherGround, root.launcherText)
+        return Qt.rgba(ink.r, ink.g, ink.b, 1)
+    }
+    function launcherInk(kind: string, id: string, source: string): color {
+        const role = LauncherVisual.role(kind, id, source)
+        const base = ({green:root.green, amber:root.yellow, blue:root.blue,
+            violet:Qt.rgba(.69,.53,.98,1), teal:Qt.rgba(.24,.76,.69,1),
+            media:Qt.rgba(.98,.48,.69,1), accent:root.accent})[role]
+        const ink = LauncherVisual.ink(base, root.islandGround, root.text)
+        return Qt.rgba(ink.r, ink.g, ink.b, 1)
+    }
 
     // Status indicators are fixed: a wallpaper-derived accent must not change
     // what a battery ring means.

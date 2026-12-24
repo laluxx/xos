@@ -27,7 +27,7 @@ function qualifier(query, modes, enabled) {
 
 // The legacy action prefix was changed by the user from > to /. Keep the
 // primary configured prefix authoritative, including another mode claiming /.
-function modeFor(query, modes, legacyActions, legacyFilters) {
+function modeFor(query, modes, legacyActions, legacyFilters, globalDefault = false) {
     if (qualifier(query, modes, legacyFilters))
         return modes[modes.length - 1];
     for (const mode of modes) {
@@ -39,13 +39,17 @@ function modeFor(query, modes, legacyActions, legacyFilters) {
         if (desk)
             return desk;
     }
+    if (globalDefault) {
+        const universal = modes.find(mode => mode.id === "universal");
+        if (universal) return Object.assign({}, universal, {prefix:""});
+    }
     return modes[modes.length - 1];
 }
 
-function termFor(query, modes, legacyActions, legacyFilters) {
+function termFor(query, modes, legacyActions, legacyFilters, globalDefault = false) {
     if (qualifier(query, modes, legacyFilters))
         return query.slice(3).trim();
-    const mode = modeFor(query, modes, legacyActions, legacyFilters);
+    const mode = modeFor(query, modes, legacyActions, legacyFilters, globalDefault);
     return query.slice(mode.prefix.length).trim();
 }
 

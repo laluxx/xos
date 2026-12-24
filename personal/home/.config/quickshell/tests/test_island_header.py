@@ -37,6 +37,8 @@ QtObject {
     property string fontFamily: "sans-serif"
     property int fontSizeLarge: 18
     property int fontSizeSmall: 12
+    property bool islandHeaderTiles: false
+    property int radiusSmall: 8
     property color accent: "blue"
     property color text: "white"
     property color textMuted: "grey"
@@ -71,6 +73,7 @@ Item {
         width: 760
         height: implicitHeight
         title: "Choose a file or folder"
+        icon: "F"
         subtitle: "A subtitle"
         canGoBack: true
         actions: [

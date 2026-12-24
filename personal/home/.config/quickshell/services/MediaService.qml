@@ -14,6 +14,7 @@ import Quickshell
 import Quickshell.Services.Mpris
 
 import "."
+import "../components/MediaInteraction.js" as Interaction
 
 // Picks one MPRIS player and exposes it flatly: the one that is playing,
 // otherwise the first controllable one, so a paused track stays on the island.
@@ -66,6 +67,8 @@ Singleton {
     readonly property string spotifyArtUrl: root.spotify?.trackTitle
         ? (root.spotify.trackArtUrl ?? "") : ""
 
+    readonly property string trackKey: root.available ? JSON.stringify([root.active.dbusName ?? "", root.title, root.artist, root.album, root.artUrl, root.length]) : ""
+
     readonly property bool canNext: root.available && root.active.canGoNext
     readonly property bool canPrevious: root.available && root.active.canGoPrevious
     readonly property bool canToggle: root.available && root.active.canTogglePlaying
@@ -75,9 +78,12 @@ Singleton {
     // A browser stream reports a length of days or none: neither is a length.
     readonly property real length: {
         const reported = root.available ? (root.active.length ?? 0) : 0
-        return reported > 0 && reported < 86400 ? reported : 0
+        return Number.isFinite(reported) && reported > 0 && reported < 86400 ? reported : 0
     }
-    readonly property real position: root.available ? (root.active.position ?? 0) : 0
+    readonly property real position: {
+        const reported = root.available ? (root.active.position ?? 0) : 0
+        return Number.isFinite(reported) ? Math.max(0, reported) : 0
+    }
     readonly property bool seekable: root.length > 0
     readonly property real progress: root.seekable
         ? Math.max(0, Math.min(1, root.position / root.length))
@@ -100,6 +106,7 @@ Singleton {
 
     function subscribe(): void {
         root.watchers += 1
+        if (root.watchers === 1 && root.available) root.active.positionChanged()
     }
 
     function release(): void {
@@ -118,9 +125,29 @@ Singleton {
 
     // `fraction` of the track's length.
     function seek(fraction: real): void {
-        if (!root.canSeek)
+        if (!root.canSeek || !Number.isFinite(fraction))
             return
         root.active.position = Math.max(0, Math.min(1, fraction)) * root.length
+    }
+
+    function seekBy(seconds: real): void {
+        const target = Interaction.seekTarget(root.position, root.length, seconds)
+        if (target !== null) root.seek(target)
+    }
+
+    function cyclePlayer(direction: int): void {
+        const index = Interaction.nextIndex(root.players.length, root.players.indexOf(root.active), direction)
+        if (index >= 0) root.choose(root.players[index])
+    }
+
+    function action(id: string): bool {
+        if (id === "media-play-pause" && root.canToggle) root.toggle()
+        else if (id === "media-next-track" && root.canNext) root.next()
+        else if (id === "media-previous-track" && root.canPrevious) root.previous()
+        else if (id === "media-seek-forward" && root.canSeek) root.seekBy(Math.max(1, Math.min(30, SettingsService.mediaPanelSeekStep)))
+        else if (id === "media-seek-back" && root.canSeek) root.seekBy(-Math.max(1, Math.min(30, SettingsService.mediaPanelSeekStep)))
+        else return false
+        return true
     }
 
     function previous(): void {

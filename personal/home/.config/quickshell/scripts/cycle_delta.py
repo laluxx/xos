@@ -23,7 +23,7 @@ def digest(path):
 
 def safe_path(name):
     path = PurePosixPath(name)
-    if not path.parts or path.is_absolute() or '..' in path.parts or str(path) != name or '\\' in name or path.parts[0] == 'caelestia':
+    if not path.parts or path.is_absolute() or '..' in path.parts or str(path) != name or '\\' in name or path.parts[0] in ('caelestia', 'caelestia.tar.gz'):
         raise ValueError(f'unsafe release path: {name}')
     return path
 

@@ -123,7 +123,9 @@ function scheduleFallback(scope, qt) {
     if (!scope.keyboardAllowed || !scope.activeFocus || !scope.contentRoot) return;
     qt.callLater(() => {
         if (!scope || ticket !== scope.generation || !scope.keyboardAllowed || !scope.activeFocus || !scope.contentRoot) return;
-        if (!scope.contentRoot.activeFocus && !hasFocusedChild(scope.contentRoot))
-            scope.contentRoot.forceActiveFocus();
+        if (!hasFocusedChild(scope.contentRoot)) {
+            if (typeof scope.contentRoot.focusEntry === "function") scope.contentRoot.focusEntry();
+            else if (!scope.contentRoot.activeFocus) scope.contentRoot.forceActiveFocus();
+        }
     });
 }

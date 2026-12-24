@@ -18,6 +18,7 @@ Item {
 
         Item {
             id: body
+            function focusEntry(): void { editor.forceActiveFocus(Qt.ShortcutFocusReason) }
             anchors.fill: parent
             Rectangle {
                 id: first
@@ -83,6 +84,19 @@ Item {
             scope.keyboardAllowed = false
             verify(!Spatial.focusStep(scope, "right", Qt))
             verify(first.activeFocus)
+        }
+
+        function test_entryFocusAfterScopeAcquiresFocus() {
+            body.forceActiveFocus()
+            Spatial.scheduleFallback(scope, Qt)
+            tryCompare(editor, "activeFocus", true)
+            keyClick(Qt.Key_Q)
+            keyClick(Qt.Key_U)
+            keyClick(Qt.Key_E)
+            keyClick(Qt.Key_R)
+            keyClick(Qt.Key_Y)
+            compare(editor.text.toLowerCase(), "query")
+            editor.text = ""
         }
 
         function test_deferredFallbackPreservesFocus() {

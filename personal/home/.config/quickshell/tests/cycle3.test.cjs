@@ -12,7 +12,7 @@ function load(file, names) {
 }
 const plain = value => JSON.parse(JSON.stringify(value));
 const m = load('theme/MotionTokens.js', ['curves','durations','roles','spline','milliseconds']);
-const reference = read('caelestia/config/AppearanceConfig.qml');
+const reference = read('tests/fixtures/caelestia/config/AppearanceConfig.qml');
 for (const match of reference.matchAll(/property list<real> (\w+): (\[[^\n]+\])/g)) {
     test(`Caelestia spline ${match[1]} is exact`, () => {
         assert.equal(plain(m.curves[match[1]]).length % 6, 0);

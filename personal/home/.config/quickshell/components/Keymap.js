@@ -24,7 +24,9 @@ function layout(scope, state = {}) {
         bind("down", "Down", "", "Scroll down", "Navigation", true),
         bind("up", "Up", "", "Scroll up", "Navigation", true),
         bind("page-down", "PageDown", "", "Next page", "Navigation", true),
-        bind("page-up", "PageUp", "", "Previous page", "Navigation", true)];
+        bind("page-down", "V", "C", "Next page", "Navigation", true),
+        bind("page-up", "PageUp", "", "Previous page", "Navigation", true),
+        bind("page-up", "V", "M", "Previous page", "Navigation", true)];
     const rows = common(!["keys", "settings-search"].includes(scope));
     if (scope === "settings-search" || scope === "settings") {
         const activation = rows.find(row => row.id === "activate");
@@ -33,6 +35,16 @@ function layout(scope, state = {}) {
     }
     if (scope === "launcher") {
         rows.push(bind("refine", "L", "C", "Select search text", "Navigation"),
+            bind("files", "E", "C", "Open Files workspace", "Actions"),
+            bind("global", "Space", "C", "Search all sources", "Search"),
+            bind("annotation", "X", "M", "Open screen annotation", "Actions", false, "directAnnotation"),
+            bind("clear-query", "U", "C", "Clear current search", "Search"),
+            bind("first-result", "Home", "C", "First result", "Navigation"),
+            bind("last-result", "End", "C", "Last result", "Navigation"),
+            bind("page-up", "PageUp", "", "Previous page", "Navigation", true),
+            bind("page-down", "PageDown", "", "Next page", "Navigation", true),
+            bind("terminal", "T", "C", "Open Terminal workspace", "Actions"),
+            bind("keys", "J", "C", "Open keyboard workspace", "Actions"),
             bind("context", "Period", "C", "Contextual actions", "Actions", false, "context"),
             bind("preview", "I", "M", "Toggle result preview", "Actions", false, "preview"),
             bind("pin", "O", "C", "Pin / unpin application", "Actions", false, "pin"),
@@ -104,4 +116,13 @@ function guideRows(rows) {
         output.push(row);
     }
     return output;
+}
+
+// The help guide is a read-only list: skip group headings and clamp at both ends.
+function guideStep(rows, current, delta) {
+    if (!rows.length || !delta) return current;
+    const step = delta > 0 ? 1 : -1;
+    let index = current < 0 ? (step > 0 ? 0 : rows.length - 1) : current + step;
+    while (index >= 0 && index < rows.length && rows[index].heading) index += step;
+    return index >= 0 && index < rows.length ? index : current;
 }

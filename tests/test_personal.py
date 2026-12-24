@@ -29,6 +29,14 @@ class PersonalProfileTests(unittest.TestCase):
                 '.config/emacs/elpa/demo-1.0/epdfinfo': '\x7fELFcompiled host helper',
                 '.config/emacs/elpa/demo-1.0/build/CMakeCache.txt': 'generated build cache',
                 '.config/emacs/elpa/demo-1.0/data/stdlib-changes': 'package metadata',
+                '.config/emacs/elpa/demo-1.0/helper.py': 'print(1)',
+                '.config/emacs/elpa/demo-1.0/spinner.gif': 'GIF89a',
+                '.config/emacs/elpa/gnupg/pubring.kbx': 'keyring',
+                '.config/emacs/lisp/game/puzzles/01.non': 'width 5',
+                '.config/emacs/lisp/server/live-server': '#!/usr/bin/env node',
+                '.config/emacs/lisp/server/old.tar.gz': 'archive',
+                '.config/emacs/lisp/server/token.txt': 'never copy',
+                '.config/emacs/history': 'private history',
                 '.bashrc': 'alias ll="ls -l"\n',
                 '.config/pokeget/banlist': 'Chewtle\nKubfu\n',
                 '.config/pokeget/last-name': 'private session activity',
@@ -48,6 +56,12 @@ class PersonalProfileTests(unittest.TestCase):
             self.assertIn('personal/home/.config/emacs/elpa/demo-1.0/demo.el', captured)
             self.assertIn('personal/home/.config/quickshell/theme/MotionTokens.js', captured)
             self.assertIn('personal/home/.config/emacs/elpa/demo-1.0/data/stdlib-changes', captured)
+            emacs='personal/home/.config/emacs/'
+            for name in ('elpa/demo-1.0/helper.py','elpa/demo-1.0/spinner.gif',
+                         'lisp/game/puzzles/01.non','lisp/server/live-server'):
+                self.assertIn(emacs+name,captured)
+            for name in ('elpa/gnupg/pubring.kbx','lisp/server/old.tar.gz','lisp/server/token.txt','history'):
+                self.assertNotIn(emacs+name,captured)
             self.assertIn('personal/home/.bashrc',captured)
             self.assertIn('personal/home/.config/user-dirs.dirs',captured)
             self.assertIn('personal/home/.config/user-dirs.locale',captured)
@@ -91,7 +105,7 @@ class PersonalProfileTests(unittest.TestCase):
                 subprocess.run([str(helper)],env=dict(os.environ,HOME=str(home)),capture_output=True,check=True)
             self.assertEqual((home/'.config/pokeget/banlist').read_text().splitlines().count('XosFixture'),1)
             settings=json.loads((home/'.local/state/quickshell/settings.json').read_text())
-            self.assertEqual(settings['barStyle'], 'bezel')
+            self.assertEqual(settings['barStyle'], 'grouped')
             self.assertEqual(settings, json.loads((ROOT/'personal/home/.local/state/quickshell/settings.json').read_text()))
             startup=(home/'.config/hypr/modules/autostart.lua').read_text()
             self.assertIn('quickshell', startup)
@@ -112,10 +126,39 @@ class PersonalProfileTests(unittest.TestCase):
             self.assertTrue('hl.plugin.load("/nix/store/fixture-cursor.so")' in compositor,
                             'Pinned compositor plugin must load before its settings modules')
 
+    def test_refresh_replaces_a_clean_snapshot_and_refuses_local_edits(self):
+        from xos import personal
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            def capture(target,**_):
+                (target/'personal').mkdir(); (target/'personal/value').write_text('new')
+                (target/'personal.json').write_text(json.dumps({'files':[{'path':'personal/value'}]}))
+            (root/'personal/upstream').mkdir(parents=True); (root/'personal/value').write_text('old')
+            (root/'personal/upstream/LICENSE').write_text('old')
+            import hashlib
+            digest=hashlib.sha256(b'old').hexdigest()
+            (root/'personal.json').write_text(json.dumps({'files':[{'path':path,'sha256':digest}
+                                              for path in ('personal/value','personal/upstream/LICENSE')]}))
+            from unittest.mock import patch
+            with patch.object(personal,'capture',capture):
+                personal.refresh(root)
+                self.assertEqual((root/'personal/value').read_text(),'new')
+                self.assertEqual((root/'personal/upstream/LICENSE').read_text(),'old')
+                self.assertEqual(len(json.loads((root/'personal.json').read_text())['files']),2)
+                (root/'personal.json').write_text(json.dumps({'files':[{'path':'personal/value','sha256':digest}]}))
+                with self.assertRaises(ValueError): personal.refresh(root)
+                self.assertEqual((root/'personal/value').read_text(),'new')
+
+    def test_captured_desktop_is_the_current_grouped_setup(self):
+        settings=json.loads((ROOT/'personal/home/.local/state/quickshell/settings.json').read_text())
+        self.assertEqual((settings['barStyle'],settings['barHeight'],settings['dockEdge'],settings['workspaceStyle']),
+                         ('grouped',32,'bottom','dots'))
+        self.assertTrue({'network','bluetooth','volume','battery'} <= {m for m in settings['barRight'] if isinstance(m,str)})
+
     def test_default_profile_has_current_desktop_not_the_starter(self):
         catalogue=json.loads((ROOT/'profiles.json').read_text())
-        self.assertEqual(catalogue['default'], 'personal')
-        profile=next(p['manifest'] for p in catalogue['profiles'] if p['id']=='personal')
+        self.assertEqual(catalogue['default'], 'pixel')
+        profile=next(p['manifest'] for p in catalogue['profiles'] if p['id']=='pixel')
         self.assertIn('personal', profile['services'])
         executables={p['nix'] for p in profile['packages']}
         self.assertTrue({'bashInteractive','networkmanager','coreutils','gnugrep','gnused'} <= executables,

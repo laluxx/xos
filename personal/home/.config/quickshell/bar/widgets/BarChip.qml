@@ -12,6 +12,7 @@ import QtQuick
 import Quickshell
 import "../../theme"
 import "../../services"
+import "../../components"
 import "../modules"
 
 // One item on the bar. A module is drawn by `ChipFace` (symbol or ring, with
@@ -111,7 +112,7 @@ Item {
 
     Text {
         anchors.centerIn: parent
-        visible: root.button
+        visible: root.button && root.moduleId !== "assistant"
         text: root.door ? root.door.glyph : ""
         font.family: Theme.fontMono
         font.pixelSize: Math.round(Theme.capsuleHeight * 0.44)
@@ -119,6 +120,26 @@ Item {
             : CommandService.state === "success" ? Theme.indicatorGood
             : CommandService.state === "stopping" || CommandService.state === "cancelled" ? Theme.indicatorWarn
             : CommandService.busy ? Theme.accent : Theme.text) : Theme.text
+        Behavior on color { MotionColor { motionRole: "feedback" } }
+    }
+
+    CodexMark {
+        id: assistantMark
+        anchors.centerIn: parent
+        visible: root.moduleId === "assistant"
+        width: Math.round(Theme.capsuleHeight * .5); height: width
+        color: AssistantVoiceService.state === "error" ? Theme.indicatorBad
+            : AssistantService.busy || AssistantVoiceService.state === "listening" || AssistantVoiceService.state === "capturing"
+                ? Theme.accent : root.open ? Theme.accent : Theme.text
+        Behavior on color { MotionColor { motionRole: "feedback" } }
+    }
+
+    Rectangle {
+        visible: root.moduleId === "assistant" && ["wake", "listening", "capturing"].indexOf(AssistantVoiceService.state) >= 0
+        anchors { right: assistantMark.right; bottom: assistantMark.bottom; rightMargin: -2; bottomMargin: -1 }
+        width: 5; height: 5; radius: 3
+        color: AssistantVoiceService.state === "wake" ? Theme.indicatorGood : Theme.accent
+        border.width: 1; border.color: Theme.islandGround
         Behavior on color { MotionColor { motionRole: "feedback" } }
     }
 
@@ -139,6 +160,9 @@ Item {
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
+        Accessible.name: root.moduleId === "assistant"
+            ? "Ask GPT 6.1 Sol. " + (AssistantVoiceService.state === "wake" ? "LEONART wake phrase microphone is on." : "Open assistant.")
+            : root.peekLabel
         onContainsMouseChanged: {
             if (mouse.containsMouse && root.cardHover && root.peekLabel !== "") {
                 peekIntent.restart()

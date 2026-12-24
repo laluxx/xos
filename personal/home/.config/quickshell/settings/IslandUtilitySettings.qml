@@ -7,6 +7,22 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: 12
     SettingGroup {
+        title: Tr.t("Screen annotation")
+        note: Tr.t("Super+A opens the overlay when bound. Tab hides the toolbar; H opens keyboard help.")
+        SettingRow { objectName: "setting:annotationOled"; label: Tr.t("OLED toolbar")
+            ToggleSwitch { checked: SettingsService.annotationOled; onToggled: checked => SettingsService.set("annotationOled", checked) }
+        }
+        SettingRow { objectName: "setting:annotationToolLabels"; label: Tr.t("Text tool labels")
+            ToggleSwitch { checked: SettingsService.annotationToolLabels; onToggled: checked => SettingsService.set("annotationToolLabels", checked) }
+        }
+        SettingRow { objectName: "setting:annotationToolbar"; label: Tr.t("Show toolbar on open")
+            ToggleSwitch { checked: SettingsService.annotationToolbar; onToggled: checked => SettingsService.set("annotationToolbar", checked) }
+        }
+        SettingRow { objectName: "setting:annotationHints"; label: Tr.t("Show keyboard hints")
+            ToggleSwitch { checked: SettingsService.annotationHints; onToggled: checked => SettingsService.set("annotationHints", checked) }
+        }
+    }
+    SettingGroup {
         title: Tr.t("Island navigation")
         note: Tr.t("Ctrl+Shift+Backspace returns to the previous panel. Closing the island clears its history.")
         SettingSlider { objectName: "setting:island-navigation-history"; label: Tr.t("Panel history limit"); from: 0; to: 16; stepSize: 1
@@ -17,6 +33,12 @@ ColumnLayout {
         }
         SettingRow { objectName: "setting:island-context-actions"; label: Tr.t("Show contextual handoffs")
             ToggleSwitch { checked: SettingsService.islandContextActions; onToggled: checked => SettingsService.set("islandContextActions", checked) }
+        }
+    }
+    SettingGroup {
+        title: Tr.t("Island appearance")
+        SettingRow { objectName: "setting:islandHeaderTiles"; label: Tr.t("Decorative header icon tiles")
+            ToggleSwitch { checked: SettingsService.islandHeaderTiles; onToggled: checked => SettingsService.set("islandHeaderTiles", checked) }
         }
     }
     SettingGroup {

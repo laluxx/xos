@@ -283,6 +283,12 @@ FocusScope {
                         activeFocusOnTab: true
                         Keys.priority: Keys.BeforeItem
                         Keys.onPressed: event => {
+                            if (event.modifiers === Qt.ControlModifier && (event.key === Qt.Key_N || event.key === Qt.Key_P)) {
+                                event.accepted = true; root.scrollTo(view.contentY + root.effectiveFontSize * 2 * (event.key === Qt.Key_N ? 1 : -1)); return
+                            }
+                            if ((event.key === Qt.Key_V && event.modifiers === Qt.ControlModifier) || (event.key === Qt.Key_V && event.modifiers === Qt.AltModifier)) {
+                                event.accepted = true; root.scrollTo(view.contentY + view.height * .85 * (event.modifiers === Qt.ControlModifier ? 1 : -1)); return
+                            }
                             if (event.key === Qt.Key_Escape && root.searchOpen) { event.accepted = true; root.dismissFind(); return }
                             if (event.modifiers === Qt.ControlModifier && (event.key === Qt.Key_Home || event.key === Qt.Key_End)) {
                                 event.accepted = true; root.scrollTo(event.key === Qt.Key_Home ? 0 : view.contentHeight); return

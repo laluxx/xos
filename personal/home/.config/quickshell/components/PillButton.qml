@@ -21,22 +21,24 @@ ActionSurface {
     property string text: ""
     property string icon: ""
     property bool active: false
+    property bool neutral: false
+    readonly property color buttonInk: neutral ? Theme.launcherNeutralInk : Theme.accent
     property int horizontalPadding: Theme.padding.normal
     accessibleName: root.text || root.icon
 
 
     readonly property bool filled: root.active
-    readonly property color foreground: root.filled ? Theme.accentText : Theme.text
+    readonly property color foreground: root.neutral ? Theme.launcherText : root.filled ? Theme.accentText : Theme.text
 
     implicitHeight: 28
     implicitWidth: layout.implicitWidth + root.horizontalPadding * 2
     radius: Theme.radiusPill
     opacity: root.enabled ? 1 : 0.4
 
-    color: root.filled
+    color: root.neutral ? Qt.alpha(root.buttonInk, root.filled ? (mouse.containsMouse ? .24 : .18) : (mouse.containsMouse ? .12 : .05)) : root.filled
         ? (mouse.containsMouse ? Theme.accentHover : Theme.accent)
         : (mouse.containsMouse ? Theme.surfaceHoverIn(QsWindow.window) : Theme.surfaceIn(QsWindow.window))
-    border.color: root.filled ? Theme.accent
+    border.color: root.neutral ? Qt.alpha(root.buttonInk, root.filled ? .35 : .18) : root.filled ? Theme.accent
         : (mouse.containsMouse ? Theme.accent : Theme.borderIn(QsWindow.window))
     border.width: 1
 
@@ -54,7 +56,7 @@ ActionSurface {
             text: root.icon
             font.family: Theme.fontMono
             font.pixelSize: 12
-            color: root.filled ? Theme.accentText : Theme.accent
+            color: root.neutral ? root.buttonInk : root.filled ? Theme.accentText : Theme.accent
         }
 
         Text {

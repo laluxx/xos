@@ -42,12 +42,22 @@ Item {
             onClicked: root.back()
         }
 
-        Text {
+        Rectangle {
             visible: root.icon !== ""
-            text: root.icon
-            font.family: Theme.fontMono
-            font.pixelSize: 20
-            color: Theme.accent
+            Layout.preferredWidth: Theme.islandHeaderTiles ? 34 : headerGlyph.implicitWidth
+            Layout.preferredHeight: Theme.islandHeaderTiles ? 34 : headerGlyph.implicitHeight
+            radius: Theme.radiusSmall
+            color: Theme.islandHeaderTiles ? Qt.alpha(Theme.accent, .12) : "transparent"
+            border.width: Theme.islandHeaderTiles ? 1 : 0
+            border.color: Qt.alpha(Theme.accent, .20)
+            Text {
+                id: headerGlyph
+                anchors.centerIn: parent
+                text: root.icon
+                font.family: Theme.fontMono
+                font.pixelSize: 20
+                color: Theme.islandHeaderTiles ? Theme.accent : Theme.textMuted
+            }
         }
 
         ColumnLayout {

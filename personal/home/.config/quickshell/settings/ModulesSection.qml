@@ -251,6 +251,73 @@ SettingsSection {
     }
 
     SettingGroup {
+        title: Tr.t("Media player")
+        note: Tr.t("A quiet player by default. Choose what appears and how it responds.")
+
+        SettingRow {
+            objectName: "setting:mediaPanelArtwork"
+            label: Tr.t("Show artwork")
+            ToggleSwitch {
+                checked: SettingsService.mediaPanelArtwork
+                onToggled: checked => SettingsService.set("mediaPanelArtwork", checked)
+            }
+        }
+
+        SettingRow {
+            objectName: "setting:mediaPanelLyrics"
+            label: Tr.t("Show lyrics in player")
+            ToggleSwitch {
+                checked: SettingsService.mediaPanelLyrics
+                onToggled: checked => SettingsService.set("mediaPanelLyrics", checked)
+            }
+        }
+
+        SettingRow {
+            objectName: "setting:mediaPanelSpin"
+            label: Tr.t("Rotate circular artwork")
+            ToggleSwitch {
+                checked: SettingsService.mediaPanelSpin
+                onToggled: checked => SettingsService.set("mediaPanelSpin", checked)
+            }
+        }
+
+        SettingRow {
+            objectName: "setting:mediaPanelAccent"
+            label: Tr.t("Artwork accent")
+            ToggleSwitch {
+                checked: SettingsService.mediaPanelAccent
+                onToggled: checked => SettingsService.set("mediaPanelAccent", checked)
+            }
+        }
+
+        SettingRow {
+            objectName: "setting:mediaPanelExtras"
+            label: Tr.t("Show extra media actions")
+            ToggleSwitch {
+                checked: SettingsService.mediaPanelExtras
+                onToggled: checked => SettingsService.set("mediaPanelExtras", checked)
+            }
+        }
+
+        SettingRow {
+            objectName: "setting:mediaPanelRemaining"
+            label: Tr.t("Show remaining time")
+            ToggleSwitch {
+                checked: SettingsService.mediaPanelRemaining
+                onToggled: checked => SettingsService.set("mediaPanelRemaining", checked)
+            }
+        }
+
+        SettingSlider {
+            objectName: "setting:mediaPanelSeekStep"
+            label: Tr.t("Keyboard seek step")
+            value: SettingsService.mediaPanelSeekStep
+            from: 1; to: 30; stepSize: 1; unit: " s"
+            onMoved: value => SettingsService.set("mediaPanelSeekStep", value)
+        }
+    }
+
+    SettingGroup {
         title: Tr.t("Captures")
         note: Tr.t("The screenshots, recordings and camera photos the shell saves, named by the time they were taken.")
 

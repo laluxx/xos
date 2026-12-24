@@ -36,7 +36,8 @@ FocusScope {
     function toggleHelp(): void {
         root.clearConfirmation()
         root.helpOpen = !root.helpOpen
-        root.forceActiveFocus()
+        if (root.helpOpen && keyGuide.item) keyGuide.item.focusGuide()
+        else root.forceActiveFocus()
     }
     function handleHelp(event: var): void {
         const result = Keymap.match(Keymap.layout("help"), event, Qt)
@@ -219,6 +220,7 @@ FocusScope {
             onLoaded: {
                 item.rows = Qt.binding(() => Keymap.guideRows(root.keyRows))
                 item.dismissed.connect(root.toggleHelp)
+                item.focusGuide()
             }
         }
         RowLayout {

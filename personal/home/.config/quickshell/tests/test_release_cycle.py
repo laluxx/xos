@@ -168,6 +168,28 @@ class ReleaseCycleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'live inventory differs'):
             self.generate()
 
+    def test_adopts_drift_and_retires_only_already_absent_paths(self):
+        inventory, manifest, warnings = release.generate(
+            self.live, self.baseline, '35', self.before, adopt_local=True,
+            retire=[('missing.qml', 'historical source unavailable')])
+        indexed = {entry['path']: entry for entry in inventory['files']}
+        retired = {entry['path']: entry for entry in inventory['retired']}
+        self.assertNotIn('missing.qml', indexed)
+        self.assertEqual(retired['missing.qml']['reason'], 'historical source unavailable')
+        self.assertEqual(indexed['drift.qml']['sha256'], release.sha(b'locally modified'))
+        self.assertEqual(warnings, [])
+        self.put(self.live, release.STACK, release.json_bytes(inventory))
+        self.put(self.live, release.manifest_name('35'), release.json_bytes(manifest))
+        archive = self.workspace / 'retired.tar.gz'
+        release.pack(self.live, '35', archive)
+        self.assertEqual(release.verify_archive(archive, self.before, self.live),
+                         len(manifest['files']))
+
+    def test_refuses_retirement_of_a_present_path(self):
+        with self.assertRaisesRegex(ValueError, 'present in baseline or live tree'):
+            release.generate(self.live, self.baseline, '35', self.before,
+                             retire=[('changed.qml', 'not a deletion')])
+
     def test_pack_rejects_live_changes_and_keeps_existing_archive(self):
         archive = self.archive()
         saved = archive.read_bytes()

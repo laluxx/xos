@@ -3,9 +3,9 @@ const fs=require('node:fs'), path=require('node:path'), vm=require('node:vm');
 const read=f=>fs.readFileSync(path.join(__dirname,'..',f),'utf8');
 const k=vm.createContext({});vm.runInContext(read('components/Keymap.js'),k);
 const qt={ControlModifier:1, AltModifier:2, NoModifier:0, ShiftModifier:4, MetaModifier:8};
-for(const [i,name] of [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789','Escape','Period','Up','Down','PageUp','PageDown','Return'].entries())qt['Key_'+name]=i+10;
+for(const [i,name] of [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789','Escape','Period','Up','Down','PageUp','PageDown','Home','End','Return','Space'].entries())qt['Key_'+name]=i+10;
 const event=(key,modifier=0,isAutoRepeat=false)=>({key:qt['Key_'+key],modifiers:modifier,isAutoRepeat});
-const full={count:9,context:true,pin:true,universal:true,clipboard:true,searching:true};
+const full={count:9,context:true,pin:true,universal:true,clipboard:true,searching:true,directAnnotation:true};
 const command=(scope,key,modifier=0,repeat=false,state=full,composing=false)=>k.match(k.layout(scope,state),event(key,modifier,repeat),qt,composing);
 const ids=rows=>Array.from(rows,r=>r.id);
 test('all active scopes have collision-free key descriptors',()=>{

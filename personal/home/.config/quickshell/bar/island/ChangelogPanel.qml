@@ -5,6 +5,7 @@ import Quickshell.Io
 import "../../theme"
 import "../../services"
 import "../../components"
+import "../../components/MenuKeys.js" as MenuKeys
 
 // Shipped Markdown is the single source of truth. No remote fetch, polling,
 // release-note duplication, or side effects on opening a version.
@@ -112,6 +113,11 @@ FocusScope {
                         clip: true; selectByMouse: true; verticalAlignment: Text.AlignVCenter
                         Accessible.name: Tr.t("Filter release versions")
                         onActiveFocusChanged: if (activeFocus) root.lastNavigationFocus = "filter"
+                        Keys.priority: Keys.BeforeItem
+                        Keys.onPressed: event => {
+                            if (versionFilter.inputMethodComposing) return
+                            MenuKeys.handle(event, Qt, {down: () => { root.moveVisible(1); versions.forceActiveFocus() }, up: () => { root.moveVisible(-1); versions.forceActiveFocus() }})
+                        }
                         Keys.onDownPressed: { root.moveVisible(1); versions.forceActiveFocus() }
                         onAccepted: { if (root.visibleReleases.length) { root.selectVisible(Math.max(0, root.visibleSelected)); versions.forceActiveFocus() } }
                     }
@@ -128,6 +134,7 @@ FocusScope {
                     Keys.onUpPressed: root.moveVisible(-1)
                     Keys.onDownPressed: root.moveVisible(1)
                     Keys.onPressed: event => {
+                        if (MenuKeys.handle(event, Qt, {down: () => root.moveVisible(1), up: () => root.moveVisible(-1), right: () => article.focusDocument(), left: () => versionFilter.forceActiveFocus()})) return
                         if (event.key === Qt.Key_Home) root.selectVisible(0)
                         else if (event.key === Qt.Key_End) root.selectVisible(versions.count - 1)
                         else return

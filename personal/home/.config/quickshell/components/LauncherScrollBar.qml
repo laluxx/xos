@@ -11,6 +11,7 @@ Item {
     required property Flickable flickable
     property real rowStep: 56
     property bool alwaysVisible: false
+    property color ink: Theme.accent
     signal seekRequested()
 
     readonly property var metrics: Scroll.geometry(height, flickable.height,
@@ -64,7 +65,7 @@ Item {
         width: pointer.pressed ? 8 : pointer.containsMouse ? 7 : 4
         height: root.metrics.thumb
         radius: width / 2
-        color: Theme.accent
+        color: root.ink
         opacity: !root.overflow ? 0 : pointer.pressed ? 1
             : pointer.containsMouse ? 0.9
             : root.alwaysVisible || root.recentlyMoved || root.flickable.moving ? 0.65 : 0.18

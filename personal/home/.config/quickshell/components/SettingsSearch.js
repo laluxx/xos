@@ -1,6 +1,37 @@
 // Stable, read-only destinations. Opening a result never changes a preference.
 // Labels are translated by the caller; English keywords remain searchable.
 const targets = [
+    {"id": "launcherArtwork","section":"launcher","tab":"appearance","label":"Full-color application icons and thumbnails","keywords":"launcher classic OLED monochrome logos artwork app icons", "fallback":""},
+    {"id": "islandHeaderTiles","section":"island","tab":"utilities","label":"Decorative header icon tiles","keywords":"island classic minimal header glyph accent appearance", "fallback":""},
+    {"id": "launcherClearButton", "section": "launcher", "tab": "appearance", "label": "Clear search button", "keywords": "launcher OLED monochrome minimal Clear search button", "fallback": ""},
+    {"id": "launcherHelpButton", "section": "launcher", "tab": "appearance", "label": "Keyboard help button", "keywords": "launcher OLED monochrome minimal Keyboard help button", "fallback": ""},
+    {"id": "launcherButtonColors", "section": "launcher", "tab": "appearance", "label": "Colored buttons", "keywords": "launcher OLED monochrome minimal Colored buttons", "fallback": ""},
+    {"id": "annotationOled", "section": "island", "tab": "utilities", "label": "OLED toolbar", "keywords": "annotation drawing overlay toolbar OLED toolbar", "fallback": ""},
+    {"id": "annotationToolLabels", "section": "island", "tab": "utilities", "label": "Text tool labels", "keywords": "annotation drawing overlay toolbar Text tool labels", "fallback": ""},
+    {"id": "annotationToolbar", "section": "island", "tab": "utilities", "label": "Show toolbar on open", "keywords": "annotation drawing overlay toolbar Show toolbar on open", "fallback": ""},
+    {"id": "annotationHints", "section": "island", "tab": "utilities", "label": "Show keyboard hints", "keywords": "annotation drawing overlay toolbar Show keyboard hints", "fallback": ""},
+    {"id": "launcherResultIcons", "section": "launcher", "tab": "appearance", "label": "Result icons", "keywords": "launcher minimal appearance Result icons", "fallback": ""},
+    {"id": "launcherSourceLabels", "section": "launcher", "tab": "appearance", "label": "Universal source labels", "keywords": "launcher minimal appearance Universal source labels", "fallback": ""},
+    {"id": "launcherPinnedMarks", "section": "launcher", "tab": "appearance", "label": "Pinned application marks", "keywords": "launcher minimal appearance Pinned application marks", "fallback": ""},
+    {"id": "launcherSelectionStrength", "section": "launcher", "tab": "appearance", "label": "Selection tint strength", "keywords": "launcher minimal appearance Selection tint strength", "fallback": ""},
+    {"id": "launcherGlobalDefault", "section": "launcher", "tab": "appearance", "label": "Global search by default", "keywords": "super space command palette all sources", "fallback": ""},
+    {"id": "launcherGlobalFuzzy", "section": "launcher", "tab": "appearance", "label": "Forgiving search", "keywords": "typo tolerant fuzzy relevance", "fallback": ""},
+    {"id": "launcherSourceBar", "section": "launcher", "tab": "appearance", "label": "Always show source controls", "keywords": "source scope filter group toolbar", "fallback": ""},
+    {"id": "launcherGlobalWeb", "section": "launcher", "tab": "appearance", "label": "Offer web search when empty", "keywords": "browser fallback no matches", "fallback": ""},
+    {"id": "launcherSearchLocations", "section": "launcher", "tab": "appearance", "label": "Search saved folders", "keywords": "files home bookmarks directories locations search", "fallback": ""},
+    {"id": "launcherSearchTop", "section": "launcher", "tab": "appearance", "label": "Search field above results", "keywords": "top bottom input layout command palette", "fallback": ""},
+    {"id": "launcherEnterHint", "section": "launcher", "tab": "appearance", "label": "Selected result Enter hint", "keywords": "enter return keyboard result indicator", "fallback": ""},
+    {"id": "launcherOled", "section": "launcher", "tab": "appearance", "label": "OLED black surface", "keywords": "launcher appearance OLED minimal smooth motion oled black surface", "fallback": ""},
+    {"id": "launcherModeRail", "section": "launcher", "tab": "appearance", "label": "Mode rail", "keywords": "launcher appearance OLED minimal smooth motion mode rail", "fallback": ""},
+    {"id": "launcherExtraActions", "section": "launcher", "tab": "appearance", "label": "Extra action buttons", "keywords": "launcher appearance OLED minimal smooth motion extra action buttons", "fallback": ""},
+    {"id": "launcherSubtitles", "section": "launcher", "tab": "appearance", "label": "Result subtitles", "keywords": "launcher appearance OLED minimal smooth motion result subtitles", "fallback": ""},
+    {"id": "launcherSemanticColors", "section": "launcher", "tab": "appearance", "label": "Semantic accents", "keywords": "launcher appearance OLED minimal smooth motion semantic accents", "fallback": ""},
+    {"id": "launcherIconTiles", "section": "launcher", "tab": "appearance", "label": "Tinted icon tiles", "keywords": "launcher appearance OLED minimal smooth motion tinted icon tiles", "fallback": ""},
+    {"id": "launcherSelectionOutline", "section": "launcher", "tab": "appearance", "label": "Selection outline", "keywords": "launcher appearance OLED minimal smooth motion selection outline", "fallback": ""},
+    {"id": "launcherSelectionMarker", "section": "launcher", "tab": "appearance", "label": "Selection marker", "keywords": "launcher appearance OLED minimal smooth motion selection marker", "fallback": ""},
+    {"id": "launcherHoverSelect", "section": "launcher", "tab": "appearance", "label": "Pointer movement selects", "keywords": "launcher appearance OLED minimal smooth motion pointer movement selects", "fallback": ""},
+    {"id": "launcherSearchRound", "section": "launcher", "tab": "appearance", "label": "Pill-shaped search field", "keywords": "launcher appearance OLED minimal smooth motion pill-shaped search field", "fallback": ""},
+    {"id": "launcherMotionSpeed", "section": "launcher", "tab": "appearance", "label": "Selection motion duration", "keywords": "launcher appearance OLED minimal smooth motion selection motion duration", "fallback": ""},
     {"id":"terminal-cursor","section":"island","tab":"utilities","label":"Terminal cursor shape","keywords":"terminal cursor underline block bar appearance","fallback":""},
     {"id":"island-content-slide","section":"island","tab":"utilities","label":"Directional panel reveal","keywords":"motion animation transitions slide island navigation","fallback":""},
     {"id":"reader-log-size","section":"island","tab":"utilities","label":"Log text size","keywords":"reader reading logs command diagnostics font zoom","fallback":""},
@@ -660,6 +691,62 @@ const targets = [
         "tab": "",
         "label": "Notes on the edges",
         "keywords": "deck",
+        "fallback": ""
+    },
+    {
+        "id": "mediaPanelArtwork",
+        "section": "modules",
+        "tab": "",
+        "label": "Show artwork",
+        "keywords": "media player album art cover picture",
+        "fallback": ""
+    },
+    {
+        "id": "mediaPanelLyrics",
+        "section": "modules",
+        "tab": "",
+        "label": "Show lyrics in player",
+        "keywords": "media player song lyrics karaoke text",
+        "fallback": ""
+    },
+    {
+        "id": "mediaPanelSpin",
+        "section": "modules",
+        "tab": "",
+        "label": "Rotate circular artwork",
+        "keywords": "media player spin animation album cover",
+        "fallback": ""
+    },
+    {
+        "id": "mediaPanelAccent",
+        "section": "modules",
+        "tab": "",
+        "label": "Artwork accent",
+        "keywords": "media player color artwork palette",
+        "fallback": ""
+    },
+    {
+        "id": "mediaPanelExtras",
+        "section": "modules",
+        "tab": "",
+        "label": "Show extra media actions",
+        "keywords": "media player spotify favourite wallpaper buttons",
+        "fallback": ""
+    },
+    {
+        "id": "mediaPanelRemaining",
+        "section": "modules",
+        "tab": "",
+        "label": "Show remaining time",
+        "keywords": "media player duration time countdown",
+        "fallback": ""
+    },
+    {
+        "id": "mediaPanelSeekStep",
+        "section": "modules",
+        "tab": "",
+        "label": "Keyboard seek step",
+        "keywords": "media player seek scrub playback seconds",
         "fallback": ""
     },
     {

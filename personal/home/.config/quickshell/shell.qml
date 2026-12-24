@@ -416,11 +416,11 @@ ShellRoot {
             return
         }
         case "launcherOpen": {
-            root.island?.openLauncherMode("apps")
+            root.island?.openDefaultLauncher()
             return
         }
         case "launcher": {
-            root.island?.toggleApps()
+            root.island?.openDefaultLauncher()
             return
         }
         case "controls": {
@@ -541,6 +541,12 @@ ShellRoot {
             DesktopService.edit(!DesktopService.editing)
             return
         }
+        case "media-previous-track":
+        case "media-play-pause":
+        case "media-next-track": {
+            if (!LockService.locked) MediaService.action(name)
+            return
+        }
         case "media": {
             root.island?.toggle("player")
             return
@@ -601,6 +607,7 @@ ShellRoot {
         name: "workspaceNumber"
         description: "Show the workspace numbers while Super is held"
         onPressed: {
+            superAtClear.stop()
             HyprlandService.superAt = Date.now()
             HyprlandService.superHeld = true
         }
@@ -624,11 +631,13 @@ ShellRoot {
         // Bound on release, and Hyprland sends a release bind's global as a
         // release alone.
         onReleased: {
-            const held = Date.now() - HyprlandService.superAt
-            if (!SettingsService.superTapLauncher)
-                return
-            if (HyprlandService.superAt === 0 || (held >= root.tapMinimum && held < root.tapLimit))
-                root.island?.toggleApps()
+            const pressed = HyprlandService.superAt
+            const held = Date.now() - pressed
+            // Consume the release exactly once. An unmatched/late release is
+            // not a tap, and a keyboard opening request never toggles closed.
+            HyprlandService.superAt = -1
+            if (SettingsService.superTapLauncher && pressed > 0 && held >= root.tapMinimum && held < root.tapLimit)
+                root.island?.openDefaultLauncher()
         }
     }
 

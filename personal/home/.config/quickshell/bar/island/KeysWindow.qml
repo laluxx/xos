@@ -30,6 +30,10 @@ FloatingWindow {
     property bool shown: false
 
     function toggle(): void { root.shown = !root.shown }
+    function scrollCards(delta: int, page: bool): void {
+        cardView.cancelFlick()
+        cardView.contentY = Math.max(0, Math.min(Math.max(0, cardView.contentHeight - cardView.height), cardView.contentY + delta * (page ? Math.max(30, cardView.height - 24) : 40)))
+    }
 
     property string filter: ""
     property bool cardsMode: false
@@ -157,6 +161,18 @@ FloatingWindow {
                         color: Theme.text
                         clip: true
                         onTextEdited: root.filter = text
+                        Keys.priority: Keys.BeforeItem
+                        Keys.onPressed: event => {
+                            if (field.inputMethodComposing) return
+                            if (event.modifiers === Qt.ControlModifier && (event.key === Qt.Key_N || event.key === Qt.Key_P || event.key === Qt.Key_V)) {
+                                root.scrollCards(event.key === Qt.Key_P ? -1 : 1, event.key === Qt.Key_V)
+                                event.accepted = true
+                            } else if (event.modifiers === Qt.AltModifier && event.key === Qt.Key_V) {
+                                root.scrollCards(-1, true); event.accepted = true
+                            } else if (event.modifiers === Qt.ControlModifier && event.key === Qt.Key_G) {
+                                root.shown = false; event.accepted = true
+                            }
+                        }
                         // The first Escape clears the filter, the next closes.
                         Keys.onEscapePressed: {
                             if (root.filter === "") {
@@ -179,6 +195,7 @@ FloatingWindow {
             }
 
             Flickable {
+                id: cardView
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 contentHeight: columnsRow.implicitHeight

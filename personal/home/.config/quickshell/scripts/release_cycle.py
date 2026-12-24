@@ -38,7 +38,7 @@ def manifest_name(cycle):
 
 def excluded(name):
     return any(part.startswith('.') or part == '__pycache__'
-               for part in name.parts) or name.parts[0] == 'caelestia'
+               for part in name.parts) or name.parts[0] in ('caelestia', 'caelestia.tar.gz')
 
 
 def safe_path(name):
@@ -139,6 +139,29 @@ def inventory_records(inventory):
             raise ValueError(f'future introduction cycle: {name}')
         valid_fingerprint(item['sha256'], item['mode'])
         records[name] = item
+    inventory_retired(inventory, records)
+    return records
+
+
+def inventory_retired(inventory, active=None):
+    """Return audit-only retired paths; they never encode archive deletions."""
+    cycle = cycle_id(inventory['cycle'])
+    active = set(active or ())
+    items = inventory.get('retired', [])
+    if not isinstance(items, list):
+        raise ValueError('retired inventory must be a list')
+    records = {}
+    for item in items:
+        name = str(safe_path(item['path']))
+        if (name in active or name in records or name == STACK
+                or name == manifest_name(cycle)):
+            raise ValueError(f'duplicate or self-referential retired path: {name}')
+        if int(cycle_id(item['introduced'])) > int(cycle):
+            raise ValueError(f'future retired-path introduction cycle: {name}')
+        valid_fingerprint(item['sha256'], item['mode'])
+        if not isinstance(item.get('reason'), str) or not item['reason'].strip():
+            raise ValueError(f'retired path needs a reason: {name}')
+        records[name] = item
     return records
 
 
@@ -172,12 +195,14 @@ def make_entry(name, before, after):
             'after_mode': after[1]}
 
 
-def generate(root, baseline, cycle, recovery_baseline=None):
+def generate(root, baseline, cycle, recovery_baseline=None, *,
+             adopt_local=False, retire=()):
     """Return inventory, manifest and warnings; never modify any input."""
     cycle = cycle_id(cycle)
     own_manifest = manifest_name(cycle)
     previous = parse_json(payload(baseline, STACK)[0])
     records = inventory_records(previous)
+    previous_retired = inventory_retired(previous, records)
     if int(cycle) != int(previous['cycle']) + 1:
         raise ValueError(f'cycle {cycle} must follow {previous["cycle"]}')
     base, live = scan(baseline), scan(root)
@@ -186,6 +211,21 @@ def generate(root, baseline, cycle, recovery_baseline=None):
         raise ValueError('recovery baseline has a different prior inventory')
     if own_manifest in before or own_manifest in base:
         raise ValueError('new manifest already exists in baseline')
+    retirement_reasons = {}
+    for path, reason in retire:
+        name = str(safe_path(path))
+        if name in retirement_reasons:
+            raise ValueError(f'duplicate retirement request: {name}')
+        if name not in records:
+            raise ValueError(f'cannot retire a path absent from active inventory: {name}')
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f'retired path needs a reason: {name}')
+        if name in base or name in live:
+            raise ValueError(f'cannot retire a path present in baseline or live tree: {name}')
+        retirement_reasons[name] = reason.strip()
+    for name in previous_retired:
+        if name in base or name in live:
+            raise ValueError(f'retired inventory path is present: {name}')
     ignored = (STACK, own_manifest)
     recovered = changes(before, base, ignored)
     changed = changes(base, live, ignored)
@@ -203,13 +243,23 @@ def generate(root, baseline, cycle, recovery_baseline=None):
                 raise ValueError(f'recovery does not match prior inventory: {name}')
     warnings = []
     updated = dict(records)
+    retired = dict(previous_retired)
+    for name, reason in retirement_reasons.items():
+        retired[name] = {**records[name], 'reason': reason}
+        del updated[name]
+    if adopt_local:
+        for name, existing in records.items():
+            if name in retirement_reasons or name not in live:
+                continue
+            digest, mode = live[name]
+            updated[name] = {**existing, 'sha256': digest, 'mode': mode}
     for name in sorted(set(changed) | set(recovered)):
         if name not in live:
             raise ValueError(f'overlay protocol cannot remove: {name}')
         existing = records.get(name)
         if existing and name in changed:
             expected = existing['sha256'], existing['mode']
-            if base.get(name) != expected:
+            if base.get(name) != expected and not adopt_local:
                 warnings.append(f'changed path had inherited drift: {name}')
         # Later manifests have historically been excluded from the inventory.
         # Preserve that convention for a recovered old manifest.
@@ -220,6 +270,8 @@ def generate(root, baseline, cycle, recovery_baseline=None):
                          'introduced': existing['introduced'] if existing else cycle,
                          'sha256': digest, 'mode': mode}
     inventory = {'cycle': cycle, 'files': [updated[name] for name in sorted(updated)]}
+    if retired:
+        inventory['retired'] = [retired[name] for name in sorted(retired)]
     for name, record in sorted(updated.items()):
         expected = record['sha256'], record['mode']
         if live.get(name) != expected:
@@ -292,6 +344,7 @@ def verify_archive(archive, baseline=None, root=None):
         raise ValueError('archive is missing cumulative inventory')
     inventory = parse_json(members[STACK][0])
     indexed = inventory_records(inventory)
+    retired = inventory_retired(inventory, indexed)
     own_manifest = manifest_name(inventory['cycle'])
     if own_manifest not in members or members[own_manifest][1] != 0o644:
         raise ValueError('archive is missing canonical cycle manifest')
@@ -315,8 +368,13 @@ def verify_archive(archive, baseline=None, root=None):
         for name, content in members.items():
             if fingerprint(payload(root, name)) != fingerprint(content):
                 raise ValueError(f'archive differs from live tree: {name}')
+        for name in retired:
+            if checked_path(root, name).exists():
+                raise ValueError(f'retired inventory path is present: {name}')
     if baseline is not None:
         before = scan(baseline)
+        if any(name in before for name in retired):
+            raise ValueError('archive retires a path present in its baseline')
         for name, (expected, _) in records.items():
             if before.get(name) != expected:
                 raise ValueError(f'archive before fingerprint differs: {name}')
@@ -328,15 +386,48 @@ def verify_archive(archive, baseline=None, root=None):
                 raise ValueError('manifest omits or adds baseline-to-live changes')
         previous = parse_json(payload(baseline, STACK)[0])
         old = inventory_records(previous)
+        old_retired = inventory_retired(previous, old)
         if int(inventory['cycle']) != int(previous['cycle']) + 1:
             raise ValueError('archive does not follow baseline inventory cycle')
         for name, item in old.items():
-            if name not in indexed or indexed[name]['introduced'] != item['introduced']:
+            if name in indexed:
+                if indexed[name]['introduced'] != item['introduced']:
+                    raise ValueError(f'cumulative inventory lost history: {name}')
+                if name not in records and indexed[name] != item:
+                    actual = before.get(name)
+                    expected = indexed[name]['sha256'], indexed[name]['mode']
+                    if STACK not in records or actual != expected:
+                        raise ValueError(f'inventory changed without manifest entry: {name}')
+            elif name in retired:
+                if any(retired[name][field] != item[field]
+                       for field in ('introduced', 'sha256', 'mode')):
+                    raise ValueError(f'retired inventory lost history: {name}')
+            else:
                 raise ValueError(f'cumulative inventory lost history: {name}')
-            if name not in records and indexed[name] != item:
-                raise ValueError(f'inventory changed without manifest entry: {name}')
+        for name, item in old_retired.items():
+            if name in indexed:
+                if (indexed[name]['introduced'] != item['introduced']
+                        or name not in records or before.get(name) is not None):
+                    raise ValueError(f'restored retired path lacks a valid delta: {name}')
+            elif name not in retired or retired[name] != item:
+                raise ValueError(f'retired inventory lost history: {name}')
+        for name, item in retired.items():
+            if name in old:
+                prior = old[name]
+                if any(item[field] != prior[field]
+                       for field in ('introduced', 'sha256', 'mode')):
+                    raise ValueError(f'retirement changed historical fingerprint: {name}')
+            elif name in old_retired:
+                if item != old_retired[name]:
+                    raise ValueError(f'retired inventory changed without a delta: {name}')
+            else:
+                raise ValueError(f'unjustified retired inventory entry: {name}')
         for name in set(indexed) - set(old):
-            if name not in records or indexed[name]['introduced'] != inventory['cycle']:
+            if name in old_retired:
+                if (name not in records
+                        or indexed[name]['introduced'] != old_retired[name]['introduced']):
+                    raise ValueError(f'restored retired path lacks a valid delta: {name}')
+            elif name not in records or indexed[name]['introduced'] != inventory['cycle']:
                 raise ValueError(f'unjustified new inventory entry: {name}')
     return len(records)
 
@@ -384,6 +475,10 @@ def main():
     gen.add_argument('--baseline', type=Path, required=True)
     gen.add_argument('--recovery-baseline', type=Path)
     gen.add_argument('--cycle', required=True)
+    gen.add_argument('--adopt-local', action='store_true',
+                     help='record current fingerprints for inherited local drift')
+    gen.add_argument('--retire', action='append', default=[], metavar='PATH=REASON',
+                     help='classify an already-absent historical path as retired')
     gen.add_argument('--write', action='store_true')
     pkg = commands.add_parser('pack', help='pack generated metadata and exact payloads')
     pkg.add_argument('--root', type=Path, default=ROOT)
@@ -396,8 +491,15 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == 'generate':
+            retire = []
+            for value in args.retire:
+                path, separator, reason = value.partition('=')
+                if not separator:
+                    raise ValueError('--retire requires PATH=REASON')
+                retire.append((path, reason))
             inventory, manifest, warnings = generate(
-                args.root, args.baseline, args.cycle, args.recovery_baseline)
+                args.root, args.baseline, args.cycle, args.recovery_baseline,
+                adopt_local=args.adopt_local, retire=retire)
             for warning in warnings:
                 print(f'WARN {warning}', file=sys.stderr)
             for item in manifest['files']:
@@ -406,7 +508,8 @@ def main():
                 atomic_write(checked_path(args.root, STACK), json_bytes(inventory))
                 atomic_write(checked_path(args.root, manifest_name(args.cycle)), json_bytes(manifest))
             print(f'Cycle {args.cycle}: {len(manifest["files"])} delta paths; '
-                  f'{len(inventory["files"])} inventory paths; {len(warnings)} warnings; '
+                  f'{len(inventory["files"]) + len(inventory.get("retired", []))} inventory paths; '
+                  f'{len(warnings)} warnings; '
                   f'{"metadata written" if args.write else "dry run"}')
         elif args.command == 'pack':
             print(f'{args.output}: {pack(args.root, args.cycle, args.output)}')
