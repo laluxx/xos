@@ -21,9 +21,12 @@ in pkgs.testers.runNixOSTest {
     # Test VMs switch the supplicant off; the release keeps it on.
     networking.wireless.enable = lib.mkOverride 5 true;
     boot.consoleLogLevel = lib.mkForce 7;
+    # This VM starts its kernel directly, without firmware to provide a picture.
+    xos.firmwareGraphics = false;
   };
   testScript = ''
     import json
+    import time
     start_all()
     machine.wait_for_unit("cage-tty1.service")
     machine.wait_for_unit("NetworkManager.service")
@@ -57,5 +60,49 @@ in pkgs.testers.runNixOSTest {
     machine.fail("grep -r disposable /run/xos-installer")
     machine.fail("journalctl | grep -v kernel | grep disposable")
     machine.screenshot("joined")
+
+    # The island: rests as a pill, opens under the pointer, and rests again.
+    def island():
+        return json.loads(machine.succeed("runuser -u l -- env XDG_RUNTIME_DIR=/run/user/1000 ${pkgs.quickshell}/bin/quickshell ipc --pid $(pgrep -o -u l quickshell) call installer status"))
+    def show(state, percent):
+        machine.succeed("${pkgs.python3}/bin/python3 -c 'import json,os; p=\"/run/xos-installer/laptop.json\"; r=json.load(open(p)); r.update(state=\"" + state + "\",percent=" + str(percent) + "); open(p+\".t\",\"w\").write(json.dumps(r)); os.replace(p+\".t\",p)'")
+    def pointer(x, y):
+        qmp = machine.qmp_client
+        assert qmp is not None
+        events: list = [{"type": "abs", "data": {"axis": axis, "value": int(value * 32767)}} for axis, value in (("x", x), ("y", y))]
+        arguments: dict = {"events": events}
+        qmp.send("input-send-event", arguments)
+    def settles(wanted, timeout=20):
+        for _ in range(timeout * 2):
+            if island()["open"] == wanted: break
+            time.sleep(0.5)
+        machine.sleep(1)
+        assert island()["open"] == wanted, island()
+    machine.succeed("systemctl stop xos-first-boot.service")
+    pointer(0.02, 0.98)
+    show("review", 0)
+    machine.sleep(9)
+    assert island()["open"] and not island()["docked"], "a question must stay where it is"
+    show("installing", 62)
+    settles(False)
+    assert island()["height"] == 72, island()
+    machine.screenshot("pill")
+    pointer(0.5, 0.06)
+    settles(True)
+    machine.screenshot("hovered")
+    machine.sleep(8)
+    assert island()["open"], "it must stay open under the pointer"
+    pointer(0.02, 0.98)
+    settles(False, 5)
+    machine.send_key("spc")
+    settles(True, 3)
+    show("complete", 100)
+    machine.sleep(2)
+    assert island()["open"], "completion opens the island"
+    machine.screenshot("done")
+    settles(False)
+    machine.screenshot("done-pill")
+    pointer(0.5, 0.06)
+    settles(True, 3)
   '';
 }

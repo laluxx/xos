@@ -1,13 +1,19 @@
-{ lib, pkgs, config, modulesPath, seed, desktop, manifest, ... }:
+{ lib, pkgs, config, modulesPath, seed, seedModules, desktop, manifest, ... }:
 let
   payload = import ./payload.nix { inherit pkgs lib seed desktop; };
+  # Every driver the installed system has while it looks for its disk.
+  drivers = pkgs.runCommand "xos-boot-drivers" { } ''
+    find ${seedModules} -name '*.ko*' -printf '%f\n' | sed 's/\.ko.*//; s/-/_/g' | sort -u > $out
+    cat ${seedModules}/lib/modules/*/modules.builtin 2>/dev/null | sed 's|.*/||; s/\.ko.*//; s/-/_/g' >> $out || true
+    test "$(grep -cxE 'vmd|nvme|ahci|mmc_block|sdhci_acpi' $out)" -ge 5
+  '';
   bios = pkgs.runCommand "xos-bios-background.png" { nativeBuildInputs = [ pkgs.imagemagick ]; } ''
     magick ${(import ./boot-theme { inherit pkgs; source = ../.; }).background}/background.png -resize 640x480! PNG24:$out
   '';
 in {
-  imports = [ (modulesPath + "/installer/cd-dvd/iso-image.nix") ./kiosk.nix ];
+  imports = [ (modulesPath + "/installer/cd-dvd/iso-image.nix") ./kiosk.nix ./vm-serial.nix ];
   image.baseName = lib.mkForce "xos-${manifest.profile}-${manifest.version}-${manifest.system}";
-  boot.loader.timeout = lib.mkForce 5;
+  boot.loader.timeout = lib.mkForce 2;
   system.nixos.label = lib.toSentenceCase manifest.profile;
   isoImage = {
     volumeID = "XOS_010";
@@ -32,12 +38,12 @@ in {
     # A plain string: the ISO must not contain the desktop itself.
     desktop = builtins.unsafeDiscardStringContext "${desktop}";
     payload = "/iso/xos-payload";
+    drivers = "${drivers}";
     profile = manifest.profile;
   };
   boot.supportedFilesystems = [ "ext4" "vfat" ];
-  # Kernel errors reach the screen as well as the test serial port, and the
-  # serial port does not switch the splash off.
-  boot.kernelParams = [ "console=tty0" "console=ttyS0,115200n8" "plymouth.ignore-serial-consoles"
+  # Kernel errors reach the screen.
+  boot.kernelParams = [ "console=tty0" "plymouth.ignore-serial-consoles"
     "plymouth.use-simpledrm=1" "quiet" ];
   boot.consoleLogLevel = 3;
   systemd.services.xos-laptop-installer = {
@@ -53,8 +59,6 @@ in {
       RuntimeDirectory = "xos-installer";
       RuntimeDirectoryMode = "0755";
       RuntimeDirectoryPreserve = "yes";
-      StandardOutput = "journal+console";
-      StandardError = "journal+console";
       TimeoutStopSec = "30s";
     };
   };

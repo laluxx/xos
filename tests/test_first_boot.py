@@ -123,6 +123,18 @@ class FirstBootTests(unittest.TestCase):
         self.assertEqual(served(info),['a-public'])
         self.assertGreater(len(json.loads((ROOT/'cache.lock.json').read_text())['paths']),1000)
 
+    def test_new_desktop_shows_the_finished_installation_once(self):
+        from xos import firstboot, laptop
+        with tempfile.TemporaryDirectory() as tmp, patch.object(firstboot,'STATE',Path(tmp)), patch.object(laptop,'RUNTIME',Path(tmp)/'run'):
+            firstboot.welcome(); self.assertFalse((Path(tmp)/'run').exists())
+            (Path(tmp)/'finish.log').write_text('==> Download your desktop\nok: your desktop is ready\n')
+            firstboot.welcome()
+            row=json.loads((Path(tmp)/'run/laptop.json').read_text())
+            self.assertEqual((row['state'],row['stage'],row['percent']),('complete','finish',100))
+            self.assertEqual(row['log'][-1],{'tone':'success','text':'ok: your desktop is ready'})
+            (Path(tmp)/'run/laptop.json').unlink(); firstboot.welcome()
+            self.assertFalse((Path(tmp)/'run/laptop.json').exists())
+
     def test_only_a_firmware_that_never_started_the_disk_is_retried(self):
         from xos import laptop_lab
         for codes,expected,starts in (([75,0],0,2),([1],1,1),([124],124,1),([75,75,75],75,3)):

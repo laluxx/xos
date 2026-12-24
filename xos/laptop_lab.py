@@ -23,7 +23,7 @@ from .backend import selected_manifest, state_dir
 from .iso_boot import firmware_args, capture_screen
 
 
-PASSWORD='xosdisposable'
+PASSWORD='x' # The shortest one install.mon accepts.
 STARTED,INSTALLED,BOOTED=b'==> Check this machine',b'XOS_LAPTOP_INSTALLED_V1',b'XOS_LAPTOP_BOOTED_V1'
 LIVE=b'XOS_LIVE_READY_V1'
 DOWNLOADING,READY=b'==> Download your desktop',b'XOS_DESKTOP_READY_V1'
@@ -38,7 +38,9 @@ def command(directory, disk, image, monitor, phase):
     if (not stat.S_ISREG(metadata.st_mode) or disk.is_symlink() or metadata.st_nlink != 1
             or ',' in str(disk) or disk.suffix != '.raw'):
         raise ValueError('The laptop test requires its private regular disk image')
-    args=['qemu-system-x86_64','-nodefaults','-vga','virtio','-machine','q35',
+    args=['qemu-system-x86_64','-nodefaults','-vga','none',
+          # The installer is drawn in software, so test it on a dense laptop panel.
+          '-device','virtio-vga'+(',xres=2880,yres=1800' if phase != 'verify' else ''),'-machine','q35',
           '-accel','kvm' if os.access('/dev/kvm',os.R_OK|os.W_OK) else 'tcg',
           '-m','4096','-smp','6',*(['-netdev','user,id=net','-device','virtio-net-pci,id=lan,netdev=net'] if phase == 'finish' else ['-nic','none']),'-display','none','-monitor','none',
           '-serial','stdio','-no-reboot',

@@ -113,6 +113,16 @@ def respond(request, acknowledge):
     else: raise ValueError('The desktop is already being installed')
 
 
+def welcome():
+    """The new desktop's island shows the finished installation once."""
+    seen=STATE/'welcomed'; report=STATE/'finish.log'
+    if seen.exists() or not report.is_file(): return
+    rules=laptop.declaration()['rules']
+    log=[{'tone':laptop.tone(text,rules),'text':text} for text in report.read_text().splitlines()[-80:]]
+    laptop.publish(laptop.status('complete',[],3,'restart',log=log,plan='finish'))
+    seen.touch()
+
+
 def main():
     pending=laptop.locked(json.loads((STATE/'pending.json').read_text()))
     laptop.RUNTIME.mkdir(mode=0o755,exist_ok=True)
@@ -122,7 +132,7 @@ def main():
 
 
 if __name__ == '__main__':
-    try: main()
+    try: welcome() if sys.argv[1:] == ['welcome'] else main()
     except (OSError,ValueError,subprocess.SubprocessError) as error:
         print('XOS / First boot stopped: '+str(error),file=sys.stderr,flush=True)
         sys.exit(1)

@@ -25,12 +25,16 @@ export PYTHONDONTWRITEBYTECODE := 1
 export XOS_BUILDER := $(BUILDER)
 export XOS_PROFILE := $(PROFILE)
 
-.PHONY: doctor run check test iso serve clean validate
+.PHONY: doctor run check test iso stick serve clean validate
 doctor run check test clean:
 	@$(PYTHON) -B -m xos $@ $(ARGS)
 
 iso:
 	@$(PYTHON) -B -m xos run --iso $(ARGS)
+
+# Writes the tested image to the last verified stick, or to STICK=usb-....
+stick:
+	@$(PYTHON) -B -m xos run --write-stick $(STICK) $(ARGS)
 
 serve:
 	@$(PYTHON) -B -m xos serve --port $(PORT) $(ARGS)

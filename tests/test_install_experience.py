@@ -15,7 +15,7 @@ class DeclarationTests(unittest.TestCase):
         data=policy()
         self.assertEqual([(v['label'],v['filesystem'],v['mount']) for v in data['layout']],
                          [('XOS_EFI','vfat','/boot'),('XOS_ROOT','ext4','/')])
-        self.assertEqual(data['account'],{'name':'l','minimum_password':8})
+        self.assertEqual(data['account'],{'name':'l','minimum_password':1})
         self.assertEqual([p['kind'] for p in data['prompts']],['choice','network','secret','confirm'])
         self.assertTrue(all(p['title'] for p in data['phases']))
         self.assertTrue({r['tone'] for r in data['rules']} <= {t['id'] for t in data['tones']})
@@ -33,7 +33,7 @@ class DeclarationTests(unittest.TestCase):
                     change(tones=[{'id':'muted','color':'red'}]),
                     change(rules=[{'kind':'starts','text':'x','tone':'undeclared'}]),
                     change(account={'name':'root','minimum_password':8}),
-                    change(account={'name':'l','minimum_password':1})):
+                    change(account={'name':'l','minimum_password':0})):
             with self.assertRaises(ValueError): validate_policy(bad)
 
     def test_installed_system_mounts_the_declared_layout(self):

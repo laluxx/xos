@@ -215,6 +215,8 @@ end)
     state.write_text(json.dumps(current,indent=2)+'\n')
     shell=home/'.config/quickshell'
     for name,relative in [('XosInstallService.qml','services/XosInstallService.qml'),
+                          ('ProgressEdge.qml','bar/island/ProgressEdge.qml'),
+                          ('ProgressBadge.qml','bar/island/ProgressBadge.qml'),
                           ('InstallPanel.qml','bar/island/InstallPanel.qml'),
                           ('InstallGlance.qml','bar/island/InstallGlance.qml')]:
         shutil.copyfile(ROOT/'desktop/personal'/name,shell/relative)
@@ -226,11 +228,15 @@ end)
     text=text.replace('readonly property var panelSizes: ({','readonly property var panelSizes: ({\n        install: { width: 700, height: 470 },')
     text=text.replace('readonly property var panelComponents: ({','readonly property var panelComponents: ({\n        install: installPanel,')
     text=text.replace('width: ModuleService.restWidth, height: Theme.capsuleHeight',
-                      'width: XosInstallService.active ? (XosInstallService.installing ? 420 : 190) : ModuleService.restWidth, height: Theme.capsuleHeight')
+                      'width: XosInstallService.active ? (XosInstallService.installing ? 340 : 200) : ModuleService.restWidth, height: Theme.capsuleHeight')
     text=text.replace('IslandRest {}','''Item {
             IslandRest { anchors.fill: parent; visible: !XosInstallService.active }
             InstallGlance { anchors.fill: parent; visible: XosInstallService.active; onRequested: root.open("install") }
         }''')
+    # Resting on the island opens the log instead of the everyday summary.
+    text=text.replace('SettingsService.islandSummary\n','SettingsService.islandSummary && !XosInstallService.active\n',1)
+    if 'islandSummary && !XosInstallService.active' not in text or 'topLeftRadius: ' not in text:
+        raise ValueError('The captured island changed its hover behavior; update the installer integration')
     if text.count('install: installPanel') != 1 or 'visible: XosInstallService.active' not in text or 'install: { width' not in text:
         raise ValueError('The captured island changed shape; update the installer integration')
     offset=text.rfind('}')
@@ -238,11 +244,39 @@ end)
     Component { id: installPanel; InstallPanel { onClosed: root.close() } }
     Connections {
         target: XosInstallService
-        function onAttention(): void { if (root.active) root.open("install") }
+        function onAttention(): void { if (root.active && !XosInstallService.welcome) root.open("install") }
     }
-    Timer { interval: 800; running: true; onTriggered: { if (root.active && XosInstallService.active) root.open("install") } }
+    Timer { interval: 800; running: true; onTriggered: { if (root.active && XosInstallService.active && !XosInstallService.welcome) root.open("install") } }
+    ProgressEdge {
+        anchors.fill: parent; z: 20
+        visible: XosInstallService.active && (islandState.expanded ? islandState.openPanel === "install" : islandState.layer === islandState.layerModules)
+        radius: root.radius; topRadius: root.topLeftRadius
+        thickness: islandState.expanded ? 3 : 2.5
+        progress: XosInstallService.progress
+        ink: XosInstallService.toneColor(XosInstallService.state === "failed" ? "danger" : "success")
+    }
+    // Pointer on: the log opens. Pointer off: it folds back while nothing is asked.
+    property bool installHeld: hover.hovered && XosInstallService.active
+    readonly property bool installPeek: installShown && (XosInstallService.installing || XosInstallService.welcome)
+    readonly property bool installShown: islandState.expanded && islandState.openPanel === "install"
+    onInstallShownChanged: XosInstallService.open = installShown
+    onInstallHeldChanged: if (installHeld && !islandState.expanded) installDwell.restart()
+    Timer { id: installDwell; interval: 90; onTriggered: if (root.installHeld && root.active && !islandState.expanded) root.open("install") }
+    Timer {
+        interval: XosInstallService.installing ? 900 : 1400
+        running: root.installShown && !hover.hovered && (XosInstallService.installing || XosInstallService.welcome)
+        onTriggered: root.close()
+    }
 '''+text[offset:]
     island.write_text(text)
+    # Looking at the log takes neither the keyboard nor the pointer, so the bar
+    # notices when the pointer leaves.
+    bar=shell/'bar/Bar.qml'; text=bar.read_text()
+    for old,new in (('keyboardFocus: root.holdsKeyboard ?','keyboardFocus: root.holdsKeyboard && !island.installPeek ?'),
+                    ('        active: root.holdsKeyboard\n','        active: root.holdsKeyboard && !island.installPeek\n')):
+        if text.count(old) != 1: raise ValueError('The captured bar changed its focus rules; update the installer integration')
+        text=text.replace(old,new)
+    bar.write_text(text)
     marker.parent.mkdir(parents=True,exist_ok=True)
     marker.write_text('1\n')
 

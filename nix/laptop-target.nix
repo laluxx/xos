@@ -1,6 +1,14 @@
-{ lib, pkgs, xosPackages, ... }:
+{ lib, pkgs, xosPackages, xosSource, ... }:
 {
   imports = [ ./disk.nix ];
+  # The island greets a new installation once, with its log.
+  systemd.services.xos-welcome = {
+    wantedBy = [ "multi-user.target" ];
+    before = [ "display-manager.service" ];
+    unitConfig.ConditionPathExists = [ "/var/lib/xos/finish.log" "!/var/lib/xos/welcomed" ];
+    environment = { PYTHONPATH = "${xosSource}"; PYTHONDONTWRITEBYTECODE = "1"; };
+    serviceConfig = { Type = "oneshot"; ExecStart = "${pkgs.python3}/bin/python3 -B -m xos.firstboot welcome"; };
+  };
   # This observer writes no disk or profile and runs only with a QEMU token.
   systemd.services.xos-laptop-verify = {
     wantedBy = [ "graphical.target" ];
