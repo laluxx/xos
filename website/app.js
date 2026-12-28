@@ -179,7 +179,7 @@ function renderComparison() {
 function forkDeclaration(parent, identifier, name, attributes) {
   const q = JSON.stringify;
   const additions = attributes.length ? `(list ${attributes.map((attr) => `(Package ${q(attr)} "Custom profile package")`).join(" ")})` : "(list)";
-  const services = `(list ${parent.manifest.services.map(q).join(" ")})`;
+  const services = `(profile-services profiles ${q(parent.id)})`;
   const declaration = `\n\n;; Your XOS branch. Its parent and package differences are resolved by Monad.\ndefine custom-profile :: Profile\n  Profile ${q(identifier)} ${q(name)} ${q(parent.id)} "A personal XOS edition." ${q(parent.accent)} ${additions} (list) ${parent.manifest.desktop ? "True" : "False"} ${services}\n\nshow (emit-profiles xos (append profiles (list custom-profile)))\n`;
   const marker = "show (emit-profiles xos profiles)";
   if (!state.source.includes(marker)) throw new Error("The declaration format changed. Download profiles.mon and add your typed Profile value manually.");

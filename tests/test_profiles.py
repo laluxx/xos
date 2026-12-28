@@ -1,17 +1,33 @@
 """Profiles are resolved by Monad; consumers only validate emitted data."""
+import copy
 import unittest
 
 from xos.config import ROOT
-from xos.profiles import load_profiles, profile_by_id
+from xos.profiles import load_profiles, profile_by_id, validate_profiles
 from xos.monad import compile_module, configured_compiler
 
 
 class ProfileTests(unittest.TestCase):
+    def test_unknown_service_is_rejected_before_backend_selection(self):
+        catalogue = copy.deepcopy(load_profiles())
+        catalogue['profiles'][0]['manifest']['services'].append('netwrok')
+        with self.assertRaisesRegex(ValueError, 'core.*unsupported.*netwrok'):
+            validate_profiles(catalogue)
+
+    def test_real_monad_rejects_unsupported_and_duplicate_services(self):
+        if configured_compiler() is None:
+            self.skipTest('Monad compiler unavailable')
+        source = (ROOT / 'profiles.mon').read_text()
+        for invalid in ('list "netwrok" "audio"', 'list "network" "network"'):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'Monad'):
+                compile_module('profiles.mon', source=source.replace('list "network" "audio"', invalid))
+
     def test_real_monad_preserves_package_roots_through_inheritance(self):
         compiler = configured_compiler()
         if compiler is None:
             self.skipTest("Monad compiler unavailable")
         catalogue = compile_module("profiles.mon", compiler=compiler)
+        self.assertEqual(catalogue, load_profiles())
         packages = {p["id"]: {item["nix"] for item in p["manifest"]["packages"]}
                     for p in catalogue["profiles"]}
         self.assertEqual(len(packages["core"]), 8)
@@ -19,6 +35,13 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(packages["forge"] - packages["pixel"], {"cmake", "gdb", "strace"})
         self.assertEqual(packages["studio"] - packages["pixel"], {"blender", "audacity"})
         self.assertEqual(len(packages["quiet"]), 18)
+
+    def test_real_monad_service_capabilities_match_the_consumer(self):
+        from xos.config import SUPPORTED_SERVICES
+        if configured_compiler() is None:
+            self.skipTest('Monad compiler unavailable')
+        source = 'import XOS.Profiles\nimport XOS.System\nmodule Main\nshow (json-strings supported-services)\n'
+        self.assertEqual(set(compile_module('profiles.mon', source=source)), SUPPORTED_SERVICES)
 
     def test_pixel_is_the_owners_desktop_and_the_default(self):
         catalogue = load_profiles()

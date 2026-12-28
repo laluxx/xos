@@ -114,6 +114,24 @@ class PackagePlanTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('services', result.stderr)
 
+    def test_unknown_service_cannot_be_previewed_as_a_supported_change(self):
+        self.catalogue['profiles'][1]['manifest']['services'].append('netwrok')
+        self.write_fixture()
+        result = self.make('--package-plan core forge --json')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('forge', result.stderr)
+        self.assertIn('netwrok', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def test_unsupported_service_diagnostic_cannot_inject_terminal_controls(self):
+        self.catalogue['profiles'][1]['manifest']['services'].append('\x1b[2Junknown\nservice')
+        self.write_fixture()
+        result = self.make('--package-plan core forge --json')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('\x1b', result.stderr)
+        self.assertNotIn('unknown\nservice', result.stderr)
+
     def test_bad_manifest_types_are_rejected_without_traceback(self):
         self.catalogue['profiles'][0]['manifest']['packages'][0]['nix'] = 7
         self.write_fixture()

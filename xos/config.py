@@ -6,6 +6,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 COLORS = {"background", "surface", "foreground", "muted", "accent",
           "secondary", "warning", "error"}
+SUPPORTED_SERVICES = frozenset({
+    'network', 'audio', 'personal', 'printing', 'bluetooth',
+    'desktop-integration', 'containers', 'virtualization', 'remote-access',
+})
+
+
+def validate_services(services):
+    """Check backend capabilities; Monad owns service values and composition."""
+    if not isinstance(services, list) or any(not isinstance(service, str) or not service for service in services):
+        raise ValueError('invalid services: expected a list of service names')
+    if len(services) != len(set(services)):
+        raise ValueError('duplicate services')
+    unsupported = sorted(set(services) - SUPPORTED_SERVICES)
+    if unsupported:
+        raise ValueError('unsupported services: ' + ', '.join(repr(service) for service in unsupported))
+    return services
 
 
 def validate_manifest(data):
