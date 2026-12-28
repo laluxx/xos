@@ -1,10 +1,15 @@
 """The download page exposes recorded artifacts and never invents measurements."""
 import hashlib
 import json
+import os
 import shutil
+import signal
+import socket
 import subprocess
 import tempfile
+import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 from xos.config import ROOT
@@ -12,6 +17,55 @@ from xos.website import byte_range, release_catalog, release_downloads
 
 
 class WebsiteTests(unittest.TestCase):
+    def test_native_byte_length_counts_utf8_representation_bytes(self):
+        from xos.monad import compile_module, configured_compiler
+        if configured_compiler() is None:
+            self.skipTest('Monad compiler unavailable')
+        source = 'import Data.String\nmodule Main\nshow (byte-length "Aλ🙂")\n'
+        self.assertEqual(compile_module('profiles.mon', source=source), 7)
+
+    def test_native_http_serves_complete_assets_without_suffix_copying(self):
+        from xos.monad import configured_compiler
+        from xos.website import build_native_site
+        from xos.webtest import browser_environment
+        if configured_compiler() is None:
+            self.skipTest('Monad compiler unavailable')
+        with socket.socket() as reservation:
+            reservation.bind(('127.0.0.1', 0))
+            port = reservation.getsockname()[1]
+        executable = build_native_site(port)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        url = f'http://127.0.0.1:{port}'
+        with tempfile.TemporaryDirectory(prefix='xos-http-test-') as temporary:
+            process = subprocess.Popen([str(executable)], start_new_session=True,
+                env=browser_environment(Path(temporary)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        with opener.open(url + '/health', timeout=1) as response:
+                            self.assertEqual(response.status, 200)
+                        break
+                    except OSError:
+                        if process.poll() is not None or time.monotonic() >= deadline:
+                            self.fail('native HTTP server did not become ready')
+                        time.sleep(0.05)
+                # The 40 KB catalogue took ~9 s before the byte-count fix.
+                # Two seconds leaves ample margin for the bounded native path.
+                for route, path in (('/profiles.json', ROOT / 'profiles.json'),
+                                    ('/app.js', ROOT / 'website/app.js')):
+                    with opener.open(url + route, timeout=2) as response:
+                        body = response.read()
+                        self.assertEqual(body, path.read_bytes())
+                        self.assertEqual(int(response.headers['Content-Length']), len(body))
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+
     def test_native_profile_export_preserves_parent_services(self):
         from xos.monad import compile_module, configured_compiler
         from xos.profiles import profile_by_id
