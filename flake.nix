@@ -11,9 +11,17 @@
         && builtins.all (name:
           builtins.hashFile "sha256" (./. + "/${name}") == declarationLock.source_files.${name}
         ) [ "system.mon" "profiles.mon" "XOS/System.mon" "XOS/Profiles.mon" ];
-      catalogue = assert lib.assertMsg declarationsValid
+      servicePolicy = import ./nix/service-policy.nix;
+      emittedCatalogue = assert lib.assertMsg declarationsValid
         "XOS declarations are stale; run make run ARGS=--configure";
         builtins.fromJSON (builtins.readFile ./profiles.json);
+      catalogue = emittedCatalogue // {
+        profiles = map (profile: profile // {
+          manifest = profile.manifest // {
+            services = servicePolicy.validate profile.id profile.manifest.services;
+          };
+        }) emittedCatalogue.profiles;
+      };
       manifest = (builtins.head (builtins.filter (profile:
         profile.id == catalogue.default) catalogue.profiles)).manifest;
       system = manifest.system;
@@ -124,6 +132,15 @@
         (lib.nameValuePair "playground-${id}" families.${id}.playground)
       ]) (builtins.attrNames families));
       checks.${system} = {
+        service-policy = let
+          accepted = servicePolicy.validate "capability-check" servicePolicy.supported;
+          rejected = values: !(builtins.tryEval
+            (builtins.deepSeq (servicePolicy.validate "invalid-fixture" values) true)).success;
+        in assert accepted == servicePolicy.supported;
+          assert servicePolicy.validate "empty-fixture" [] == [];
+          assert builtins.all rejected [ [ "netwrok" ] [ "network" "network" ] [ 1 ] null "network" ];
+          pkgs.writeText "xos-service-policy" "unsupported service policy is rejected";
+
         iso-resource-policy = let
           memory = builtins.match ".*-mem ([0-9]+)M.*" families.pixel.iso.config.isoImage.squashfsCompression;
         in assert lib.assertMsg (memory != null && lib.toInt (builtins.head memory) >= 128

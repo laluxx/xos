@@ -3,13 +3,12 @@ import json
 import subprocess
 
 from .backend import selected_manifest
+from .config import validate_services
 from .process import safe_text
 
 
 def project(manifest):
-    flags = manifest['services']
-    if set(flags) - {'network', 'audio', 'personal', 'printing', 'bluetooth', 'desktop-integration', 'containers', 'virtualization', 'remote-access'}:
-        raise ValueError('Unknown Monad service flag')
+    flags = validate_services(manifest['services'])
     system = ['systemd-journald.service', 'dbus.service', 'polkit.service']
     if 'network' in flags:
         system.append('NetworkManager.service')

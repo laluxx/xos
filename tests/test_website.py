@@ -1,6 +1,8 @@
 """The download page exposes recorded artifacts and never invents measurements."""
 import hashlib
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +12,33 @@ from xos.website import byte_range, release_catalog, release_downloads
 
 
 class WebsiteTests(unittest.TestCase):
+    def test_native_profile_export_preserves_parent_services(self):
+        from xos.monad import compile_module, configured_compiler
+        from xos.profiles import profile_by_id
+        if configured_compiler() is None or shutil.which('node') is None:
+            self.skipTest('Monad compiler and Node are required for export compilation')
+        parent = profile_by_id('pixel')
+        # Run the actual presentation code without a DOM. Its startup fetches
+        # remain pending; export is a pure function of the selected parent.
+        script = '''
+const fs = require('node:fs');
+const vm = require('node:vm');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const context = {fetch: () => new Promise(() => {}), input, exported: null};
+vm.runInNewContext(input.javascript + '\\nstate.source = input.source; exported = forkDeclaration(input.parent, "export-test", "Export test", ["gdb"]);', context);
+process.stdout.write(context.exported);
+'''
+        result = subprocess.run(['node', '-e', script], input=json.dumps({
+            'javascript': (ROOT / 'website/app.js').read_text(),
+            'source': (ROOT / 'profiles.mon').read_text(), 'parent': parent,
+        }), text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        catalogue = compile_module('profiles.mon', source=result.stdout)
+        child = next(p for p in catalogue['profiles'] if p['id'] == 'export-test')
+        self.assertEqual(child['manifest']['services'], parent['manifest']['services'])
+        self.assertEqual(child['ancestry'], ['core', 'pixel', 'export-test'])
+        self.assertIn('gdb', {p['nix'] for p in child['manifest']['packages']})
+
     def test_native_html_uses_valid_void_elements(self):
         from xos.monad import compile_module, configured_compiler
         if configured_compiler() is None:

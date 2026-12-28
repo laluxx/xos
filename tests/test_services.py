@@ -7,6 +7,12 @@ from xos.config import ROOT
 
 
 class ServiceTests(unittest.TestCase):
+    def test_projection_rejects_malformed_and_duplicate_service_lists(self):
+        from xos.services import project
+        for services in ('network', None, [1], ['network', 'network']):
+            with self.subTest(services=services), self.assertRaises(ValueError):
+                project({'profile': 'fixture', 'desktop': True, 'services': services})
+
     def test_current_container_virtualization_and_remote_daemons_are_declared(self):
         from xos.services import project
         plan=project({'profile':'personal','desktop':True,

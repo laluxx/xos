@@ -2,7 +2,7 @@
 import json
 import re
 
-from .config import ROOT, validate_manifest
+from .config import ROOT, validate_manifest, validate_services
 
 
 def validate_profiles(result):
@@ -26,11 +26,10 @@ def validate_profiles(result):
             raise ValueError(f"profile {identifier}: {error}") from error
         if manifest.get("profile") != identifier or type(manifest.get("desktop")) is not bool:
             raise ValueError(f"invalid manifest identity or desktop flag: {identifier}")
-        services = manifest.get("services")
-        if not isinstance(services, list) or any(not isinstance(service, str) or not service for service in services):
-            raise ValueError(f"invalid services: {identifier}")
-        if len(services) != len(set(services)):
-            raise ValueError(f"duplicate services: {identifier}")
+        try:
+            validate_services(manifest.get('services'))
+        except ValueError as error:
+            raise ValueError(f'profile {identifier}: {error}') from error
     if not isinstance(result.get("default"), str) or result["default"] not in seen:
         raise ValueError("default profile is not declared")
     return result
