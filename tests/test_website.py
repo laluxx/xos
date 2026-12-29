@@ -90,6 +90,7 @@ process.stdout.write(context.exported);
         catalogue = compile_module('profiles.mon', source=result.stdout)
         child = next(p for p in catalogue['profiles'] if p['id'] == 'export-test')
         self.assertEqual(child['manifest']['services'], parent['manifest']['services'])
+        self.assertEqual(child['manifest']['machine'], parent['manifest']['machine'])
         self.assertEqual(child['ancestry'], ['core', 'pixel', 'export-test'])
         self.assertIn('gdb', {p['nix'] for p in child['manifest']['packages']})
 

@@ -92,6 +92,7 @@ def parser():
     tests.add_argument("--pattern", default="test_*.py", help="unittest file pattern for a focused regression run")
     choices = tests.add_mutually_exclusive_group()
     choices.add_argument("--runtime-package", action="store_true", help="execute the pinned packaged CLI against read-only source")
+    choices.add_argument("--machine-policy", action="store_true", help="evaluate custom machine policy through real desktop and installer modules")
     choices.add_argument("--source-cache", action="store_true", help="verify actual locked ISO derivation identity under source changes")
     choices.add_argument("--unit", action="store_true", help="portable regression suite only")
     choices.add_argument("--personal-wayland", action="store_true", help="headless current desktop parity integration")
@@ -132,6 +133,9 @@ def playground(local=False):
 
 
 def tests(args):
+    if args.machine_policy:
+        from .backend import verify_machine_policy
+        return verify_machine_policy()
     if args.personal_policy:
         targets=[f'path:{ROOT}#checks.x86_64-linux.{name}' for name in ('iso-resource-policy','personal-service-policy')]
         return run_logged(nix_command()+['build','--no-update-lock-file','--print-build-logs',
@@ -337,6 +341,8 @@ def run(args):
             print(json.dumps(plan, indent=2))
         else:
             print(f"XOS / {plan['version']} / {plan['system']}\n")
+            machine = plan['machine']
+            print(f"Machine: {machine['hostname']} · {machine['timezone']} · {machine['locale']}\n")
             for package in plan["packages"]:
                 print(f"  {package['nix']:28} {package['role']}")
             print(f"\nOutputs: {', '.join(plan['outputs'])}\nState: {plan['state']}\n{plan['stage']}")

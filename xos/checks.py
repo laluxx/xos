@@ -1,6 +1,7 @@
 """Independent source validation lanes; Nix evaluation remains a separate layer."""
 import ast
 import json
+import re
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +12,33 @@ from .inventory import inventory
 from .parallel import budget
 from .process import run_logged
 from .ui import status_line
+
+DERIVATION_PROBE = ('value: assert builtins.isAttrs value && (value.type or "") == "derivation"; '
+                    'assert builtins.isString value.drvPath; value.drvPath')
+
+
+def evaluate_outputs():
+    """Release each evaluated Nix graph before starting the next output."""
+    flags = ['eval', '--no-update-lock-file', '--no-write-lock-file',
+             '--option', 'allow-import-from-derivation', 'false']
+    result = subprocess.run(nix_command() + flags + ['--json', f'path:{ROOT}#lib.evaluationTargets'],
+                            capture_output=True, text=True, timeout=120)
+    if result.returncode:
+        from .process import safe_text
+        print(safe_text(result.stderr))
+        return result.returncode
+    targets = json.loads(result.stdout)
+    if not isinstance(targets, list) or not targets or any(not isinstance(target, str)
+            or not re.fullmatch(r'(?:packages|checks|devShells|nixosConfigurations)\.[A-Za-z0-9_.-]+\.drvPath', target)
+            for target in targets) or len(targets) != len(set(targets)):
+        raise ValueError('invalid Nix evaluation target catalogue')
+    for index, target in enumerate(targets, 1):
+        code = run_logged(nix_command() + flags + ['--raw', '--apply', DERIVATION_PROBE,
+            f'path:{ROOT}#{target.removesuffix(".drvPath")}'],
+            f'EVALUATE {index}/{len(targets)} {target}', state_dir() / 'logs' / f'evaluate-{index}.log', cwd=ROOT)
+        if code:
+            return code
+    return 0
 
 
 def source_lanes():
@@ -97,4 +125,8 @@ def check(offline=False):
     if offline:
         status_line('SKIP', 'NixOS evaluation', '--offline')
         return 0
-    return run_logged(nix_command() + ['flake', 'check', '--show-trace', '--no-build', '--no-update-lock-file', '--log-format', 'raw', f'path:{ROOT}'], 'EVALUATE LOCKED FLAKE', state_dir() / 'logs/flake-check.log', cwd=ROOT)
+    code = evaluate_outputs()
+    if code:
+        return code
+    from .backend import verify_machine_policy
+    return verify_machine_policy()

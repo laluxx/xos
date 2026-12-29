@@ -73,6 +73,22 @@ class PackagePlanTests(unittest.TestCase):
         self.assertEqual(plan['inputs']['flake_lock_sha256'], self.digest('flake.lock'))
         self.assertEqual(plan, json.loads(self.make('--package-plan core forge --json').stdout))
 
+    def test_machine_changes_are_visible_in_json_and_text_previews(self):
+        self.catalogue['profiles'][0]['manifest']['machine'] = {
+            'hostname': 'xos', 'timezone': 'UTC', 'locale': 'en_US.UTF-8'}
+        self.catalogue['profiles'][1]['manifest']['machine'] = {
+            'hostname': 'atlas', 'timezone': 'Europe/Rome', 'locale': 'it_IT.UTF-8'}
+        self.write_fixture()
+        result = self.make('--package-plan core forge --json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['machine']['before'], self.catalogue['profiles'][0]['manifest']['machine'])
+        self.assertEqual(plan['machine']['after'], self.catalogue['profiles'][1]['manifest']['machine'])
+        text = self.make('--package-plan core forge')
+        self.assertEqual(text.returncode, 0, text.stderr)
+        for value in ('atlas', 'Europe/Rome', 'it_IT.UTF-8'):
+            self.assertIn(value, text.stdout)
+
     def test_noop_and_reverse(self):
         plan = json.loads(self.make('--package-plan core core --json').stdout)
         self.assertEqual(plan['packages']['add'], [])

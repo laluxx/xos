@@ -8,7 +8,6 @@ let
   '';
 in {
   config = lib.mkIf enabled {
-    time.timeZone = lib.mkForce "Europe/Rome";
     services.displayManager = {
       sddm = {
         enable = true;
