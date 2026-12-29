@@ -55,6 +55,19 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(plan["host_changes"], [])
         self.assertEqual(set(plan["outputs"]), {"iso", "vm", "playground"})
 
+    def test_plan_exposes_selected_machine_policy(self):
+        with patch.dict(os.environ, {'XOS_PROFILE': 'pixel'}):
+            self.assertEqual(system_plan()['machine'], {
+                'hostname': 'xos', 'timezone': 'Europe/Rome', 'locale': 'en_US.UTF-8'})
+        with patch.dict(os.environ, {'XOS_PROFILE': 'core'}):
+            self.assertEqual(system_plan()['machine']['timezone'], 'UTC')
+
+    def test_plan_describes_the_current_installation_capability(self):
+        with patch.dict(os.environ, {'XOS_PROFILE': 'pixel'}):
+            self.assertIn('UEFI', system_plan()['stage'])
+        with patch.dict(os.environ, {'XOS_PROFILE': 'quiet'}):
+            self.assertIn('live development', system_plan()['stage'])
+
 
 if __name__ == "__main__":
     unittest.main()

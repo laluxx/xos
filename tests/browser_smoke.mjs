@@ -59,6 +59,8 @@ try {
   await evaluate(`document.querySelector('[data-profile="forge"]').click()`);
   assert.equal(await evaluate(`document.querySelector('#build-command').textContent`), 'make iso PROFILE=forge');
   assert.equal(await evaluate(`document.querySelector('#profile-stats .stat-value').textContent`), String(forge.manifest.packages.length));
+  const machineValues = await evaluate(`Array.from(document.querySelectorAll('#profile-stats .stat-value'), item => item.textContent)`);
+  for (const value of Object.values(forge.manifest.machine)) assert.ok(machineValues.includes(value), `machine policy is visible: ${value}`);
   await evaluate(`document.querySelector('[data-filter="console"]').click()`);
   assert.equal(await evaluate(`document.querySelectorAll('[data-profile]').length`), catalogue.profiles.filter(profile => !profile.manifest.desktop).length);
   await evaluate(`document.querySelector('[data-filter="all"]').click(); const search = document.querySelector('#profile-search'); search.value = 'studio'; search.dispatchEvent(new Event('input'))`);

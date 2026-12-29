@@ -127,6 +127,11 @@ function renderInspector(profile) {
   addStat("ISO size", formatBytes(release?.bytes));
   addStat("Build time", formatTime(release?.build_seconds));
   addStat("Desktop boot", release?.verification?.desktop_boot ? "Passed" : "Not verified");
+  if (profile.manifest?.machine) {
+    addStat("Hostname", profile.manifest.machine.hostname);
+    addStat("Timezone", profile.manifest.machine.timezone);
+    addStat("Locale", profile.manifest.machine.locale);
+  }
   $("package-list").replaceChildren();
   for (const item of (profile.manifest?.packages || []).slice(0, 12)) $("package-list").append(node("span", "chip", item.nix));
   const remainder = (profile.manifest?.packages.length || 0) - 12;
@@ -180,7 +185,7 @@ function forkDeclaration(parent, identifier, name, attributes) {
   const q = JSON.stringify;
   const additions = attributes.length ? `(list ${attributes.map((attr) => `(Package ${q(attr)} "Custom profile package")`).join(" ")})` : "(list)";
   const services = `(profile-services profiles ${q(parent.id)})`;
-  const declaration = `\n\n;; Your XOS branch. Its parent and package differences are resolved by Monad.\ndefine custom-profile :: Profile\n  Profile ${q(identifier)} ${q(name)} ${q(parent.id)} "A personal XOS edition." ${q(parent.accent)} ${additions} (list) ${parent.manifest.desktop ? "True" : "False"} ${services}\n\nshow (emit-profiles xos (append profiles (list custom-profile)))\n`;
+  const declaration = `\n\n;; Your XOS branch. Its parent and package differences are resolved by Monad.\ndefine custom-profile :: Profile\n  Profile ${q(identifier)} ${q(name)} ${q(parent.id)} "A personal XOS edition." ${q(parent.accent)} ${additions} (list) ${parent.manifest.desktop ? "True" : "False"} ${services} nil\n\nshow (emit-profiles xos (append profiles (list custom-profile)))\n`;
   const marker = "show (emit-profiles xos profiles)";
   if (!state.source.includes(marker)) throw new Error("The declaration format changed. Download profiles.mon and add your typed Profile value manually.");
   return state.source.replace(marker, declaration);

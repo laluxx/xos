@@ -5,15 +5,12 @@ let
   network = builtins.elem "network" manifest.services;
   personal = builtins.elem "personal" manifest.services;
 in {
-  imports = [ ./personal.nix ];
+  imports = [ ./machine.nix ./personal.nix ];
   nixpkgs.pkgs = lib.mkForce xosPkgs;
-  networking.hostName = "xos";
   system.stateVersion = "26.11";
   system.nixos.distroName = "XOS";
   system.nixos.distroId = "xos";
   system.nixos.variant_id = manifest.profile;
-  time.timeZone = "UTC";
-  i18n.defaultLocale = "en_US.UTF-8";
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
   documentation.enable = false;
 

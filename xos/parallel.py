@@ -77,3 +77,17 @@ def nix_parallel_args():
     cores = _limit('XOS_CORES', min(4, total))
     jobs = _limit('XOS_NIX_JOBS', max(1, total // cores))
     return ['--max-jobs', str(jobs), '--cores', str(cores)]
+
+
+def builder_memory_mib():
+    """Hard container admission budget; preserve host RAM and never use swap."""
+    memory = available_memory_mib()
+    if memory is None:
+        raise ValueError('cannot determine available memory for the builder')
+    maximum = min(3072, memory // 2, memory - 1024)
+    if maximum < 512:
+        raise ValueError('insufficient available memory; preserving the host memory reserve')
+    requested = _limit('XOS_BUILDER_MEMORY_MIB', maximum)
+    if requested > maximum:
+        raise ValueError(f'builder memory request exceeds the safe {maximum} MiB budget')
+    return requested

@@ -67,17 +67,15 @@ let
     exit $code
   '';
 in {
+  imports = [ ./machine.nix ];
   options.xos.engine = lib.mkOption { type = lib.types.package; internal = true; default = engine; };
   config = {
     nixpkgs.pkgs = lib.mkForce xosPkgs;
-    networking.hostName = "xos";
     system.stateVersion = "26.11";
     system.nixos.distroName = "XOS";
     system.nixos.distroId = "xos";
     system.nixos.variant_id = manifest.profile;
-    time.timeZone = "Europe/Rome";
-    i18n.defaultLocale = "en_US.UTF-8";
-    i18n.supportedLocales = [ "en_US.UTF-8/UTF-8" ];
+    i18n.supportedLocales = [ "${manifest.machine.locale}/UTF-8" ];
     nix.settings.experimental-features = [ "nix-command" "flakes" ];
 
     documentation.enable = false;

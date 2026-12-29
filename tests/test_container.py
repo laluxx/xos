@@ -8,6 +8,22 @@ from xos.config import ROOT
 
 
 class ContainerTests(unittest.TestCase):
+    def test_builder_has_a_hard_memory_limit_and_cannot_use_swap(self):
+        from xos.backend import container_prefix
+        with patch('xos.parallel.available_memory_mib', return_value=8192):
+            command = container_prefix()
+        self.assertIn('--memory=3072m', command)
+        self.assertIn('--memory-swap=3072m', command)
+
+    def test_builder_preserves_half_of_available_memory_and_refuses_pressure(self):
+        from xos.backend import container_prefix
+        with patch('xos.parallel.available_memory_mib', return_value=2048):
+            command = container_prefix()
+            self.assertIn('--memory=1024m', command)
+        with patch('xos.parallel.available_memory_mib', return_value=512):
+            with self.assertRaisesRegex(ValueError, 'memory'):
+                container_prefix()
+
     def test_optimisation_is_confined_to_the_private_store_and_never_gc(self):
         from xos.backend import optimise_cache
         with patch('xos.backend.selected_builder',return_value='container'), \

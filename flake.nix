@@ -12,13 +12,16 @@
           builtins.hashFile "sha256" (./. + "/${name}") == declarationLock.source_files.${name}
         ) [ "system.mon" "profiles.mon" "XOS/System.mon" "XOS/Profiles.mon" ];
       servicePolicy = import ./nix/service-policy.nix;
+      machinePolicy = import ./nix/machine-policy.nix;
       emittedCatalogue = assert lib.assertMsg declarationsValid
         "XOS declarations are stale; run make run ARGS=--configure";
         builtins.fromJSON (builtins.readFile ./profiles.json);
       catalogue = emittedCatalogue // {
         profiles = map (profile: profile // {
-          manifest = profile.manifest // {
+          manifest = assert lib.assertMsg (profile.manifest.schema == 2) "Unsupported XOS manifest schema";
+            profile.manifest // {
             services = servicePolicy.validate profile.id profile.manifest.services;
+            machine = machinePolicy.validate profile.manifest.machine;
           };
         }) emittedCatalogue.profiles;
       };
@@ -108,6 +111,12 @@
       common = defaultFamily.common;
     in {
       lib.profiles = lib.mapAttrs (_: family: family.common.manifest) families;
+      lib.evaluationTargets = import ./nix/evaluation-targets.nix { flake = self; inherit system; };
+      lib.machineProjection = import ./nix/machine-test.nix {
+        nixosSystem = nixpkgs.lib.nixosSystem;
+        inherit system pkgs;
+        common = defaultFamily.common;
+      };
       nixosConfigurations = { inherit (defaultFamily) vm iso; } //
         lib.listToAttrs (lib.concatMap (id: [
           (lib.nameValuePair "${id}-vm" families.${id}.vm)
@@ -132,6 +141,16 @@
         (lib.nameValuePair "playground-${id}" families.${id}.playground)
       ]) (builtins.attrNames families));
       checks.${system} = {
+        machine-policy = let
+          sample = { hostname = "atlas"; timezone = "Etc/UTC"; locale = "it_IT.UTF-8"; };
+          rejected = value: !(builtins.tryEval
+            (builtins.deepSeq (machinePolicy.validate value) true)).success;
+        in assert (machinePolicy.project sample).networking.hostName == sample.hostname;
+          assert builtins.all rejected [ null {} (sample // { hostname = "-invalid"; })
+            (sample // { timezone = "../Rome"; }) (sample // { locale = 7; })
+            (sample // { timezome = "UTC"; }) ];
+          pkgs.writeText "xos-machine-policy" "machine policy rejects malformed backend input";
+
         service-policy = let
           accepted = servicePolicy.validate "capability-check" servicePolicy.supported;
           rejected = values: !(builtins.tryEval
@@ -207,7 +226,18 @@
         desktop-boot = import ./nix/boot-test.nix { inherit pkgs common; };
         boot-profile = import ./nix/boot-profile.nix { inherit pkgs common; };
         first-boot-wifi = import ./nix/kiosk-wifi-test.nix { inherit pkgs common; };
-      };
+      } // lib.listToAttrs (lib.concatMap (id: map (stage: let
+        machine = families.${id}.common.manifest.machine;
+        config = families.${id}.${stage}.config;
+      in lib.nameValuePair "machine-${id}-${stage}" (
+        assert lib.assertMsg (config.networking.hostName == machine.hostname
+          && config.time.timeZone == machine.timezone
+          && config.i18n.defaultLocale == machine.locale)
+          "${id}/${stage} must implement its Monad machine policy";
+        pkgs.writeText "xos-machine-${id}-${stage}" "machine projection checked"
+      )) ([ "vm" "iso" ] ++ lib.optionals
+        (builtins.elem "personal" families.${id}.common.manifest.services) [ "seed" "laptopTarget" ])
+      ) (builtins.attrNames families));
       devShells.${system}.default = pkgs.mkShell {
         packages = packages.runtime ++ [ pkgs.gnumake pkgs.nix pkgs.qemu ];
       };

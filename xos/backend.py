@@ -9,18 +9,20 @@ import tempfile
 from pathlib import Path
 
 from .config import ROOT, load_manifest
-from .parallel import nix_parallel_args
+from .parallel import builder_memory_mib, nix_parallel_args
 
 OUTPUTS = {"vm", "iso", "playground"}
 
 
 def container_prefix(writable=False):
+    memory = builder_memory_mib()
     state = state_dir()
     state.mkdir(parents=True, exist_ok=True)
     image = json.loads((ROOT / "builder.json").read_text())["image"]
     if "@sha256:" not in image:
         raise ValueError("container image must be pinned by digest")
-    args = ["docker", "run", "--rm", "--mount", f"type=volume,source=xos-nix-{state.name},target=/nix",
+    args = ["docker", "run", "--rm", f'--memory={memory}m', f'--memory-swap={memory}m',
+            "--mount", f"type=volume,source=xos-nix-{state.name},target=/nix",
             "--mount", f"type=bind,source={ROOT},target={ROOT}" + ("" if writable else ",readonly"),
             "--mount", f"type=bind,source={state},target={state}", "--workdir", str(ROOT)]
     if os.access("/dev/kvm", os.R_OK | os.W_OK):
@@ -124,9 +126,19 @@ def system_plan():
     data = selected_manifest()
     return {"schema": 1, "name": data["name"], "version": data["version"],
             "system": data["system"], "profile": data["profile"], "engine": "nix", "outputs": sorted(OUTPUTS),
-            "packages": data["packages"], "theme": data["theme"], "host_changes": [],
+            "packages": data["packages"], "theme": data["theme"], "machine": data['machine'], "host_changes": [],
             "state": str(state_dir()), "source": str(ROOT),
-            "stage": "live desktop and VM; disk installation not implemented"}
+            "stage": "experimental UEFI installation with first-boot desktop delivery"
+                     if 'personal' in data['services'] else "live development environment and VM"}
+
+
+def verify_machine_policy():
+    """Evaluate custom policy in isolation from the full multi-profile graph."""
+    from .process import run_logged
+    return run_logged(nix_command() + ['eval', '--json', '--no-update-lock-file',
+        '--no-write-lock-file', '--option', 'allow-import-from-derivation', 'false',
+        f'path:{ROOT}#lib.machineProjection'], 'TEST MACHINE PROJECTION',
+        state_dir() / 'logs/machine-policy.log', cwd=ROOT)
 
 
 def build(output, builder=None):

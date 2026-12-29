@@ -24,8 +24,21 @@ def validate_services(services):
     return services
 
 
+def validate_machine(machine):
+    if not isinstance(machine, dict) or set(machine) != {'hostname', 'timezone', 'locale'}:
+        raise ValueError('machine needs exactly hostname, timezone and locale')
+    patterns = {'hostname': r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',
+                'timezone': r'[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*',
+                'locale': r'[a-z]{2,3}_[A-Z]{2}\.UTF-8'}
+    for field, pattern in patterns.items():
+        value = machine[field]
+        if not isinstance(value, str) or not re.fullmatch(pattern, value) or len(value) > 255:
+            raise ValueError(f'invalid machine.{field}')
+    return machine
+
+
 def validate_manifest(data):
-    if not isinstance(data, dict) or data.get("schema") != 1:
+    if not isinstance(data, dict) or type(data.get('schema')) is not int or data['schema'] != 2:
         raise ValueError("unsupported manifest schema")
     if not isinstance(data.get("name"), str) or not re.fullmatch(r"[A-Z][A-Z0-9]{1,15}", data["name"]):
         raise ValueError("invalid manifest name")
@@ -54,6 +67,7 @@ def validate_manifest(data):
     for color in theme.values():
         if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
             raise ValueError("theme colors must be #RRGGBB")
+    validate_machine(data.get('machine'))
     return data
 
 

@@ -88,6 +88,7 @@ def run():
             assert {"gdb", "strace"} <= {p["nix"] for p in profile["manifest"]["packages"]}
             parent = next(p for p in catalogue['profiles'] if p['id'] == 'pixel')
             assert profile['manifest']['services'] == parent['manifest']['services']
+            assert profile['manifest']['machine'] == parent['manifest']['machine']
             print(f"PASS / exported branch compiled by Monad\nScreenshots: {output}", flush=True)
             return 0
         finally:

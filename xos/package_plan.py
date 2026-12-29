@@ -38,6 +38,7 @@ def package_plan(before, after, root=ROOT):
         },
         'services': {'add': sorted(new_services - old_services), 'remove': sorted(old_services - new_services)},
         'desktop': {'before': old['desktop'], 'after': new['desktop']},
+        'machine': {'before': old['machine'], 'after': new['machine']},
         'host_changes': [],
     }
 
@@ -59,6 +60,10 @@ def print_plan(plan):
             status_line(badge, f'service: {display_text(service)}')
     if plan['desktop']['before'] != plan['desktop']['after']:
         status_line('META', 'desktop', f"{plan['desktop']['before']} → {plan['desktop']['after']}")
+    for field, before in plan['machine']['before'].items():
+        after = plan['machine']['after'][field]
+        if before != after:
+            status_line('META', f'machine.{field}', f'{before} → {after}')
     print(f"  {len(packages['add'])} added · {len(packages['remove'])} removed · "
           f"{len(packages['metadata_changed'])} metadata changes · {len(packages['unchanged'])} unchanged")
     print('  Declared roots only; no dependency resolution, installation or activation.')
