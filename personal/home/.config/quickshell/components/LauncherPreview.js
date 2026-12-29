@@ -28,6 +28,12 @@ function layout(width, height, enabled, gap = 12) {
     return {kind:"compact", width, height:panel, right:0, bottom:panel+gap};
 }
 
+// Small viewports can suppress a requested preview. Use the actual layout,
+// keeping the left row icon available in that fallback too.
+function showRowIcons(enabled, geometry) {
+    return enabled && geometry.kind === "none";
+}
+
 function clean(value, limit = 400) {
     return String(value ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "").slice(0, limit);
 }

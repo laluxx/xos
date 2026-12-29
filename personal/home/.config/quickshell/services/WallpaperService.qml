@@ -311,12 +311,13 @@ QtObject {
     }
 
     function applyNextWithTransition(transition: string): void {
-        const entries = root.collection
-        if (entries.length < 2)
-            return
+        root.applyAdjacentWithTransition(1, transition)
+    }
 
-        const currentIndex = entries.findIndex(entry => entry.path === root.chosen)
-        root.applyWithTransition(entries[(currentIndex + 1) % entries.length].path, transition)
+    function applyAdjacentWithTransition(direction: int, transition: string): void {
+        const entry = Selection.adjacentEntry(root.collection, root.chosen, direction)
+        if (entry)
+            root.applyWithTransition(entry.path, transition)
     }
 
     function apply(path: string): void {

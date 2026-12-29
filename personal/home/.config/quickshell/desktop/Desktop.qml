@@ -300,18 +300,15 @@ PanelWindow {
             }
         }
 
-        TapHandler {
-            acceptedButtons: Qt.LeftButton
+        DesktopWallpaperTap {
+            editing: root.editing
             onTapped: {
                 DesktopService.closeMenu()
                 if (root.editing)
                     DesktopService.selected = ""
-        }
-        onDoubleTapped: {
-            if (!root.editing)
-                WallpaperService.applyNextWithTransition("grow")
-        }
             }
+            onNavigate: direction => WallpaperService.applyAdjacentWithTransition(direction, "grow")
+        }
 
         // Grid lines, only while arranging; built and destroyed with the mode.
         Loader {
