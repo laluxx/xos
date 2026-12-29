@@ -935,7 +935,7 @@ ColumnLayout {
                             // Named rather than reached through `parent`, which inside
                             // this binding is the row.
                             readonly property bool isApp: row.modelData.kind === "app"
-                            readonly property bool artwork: SettingsService.launcherResultIcons && SettingsService.launcherArtwork
+                            readonly property bool artwork: badge.visible && SettingsService.launcherArtwork
                             readonly property string iconSource: !badge.artwork ? "" : badge.isApp && row.modelData.icon
                                 ? Theme.appIcon(row.modelData.icon) : (row.modelData.appIcon ? Theme.appIcon(row.modelData.appIcon) : "")
                             readonly property int iconPixels: Metrics.iconPixels(
@@ -949,7 +949,8 @@ ColumnLayout {
                             // An emoji is its own mark, drawn in colour.
                             readonly property string glyph: row.modelData.glyph ?? ""
 
-                            visible: SettingsService.launcherResultIcons
+                            visible: Preview.showRowIcons(SettingsService.launcherResultIcons,
+                                resultRegion.inspectorGeometry)
                             Layout.preferredWidth: LauncherService.metrics.icon
                             Layout.preferredHeight: LauncherService.metrics.icon
                             Layout.alignment: Qt.AlignVCenter
